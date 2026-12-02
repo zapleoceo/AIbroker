@@ -818,8 +818,8 @@ What is guaranteed, and what is not.
 
 ## Codex adapter (`agent:codex`)
 
-`aibroker.agent.codex_cli.CodexCLI` runs the official `codex exec --json` (pinned `@openai/codex@0.167.1` since 2026-11-12, was 0.162.1,
-installed with its optional native-binary dependency) next to `ClaudeCLI`; both build on
+`aibroker.agent.codex_cli.CodexCLI` runs the official `codex exec --json` (pinned `@openai/codex@0.171.0`, installed with its optional native-binary dependency; previously 0.167.1 and 0.162.1)
+next to `ClaudeCLI`; both build on
 `SubprocessCLI` in `real_cli.py` (own process group, group kill on cancel, minimal environment).
 Argv (`build_codex_argv`, prompt on stdin via `-`, cwd = the run workspace):
 `codex exec [resume <thread id>] [--image=<file>...] --json [--model=<id>] -c sandbox_mode="workspace-write"
