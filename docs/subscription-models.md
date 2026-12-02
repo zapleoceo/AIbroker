@@ -194,6 +194,8 @@ subscription check, record its evidence in `AGENT_SUBSCRIPTION_TESTED_MODELS`, a
 explicitly include the successful ID in `AGENT_SUBSCRIPTION_VERIFIED_MODELS`.
 The evidence field is informational; the verified list remains the availability gate.
 
+The worker Dockerfile pins [Codex CLI 0.171.0](https://github.com/openai/codex/releases/tag/rust-v0.171.0), the release that added both IDs to the bundled catalog. This dependency upgrade does not modify the existing verified-model, project/account, sandbox, or billing gates. Verify the running worker version and its intended ChatGPT account, then check the authenticated App Server `model/list` for the two exact IDs. Use the approved subscription-only agent diagnostic route for a short text request per ID; do not add a pin to `AGENT_SUBSCRIPTION_VERIFIED_MODELS` without a successful exact-ID result. An HTTP 503 with `subscription model availability is not verified` is returned before job creation by `/v1/jobs`; it does not show a provider or CLI failure.
+
 Existing jobs API, project/account policy and subscription billing guards apply.
 There is no API-billed fallback. `model_served` stays null unless independent CLI
 response evidence identifies the served model; the requested ID alone is not proof.
