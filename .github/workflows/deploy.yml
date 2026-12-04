@@ -5,9 +5,14 @@ on:
     branches:
       - master
   workflow_dispatch:
+  pull_request:
+    branches:
+      - master
+    paths:
+      - '.github/workflows/deploy.yml'
 
 concurrency:
-  group: aibroker-deploy
+  group: ${{ github.event_name == 'pull_request' && format('aibroker-deploy-check-{0}', github.event.pull_request.number) || 'aibroker-deploy' }}
   cancel-in-progress: false
 
 jobs:
@@ -54,12 +59,12 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: astral-sh/setup-uv@v6
         with:
           python-version: "3.12"
-          cache: pip
-      - name: Install
-        run: pip install -e .[dev]
+          enable-cache: true
+      - name: Install locked project dependencies
+        run: uv sync --locked --extra dev
       - name: Pytest
         env:
           ADMIN_KEY: admin_test_key_for_ci_only
@@ -68,13 +73,13 @@ jobs:
           OWNER_TELEGRAM_ID: "169510539"
           SESSION_SECRET: test-session-secret-not-for-prod
         run: |
-          export TOKEN_SECRET=$(python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())")
+          export TOKEN_SECRET=$(uv run --no-sync python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())")
           # Coverage gate stair-step. Raise as we add tests; never drop.
           # 2026-06-24: 18 → 20 → 23 → 27 → 30 → 50 → 55 → 58 → 62 → 61
           # (136 passed; dashboard edit added uncov'd HTML render — adjust
           # gate to current floor, raise after adding render integration test)
           # 2026-06-26: 61 → 70 after dashboard render unit tests (198 passed, 70.88%)
-          PYTHONPATH=src pytest -x --cov=aibroker --cov-fail-under=85
+          PYTHONPATH=src uv run --no-sync pytest -x --cov=aibroker --cov-fail-under=85
 
   # ─── 2b. Postgres integration gate ───────────────────────────────────────
   # The SQLite `test` job can't exercise Postgres-only code (FOR UPDATE SKIP
@@ -114,7 +119,7 @@ jobs:
           python-version: "3.12"
           enable-cache: true
       - name: Install
-        run: uv sync --extra dev
+        run: uv sync --locked --extra dev
       - name: Pytest (Postgres — runs the skipif-ON_SQLITE suite for real), shard ${{ matrix.group }}/3
         env:
           ADMIN_KEY: admin_test_key_for_ci_only
@@ -123,8 +128,8 @@ jobs:
           OWNER_TELEGRAM_ID: "169510539"
           SESSION_SECRET: test-session-secret-not-for-prod
         run: |
-          export TOKEN_SECRET=$(uv run python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())")
-          PYTHONPATH=src uv run pytest -q -p no:cacheprovider --splits 3 --group ${{ matrix.group }}
+          export TOKEN_SECRET=$(uv run --no-sync python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())")
+          PYTHONPATH=src uv run --no-sync pytest -q -p no:cacheprovider --splits 3 --group ${{ matrix.group }}
 
   # ─── 3. Quality gate ─────────────────────────────────────────────────────
   # Strict static analysis on the diff:
@@ -143,28 +148,39 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
-      - uses: actions/setup-python@v5
+      - uses: astral-sh/setup-uv@v6
         with:
           python-version: "3.12"
-          cache: pip
-      - name: Install
-        run: |
-          pip install -e .[dev]
-          pip install vulture==2.13 diff-cover==9.2.0 ruff==0.7.4
+          enable-cache: true
+      - name: Install locked project dependencies
+        run: uv sync --locked --extra dev
 
-      - name: Compute diff base
+      - name: Compute diff base from the last successful deployment
         id: base
         shell: bash
         run: |
-          BASE="${{ github.event.before }}"
-          HEAD="${{ github.sha }}"
-          if [ -z "${BASE:-}" ] || [ "$BASE" = "0000000000000000000000000000000000000000" ] \
-             || ! git cat-file -e "${BASE}^{commit}" 2>/dev/null; then
-            BASE="$(git rev-parse "${HEAD}~1" 2>/dev/null || echo "$HEAD")"
+          set -euo pipefail
+          HEAD="$GITHUB_SHA"
+          # Use public read-only Actions metadata, with no extra token permissions.
+          # A prior push can have failed after merge; include its unshipped code.
+          API="https://api.github.com/repos/$GITHUB_REPOSITORY/actions"
+          LAST="$(curl -fsS --retry 2 --max-time 15 \
+            "$API/workflows/deploy.yml/runs?branch=master&status=success&per_page=20" |
+            jq -er '[.workflow_runs[] | select(.event == "push" or .event == "workflow_dispatch")] | first | select(. != null) | [.id, .head_sha] | @tsv')"
+          read -r LAST_RUN BASE <<< "$LAST"
+          if [[ ! "$LAST_RUN" =~ ^[0-9]+$ || ! "$BASE" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::No successful master deployment found"
+            exit 1
+          fi
+          DEPLOYED="$(curl -fsS --retry 2 --max-time 15 "$API/runs/$LAST_RUN/jobs" |
+            jq -r 'any(.jobs[]; .name == "deploy" and .conclusion == "success" and any(.steps[]?; .name == "Trigger restricted deploy" and .conclusion == "success"))')"
+          if [[ "$DEPLOYED" != true ]] || ! git merge-base --is-ancestor "$BASE" "$HEAD"; then
+            echo "::error::Could not verify the last successful deployment as an ancestor"
+            exit 1
           fi
           echo "base=$BASE" >> "$GITHUB_OUTPUT"
           echo "head=$HEAD" >> "$GITHUB_OUTPUT"
-          echo "Diff base: $BASE → $HEAD"
+          echo "Deploy quality base: $BASE (run $LAST_RUN) → $HEAD"
 
       - name: Ruff (strict, changed files only)
         shell: bash
@@ -183,7 +199,7 @@ jobs:
           # ruff's own docs recommend ignoring it for FastAPI projects.
           # Keep in sync with [tool.ruff.lint] in pyproject.toml — that block is
           # the local mirror of THIS list, which is what actually gates deploy.
-          echo "$CHANGED" | xargs ruff check \
+          echo "$CHANGED" | xargs uvx --python 3.12 ruff@0.7.4 check \
             --select E,F,W,I,B,UP,SIM,C4,RET --ignore E501,E402,B008 --statistics
 
       - name: Vulture (dead-code on changed files)
@@ -198,7 +214,7 @@ jobs:
             exit 0
           fi
           echo "Scanning:"; echo "$CHANGED"
-          echo "$CHANGED" | xargs vulture --min-confidence 80 \
+          echo "$CHANGED" | xargs uvx --python 3.12 vulture@2.13 --min-confidence 80 \
             --exclude '*/tests/*,*/__init__.py' || {
               echo "::warning::Vulture found suspected dead code — see above."
               exit 1
@@ -219,11 +235,11 @@ jobs:
             echo "No src/ .py changes — skip diff-cover"
             exit 0
           fi
-          export TOKEN_SECRET=$(python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())")
-          PYTHONPATH=src pytest -q --no-header \
+          export TOKEN_SECRET=$(uv run --no-sync python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())")
+          PYTHONPATH=src uv run --no-sync pytest -q --no-header \
             --cov=aibroker --cov-report=xml:coverage.xml \
             -p no:cacheprovider || { echo "pytest exit $?"; exit 1; }
-          diff-cover coverage.xml \
+          uvx --python 3.12 diff-cover@9.2.0 coverage.xml \
             --compare-branch="$BASE" \
             --fail-under=75
 
@@ -277,6 +293,7 @@ jobs:
   # ─── 4. Deploy ───────────────────────────────────────────────────────────
   # Hard-gated: docs + tests + quality must ALL pass.
   deploy:
+    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
     needs: [docs, test, integration, quality]
     runs-on: ubuntu-latest
     timeout-minutes: 10
