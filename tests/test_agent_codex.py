@@ -341,6 +341,45 @@ def test_parser_maps_a_full_turn():
     assert done.type == "run.completed" and done.final_text == "done"
 
 
+def test_codex_parser_rejects_reroute_error_item_before_successful_turn():
+    # The 0.171.0 exec JSONL processor wraps ModelRerouted as a completed error item.
+    lines = [
+        {"type": "thread.started", "thread_id": UUID},
+        {"type": "turn.started"},
+        {"type": "item.completed", "item": {
+            "id": "reroute", "type": "error",
+            "message": "model rerouted: gpt-6.2-astra -> gpt-6.1-sol (Unknown)",
+        }},
+        {"type": "item.completed", "item": {"id": "answer", "type": "agent_message",
+                                            "text": "different model answer"}},
+        {"type": "turn.completed", "usage": {}},
+    ]
+    parser = CodexParser()
+    emitted = []
+    for line in lines:  # SubprocessCLI stops reading on the first terminal event.
+        emitted.extend(parser.feed(json.dumps(line)))
+        if emitted and emitted[-1].type == "run.failed":
+            break
+    assert [event.type for event in emitted] == ["session.assigned", "run.failed"]
+    assert emitted[-1].error_class == "model_rerouted"
+    assert emitted[-1].message == "Codex reported a model reroute"
+
+
+def test_codex_parser_does_not_treat_unrelated_items_as_reroutes():
+    text = "model rerouted: gpt-6.2-sol -> gpt-6.1-sol (Unknown)"
+    parser = CodexParser()
+    emitted = _feed(parser, [
+        {"type": "item.completed", "item": {"type": "error", "message": "unrelated warning"}},
+        {"type": "item.completed", "item": {"type": "error", "message": "warning: " + text}},
+        {"type": "item.completed", "item": {"type": "error", "message": {"not_a_string": text}}},
+        {"type": "item.completed", "item": {"type": "agent_message", "text": text}},
+        {"type": "turn.completed", "usage": {}},
+    ])
+    assert [event.type for event in emitted] == ["message.delta", "usage"]
+    done = parser.finish(0)
+    assert done.type == "run.completed" and done.final_text == text
+
+
 def test_parser_failures_and_quota_wording():
     p = CodexParser()
     _feed(p, [{"type": "turn.failed", "error": {"message": "You've hit your usage limit"}}])

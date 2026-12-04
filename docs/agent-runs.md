@@ -39,11 +39,13 @@ and unknown leave it `null`, with the weaker evidence visible only inside `evide
 Codex App Server `thread/start.model` and `turn/start.model` are requested
 settings; `turn/completed` does not report a general served-model identity.
 `model/rerouted` reports a reroute when one occurs; the App Server tool path
-rejects an observed reroute. Its absence cannot prove the original model
-served the turn. An observed reroute is recorded as a `model.rerouted` event
-with `from_model`, `to_model`, and `source: codex_app_server`, then the tool turn
-fails. Neither a successful answer nor an image result changes `model_served`
-to the requested ID by inference. Unknown served-model identity does not block
+records it as a `model.rerouted` event with `from_model`, `to_model`, and
+`source: codex_app_server`, then fails the turn. On the ordinary Codex exec
+path, the CLI serializes the same notification as a completed error item.
+The Broker stops that run with `model_rerouted` even if the CLI would have
+produced a later answer. A missing reroute notification is not proof that
+the requested model served the turn. Neither a successful answer nor an
+image result changes `model_served` to the requested ID by inference. Unknown served-model identity does not block
 a functional callback or input-vision probe. Report functional success for the
 requested route separately from model identity.
 
