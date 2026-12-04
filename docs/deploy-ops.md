@@ -40,6 +40,25 @@ Push to `master` → `.github/workflows/deploy.yml` runs **five jobs** (`docs`,
    of the three agent workers → `up -d --remove-orphans` → recreate of the workers that
    were running → drift gate (exit 12) → health gate, up to 180s (exit 11). See "Deploy entrypoint" below.
 
+### Dependency parity
+
+PR CI and the deployment test, integration and diff-coverage jobs run on Python
+3.12 and use the checked-in `uv.lock` with lock validation enabled. The Docker
+runtime installs the production-only `requirements.lock` exported from that same
+lock. Do not install floating project dependencies in a release gate; the
+85% repo-wide coverage floor is checked before deployment.
+
+The release workflow also runs its gates for PRs that change the workflow
+itself, with deployment disabled and independent concurrency. Diff-only
+quality checks compare the current commit with the last successful master
+deployment, so a merged but not deployed release cannot fall out of Ruff,
+Vulture or the 75% diff-coverage check. Missing deployment evidence or a
+non-ancestor baseline fails the quality job.
+
+The deploy-only Ruff (0.7.4), Vulture (2.13) and diff-cover (9.2.0) tools keep
+their existing versions and run in separate uv tool environments. Their tool
+dependencies never override the locked project environment used by pytest.
+
 ### What this guarantees
 
 Anything that reaches production has: passing tests, ≥75% coverage on
