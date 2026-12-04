@@ -329,6 +329,16 @@ class CodexParser:
 
     def _item(self, item: dict[str, Any]) -> list[StreamEvent]:
         t = item.get("type")
+        if t == "error":
+            # Codex exec serializes the app-server ModelRerouted notification as an error item,
+            # not a top-level error. Do not accept a subsequent answer from a different model.
+            message = item.get("message")
+            model_id = r"[A-Za-z0-9][A-Za-z0-9_.:/@-]{0,127}"
+            if isinstance(message, str) and re.match(
+                rf"model rerouted: {model_id} -> {model_id} \(", message
+            ):
+                return [ev.RunFailed(error_class="model_rerouted",
+                                     message="Codex reported a model reroute")]
         if t == "agent_message":
             self.final_text = str(item.get("text") or "")
             return [ev.MessageDelta(text=self.final_text)]
