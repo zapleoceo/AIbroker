@@ -924,7 +924,7 @@ returns a `DecisionOutcome` (answers, cost, latency, key label).
 ### `/v1/speech` — text to speech (2026-11-11)
 
 Synchronous text → audio. Gemini TTS: `gemini/gemini-3.8-flash-tts` (default), called raw over
-`generateContent` with `responseModalities: ["AUDIO"]` and one of the 30 Gemini prebuilt voices. Chain:
+`generateContent` with `responseModalities: ["AUDIO"]` and one of the 30 Gemini prebuilt voices or a replicated voice id. Chain:
 `gemini` only (`chains.CAPABILITY_CHAINS["speech"]`). Scope `llm:speech`.
 
 ```json
@@ -934,7 +934,7 @@ POST /v1/speech
 ```
 
 - `text` (required): 1–5000 characters, not blank.
-- `voice`: one of the 30 prebuilt voices (`SPEECH_VOICES` in `routes/proxy.py`); default `Kore`. An unknown voice is `422`.
+- `voice`: one of the 30 prebuilt voices (`SPEECH_VOICES` in `routes/proxy.py`), default `Kore`; or a replicated (cloned) voice id `voice_…` (`voice_[a-z0-9]{4,64}`, e.g. `voice_o5dxpbotuar3`), sent as `voiceConfig.voice`. The replicated voice is created once outside the Broker (Google `POST /v1beta/voices`); it works on the TTS models from paid tier 1 and expires one year after last use. An unknown voice is `422`.
 - `style` (optional): a delivery hint of at most 300 characters, sent to the model as `style: text`.
 - `model` (optional): a pin, as for the other lanes. Must be a speech model: `gemini/gemini-3.8-flash-tts` or the cheaper `gemini/gemini-3.8-flash-lite-tts`; a pin to a model that does not serve speech is `400`.
 - `workflow` (optional): the usual tag.
@@ -1120,7 +1120,7 @@ Errors: `{"type": "error", "code": ..., "detail": "..."}` then close with `4000 
 
 **Message fields:**
 
-- **start.** `voice` (one of 30 prebuilt voices, default `Kore`); `system` (system prompt, max 60k chars);
+- **start.** `voice` (one of 30 prebuilt voices, default `Kore`; a replicated `voice_…` id is `422`, since Live needs Paid Quota Tier 3 for replicated voices on `gemini-4-live`, see [history](history/provider-choices.md)); `system` (system prompt, max 60k chars);
   `language` (BCP-47, e.g. `ru-RU`); `greeting` (optional typed first user turn — model speaks first);
   `model` (optional pin: `gemini-4-live` is a valid pin besides the default `gemini-3.8-live`, 2026-12-06); `workflow` (optional tag); `max_seconds` (session ceiling in seconds, default/max `LIVE_MAX_SESSION_S`=540); `key_tier` (optional: `auto` default, `paid` accepted and changes nothing since live runs on paid keys only; `free` or any unknown value is `422` and the socket closes, see [Key tier](#key-tier-2026-11-21)).
 - **ready.** `input_rate_hz` (16000), `output_rate_hz` (24000), `max_seconds` (effective ceiling after constraints).

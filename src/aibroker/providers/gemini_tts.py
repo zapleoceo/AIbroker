@@ -2,7 +2,8 @@
 
 The TTS models (gemini-3.8-flash-tts, gemini-3.8-flash-lite-tts) answer
 generateContent with `responseModalities: ["AUDIO"]` and a prebuilt voice in
-`speechConfig`; the reply part carries `inlineData` (audio/wav, 24 kHz mono
+`speechConfig` (or a replicated voice by id, `voice_config`); the reply part carries
+`inlineData` (audio/wav, 24 kHz mono
 16-bit PCM, verified live 2026-11-11). litellm has no route for it, so it is a
 raw transport like gemini_asr.
 
@@ -12,6 +13,7 @@ text tokens in, audio tokens out (Google: 25 audio tokens per second).
 from __future__ import annotations
 
 import base64
+import re
 import logging
 import time
 from typing import Any
@@ -32,6 +34,8 @@ _CHARS_PER_TOKEN = 4
 # Russian speech runs ~14 characters per second; the reservation over-estimates
 # by assuming a slower 10 chars/s so it never under-reserves.
 _RESERVE_CHARS_PER_AUDIO_S = 10
+# A replicated (cloned) voice id from `POST /v1beta/voices`.
+REPLICATED_VOICE = re.compile(r"voice_[a-z0-9]{4,64}")
 
 
 def tts_cost(model: str, tokens_in: int, tokens_out: int) -> float:
@@ -49,6 +53,21 @@ def estimate_speech_cost(model: str, text: str) -> float:
     tokens_out = int(audio_s * GEMINI_AUDIO_OUT_TOKENS_PER_S)
     tokens_in = len(text) // _CHARS_PER_TOKEN + 16
     return tts_cost(model, tokens_in, tokens_out)
+
+
+def is_replicated_voice(voice: str) -> bool:
+    """A voice the project replicated from someone's recording (`POST /v1beta/voices`, store:
+    true): Google ids look like `voice_o5dxpbotuar3`. Live-verified 2026-12-06."""
+    return bool(REPLICATED_VOICE.fullmatch(voice))
+
+
+def voice_config(voice: str) -> dict[str, Any]:
+    """`speechConfig.voiceConfig`: a replicated voice by its id (`voice`), a prebuilt one by
+    name. Replicated voices serve the TTS models from paid tier 1; Gemini Live needs tier 3,
+    so /v1/live keeps to prebuilt voices."""
+    if is_replicated_voice(voice):
+        return {"voice": voice}
+    return {"prebuiltVoiceConfig": {"voiceName": voice}}
 
 
 def speech_prompt(text: str, style: str | None) -> str:
@@ -93,7 +112,7 @@ async def synthesize_via_gemini(
         "contents": [{"parts": [{"text": speech_prompt(text, style)}]}],
         "generationConfig": {
             "responseModalities": ["AUDIO"],
-            "speechConfig": {"voiceConfig": {"prebuiltVoiceConfig": {"voiceName": voice}}},
+            "speechConfig": {"voiceConfig": voice_config(voice)},
         },
     }
     timeout = get_settings().GEMINI_TTS_TIMEOUT_S

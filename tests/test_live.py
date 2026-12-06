@@ -387,6 +387,7 @@ async def test_route_requires_the_live_scope():
 
 @pytest.mark.parametrize("start, code", [
     ({"type": "start", "voice": "Alice"}, 422),
+    ({"type": "start", "voice": "voice_o5dxpbotuar3"}, 422),     # replicated: Live needs tier 3
     ({"type": "hello"}, 422),
     ({"type": "start", "model": "gemini-2.5-flash"}, 400),
     ({"type": "start", "key_tier": "free"}, 422),     # live is a paid-only lane

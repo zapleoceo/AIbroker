@@ -169,6 +169,7 @@ async def test_route_requires_the_speech_scope():
 
 @pytest.mark.parametrize("body", [
     {"text": ""}, {"text": "   "}, {"text": "hi", "voice": "Alice"},
+    {"text": "hi", "voice": "voice_"}, {"text": "hi", "voice": "VOICE_ABC123"},
     {"text": "x" * 5001},
 ])
 async def test_route_rejects_invalid_requests_with_422(body):
@@ -217,3 +218,13 @@ async def test_route_happy_path():
     kw = run.await_args.kwargs
     assert (kw["text"], kw["voice"], kw["style"], kw["workflow"]) == \
         ("Привет", "Aoede", "warmly", "voice")
+
+
+async def test_route_takes_a_replicated_voice_by_its_id():
+    """A project's cloned voice (`voice_…`) is a valid /v1/speech voice (docs/api.md)."""
+    plain, _ = await _make_project(["llm:speech"])
+    with patch("aibroker.routes.proxy.run_speech", AsyncMock(return_value=_outcome())) as run:
+        r = client.post("/v1/speech", headers={"X-Project-Key": plain},
+                        json={"text": "Привет", "voice": "voice_o5dxpbotuar3"})
+    assert r.status_code == 200
+    assert run.await_args.kwargs["voice"] == "voice_o5dxpbotuar3"

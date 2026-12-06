@@ -172,3 +172,17 @@ async def test_bounded_tts_stream_preserves_response_byte_contract(
     else:
         response = await tts._post_bounded_tts("https://offline.test", "fixture", {}, 2.0, 5)
         assert response.status_code == 200 and response.content == data
+
+
+async def test_a_replicated_voice_goes_by_its_id():
+    """`POST /v1beta/voices` gives a project voice like `voice_o5dxpbotuar3`; TTS takes it as
+    `voiceConfig.voice` (live-verified 2026-12-06), prebuilt voices stay by name."""
+    assert tts.voice_config("voice_o5dxpbotuar3") == {"voice": "voice_o5dxpbotuar3"}
+    assert tts.voice_config("Kore") == {"prebuiltVoiceConfig": {"voiceName": "Kore"}}
+    assert not tts.is_replicated_voice("voice_") and not tts.is_replicated_voice("Voice_ab12")
+    seen: dict = {}
+    with patch.object(tts, "_post_gemini_tts", _post_returning(200, _ok_body(), seen)):
+        await tts.synthesize_via_gemini(model=MODEL, text="Привет", voice="voice_o5dxpbotuar3",
+                                        style=None, api_key="k")
+    assert seen["body"]["generationConfig"]["speechConfig"]["voiceConfig"] == {
+        "voice": "voice_o5dxpbotuar3"}
