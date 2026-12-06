@@ -216,6 +216,8 @@ routing name in the tooltip.
 
 `gemini` is the only provider in the `live` chain. Model `gemini/gemini-3.8-live`, Google's real-time speech-to-speech model launched on 2026-11-11 and the first GA release of Gemini Live (prior releases were preview). Transport `GeminiLiveTransport` (`providers/gemini_live.py`, raw WebSocket, not LiteLLM): bidirectional audio over `BidiGenerateContent`, caller's audio at 16 kHz mono 16-bit PCM little-endian, model's at 24 kHz mono 16-bit PCM little-endian. The session stays open for the duration of the call and is transcribed both directions (caller and model turns). Token cost is split by modality (text vs audio). Paid keys only; the decision is recorded in [history/provider-choices.md](history/provider-choices.md).
 
+**Pinnable alternative (2026-12-06):** `gemini/gemini-4-live` (`model: "gemini-4-live"` in the start message). Google's Gemini 4 Live (released 2026-12-02, preview in the Live API) replaces 3.8 Live with the same setup frame and list prices. The lane default stays `gemini/gemini-3.8-live` until 4 Live has been checked in production calls.
+
 **Not live until the owner approves** (not part of the code change): add scope `llm:live` to the paid gemini key labelled `demoniwwwe` and to the consuming project (SIM), optionally with a daily cost cap on that key. Until then `/v1/live` returns `4503` (4000 + 503).
 
 ## Gemini Omni video (video, 2026-11-14)

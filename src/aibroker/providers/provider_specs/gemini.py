@@ -103,6 +103,16 @@ SPEC = build_provider(
             "input_usd_per_mtok": 0.75, "output_usd_per_mtok": 4.50,
             "audio_input_usd_per_mtok": 3.00, "audio_output_usd_per_mtok": 12.00,
             "note": "Gemini Live GA; 16 kHz PCM in, 24 kHz PCM out over WebSocket"},
+        # Gemini 4 Live (2026-12-02, preview in the Live API): Google's replacement for
+        # 3.8 Live, pinnable with model=gemini-4-live. Same setup frame, the same prebuilt
+        # voices and the same list prices. Live-verified 2026-12-06 on our paid key: setup
+        # in 0.3 s, Achird / Pulcherrima accepted, Russian answer in 0.5-0.8 s.
+        "gemini/gemini-4-live": {
+            "transport": "gemini_live", "pricing": "override", "register": False,
+            "capabilities": ("live",),
+            "input_usd_per_mtok": 0.75, "output_usd_per_mtok": 4.50,
+            "audio_input_usd_per_mtok": 3.00, "audio_output_usd_per_mtok": 12.00,
+            "note": "Gemini 4 Live (preview); pin with model=gemini-4-live"},
         # Video clips (/v1/video/jobs, paid keys only). Veo left the Gemini API on
         # 2026-10-22; Omni Flash is Google's named replacement (Interactions API).
         # 2026-11 pricing page: $1.50 in, $12 per 1M video output tokens; the tokens
