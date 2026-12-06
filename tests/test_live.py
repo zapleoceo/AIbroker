@@ -16,7 +16,7 @@ from starlette.websockets import WebSocketDisconnect
 import aibroker.providers.gemini_live as gl
 import aibroker.services.live_service as svc
 from aibroker.main import app
-from aibroker.providers.catalog import input_modalities, output_modalities
+from aibroker.providers.catalog import input_modalities, output_modalities, resolve_pin
 from aibroker.providers.registry import model_for, model_spec
 from aibroker.routing.chains import CAPABILITY_CHAINS, scope_for
 from aibroker.routing.cost_guard import CostGuardError
@@ -37,6 +37,19 @@ def test_live_is_its_own_paid_gemini_lane():
     spec = model_spec(MODEL)
     assert spec.transport == "gemini_live"
     assert input_modalities(spec) == ["audio"] and output_modalities(spec) == ["audio"]
+
+
+def test_gemini_4_live_is_pinnable_on_the_live_lane():
+    four = "gemini/gemini-4-live"
+    spec = model_spec(four)
+    assert spec.transport == "gemini_live" and "live" in spec.capabilities
+    assert input_modalities(spec) == ["audio"] and output_modalities(spec) == ["audio"]
+    pinned = resolve_pin("gemini-4-live", "live", CAPABILITY_CHAINS["live"])
+    assert [(t.provider, t.model) for t in pinned] == [("gemini", four)]
+    assert model_for("gemini", "live") == MODEL          # the lane default stays 3.8
+    assert gl.live_cost(four, gl.LiveUsage(audio_out=1_000_000)) == pytest.approx(12.0)
+    setup = gl.setup_message(model=four, voice="Achird", system="", language="ru-RU")["setup"]
+    assert setup["model"] == "models/gemini-4-live"
 
 
 def test_usage_splits_audio_and_text_by_modality():

@@ -34,10 +34,12 @@ def test_added_model_is_pin_only_and_priced(short, rid, inp, out, schema):
     if spec.pricing == "override":
         assert (spec.input_usd_per_mtok, spec.output_usd_per_mtok) == (inp, out)
     else:
+        # litellm-priced: the price is whatever litellm's map says today (it refreshes the
+        # map from the network: groq gpt-oss-20b went 0.075 -> 0.17 $/M on 2026-12-06), so
+        # only "priced" is pinned here, not the 2026-11-21 numbers.
         import litellm
         cost = litellm.model_cost[rid]
-        assert cost["input_cost_per_token"] * 1e6 == pytest.approx(inp)
-        assert cost["output_cost_per_token"] * 1e6 == pytest.approx(out)
+        assert cost["input_cost_per_token"] > 0 and cost["output_cost_per_token"] > 0
 
 
 def test_minimax_reads_images_only_on_sambanova():
