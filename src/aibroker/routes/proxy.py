@@ -54,6 +54,7 @@ from aibroker.config import get_settings
 from aibroker.providers import catalog
 from aibroker.providers.catalog import UnknownModel
 from aibroker.providers.decisions import DecisionRequestInvalid, validate_questions
+from aibroker.providers.gemini_tts import is_replicated_voice
 from aibroker.providers.gemini_video import VIDEO_MAX_S, VIDEO_MIN_S, VideoRequest
 from aibroker.providers.job_contract import (
     DEFAULT_MAX_TOKENS,
@@ -501,7 +502,8 @@ SPEECH_MAX_CHARS = 5000
 
 class SpeechRequest(BaseModel):
     text: str = Field(min_length=1, max_length=SPEECH_MAX_CHARS)
-    voice: str = Field("Kore", description="Gemini prebuilt voice name, e.g. Kore, Aoede.")
+    voice: str = Field("Kore", description="Gemini prebuilt voice name, e.g. Kore, Aoede, or a "
+                                            "replicated voice id of the project (voice_…).")
     style: str | None = Field(None, max_length=300,
                               description="Delivery hint, e.g. 'warmly, calm pace'.")
     model: str | None = Field(None, description="override the lane model "
@@ -525,8 +527,9 @@ class SpeechRequest(BaseModel):
     @field_validator("voice")
     @classmethod
     def _known_voice(_cls, v: str) -> str:
-        if v not in SPEECH_VOICES:
-            raise ValueError(f"unknown voice {v!r}; one of: {', '.join(sorted(SPEECH_VOICES))}")
+        if v not in SPEECH_VOICES and not is_replicated_voice(v):
+            raise ValueError(f"unknown voice {v!r}; a replicated voice id (voice_…) or one of: "
+                             f"{', '.join(sorted(SPEECH_VOICES))}")
         return v
 
 

@@ -32,6 +32,7 @@ from pydantic import BaseModel, Field, ValidationError, field_validator
 from aibroker.auth import project_by_key
 from aibroker.config import get_settings
 from aibroker.providers.catalog import UnknownModel, resolve_pin
+from aibroker.providers.gemini_tts import is_replicated_voice
 from aibroker.routes.proxy import SPEECH_VOICES
 from aibroker.routing import chain_for, scope_for
 from aibroker.routing.key_tier import KeyTier, paid_lane
@@ -65,6 +66,8 @@ class LiveStart(BaseModel):
     @field_validator("voice")
     @classmethod
     def _known_voice(_cls, v: str) -> str:
+        if is_replicated_voice(v):     # Google: replicated voices on Live need paid tier 3
+            raise ValueError(f"replicated voice {v!r} is not served on live; use a prebuilt one")
         if v not in SPEECH_VOICES:
             raise ValueError(f"unknown voice {v!r}")
         return v
