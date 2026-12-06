@@ -13,8 +13,8 @@ text tokens in, audio tokens out (Google: 25 audio tokens per second).
 from __future__ import annotations
 
 import base64
-import re
 import logging
+import re
 import time
 from typing import Any
 
