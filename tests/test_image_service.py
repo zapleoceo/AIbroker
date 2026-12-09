@@ -148,8 +148,11 @@ async def test_nano_banana_3_pins_transport_returns_final_image_and_prices_modal
     assert image == JPEG
     assert calls[0]["url"].endswith("/models/gemini-nano-banana-3:generateContent")
     config = calls[0]["body"]["generationConfig"]
-    assert config["responseModalities"] == ["TEXT", "IMAGE"]
-    assert config["imageConfig"]["imageSize"] == "2K"
+    assert config == {
+        "responseModalities": ["TEXT", "IMAGE"],
+        "thinkingConfig": {"includeThoughts": False},
+        "imageConfig": {"imageSize": "2K"},
+    }
     assert meta["cost_usd"] == pytest.approx((1150 * 1.50 + 1680 * 30 + 120 * 7.50) / 1e6)
     assert gi.estimate_image_cost(gi.NANO_BANANA_3, req) > meta["cost_usd"]
     with pytest.raises(gi.ImageRejected, match="1K or 2K"):

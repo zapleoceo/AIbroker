@@ -39,7 +39,7 @@ NANO_BANANA_3 = "gemini/gemini-nano-banana-3"
 # Single inline image only; 4K/8K need streaming or Cloud Storage. Google
 # charges text/thinking separately from image output (standard paid tier).
 _NB3_TEXT_USD_PER_MTOK = 7.50
-_NB3_EXTRA_OUTPUT_LIMIT = 4096
+_NB3_EXTRA_OUTPUT_RESERVATION_TOKENS = 4096
 # Pre-call reservation only: thinking + text the model may add, prompt chars per
 # token, and what one reference image is assumed to cost on input.
 _EXTRA_OUT_TOKENS = 1000
@@ -77,7 +77,7 @@ def estimate_image_cost(model: str, request: ImageRequest) -> float:
         # Worst-case UTF-8 text length, references at HIGH (1120 each plus headroom).
         return image_cost(model, len(request.prompt.encode("utf-8")) + 32
                           + _REFERENCE_TOKENS * len(request.references),
-                          _IMAGE_OUT_TOKENS[request.image_size] + _NB3_EXTRA_OUTPUT_LIMIT)
+                          _IMAGE_OUT_TOKENS[request.image_size] + _NB3_EXTRA_OUTPUT_RESERVATION_TOKENS)
     tokens_in = (len(request.prompt) // _CHARS_PER_TOKEN + 16
                  + _REFERENCE_TOKENS * len(request.references))
     tokens_out = _IMAGE_OUT_TOKENS[request.image_size] + _EXTRA_OUT_TOKENS
@@ -97,9 +97,8 @@ def image_body(request: ImageRequest, model: str | None = None) -> dict[str, Any
     if model == NANO_BANANA_3:
         if request.image_size not in ("1K", "2K"):
             raise ImageRejected("Nano Banana 3 supports 1K or 2K on the inline image lane")
-        config.update(responseModalities=["TEXT", "IMAGE"],
-                      thinkingConfig={"includeThoughts": False},
-                      maxOutputTokens=_IMAGE_OUT_TOKENS[request.image_size] + _NB3_EXTRA_OUTPUT_LIMIT)
+        # The Developer API rejects maxOutputTokens for this image model.
+        config.update(responseModalities=["TEXT", "IMAGE"], thinkingConfig={"includeThoughts": False})
     return {"contents": [{"role": "user", "parts": parts}], "generationConfig": config}
 
 
