@@ -17,7 +17,12 @@ from pydantic import BaseModel, Field, field_validator
 
 from aibroker.auth import ProjectCtx, require_project
 from aibroker.providers.catalog import canonical_name
-from aibroker.providers.gemini_image import IMAGE_ASPECT_RATIOS, IMAGE_SIZES, NANO_BANANA_3, ImageRequest
+from aibroker.providers.gemini_image import (
+    IMAGE_ASPECT_RATIOS,
+    IMAGE_SIZES,
+    NANO_BANANA_3,
+    ImageRequest,
+)
 from aibroker.routes.jobs_control import idempotency_conflict
 from aibroker.routes.proxy import (
     JobSubmitResponse,

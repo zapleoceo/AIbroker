@@ -156,6 +156,13 @@ async def test_nano_banana_3_pins_transport_returns_final_image_and_prices_modal
         gi.image_body(gi.ImageRequest(prompt="p", image_size="4K"), gi.NANO_BANANA_3)
 
 
+async def test_nb3_missing_candidate_usage_still_prices_the_returned_image(monkeypatch):
+    _post_returns(monkeypatch, 200, _reply(usage={"thoughtsTokenCount": 5}))
+    _, meta = await gi.generate_via_gemini(model=gi.NANO_BANANA_3, request=REQ, api_key="k")
+    assert meta["tokens_out"] == 1125
+    assert meta["cost_usd"] == pytest.approx((1120 * 30 + 5 * 7.50) / 1e6)
+
+
 async def test_missing_usage_falls_back_to_the_size_table(monkeypatch):
     _post_returns(monkeypatch, 200, _reply(usage={"promptTokenCount": 10}))
     _, meta = await gi.generate_via_gemini(model=MODEL, request=REQ, api_key="k")

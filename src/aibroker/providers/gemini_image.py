@@ -158,13 +158,16 @@ async def generate_via_gemini(
     tokens_out = (int(usage.get("candidatesTokenCount") or 0)
                   + int(usage.get("thoughtsTokenCount") or 0)
                   or _IMAGE_OUT_TOKENS[request.image_size])
-    cost = image_cost(model, tokens_in, tokens_out)
     if model == NANO_BANANA_3:
+        tokens_out = (int(usage.get("candidatesTokenCount") or _IMAGE_OUT_TOKENS[request.image_size])
+                      + int(usage.get("thoughtsTokenCount") or 0))
         # Unknown candidate modalities are conservatively billed as image, not text.
         text = sum(int(d.get("tokenCount") or 0) for d in usage.get("candidatesTokensDetails") or []
                    if d.get("modality") == "TEXT")
         cheap = min(tokens_out, text + int(usage.get("thoughtsTokenCount") or 0))
         cost = image_cost(model, tokens_in, tokens_out - cheap) + cheap * _NB3_TEXT_USD_PER_MTOK / 1e6
+    else:
+        cost = image_cost(model, tokens_in, tokens_out)
     return image, {
         "model": model,
         "model_served": served_model(model, data.get("modelVersion")),
