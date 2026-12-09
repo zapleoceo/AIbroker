@@ -129,6 +129,11 @@ SPEC = build_provider(
             "transport": "gemini_image", "pricing": "override", "register": False,
             "input_usd_per_mtok": 0.50, "output_usd_per_mtok": 60.00,
             "note": "Nano Banana 2; up to 14 references (4 characters + 10 objects)"},
+        "gemini/gemini-nano-banana-3": {
+            "transport": "gemini_image", "pricing": "override", "register": False,
+            "capabilities": ("image",),
+            "input_usd_per_mtok": 1.50, "output_usd_per_mtok": 30.00,
+            "note": "Nano Banana 3; paid image-only pin; inline 1K/2K single image"},
         "gemini/gemini-3-pro-image": {
             "transport": "gemini_image", "pricing": "override", "register": False,
             "capabilities": ("image",),

@@ -16,7 +16,8 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field, field_validator
 
 from aibroker.auth import ProjectCtx, require_project
-from aibroker.providers.gemini_image import IMAGE_ASPECT_RATIOS, IMAGE_SIZES, ImageRequest
+from aibroker.providers.catalog import canonical_name
+from aibroker.providers.gemini_image import IMAGE_ASPECT_RATIOS, IMAGE_SIZES, NANO_BANANA_3, ImageRequest
 from aibroker.routes.jobs_control import idempotency_conflict
 from aibroker.routes.proxy import (
     JobSubmitResponse,
@@ -148,6 +149,9 @@ async def images_submit(
     except ValueError as exc:
         raise HTTPException(422, str(exc)) from exc
     _validate_pin(body.model, "image")
+    if (body.model and canonical_name(body.model.strip()) == canonical_name(NANO_BANANA_3)
+            and body.image_size not in ("1K", "2K")):
+        raise HTTPException(400, "Nano Banana 3 supports 1K or 2K on the inline image lane")
     try:
         references = decode_references(body.references)
     except ValueError as e:
