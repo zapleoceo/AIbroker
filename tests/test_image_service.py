@@ -76,7 +76,7 @@ def test_image_is_its_own_paid_gemini_lane():
     assert CAPABILITY_CHAINS["image"] == ["gemini"]
     assert scope_for("image") == "llm:image"
     assert model_for("gemini", "image") == MODEL
-    for mid in (MODEL, "gemini/gemini-3-pro-image", "gemini/gemini-3.1-flash-lite-image"):
+    for mid in (MODEL, gi.NANO_BANANA_3, "gemini/gemini-3-pro-image", "gemini/gemini-3.1-flash-lite-image"):
         spec = model_spec(mid)
         assert spec.transport == "gemini_image" and "image" in spec.capabilities
         assert spec.input_usd_per_mtok and spec.output_usd_per_mtok
@@ -84,6 +84,10 @@ def test_image_is_its_own_paid_gemini_lane():
 
 def test_catalog_lists_image_models_with_image_output():
     rows = {r["id"]: r for r in catalog.listing()}
+    row3 = rows[gi.NANO_BANANA_3]
+    assert row3["capabilities"] == ["image"]
+    assert row3["output_modalities"] == ["image"] and row3["modalities"] == ["text", "image"]
+    assert catalog.resolve_pin("gemini-nano-banana-3", "image", ["gemini"])[0].model == gi.NANO_BANANA_3
     row = rows["gemini/gemini-3-pro-image"]
     assert row["output_modalities"] == ["image"] and row["modalities"] == ["text", "image"]
     assert catalog.resolve_pin("gemini-3-pro-image", "image", ["gemini"])[0].model == \
@@ -129,6 +133,34 @@ async def test_success_decodes_the_image_and_prices_it(monkeypatch):
     assert calls[0]["url"].endswith("/models/gemini-3.1-flash-image:generateContent")
     assert (meta["mime_type"], meta["tokens_in"], meta["tokens_out"]) == ("image/jpeg", 544, 1429)
     assert meta["cost_usd"] == pytest.approx(gi.image_cost(MODEL, 544, 1429))
+
+
+async def test_nano_banana_3_pins_transport_returns_final_image_and_prices_modalities(monkeypatch):
+    usage = {"promptTokenCount": 1150, "candidatesTokenCount": 1700, "thoughtsTokenCount": 100,
+             "candidatesTokensDetails": [{"modality": "IMAGE", "tokenCount": 1680},
+                                         {"modality": "TEXT", "tokenCount": 20}]}
+    payload = _reply(usage=usage, modelVersion="gemini-nano-banana-3")
+    payload["candidates"][0]["content"]["parts"].insert(
+        0, {"thought": True, "inlineData": {"mimeType": "image/png", "data": "eA=="}})
+    calls = _post_returns(monkeypatch, 200, payload)
+    req = gi.ImageRequest(prompt="still life", references=REQ.references, image_size="2K")
+    image, meta = await gi.generate_via_gemini(model=gi.NANO_BANANA_3, request=req, api_key="k")
+    assert image == JPEG
+    assert calls[0]["url"].endswith("/models/gemini-nano-banana-3:generateContent")
+    config = calls[0]["body"]["generationConfig"]
+    assert config["responseModalities"] == ["TEXT", "IMAGE"]
+    assert config["imageConfig"]["imageSize"] == "2K"
+    assert meta["cost_usd"] == pytest.approx((1150 * 1.50 + 1680 * 30 + 120 * 7.50) / 1e6)
+    assert gi.estimate_image_cost(gi.NANO_BANANA_3, req) > meta["cost_usd"]
+    with pytest.raises(gi.ImageRejected, match="1K or 2K"):
+        gi.image_body(gi.ImageRequest(prompt="p", image_size="4K"), gi.NANO_BANANA_3)
+
+
+async def test_nb3_missing_candidate_usage_still_prices_the_returned_image(monkeypatch):
+    _post_returns(monkeypatch, 200, _reply(usage={"thoughtsTokenCount": 5}))
+    _, meta = await gi.generate_via_gemini(model=gi.NANO_BANANA_3, request=REQ, api_key="k")
+    assert meta["tokens_out"] == 1125
+    assert meta["cost_usd"] == pytest.approx((1120 * 30 + 5 * 7.50) / 1e6)
 
 
 async def test_missing_usage_falls_back_to_the_size_table(monkeypatch):
@@ -318,6 +350,7 @@ async def test_route_rejects_invalid_requests_with_422(body):
 
 @pytest.mark.parametrize(("body", "needle"), [
     ({"prompt": "hi", "model": "gemini-3.5-flash"}, "does not serve image"),
+    ({"prompt": "hi", "model": "gemini-nano-banana-3", "image_size": "4K"}, "1K or 2K"),
     ({"prompt": "hi", "references": [{"image_base64": "not base64 !!"}]}, "not valid base64"),
     ({"prompt": "hi", "references": [_ref(b"plain text")]}, "not a decodable image"),
     ({"prompt": "hi", "references": [_ref(_png(fmt="GIF"))]}, "accepted: JPEG, PNG, WebP"),

@@ -35,6 +35,11 @@ IMAGE_ASPECT_RATIOS = ("1:1", "2:3", "3:2", "3:4", "4:3", "4:5", "5:4", "9:16", 
 IMAGE_SIZES = ("1K", "2K", "4K")
 # Output tokens of one image by size (2026-11 pricing page, the larger of Flash/Pro).
 _IMAGE_OUT_TOKENS = {"1K": 1120, "2K": 1680, "4K": 2520}
+NANO_BANANA_3 = "gemini/gemini-nano-banana-3"
+# Single inline image only; 4K/8K need streaming or Cloud Storage. Google
+# charges text/thinking separately from image output (standard paid tier).
+_NB3_TEXT_USD_PER_MTOK = 7.50
+_NB3_EXTRA_OUTPUT_LIMIT = 4096
 # Pre-call reservation only: thinking + text the model may add, prompt chars per
 # token, and what one reference image is assumed to cost on input.
 _EXTRA_OUT_TOKENS = 1000
@@ -68,13 +73,18 @@ def image_cost(model: str, tokens_in: int, tokens_out: int) -> float:
 
 def estimate_image_cost(model: str, request: ImageRequest) -> float:
     """Worst-case-leaning cost for the cost guard's reservation BEFORE the call."""
+    if model == NANO_BANANA_3:
+        # Worst-case UTF-8 text length, references at HIGH (1120 each plus headroom).
+        return image_cost(model, len(request.prompt.encode("utf-8")) + 32
+                          + _REFERENCE_TOKENS * len(request.references),
+                          _IMAGE_OUT_TOKENS[request.image_size] + _NB3_EXTRA_OUTPUT_LIMIT)
     tokens_in = (len(request.prompt) // _CHARS_PER_TOKEN + 16
                  + _REFERENCE_TOKENS * len(request.references))
     tokens_out = _IMAGE_OUT_TOKENS[request.image_size] + _EXTRA_OUT_TOKENS
     return image_cost(model, tokens_in, tokens_out)
 
 
-def image_body(request: ImageRequest) -> dict[str, Any]:
+def image_body(request: ImageRequest, model: str | None = None) -> dict[str, Any]:
     """The generateContent JSON: references first, then the prompt."""
     parts: list[dict[str, Any]] = [
         {"inline_data": {"mime_type": mime, "data": base64.b64encode(raw).decode()}}
@@ -83,9 +93,14 @@ def image_body(request: ImageRequest) -> dict[str, Any]:
     image_config: dict[str, str] = {"imageSize": request.image_size}
     if request.aspect_ratio:
         image_config["aspectRatio"] = request.aspect_ratio
-    return {"contents": [{"role": "user", "parts": parts}],
-            "generationConfig": {"responseModalities": ["IMAGE"],
-                                 "imageConfig": image_config}}
+    config: dict[str, Any] = {"responseModalities": ["IMAGE"], "imageConfig": image_config}
+    if model == NANO_BANANA_3:
+        if request.image_size not in ("1K", "2K"):
+            raise ImageRejected("Nano Banana 3 supports 1K or 2K on the inline image lane")
+        config.update(responseModalities=["TEXT", "IMAGE"],
+                      thinkingConfig={"includeThoughts": False},
+                      maxOutputTokens=_IMAGE_OUT_TOKENS[request.image_size] + _NB3_EXTRA_OUTPUT_LIMIT)
+    return {"contents": [{"role": "user", "parts": parts}], "generationConfig": config}
 
 
 async def _post_gemini_image(url: str, api_key: str, body: dict[str, Any],
@@ -103,6 +118,8 @@ def _image_part(data: dict[str, Any]) -> tuple[dict[str, Any] | None, str]:
     for cand in data.get("candidates") or []:
         reason = f"finishReason={cand.get('finishReason') or 'unknown'}"
         for part in (cand.get("content") or {}).get("parts") or []:
+            if part.get("thought"):
+                continue
             inline = part.get("inlineData") or part.get("inline_data")
             if isinstance(inline, dict) and inline.get("data"):
                 return inline, ""
@@ -120,7 +137,7 @@ async def generate_via_gemini(
     url = _GEMINI_IMAGE_URL.format(name=model.split("/", 1)[1])
     t0 = time.time()
     try:
-        resp = await _post_gemini_image(url, api_key, image_body(request), timeout)
+        resp = await _post_gemini_image(url, api_key, image_body(request, model), timeout)
     except httpx.TimeoutException as e:
         # Deliberately NOT a TimeoutError: a slow render says nothing about the key, and
         # cooling it would also stop speech and chat calls on it.
@@ -141,13 +158,23 @@ async def generate_via_gemini(
     tokens_out = (int(usage.get("candidatesTokenCount") or 0)
                   + int(usage.get("thoughtsTokenCount") or 0)
                   or _IMAGE_OUT_TOKENS[request.image_size])
+    if model == NANO_BANANA_3:
+        tokens_out = (int(usage.get("candidatesTokenCount") or _IMAGE_OUT_TOKENS[request.image_size])
+                      + int(usage.get("thoughtsTokenCount") or 0))
+        # Unknown candidate modalities are conservatively billed as image, not text.
+        text = sum(int(d.get("tokenCount") or 0) for d in usage.get("candidatesTokensDetails") or []
+                   if d.get("modality") == "TEXT")
+        cheap = min(tokens_out, text + int(usage.get("thoughtsTokenCount") or 0))
+        cost = image_cost(model, tokens_in, tokens_out - cheap) + cheap * _NB3_TEXT_USD_PER_MTOK / 1e6
+    else:
+        cost = image_cost(model, tokens_in, tokens_out)
     return image, {
         "model": model,
         "model_served": served_model(model, data.get("modelVersion")),
         "mime_type": part.get("mimeType") or part.get("mime_type") or "image/png",
         "tokens_in": tokens_in,
         "tokens_out": tokens_out,
-        "cost_usd": image_cost(model, tokens_in, tokens_out),
+        "cost_usd": cost,
         "latency_ms": int((time.time() - t0) * 1000),
     }
 
