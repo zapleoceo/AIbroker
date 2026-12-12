@@ -183,7 +183,7 @@ async def test_cancel_during_tool_wait_yields_cancelled_outcome(monkeypatch, tmp
     monkeypatch.setattr("aibroker.agent.codex_app_server.asyncio.create_subprocess_exec", spawn)
     monkeypatch.setattr("aibroker.agent.codex_app_server.publish_call", publish_then_cancel)
     monkeypatch.setattr("aibroker.agent.codex_app_server.permission_overrides",
-                        lambda home: [])   # the POSIX CODEX_HOME check is not under test
+                        lambda home, workspace: [])   # the POSIX path checks are not under test
 
     class Adapter(_Adapter):
         def start(self, run):

@@ -16,7 +16,7 @@ from aibroker.services.deep_jobs import build_request
 
 
 def _spec(**kw):
-    return AgentRunSpec(run_id=1, capability="agent:codex", prompt="p", workspace="/w",
+    return AgentRunSpec(run_id=1, capability="agent:codex", prompt="p", workspace="/ws/run-1",
                         account_id="owner", model="gpt-6.1-sol", **kw)
 
 

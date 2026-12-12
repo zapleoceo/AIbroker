@@ -53,11 +53,12 @@ class ProjectRow(Base):
     total_request_cap: Mapped[int | None] = mapped_column(Integer)
     total_requests_used: Mapped[int] = mapped_column(
         Integer, default=0, server_default="0", nullable=False)
-    # Created through the public POST /v1/signup (services/signup.py).
+    # Created through the former public self-registration (removed); such projects keep
+    # working, and the video MCP refuses them.
     self_signup: Mapped[bool] = mapped_column(
         Boolean, default=False, server_default=sa_expr.false(), nullable=False)
     signup_ip: Mapped[str | None] = mapped_column(String(64))
-    # Migration 033: a self-signup proved a Telegram account (services/signup.py).
+    # Migration 033: historical Telegram verification of a self-registered project.
     signup_verified_at: Mapped[datetime | None] = mapped_column(DateTime)
     signup_telegram_id: Mapped[int | None] = mapped_column(BigInteger)
     is_active: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)

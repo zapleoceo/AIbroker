@@ -13,11 +13,11 @@ from sqlalchemy import insert, select
 
 from aibroker.agent import events as ev
 from aibroker.agent.adapter import AgentRunSpec
-from aibroker.agent.constants import AGENT_CAPABILITIES, AGENT_SCOPE, OWNER_ONLY_SCOPES
+from aibroker.agent.constants import AGENT_CAPABILITIES, AGENT_SCOPE
 from aibroker.agent.fake import FakeAgentCLI
 from aibroker.agent.runs import RunConflict, append_event
 from aibroker.auth import generate_project_key, hash_project_key
-from aibroker.config import Settings, get_settings
+from aibroker.config import get_settings
 from aibroker.db import get_session
 from aibroker.db.models import AgentRunEventRow, AgentRunRow, DeepJobRow, ProjectRow
 from aibroker.main import app
@@ -96,15 +96,11 @@ def test_usage_has_no_dollar_field_and_terminal_set_is_exact():
     assert {"run.completed", "run.failed", "run.cancelled", "run.timed_out"} == ev.TERMINAL_TYPES
 
 
-# --- scope / signup ----------------------------------------------------------
+# --- scope -----------------------------------------------------------------
 
 
-def test_agent_scope_is_owner_only_and_never_a_signup_default():
+def test_agent_capabilities_are_the_two_clis():
     assert AGENT_CAPABILITIES == ("agent:codex", "agent:claude")
-    assert AGENT_SCOPE in OWNER_ONLY_SCOPES
-    s = Settings(SIGNUP_DEFAULT_SCOPES="llm:chat,llm:agent,llm:embed")
-    assert "llm:agent" not in s.signup_scopes and "llm:chat" in s.signup_scopes
-    assert "llm:agent" not in Settings().signup_scopes
 
 
 async def test_without_agent_scope_every_endpoint_is_403():
@@ -367,3 +363,18 @@ async def test_llm_dispatcher_never_claims_agent_runs():
 def test_llm_claim_and_stale_sql_exclude_agent_lane():
     assert "NOT LIKE 'agent:%'" in inspect.getsource(job_queue._claim_batch)
     assert "NOT LIKE 'agent:%'" in inspect.getsource(job_queue._requeue_stale_running)
+
+
+async def test_a_capped_project_gets_no_run_at_all():
+    """The run row used to be committed before the cap check, so a refused submit still ran."""
+    key, pid = await _project([AGENT_SCOPE])
+    async with get_session() as s:
+        project = await s.get(ProjectRow, pid)
+        project.total_request_cap = 1
+    assert (await _submit(key, task_id="T-1")).status_code == 202
+    refused = await _submit(key, task_id="T-2")
+    assert refused.status_code == 429 and refused.json()["error"] == "request_cap_exhausted"
+    async with get_session() as s:
+        jobs = (await s.execute(select(DeepJobRow.id).where(DeepJobRow.project_id == pid))).all()
+        used = (await s.get(ProjectRow, pid)).total_requests_used
+    assert len(jobs) == 1 and used == 1

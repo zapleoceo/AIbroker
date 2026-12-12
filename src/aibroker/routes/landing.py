@@ -66,7 +66,7 @@ def wired_providers() -> list[str]:
     has a model table but sits in no chain since 2026-09-12, is correctly absent.
     Deliberately NOT derived from which providers hold active keys: the public
     page must not reveal per-provider key state (see the /v1/health aggregate)."""
-    # HeyGen requires an explicit project grant and is not a public signup feature.
+    # HeyGen requires an explicit project grant, so it is not advertised publicly.
     wired = [p for p in provider_names() if p != "heygen" and usable_scopes_for_provider(p)]
     paid_set = paid_providers()
     free = [p for p in wired if p not in paid_set and p != "local"]
@@ -373,21 +373,6 @@ curl https://aib.zapleo.com/v1/jobs/123 -H "X-Project-Key: aib_prj_..."</code></
   -H "Content-Type: application/json" \\
   -d '{{ "texts": ["hello world"] }}'</code></pre>
       </div>
-      <div class="mode" id="signup">
-        <div class="mode-head">
-          <h3 data-i18n="how.signup.h" data-en="Get a key yourself" data-ru="Ключ самостоятельно"></h3>
-          <span class="mode-tag" data-i18n="how.signup.tag" data-en="No approval" data-ru="Без одобрения"></span>
-        </div>
-        <p data-i18n="how.signup.desc"
-           data-en="Any service can mint its own project key at /signup: free providers only ($0/day). A small anti-bot puzzle is solved in the browser; signing in with Telegram verifies the project and unlocks 100 requests in total (10 without it). Need more? Ask the owner to raise the limits. The key is shown once."
-           data-ru="Любой сервис может сам получить проектный ключ на /signup: только бесплатные провайдеры ($0/день). Небольшая анти-бот задача решается в браузере; вход через Telegram верифицирует проект и открывает 100 запросов всего (без него 10). Нужно больше — попросите владельца поднять лимиты. Ключ показывается один раз."></p>
-        <pre><code># browser: https://aib.zapleo.com/signup
-# API: GET /v1/signup/challenge, solve it, then
-curl -X POST https://aib.zapleo.com/v1/signup \
-  -H "Content-Type: application/json" \
-  -d '{{ "name": "my-service", "pow": {{"challenge": "...", "nonce": "..."}} }}'
-# → {{"project_key": "aib_prj_...", "verified": false, "limits": {{...}}}}</code></pre>
-      </div>
     </div>
   </div>
 </section>
@@ -536,7 +521,6 @@ curl -X POST https://aib.zapleo.com/v1/signup \
       <div class="api-block">
         <h3 data-i18n="api.public" data-en="Public · no auth" data-ru="Публичные · без авторизации"></h3>
         <div class="endpoints">
-          <div class="ep"><span class="verb post">POST</span><span class="path">/v1/signup</span><span class="note">get a free key</span></div>
           <div class="ep"><span class="verb">GET</span><span class="path">/healthz</span><span class="note">liveness</span></div>
           <div class="ep"><span class="verb">GET</span><span class="path">/v1/health</span><span class="note">provider health</span></div>
           <div class="ep"><span class="verb">GET</span><a class="path" href="/docs">/docs</a><span class="note">Swagger</span></div>
@@ -579,12 +563,12 @@ curl -X POST https://aib.zapleo.com/v1/signup \
       </div>
       <div class="tier featured">
         <div class="tier-name" data-i18n="price.t2" data-en="Hosted (this instance)" data-ru="Хостинг (этот инстанс)"></div>
-        <div class="tier-price" data-i18n="price.t2.p" data-en="self-signup" data-ru="самостоятельная регистрация"></div>
-        <div class="tier-desc" data-i18n="price.d2" data-en="Get a free-tier project key on aib.zapleo.com with one request; paid providers on request." data-ru="Получите ключ проекта на free-тарифах на aib.zapleo.com одним запросом; платные провайдеры — по запросу."></div>
+        <div class="tier-price" data-i18n="price.t2.p" data-en="on request" data-ru="по запросу"></div>
+        <div class="tier-desc" data-i18n="price.d2" data-en="Ask the owner for a project key on aib.zapleo.com: free-tier providers by default, paid ones by agreement." data-ru="Запросите ключ проекта на aib.zapleo.com у владельца: по умолчанию free-тарифы, платные провайдеры — по договорённости."></div>
         <ul>
           <li data-i18n="price.t2.1" data-en="No setup" data-ru="Без настройки"></li>
           <li data-i18n="price.t2.2" data-en="Shared free-tier pool" data-ru="Общий пул free-тарифов"></li>
-          <li data-i18n="price.t2.3" data-en="Self-signup keys: free providers, request cap" data-ru="Ключи самостоятельной регистрации: бесплатные провайдеры, лимит запросов"></li>
+          <li data-i18n="price.t2.3" data-en="Per-project cost and request caps" data-ru="Лимиты расходов и запросов на проект"></li>
           <li data-i18n="price.t2.4" data-en="Best-effort uptime" data-ru="Uptime — best-effort"></li>
         </ul>
         <a href="https://t.me/zapleoceo" class="btn btn-primary" data-i18n="price.t2.cta" data-en="Request access" data-ru="Запросить доступ"></a>
@@ -824,12 +808,9 @@ _LLMS_TXT = """# AIbroker
 - [/openapi.json](https://aib.zapleo.com/openapi.json) — OpenAPI 3 schema
 - [/healthz](https://aib.zapleo.com/healthz) — liveness probe
 - [/v1/health](https://aib.zapleo.com/v1/health) — per-provider key health
-- `POST /v1/signup` — no auth: mint your own project key (free providers only, $0/day,
-  `llm:chat` + `llm:embed`; 10 requests in total, 100 once verified with Telegram); first
-  `GET /v1/signup/challenge` and solve the proof of work, then body `{"name": "...", "contact": "...",
-  "purpose": "...", "pow": {"challenge": "...", "nonce": "..."}}`; web form: /signup;
-  the key is returned once. Over the limit: `429 {"error": "request_cap_exhausted"}` — ask the owner to raise it
-- `POST /v1/jobs?capability=...` — submit a chat job, returns a `job_id` (needs `X-Project-Key`)
+- `POST /v1/jobs?capability=...` — submit a chat job, returns a `job_id` (needs `X-Project-Key`;
+  keys are issued by the owner). A project over its lifetime request cap gets
+  `429 {"error": "request_cap_exhausted"}` — ask the owner to raise it
 - `GET /v1/jobs/{id}` — poll for the job result
 - `POST /v1/embed?provider=voyage` — proxy mode embed
 - `POST /v1/decisions` — typed decisions (choice / score / yes-no), synchronous

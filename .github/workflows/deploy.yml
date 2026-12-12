@@ -5,11 +5,11 @@ on:
     branches:
       - master
   workflow_dispatch:
+  # Every PR runs the deploy gates (the deploy job itself is skipped): ruff strict, vulture,
+  # diff-cover and docs name-sync used to run only after the merge, so a green PR could fail there.
   pull_request:
     branches:
       - master
-    paths:
-      - '.github/workflows/deploy.yml'
 
 concurrency:
   group: ${{ github.event_name == 'pull_request' && format('aibroker-deploy-check-{0}', github.event.pull_request.number) || 'aibroker-deploy' }}
@@ -138,9 +138,9 @@ jobs:
   #       ignored (no formatter on project; tests set env before import).
   #   (b) Vulture — flags dead code in changed files (min-confidence 80).
   #   (c) Diff-cover — ≥75% line coverage on the diff itself.
-  #   (d) Docs-name sync — every newly-added public symbol (def foo /
-  #       class Bar) must appear in docs/*.md; every removed symbol
-  #       must NOT remain there. Opt-out: `docs-not-needed`.
+  #   (d) Docs-name sync (scripts/docs_name_sync.py) — every newly-added
+  #       public symbol (def foo / class Bar) must appear in docs/; a removed
+  #       one must not remain there as code. Opt-out: `docs-not-needed`.
   quality:
     runs-on: ubuntu-latest
     timeout-minutes: 8
@@ -254,49 +254,7 @@ jobs:
       - name: Docs name-sync
         shell: bash
         run: |
-          set -euo pipefail
-          BASE="${{ steps.base.outputs.base }}"
-          HEAD="${{ steps.base.outputs.head }}"
-          if git log --format=%B "${BASE}..${HEAD}" 2>/dev/null | grep -qiF "docs-not-needed"; then
-            echo "::notice::'docs-not-needed' marker — skip docs name-sync"
-            exit 0
-          fi
-          NAME_RE='^[+-](async )?def [a-z][a-z0-9_]*\(|^[+-]class [A-Z][A-Za-z0-9_]*[\(:]'
-          DIFF="$(git diff "$BASE" "$HEAD" -- 'src/**/*.py' || true)"
-          ADDED="$(echo "$DIFF" | grep -E "^\+" | grep -E "$NAME_RE" \
-                    | sed -E 's/^\+(async )?def ([a-z][a-z0-9_]*)\(.*/\2/;
-                              s/^\+class ([A-Z][A-Za-z0-9_]*).*/\1/' \
-                    | grep -vE '^test_|^_' | sort -u || true)"
-          REMOVED="$(echo "$DIFF" | grep -E "^-" | grep -E "$NAME_RE" \
-                      | sed -E 's/^-(async )?def ([a-z][a-z0-9_]*)\(.*/\2/;
-                                s/^-class ([A-Z][A-Za-z0-9_]*).*/\1/' \
-                      | grep -vE '^test_|^_' | sort -u || true)"
-          NET_ADDED="$(comm -23 <(echo "$ADDED") <(echo "$REMOVED") | grep -v '^$' || true)"
-          NET_REMOVED="$(comm -23 <(echo "$REMOVED") <(echo "$ADDED") | grep -v '^$' || true)"
-          fail=0
-          if [ -n "$NET_ADDED" ]; then
-            echo "Added public names: $NET_ADDED"
-            for name in $NET_ADDED; do
-              # Word-boundary match: plain -F substring-matched, so a renamed
-              # symbol whose old name is a PREFIX of the new one (note_affinity ->
-              # note_affinity_shared) false-positived both checks (2026-07-16).
-              if ! grep -rqE -- "(^|[^A-Za-z0-9_])${name}([^A-Za-z0-9_]|$)" docs/ 2>/dev/null; then
-                echo "::error::Added public symbol '$name' not mentioned anywhere in docs/"
-                fail=1
-              fi
-            done
-          fi
-          if [ -n "$NET_REMOVED" ]; then
-            echo "Removed public names: $NET_REMOVED"
-            for name in $NET_REMOVED; do
-              if grep -rqE -- "(^|[^A-Za-z0-9_])${name}([^A-Za-z0-9_]|$)" docs/ 2>/dev/null; then
-                echo "::error::Removed symbol '$name' still referenced in docs/ (orphan)"
-                fail=1
-              fi
-            done
-          fi
-          [ "$fail" -eq 0 ] && echo "docs name-sync passed"
-          exit $fail
+          python3 scripts/docs_name_sync.py "${{ steps.base.outputs.base }}" "${{ steps.base.outputs.head }}"
 
   # ─── 4. Deploy ───────────────────────────────────────────────────────────
   # Hard-gated: docs + tests + quality must ALL pass.
@@ -325,8 +283,17 @@ jobs:
         run: |
           curl -sf -o /dev/null https://aib.zapleo.com/healthz \
             || echo "CF probe failed but origin OK"
+
+  # A failed gate skips `deploy`, so the alert has to be its own job: inside `deploy` it only ever
+  # saw a failure of the deploy itself, and a red gate after a merge went unnoticed.
+  notify-failure:
+    if: always() && github.event_name != 'pull_request' && contains(needs.*.result, 'failure')
+    needs: [docs, test, integration, quality, deploy]
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    permissions: {}
+    steps:
       - name: Notify on failure
-        if: failure()
         env:
           BOT: ${{ secrets.TELEGRAM_BOT_TOKEN_VERA }}
           OWNER: ${{ secrets.OWNER_TELEGRAM_ID }}

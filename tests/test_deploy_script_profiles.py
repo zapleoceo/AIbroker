@@ -191,3 +191,15 @@ def test_stopped_workers_get_no_start_or_up_during_deploy(tmp_path):
         ]
         assert touching == [], touching
     assert not [ln for ln in log if FORCING.search(ln)], log
+
+
+def test_a_failed_gate_still_raises_the_deploy_alert():
+    """A failed gate skips the deploy job, so an alert step inside it never ran."""
+    text = (ROOT / ".github" / "workflows" / "deploy.yml").read_text(encoding="utf-8")
+    parts = re.split(r"^  ([a-z-]+):\n", text.split("\njobs:\n", 1)[1], flags=re.M)
+    jobs = dict(zip(parts[1::2], parts[2::2], strict=True))
+    notify = jobs.pop("notify-failure")
+    needs = re.search(r"needs: \[([^\]]*)\]", notify).group(1)
+    assert set(needs.replace(" ", "").split(",")) == set(jobs)
+    assert "always()" in notify and "contains(needs.*.result, 'failure')" in notify
+    assert "Notify on failure" not in jobs["deploy"]

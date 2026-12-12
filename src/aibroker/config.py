@@ -124,31 +124,6 @@ class Settings(BaseSettings):
     # costs nothing, and 240s covers one worst-case document ahead of you.
     VISION_LOCAL_QUEUE_WAIT_S: float = 240.0
 
-    # Public self-signup (POST /v1/signup, services/signup.py). A signed-up project
-    # is free-providers-only ($0/day) with a lifetime request cap; the owner
-    # raises either in the dashboard. SIGNUP_ENABLED is the kill switch.
-    SIGNUP_ENABLED: bool = True
-    SIGNUP_PER_IP_PER_DAY: int = 3
-    SIGNUP_PER_DAY: int = 50
-    SIGNUP_REQUEST_CAP: int = 100
-    # Comma-separated (a plain env var cannot carry a list without JSON).
-    SIGNUP_DEFAULT_SCOPES: str = "llm:chat,llm:embed"
-    # Anti-bot (2026-11-21, docs/api.md "Quick start: self-signup"): a proof-of-work
-    # challenge (GET /v1/signup/challenge; 0 bits = off), Telegram verification that
-    # lifts an unverified project's tiny cap to SIGNUP_REQUEST_CAP, projects per
-    # Telegram account, signups per contact-email domain per day.
-    SIGNUP_POW_BITS: int = 18
-    SIGNUP_POW_TTL_S: int = 600
-    SIGNUP_UNVERIFIED_REQUEST_CAP: int = 10
-    SIGNUP_PER_TELEGRAM: int = 2
-    SIGNUP_PER_EMAIL_DOMAIN_PER_DAY: int = 5
-
-    @property
-    def signup_scopes(self) -> list[str]:
-        from aibroker.agent.constants import OWNER_ONLY_SCOPES
-        return [x.strip() for x in self.SIGNUP_DEFAULT_SCOPES.split(",")
-                if x.strip() and x.strip() not in OWNER_ONLY_SCOPES]
-
     # Agent runs (docs/agent-runs.md): a dedicated, owner-only worker lane. OFF by default;
     # enable on exactly the process/container that has the CLIs and subscription logins.
     AGENT_WORKER_ENABLED: bool = False

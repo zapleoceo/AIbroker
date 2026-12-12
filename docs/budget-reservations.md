@@ -46,6 +46,9 @@ Ordinary answered failures still book zero, as before; ordinary cancellation
 refunds. This preserves existing invoice-reconciliation policy for answerless
 timeouts. Vivix ambiguous submissions instead retain their hold until verified
 reconciliation, and never retry POST automatically.
+A failed attempt's $0 settlement row is written even if penalizing the key raises or the
+call is cancelled. If that row cannot be written, the hold is released instead. Only a
+full database outage can still leave such a hold, with no automatic expiry.
 
 Operational limits and review gates:
 

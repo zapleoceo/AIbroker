@@ -131,7 +131,7 @@ async def run_tool_turn(adapter: Any, run: AgentRunSpec) -> AsyncIterator[Stream
         yield ev.RunFailed(error_class=problem[0], message=problem[1][:500])
         return
     argv = [adapter.binary, "app-server"]
-    for override in (*CONFIG_OVERRIDES, *permission_overrides(home)):
+    for override in (*CONFIG_OVERRIDES, *permission_overrides(home, run.workspace)):
         argv += ["-c", override]
     proc = await asyncio.create_subprocess_exec(
         *argv, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,

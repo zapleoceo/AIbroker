@@ -74,9 +74,7 @@ The bound is a transport limit, not a model context or subscription quota.
 
 Owner-only, personal-subscription use. This is **not a product backend**: it must not serve
 third parties or be offered as a service. Access needs the `llm:agent` scope
-(`AGENT_SCOPE`), granted explicitly by the owner (admin API). It is in `OWNER_ONLY_SCOPES`
-(`aibroker.agent.constants`) and is stripped from `SIGNUP_DEFAULT_SCOPES`, so self-signup
-can never grant it. Capabilities: `agent:codex`, `agent:claude` (`AGENT_CAPABILITIES`).
+(`AGENT_SCOPE`), granted explicitly by the owner (admin API) per project; no default grants it. Capabilities: `agent:codex`, `agent:claude` (`AGENT_CAPABILITIES`).
 
 **Server-side project gate (fail-closed).** The scope alone is not enough: `project_allowed`
 (`aibroker.agent.constants`) must also admit the project. Before the first successful access-snapshot
@@ -262,6 +260,8 @@ Status: `pending|running|completed|failed|cancelled|timed_out`. Events items are
 Rules enforced at submit:
 - **Dedupe**: same `idempotency_key` -> same run (`deduplicated: true`); the same key with a
   different payload -> 409. An identical payload still pending/running -> same run.
+- **Request cap**: the submit charges the project's `total_request_cap` in the same transaction that creates
+  the run; over the cap -> 429 `request_cap_exhausted` and no run is created. Deduplicated repeats are free.
 - **Resume** only with an **exact** `session_id` produced by a previous run of the same
   project, capability and `account_id`; otherwise 400. A session still used by an unfinished
   run -> 409. There is no "last" / "continue" anywhere.
@@ -945,6 +945,10 @@ offline in a throwaway container):
   extending `:workspace` that DENIES `CODEX_HOME` (the ChatGPT `auth.json`) and `/proc` (other
   processes' environ) to every command the model runs, next to `sandbox_mode="workspace-write"`. The
   CLI itself still reads its own auth: the sandbox wraps only the model's commands.
+- Per run: the profile also DENIES the workspace root (all runs of a worker sit side by side under it)
+  and re-allows write on the run's own workspace only (the most specific path wins), so a run cannot
+  read another run's files. An unusable workspace path fails the run closed, and the start probe uses
+  the same profile. Checked offline with codex-cli 0.171.0 and fake canary files, not in a real run.
 - NOT available: a separate uid for the auth files (same uid as the worker; the CLI reads auth
   outside the sandbox). Redaction is only a second net.
 - Verified on the image: the profile syntax is accepted (an unknown access value is rejected, an
