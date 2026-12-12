@@ -533,7 +533,6 @@ async def test_route_passes_declared_tools_to_the_service():
 
     async def fake_run(*, project, client, req):
         seen["tools"] = req.tools
-        return None
 
     with patch("aibroker.routes.live.run_live", fake_run), \
             client.websocket_connect("/v1/live", headers={"X-Project-Key": plain}) as ws:
