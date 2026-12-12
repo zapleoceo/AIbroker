@@ -2,9 +2,11 @@
 """Docs name-sync, the deploy quality gate: `docs_name_sync.py BASE HEAD`, run in a checkout of HEAD.
 
 - every public function / class added under src/ must be mentioned somewhere in docs/;
-- every removed one must not be left in docs/ written as code (`name`, `name()`, `module.name`, or
-  `name(` inside a code block), unless src/ still has a function, class, module or field of that name.
-  A plain word in prose is not a reference: names like `poll` or `history` are also English.
+- every removed one must not be left in docs/ written as code: `name`, `name()`, `module.name`,
+  `name(` in a code block, or an import of it. A reference qualified with a module of src/
+  (`services.compare.poll`, `compare.py::poll`, `from services.compare import poll`) is checked
+  against that module; any other reference is fine while src/ still has a function, class, module
+  or field of that name. A plain word in prose is not a reference: `poll` is also English.
 
 A commit message containing `docs-not-needed` between BASE and HEAD skips the check.
 Rules and examples: docs/deploy-ops.md; tests: tests/test_docs_name_sync.py."""
@@ -27,22 +29,36 @@ def _git(*args: str) -> str:
                           encoding="utf-8", errors="replace").stdout
 
 
-def changed_names(diff: str) -> tuple[set[str], set[str]]:
-    """(net added, net removed) public names; a name that only moved is neither."""
+def changed_names(diff: str) -> tuple[set[str], set[str], set[str]]:
+    """(net added, net removed, removed anywhere) public names; a name that only moved is in
+    neither of the first two."""
     seen: dict[str, set[str]] = {"+": set(), "-": set()}
     for line in diff.splitlines():
         if match := _DEF.match(line):
             name = match.group(2) or match.group(3)
             if not name.startswith(("test_", "_")):
                 seen[match.group(1)].add(name)
-    return seen["+"] - seen["-"], seen["-"] - seen["+"]
+    return seen["+"] - seen["-"], seen["-"] - seen["+"], seen["-"]
 
 
-def names_in_source(src: Path) -> set[str]:
-    """Every module, package, function, class and module- or class-level variable / field."""
-    names: set[str] = set()
+Module = tuple[str, ...]                  # ("aibroker", "services", "compare")
+
+
+def module_of(path: str) -> Module:
+    """src/aibroker/services/compare.py -> ("aibroker", "services", "compare")."""
+    parts = tuple(path.removesuffix(".py").split("/"))[1:]
+    return parts[:-1] if parts and parts[-1] == "__init__" else parts
+
+
+def definitions(src: Path) -> dict[Module, set[str]]:
+    """What every module and package of src/ defines: functions and classes at any depth,
+    module- and class-level variables / fields, and (for a package) its submodules."""
+    found: dict[Module, set[str]] = {}
     for path in src.rglob("*.py"):
-        names.add(path.parent.name if path.stem == "__init__" else path.stem)
+        module = module_of("src/" + path.relative_to(src).as_posix())
+        for depth in range(1, len(module)):
+            found.setdefault(module[:depth], set()).add(module[depth])
+        names = found.setdefault(module, set())
         tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
         bodies = [tree.body]
         for node in ast.walk(tree):
@@ -55,7 +71,18 @@ def names_in_source(src: Path) -> set[str]:
                 targets = node.targets if isinstance(node, ast.Assign) else (
                     [node.target] if isinstance(node, ast.AnnAssign) else [])
                 names.update(t.id for t in targets if isinstance(t, ast.Name))
-    return names
+    return found
+
+
+def modules_at(rev: str) -> set[Module]:
+    """Modules and packages that existed under src/ at `rev` (a removed module still counts
+    as one, so that a reference qualified with it is recognised)."""
+    found: set[Module] = set()
+    for path in _git("ls-tree", "-r", "--name-only", rev, "--", "src").splitlines():
+        if path.endswith(".py"):
+            module = module_of(path)
+            found.update(module[:depth] for depth in range(1, len(module) + 1))
+    return found
 
 
 def _word(name: str) -> str:
@@ -66,25 +93,72 @@ def mentioned(name: str, text: str) -> bool:
     return re.search(_word(name), text) is not None
 
 
-def mentioned_as_code(name: str, text: str) -> bool:
-    call = re.compile(rf"(?<![A-Za-z0-9_]){name}\(")
-    whole = re.compile(rf"(?:[\w./:]*(?:\.|::))?{name}(?:\(.*\))?")
+def _parts(qualifier: str) -> Module:
+    """"services.compare." / "services/compare.py::" -> ("services", "compare")."""
+    parts = [p for p in re.split(r"\.py(?![A-Za-z0-9_])|::|[./:]", qualifier) if p]
+    return tuple(parts[1:] if parts[:1] == ["src"] else parts)
+
+
+def references(name: str, text: str) -> set[Module]:
+    """The qualifiers under which `text` writes `name` as code; () for a bare `name`."""
+    found: set[Module] = set()
+    whole = re.compile(rf"((?:[\w./:]*(?:\.|::))?){name}(?:\(.*\))?")
+    call = re.compile(rf"(?<![A-Za-z0-9_])((?:[A-Za-z_]\w*\.)*){name}\(")
+    from_import = re.compile(r"\bfrom\s+([\w.]+)\s+import\s+(\([^)]*\)|[^\n#`]*)")
+    plain_import = re.compile(rf"\bimport\s+((?:[A-Za-z_]\w*\.)+){name}(?![A-Za-z0-9_])")
+
+    def code(block: str) -> None:
+        found.update(_parts(m.group(1)) for m in call.finditer(block))
+        found.update(_parts(m.group(1)) for m in from_import.finditer(block)
+                     if mentioned(name, m.group(2)))
+        found.update(_parts(m.group(1)) for m in plain_import.finditer(block))
+
     # odd chunks between fence lines are code blocks
     for index, chunk in enumerate(_FENCE.split(text)):
         if index % 2:
-            if call.search(chunk):
-                return True
-        elif any(whole.fullmatch(span.strip()) or call.search(span)
-                 for span in _SPAN.findall(chunk)):
-            return True
-    return False
+            code(chunk)
+            continue
+        for span in _SPAN.findall(chunk):
+            if match := whole.fullmatch(span.strip()):
+                found.add(_parts(match.group(1)))
+            else:
+                code(span)
+    return found
+
+
+def named_module(qualifier: Module, modules: set[Module]) -> Module | None:
+    """The leading part of `qualifier` that is a module of src/ (`compare.Tracker` -> `compare`);
+    None when it is something else (a variable, a class, a JSON path)."""
+    for length in range(len(qualifier), 0, -1):
+        head = qualifier[:length]
+        if any(module[-length:] == head for module in modules):
+            return head
+    return None
+
+
+def orphans(removed: set[str], net_removed: set[str], docs: list[str],
+            now: dict[Module, set[str]], before: set[Module]) -> set[str]:
+    modules = before | set(now)
+    alive = set().union(*now.values(), *now.keys()) if now else set()
+    stale: set[str] = set()
+    for name in removed:
+        for qualifier in set().union(*(references(name, doc) for doc in docs)):
+            module = named_module(qualifier, modules)
+            if module is None:
+                if name in net_removed and name not in alive:
+                    stale.add(name)
+            elif not any(name in names for key, names in now.items()
+                         if key[-len(module):] == module):
+                stale.add(name)
+    return stale
 
 
 def main(base: str, head: str, root: Path = Path(".")) -> int:
     if "docs-not-needed" in _git("log", "--format=%B", f"{base}..{head}").lower():
         print("::notice::'docs-not-needed' marker - skip docs name-sync")
         return 0
-    added, removed = changed_names(_git("diff", base, head, "--", ":(glob)src/**/*.py"))
+    added, removed, gone_lines = changed_names(
+        _git("diff", base, head, "--", ":(glob)src/**/*.py"))
     docs = [p.read_text(encoding="utf-8", errors="replace")
             for p in sorted((root / "docs").rglob("*")) if p.is_file()]
     failures: list[str] = []
@@ -94,9 +168,10 @@ def main(base: str, head: str, root: Path = Path(".")) -> int:
                      for name in sorted(added) if not any(mentioned(name, d) for d in docs)]
     if removed:
         print("Removed public names:", " ".join(sorted(removed)))
-        gone = removed - names_in_source(root / "src")
+    if gone_lines:
+        stale = orphans(gone_lines, removed, docs, definitions(root / "src"), modules_at(base))
         failures += [f"Removed symbol '{name}' still referenced as code in docs/ (orphan)"
-                     for name in sorted(gone) if any(mentioned_as_code(name, d) for d in docs)]
+                     for name in sorted(stale)]
     for failure in failures:
         print(f"::error::{failure}")
     if not failures:

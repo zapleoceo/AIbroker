@@ -112,3 +112,56 @@ def test_marker_in_a_commit_message_skips(tmp_path):
 def test_the_deploy_workflow_runs_this_script():
     workflow = (ROOT / ".github" / "workflows" / "deploy.yml").read_text(encoding="utf-8")
     assert 'python3 scripts/docs_name_sync.py "${{ steps.base.outputs.base }}"' in workflow
+
+
+@pytest.mark.parametrize("doc", [
+    "```python\nfrom pkg.a import sync_request\n```",
+    "```python\nfrom pkg.a import (\n    other,\n    sync_request,\n)\n```",
+    "Import it with `from pkg.a import sync_request`.",
+])
+def test_an_import_of_a_removed_name_is_a_reference(tmp_path, doc):
+    proc = _run(tmp_path, {"src/pkg/a.py": GONE, "docs/x.md": doc}, {"src/pkg/a.py": "X = 1\n"})
+    assert proc.returncode == 1, proc.stdout
+
+
+@pytest.mark.parametrize("doc", [
+    "See `services.compare.poll`.",
+    "See `services.compare.poll()`.",
+    "See `compare.py::poll`.",
+    "```python\nfrom services.compare import poll\n```",
+])
+@pytest.mark.parametrize("module_stays", [True, False])
+def test_a_qualified_reference_is_checked_against_its_own_module(tmp_path, doc, module_stays):
+    """A method or field of the same name elsewhere must not hide that `services.compare.poll`
+    is gone."""
+    other = "class Box:\n    def poll(self):\n        pass\n"
+    before = {"src/services/compare.py": "def poll():\n    pass\n", "src/services/box.py": other,
+              "docs/x.md": doc}
+    after = {"src/services/compare.py": "X = 1\n" if module_stays else None}
+    proc = _run(tmp_path, before, after)
+    assert proc.returncode == 1, proc.stdout
+
+
+@pytest.mark.parametrize("doc", [
+    "`box.poll()` is fine", "`Box.poll` is fine", "`row.poll` is fine", "`poll()` is fine",
+    "```python\nfrom services.box import Box\nBox().poll()\n```",
+    "the client can poll services.compare later",
+])
+def test_other_references_to_a_name_that_lives_elsewhere_pass(tmp_path, doc):
+    other = "class Box:\n    def poll(self):\n        pass\n"
+    before = {"src/services/compare.py": "def poll():\n    pass\n", "src/services/box.py": other,
+              "docs/x.md": doc}
+    proc = _run(tmp_path, before, {"src/services/compare.py": "X = 1\n"})
+    assert proc.returncode == 0, proc.stdout
+
+
+def test_a_qualified_reference_to_a_moved_function_fails(tmp_path):
+    proc = _run(tmp_path, {"src/a.py": GONE, "docs/x.md": "Call `a.sync_request`."},
+                {"src/a.py": "X = 1\n", "src/b.py": GONE})
+    assert proc.returncode == 1, proc.stdout
+
+
+def test_an_edited_signature_is_not_an_orphan(tmp_path):
+    proc = _run(tmp_path, {"src/a.py": GONE, "docs/x.md": "Call `a.sync_request`."},
+                {"src/a.py": "def sync_request(x):\n    pass\n"})
+    assert proc.returncode == 0, proc.stdout

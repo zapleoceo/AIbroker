@@ -32,10 +32,12 @@ gates (`docs`, `test`, `integration`, `quality`) before merge; the `deploy` job 
      without a test".
    - **Docs name-sync** (`scripts/docs_name_sync.py`) — extract every public
      def/class from the diff (skip `_private`, `test_*`). **Added** symbols must
-     be mentioned anywhere in `docs/`. A **removed** symbol is an orphan only if
-     `src/` no longer defines any function, class, module or module/class-level
-     variable of that name **and** `docs/` still mentions it as code (not as a
-     plain word in prose). Opt-out: `docs-not-needed` commit message.
+     be mentioned anywhere in `docs/`. A **removed** symbol is an orphan if `docs/`
+     writes it as code (in backticks, called, or imported in a code block). A reference
+     qualified with a `src/` module (dotted path, `file.py::`, or `from` import) is
+     checked against that module even if the name lives elsewhere, including for moved
+     functions; any other reference is fine while `src/` still has a function, class,
+     module or field of that name. Plain prose never counts. Opt-out: `docs-not-needed` commit message.
 5. **`deploy` job** — `needs: [docs, test, integration, quality]`. SSH to
    `aib.zapleo.com`; key on the server is wired to
    `command="/usr/local/bin/aibroker-deploy"` in `authorized_keys`.
