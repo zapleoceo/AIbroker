@@ -934,6 +934,8 @@ See [Vivix integration and remaining gates](vivix.md).
 - **Price.** About $0.12 for a 5 s 360p clip, about $0.35 for a 5 s 720p clip. See [pricing.md](pricing.md).
 - **Errors.** `403` without `llm:video`; `422` invalid body; `400` bad image or a pinned model that does not serve video. Generation failures show on the job, not at submit.
 
+Optional headers: `Idempotency-Key` (1–128 characters of `[A-Za-z0-9._:-]`, else `400`). Same key with the same payload returns the same job with `202` and `Idempotent-Replay: true`, with no new render and no request-cap unit spent. Same key with another payload is `409 idempotency_key_conflict` with `existing_job_id`. A failed job stays under its key: retry with a new key to render again.
+
 ### `/v1/images/jobs` — prompt → image (2026-11-21)
 
 Asynchronous only: `202` with a `job_id` at once, then poll `GET /v1/jobs/{id}`. Lane `image`, scope `llm:image`, chain `gemini` only (`chains.CAPABILITY_CHAINS["image"]`). Submit is `images_submit` (`routes/images.py`). The job runs `run_image` (`services/image_service.py`), which calls `generate_image` (`providers/transport.py`, Protocol `ImageTransport`) and the raw Gemini transport `GeminiImageTransport` (`providers/gemini_image.py`). The Codex subscription image route (`POST /v1/jobs` with a `codex-sub` model) is unchanged and separate.
