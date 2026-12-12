@@ -1460,13 +1460,15 @@ async def video_submit(
         return JobSubmitResponse(job_id=job_id, poll_url=f"/v1/jobs/{job_id}", poll_after_s=10)
     if body.workflow == VIDEO_MCP_WORKFLOW:
         raise HTTPException(400, "Workflow reserved for video MCP")
-    job_id = await submit_video_clip(body, ctx, idempotency_key if body.provider == "heygen" else None)
+    job_id = await submit_video_clip(body, ctx, idempotency_key, response)
     response.headers[REQUEST_ID_HEADER] = job_request_id(job_id)
     return JobSubmitResponse(job_id=job_id, poll_url=f"/v1/jobs/{job_id}", poll_after_s=10)
 
 
-async def submit_video_clip(body: VideoJobRequest, ctx: ProjectCtx, idempotency_key: str | None) -> int:
-    """Validate and enqueue a Gemini or HeyGen clip for HTTP and MCP clients."""
+async def submit_video_clip(body: VideoJobRequest, ctx: ProjectCtx, idempotency_key: str | None,
+                            response: Response | None = None) -> int:
+    """Validate and enqueue a Gemini or HeyGen clip for HTTP and MCP clients. With an
+    Idempotency-Key a repeat returns the first job, and marks `response` as a replay."""
     _require_capability_scope(ctx, scope_for("video"))
     model = body.model
     if body.provider == "heygen":
@@ -1493,14 +1495,17 @@ async def submit_video_clip(body: VideoJobRequest, ctx: ProjectCtx, idempotency_
         except ValueError as exc:
             raise HTTPException(400, "Invalid Idempotency-Key") from exc
         try:
-            return (await submit_job_ex(
+            outcome = await submit_job_ex(
                 project=ctx.project, capability="video", messages=[], model=model,
                 max_tokens=0, temperature=0.0, response_format=None, workflow=body.workflow,
                 extra={VIDEO_FIELD: video_job_payload(request)},
                 idempotency_key=idempotency_key, keyed_admission=True,
-            )).job_id
+            )
         except IdempotencyConflict as exc:
             raise idempotency_conflict(exc) from exc
+        if outcome.replayed and response is not None:
+            response.headers["Idempotent-Replay"] = "true"
+        return outcome.job_id
     await admit_request(ctx.project)
     return await submit_job(
         project=ctx.project, capability="video",
