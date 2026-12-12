@@ -53,7 +53,9 @@ itself, with deployment disabled and independent concurrency. Diff-only
 quality checks compare the current commit with the last successful master
 deployment, so a merged but not deployed release cannot fall out of Ruff,
 Vulture or the 75% diff-coverage check. Missing deployment evidence or a
-non-ancestor baseline fails the quality job.
+non-ancestor baseline fails the quality job. The baseline lookup calls the GitHub
+Actions API with the job's `GITHUB_TOKEN` (`actions: read`), not anonymously: anonymous
+calls share a small per-IP rate limit and returned HTTP 403, which blocked deploys.
 
 The deploy-only Ruff (0.7.4), Vulture (2.13) and diff-cover (9.2.0) tools keep
 their existing versions and run in separate uv tool environments. Their tool
