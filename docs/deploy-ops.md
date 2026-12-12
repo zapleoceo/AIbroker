@@ -30,10 +30,14 @@ gates (`docs`, `test`, `integration`, `quality`) before merge; the `deploy` job 
    - **Diff-cover** — every changed line ≥75% covered by tests in this
      push (separate from the 85% repo gate). Catches "new function
      without a test".
-   - **Docs name-sync** — extract every public def/class from the diff
-     (skip `_private`, `test_*`). **Added** symbols must appear in
-     `docs/*.md`; **removed** symbols must NOT remain there. Opt-out:
-     `docs-not-needed`.
+   - **Docs name-sync** (`scripts/docs_name_sync.py`) — extract every public
+     def/class from the diff (skip `_private`, `test_*`). **Added** symbols must
+     be mentioned anywhere in `docs/`. A **removed** symbol is an orphan if `docs/`
+     writes it as code (in backticks, called, or imported in a code block). A reference
+     qualified with a `src/` module (dotted path, `file.py::`, or `from` import) is
+     checked against that module even if the name lives elsewhere, including for moved
+     functions; any other reference is fine while `src/` still has a function, class,
+     module or field of that name. Plain prose never counts. Opt-out: `docs-not-needed` commit message.
 5. **`deploy` job** — `needs: [docs, test, integration, quality]`. SSH to
    `aib.zapleo.com`; key on the server is wired to
    `command="/usr/local/bin/aibroker-deploy"` in `authorized_keys`.
