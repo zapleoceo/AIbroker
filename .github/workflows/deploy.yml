@@ -144,6 +144,10 @@ jobs:
   quality:
     runs-on: ubuntu-latest
     timeout-minutes: 8
+    # Read-only. `actions: read` lets the diff-base step ask the Actions API as this repository.
+    permissions:
+      contents: read
+      actions: read
     steps:
       - uses: actions/checkout@v4
         with:
@@ -158,13 +162,17 @@ jobs:
       - name: Compute diff base from the last successful deployment
         id: base
         shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           HEAD="$GITHUB_SHA"
-          # Use public read-only Actions metadata, with no extra token permissions.
+          # Authenticated: anonymous calls share a small rate limit per runner IP and
+          # returned 403 on three attempts in a row (2026-12-12), blocking the deploy.
           # A prior push can have failed after merge; include its unshipped code.
           API="https://api.github.com/repos/$GITHUB_REPOSITORY/actions"
-          LAST="$(curl -fsS --retry 2 --max-time 15 \
+          AUTH="Authorization: Bearer $GH_TOKEN"
+          LAST="$(curl -fsS --retry 2 --max-time 15 -H "$AUTH" \
             "$API/workflows/deploy.yml/runs?branch=master&status=success&per_page=20" |
             jq -er '[.workflow_runs[] | select(.event == "push" or .event == "workflow_dispatch")] | first | select(. != null) | [.id, .head_sha] | @tsv')"
           read -r LAST_RUN BASE <<< "$LAST"
@@ -172,7 +180,7 @@ jobs:
             echo "::error::No successful master deployment found"
             exit 1
           fi
-          DEPLOYED="$(curl -fsS --retry 2 --max-time 15 "$API/runs/$LAST_RUN/jobs" |
+          DEPLOYED="$(curl -fsS --retry 2 --max-time 15 -H "$AUTH" "$API/runs/$LAST_RUN/jobs" |
             jq -r 'any(.jobs[]; .name == "deploy" and .conclusion == "success" and any(.steps[]?; .name == "Trigger restricted deploy" and .conclusion == "success"))')"
           if [[ "$DEPLOYED" != true ]] || ! git merge-base --is-ancestor "$BASE" "$HEAD"; then
             echo "::error::Could not verify the last successful deployment as an ancestor"
