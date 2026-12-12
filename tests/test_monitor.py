@@ -286,6 +286,26 @@ async def test_tick_skip_verdict_does_not_revive_dead_key():
                 if c.args[0].startswith("key:")]
 
 
+async def test_tick_inconclusive_probe_leaves_the_key_as_it_was():
+    """A 500 / 404 / 400 from a probe says nothing about the key: a dead key stays dead."""
+    async with get_session() as s:
+        await s.execute(insert(ApiKeyRow).values(
+            id=90052, provider="cerebras", label="unknown1",
+            token_encrypted=encrypt("t"), tier="free",
+            is_active=True, is_alive=False, error_count=3,
+            last_error="auth failed", scopes=["llm:chat"],
+        ))
+    with patch("aibroker.monitor.probe_all",
+               AsyncMock(return_value={90052: ("unknown", 503, "inconclusive")})), \
+         patch("aibroker.monitor.alert", AsyncMock()), \
+         patch("aibroker.monitor.recover", AsyncMock()) as fake_recover:
+        await tick()
+    async with get_session() as s:
+        row = (await s.execute(select(ApiKeyRow).where(ApiKeyRow.id == 90052))).scalar_one()
+    assert (row.is_alive, row.last_error, row.error_count) == (False, "auth failed", 3)
+    assert not [c for c in fake_recover.await_args_list if c.args[0].startswith("key:")]
+
+
 async def test_tick_threads_account_id_to_probe_all():
     """The cloudflare probe needs the key's account_id for its account-scoped
     URL — tick must pass it through probe_all's key tuples."""

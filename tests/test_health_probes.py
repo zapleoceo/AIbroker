@@ -229,3 +229,11 @@ async def test_probe_all_passes_billable_flag():
         await probe_all([(1, "gemini", "k", None, True), (2, "groq", "k", None)])
     flags = {c.args[0]: c.args[3] for c in p.await_args_list}
     assert flags == {"gemini": True, "groq": False}
+
+
+@pytest.mark.parametrize("status", [400, 404, 408, 500, 502, 503, 529])
+async def test_unrecognised_error_response_is_not_proof_of_life(status):
+    """An answer that says nothing about the key (bad request, retired probe model, provider
+    outage) must not read "alive": the monitor would revive a dead key on it."""
+    (verdict, code, _), _ = await _probe_capture("gemini", status, '{"error": "upstream said no"}')
+    assert (verdict, code) == ("unknown", status)
