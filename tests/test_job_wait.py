@@ -35,6 +35,15 @@ def _submit(plain: str, n: int = 1) -> list[int]:
     return ids
 
 
+async def _stop_job_wait() -> None:
+    """Let the sweep leave by itself (nobody waits any more) before cancelling what is left.
+    Cancelling it in the middle of an aiosqlite query leaves SQLAlchemy's connection close
+    waiting forever, so the test's event loop never closes and the whole run hangs."""
+    if job_wait._tasks:
+        await asyncio.wait(job_wait._tasks, timeout=0.5)
+    await job_wait.stop()
+
+
 async def test_wait_any_returns_at_once_for_a_terminal_job():
     plain, pid = await _make_project(["llm:chat"])
     [job] = _submit(plain)
@@ -58,7 +67,7 @@ async def test_finish_wakes_a_waiter_without_waiting_for_the_timeout():
         assert time.monotonic() - t0 < 0.5
     finally:
         job_wait.SWEEP_S = monkey_sweep
-        await job_wait.stop()
+        await _stop_job_wait()
 
 
 async def test_sweep_catches_a_transition_that_did_not_publish():
@@ -69,7 +78,7 @@ async def test_sweep_catches_a_transition_that_did_not_publish():
     async with get_session() as s:      # e.g. the stale-run reaper's raw UPDATE
         await s.execute(update(DeepJobRow).where(DeepJobRow.id == job).values(status="error"))
     await asyncio.wait_for(waiter, 2)
-    await job_wait.stop()
+    await _stop_job_wait()
 
 
 async def test_wait_any_times_out_and_cleans_up():
@@ -79,7 +88,7 @@ async def test_wait_any_times_out_and_cleans_up():
     await job_wait.wait_any(pid, [job], 0.3)
     assert 0.25 < time.monotonic() - t0 < 2
     assert job not in job_wait._waiters and pid not in job_wait._per_project
-    await job_wait.stop()
+    await _stop_job_wait()
 
 
 async def test_waiter_cap_per_project(monkeypatch):
@@ -92,7 +101,7 @@ async def test_waiter_cap_per_project(monkeypatch):
         await job_wait.wait_any(pid, [job], 5)
     await _finish(job, status="done", result_text="{}")
     await asyncio.wait_for(first, 2)
-    await job_wait.stop()
+    await _stop_job_wait()
 
 
 async def test_get_wait_returns_pending_after_the_wait_and_done_at_once():
