@@ -30,6 +30,7 @@ from aibroker.config import get_settings
 from aibroker.crypto import decrypt
 from aibroker.db import close_engine, get_session, init_engine
 from aibroker.db.models import ApiKeyRow
+from aibroker.logging_setup import configure_logging
 from aibroker.providers.health_probes import probe_all
 from aibroker.providers.provider_errors import is_billing_error
 from aibroker.providers.quotas import quota_for_key
@@ -393,8 +394,7 @@ async def check_queue_backlog() -> None:
 
 
 async def main() -> None:  # pragma: no cover — process entrypoint loop
-    logging.basicConfig(level=getattr(logging, get_settings().LOG_LEVEL.upper(), logging.INFO),
-                        format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+    configure_logging()
     await init_engine()
     log.info("monitor started, interval=%ss", INTERVAL_S)
     try:

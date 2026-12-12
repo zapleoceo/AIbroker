@@ -135,3 +135,9 @@ If `X-Project-Key` leaks:
 - **Dashboard forms:** cost caps parse through `dashboard._parse_cost_cap` (blank = none; junk, negative, `nan`, `inf` -> flash instead of a 500 or a cap that never trips); flash redirects are percent-encoded (`dashboard._flash_url`); key labels and project names are capped at 100 characters (`_MAX_NAME_LEN`). `GET /logout` (`dashboard.logout_get`) no longer logs out — it redirects to `/dashboard`; the nav button POSTs `/logout`.
 - **Editing a key whose provider is in no chain** keeps its stored scopes (all of its scope boxes are disabled, so the form submits none).
 - **Privacy wording** on the landing page: request bodies are not logged, but async job payloads (`/v1/jobs`, `/v1/deep`, `/v1/transcribe/jobs`) are stored in `deep_jobs` and purged after `JOB_RETENTION_DAYS` (default 7).
+
+## HTTP client request-URL logging
+
+- `configure_logging()` (`aibroker.logging_setup`) is the single logging setup for every process: api, monitor and agent workers.
+- The `httpx` and `httpcore` loggers are pinned to WARNING whatever `LOG_LEVEL` says. At INFO they print every request URL, and some upstream URLs carry a credential in the path or query, so monitor and worker logs contain no `HTTP Request: ...` lines.
+- Do not lower these loggers to INFO or DEBUG for troubleshooting. Log the request outcome in application code instead, without the URL.
