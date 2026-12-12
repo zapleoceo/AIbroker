@@ -207,6 +207,31 @@ there as well; changing source defaults alone does not change those deployments.
 Documentation drafted by the Haiku subscription subagent, Broker job `623380`:
 `model_served=claude-haiku-5-5`, account `claude-2`, billing `subscription` (2026-11-18).
 
+### Preflight for an exact-pin production check
+
+Use the already-authorized **owner diagnostic project** and its existing active
+key. First check that `GET /v1/models` accepts the key; do not print it, move it
+off its authorized host, or reuse a different project's key after a refusal.
+Being able to call 6.1 on another project does not grant permission for 6.2.
+
+| Signal | What it actually verifies |
+| --- | --- |
+| `account/read` reports a ChatGPT subscription and `model/list` includes the exact pins | The intended worker is signed in and knows the candidates, not that the upstream model answered. |
+| `401 Invalid project key` | The project key is not active. Stop before submitting; use only a current owner-authorized credential for this diagnostic. |
+| `403 model_not_allowed` on `POST /v1/agent/runs` | This project's effective policy excludes that exact pin. This is not a provider response. |
+| `503 subscription model availability is not verified` on ordinary `POST /v1/jobs` | Broker refused the route before queuing; this endpoint is for the post-verification check, not for qualifying an unverified pin. |
+
+Confirm the dedicated Codex flag `AGENT_CODEX_PAID_CONTINUATION_VERIFIED_OFF`
+on the live worker, not the legacy/Claude flag. Use one short autonomous
+request per candidate, with no tools, no paid-continuation acknowledgement,
+and a stable idempotency key. Record terminal outcome and
+`billing.attested` (`paid_continuation_verified_off=true`, `fallback=none`).
+Keep the request pin and any independent served-model identity separate:
+a configured thread, absence of reroute, or matching text is not proof of the
+backend model. A request or scope refusal does not justify relaxing project
+policy or enabling an unverified route.
+
+
 ## Subscription-first chat jobs (2026-11-26)
 
 A chat job can be answered by a subscription model even though the client asked for a normal chat capability. This happens only for a project listed in `SUBSCRIPTION_PRIMARY` ([routing.md](routing.md#subscription-first-chat-lanes-2026-11-26)). The subscription run never gets a shell (`no_shell`), because third-party chat text must not drive one. Its limits are short: wall 180 s, idle 120 s, deadline 300 s from job creation.
