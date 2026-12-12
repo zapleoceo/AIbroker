@@ -13,11 +13,11 @@ from sqlalchemy import insert, select
 
 from aibroker.agent import events as ev
 from aibroker.agent.adapter import AgentRunSpec
-from aibroker.agent.constants import AGENT_CAPABILITIES, AGENT_SCOPE, OWNER_ONLY_SCOPES
+from aibroker.agent.constants import AGENT_CAPABILITIES, AGENT_SCOPE
 from aibroker.agent.fake import FakeAgentCLI
 from aibroker.agent.runs import RunConflict, append_event
 from aibroker.auth import generate_project_key, hash_project_key
-from aibroker.config import Settings, get_settings
+from aibroker.config import get_settings
 from aibroker.db import get_session
 from aibroker.db.models import AgentRunEventRow, AgentRunRow, DeepJobRow, ProjectRow
 from aibroker.main import app
@@ -96,15 +96,11 @@ def test_usage_has_no_dollar_field_and_terminal_set_is_exact():
     assert {"run.completed", "run.failed", "run.cancelled", "run.timed_out"} == ev.TERMINAL_TYPES
 
 
-# --- scope / signup ----------------------------------------------------------
+# --- scope -----------------------------------------------------------------
 
 
-def test_agent_scope_is_owner_only_and_never_a_signup_default():
+def test_agent_capabilities_are_the_two_clis():
     assert AGENT_CAPABILITIES == ("agent:codex", "agent:claude")
-    assert AGENT_SCOPE in OWNER_ONLY_SCOPES
-    s = Settings(SIGNUP_DEFAULT_SCOPES="llm:chat,llm:agent,llm:embed")
-    assert "llm:agent" not in s.signup_scopes and "llm:chat" in s.signup_scopes
-    assert "llm:agent" not in Settings().signup_scopes
 
 
 async def test_without_agent_scope_every_endpoint_is_403():

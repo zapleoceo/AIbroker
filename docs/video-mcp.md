@@ -4,7 +4,7 @@ AIbroker supports stateless [Streamable HTTP](https://modelcontextprotocol.io/sp
 at `https://aib.zapleo.com/mcp/video`. It returns JSON, not an SSE stream. This
 endpoint is for a private Broker project created by the owner, with only
 `llm:video` and, if the owner has separately authorized HeyGen, `llm:video:heygen`.
-It does not accept public signup keys, admin keys, multi-purpose project keys,
+It does not accept projects from the former public registration, admin keys, multi-purpose project keys,
 browser cookies, or unauthenticated calls. It does not change the SIM project's
 permissions or settings. No OAuth setup is needed for a client that supports a
 static bearer token.
