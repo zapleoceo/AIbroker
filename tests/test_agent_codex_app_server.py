@@ -198,7 +198,7 @@ async def test_tool_turn_with_real_chunked_streamreader_and_fake_cli(monkeypatch
         return True, '{"found":7}'
     async def publish(*args):
         return None
-    monkeypatch.setattr("aibroker.agent.codex_app_server.permission_overrides", lambda _: [])
+    monkeypatch.setattr("aibroker.agent.codex_app_server.permission_overrides", lambda _h, _w: [])
     monkeypatch.setattr("aibroker.agent.codex_app_server.get_settings", lambda: SimpleNamespace(
         AGENT_TOOL_ARG_RETRIES=0, AGENT_TOOL_REQUIRED_REMINDERS=0))
     monkeypatch.setattr("aibroker.agent.codex_app_server.asyncio.create_subprocess_exec", spawn)
@@ -313,7 +313,7 @@ async def _drive(monkeypatch, tmp_path, server_ids, **kwargs):
         return True, "{}"
     monkeypatch.setattr("aibroker.agent.codex_app_server.asyncio.create_subprocess_exec", spawn)
     monkeypatch.setattr("aibroker.agent.codex_app_server.permission_overrides",
-                        lambda _home: ["a=b"])
+                        lambda _home, _ws: ["a=b"])
     monkeypatch.setattr("aibroker.agent.codex_app_server.publish_call", publish)
     monkeypatch.setattr("aibroker.agent.codex_app_server.take_result", take)
     events = [item async for item in run_tool_turn(_Adapter(home), run)]
@@ -361,7 +361,7 @@ async def test_server_request_before_thread_response_fails_closed(monkeypatch, t
         return process
     monkeypatch.setattr("aibroker.agent.codex_app_server.asyncio.create_subprocess_exec", spawn)
     monkeypatch.setattr("aibroker.agent.codex_app_server.permission_overrides",
-                        lambda _home: ["a=b"])
+                        lambda _home, _ws: ["a=b"])
     events = [item async for item in run_tool_turn(_Adapter(home), run)]
     assert events[-1].type == "run.failed"
     assert "unexpected operation" in events[-1].message
@@ -416,7 +416,7 @@ async def _script(monkeypatch, tmp_path, on_turn, on_reply=(), publishes=None, r
         return True, result
     monkeypatch.setattr("aibroker.agent.codex_app_server.asyncio.create_subprocess_exec", spawn)
     monkeypatch.setattr("aibroker.agent.codex_app_server.permission_overrides",
-                        lambda _home: ["a=b"])
+                        lambda _home, _ws: ["a=b"])
     monkeypatch.setattr("aibroker.agent.codex_app_server.publish_call", publish)
     monkeypatch.setattr("aibroker.agent.codex_app_server.take_result", take)
     return [item async for item in run_tool_turn(_Adapter(home), run)]
@@ -582,7 +582,7 @@ async def _dyn(monkeypatch, tmp_path, react, publish, *, arg_retries=2, reminder
     monkeypatch.setattr(settings, "AGENT_TOOL_ARG_RETRIES", arg_retries)
     monkeypatch.setattr(settings, "AGENT_TOOL_REQUIRED_REMINDERS", reminders)
     monkeypatch.setattr("aibroker.agent.codex_app_server.asyncio.create_subprocess_exec", spawn)
-    monkeypatch.setattr("aibroker.agent.codex_app_server.permission_overrides", lambda _h: ["a=b"])
+    monkeypatch.setattr("aibroker.agent.codex_app_server.permission_overrides", lambda _h, _w: ["a=b"])
     monkeypatch.setattr("aibroker.agent.codex_app_server.publish_call", publish)
     monkeypatch.setattr("aibroker.agent.codex_app_server.take_result", take)
     events = [item async for item in run_tool_turn(_Adapter(home), run)]

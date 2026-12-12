@@ -27,7 +27,7 @@ import os
 import re
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from datetime import UTC, datetime
-from pathlib import Path
+from pathlib import Path, PurePath
 
 from aibroker.agent.adapter import AgentRunSpec, AuthAttestation, BillingMode, StreamEvent
 from aibroker.agent.events import FileRef, SessionAssigned
@@ -51,18 +51,29 @@ PERMISSION_PROFILE = "broker"
 NO_SHELL_FEATURES = ("shell_tool", "unified_exec", "code_mode_host", "browser_use",
                      "browser_use_external", "computer_use", "in_app_browser", "apps")
 _ABS_PATH = re.compile(r"^/[A-Za-z0-9_./-]+\Z")
+_WORKSPACE_PATH = re.compile(r"^(?:[A-Za-z]:)?/[A-Za-z0-9_./-]+\Z")   # a drive only on a dev box
 
 
-def permission_overrides(codex_home: str | None) -> list[str]:
+def permission_overrides(codex_home: str | None, workspace: str | None) -> list[str]:
     """`-c` values for the READ-isolation profile (Codex permission profiles, 0.162.1): the profile
     extends `:workspace` (writes only in the workspace) and DENIES reads+writes of CODEX_HOME (the
     ChatGPT auth.json) and /proc (other processes' environ) to every command the model runs. The CLI
     itself still reads its own auth - the sandbox only wraps the model's commands. The whole profile is
     one inline TOML table because `-c` does not unquote dotted keys (paths contain dots/slashes) and a
-    `/proc/*/environ` glob makes Codex scan /proc and fail. ValueError for an unusable CODEX_HOME."""
+    `/proc/*/environ` glob makes Codex scan /proc and fail.
+
+    Runs share one worker and their directories are siblings under the workspace root, so the root
+    is denied too and only the run's own `workspace` is opened again (the most specific path wins).
+    ValueError for an unusable CODEX_HOME or workspace."""
     if not codex_home or not _ABS_PATH.match(codex_home) or ".." in codex_home.split("/"):
         raise ValueError("CODEX_HOME must be an absolute plain path to build the read-deny profile")
-    deny = f'{{"{codex_home.rstrip("/")}"="deny","/proc"="deny"}}'
+    own = PurePath(workspace or "").as_posix()
+    root = own.rsplit("/", 1)[0]
+    if (not _WORKSPACE_PATH.match(own) or ".." in own.split("/")
+            or not root or root.endswith(":")):
+        raise ValueError("workspace must be an absolute plain path below a workspace root")
+    deny = (f'{{"{codex_home.rstrip("/")}"="deny","/proc"="deny",'
+            f'"{root}"="deny","{own}"="write"}}')
     return [f'default_permissions="{PERMISSION_PROFILE}"',
             f'permissions={{{PERMISSION_PROFILE}={{extends=":workspace",filesystem={deny}}}}}']
 _LOGIN_OVERRIDES = ('forced_login_method="chatgpt"', 'cli_auth_credentials_store="file"')
@@ -169,7 +180,7 @@ def build_codex_argv(run: AgentRunSpec, binary: str = "codex",
     argv.append("--json")
     if run.model:
         argv.append(f"--model={run.model}")
-    for override in (*CONFIG_OVERRIDES, *permission_overrides(codex_home)):
+    for override in (*CONFIG_OVERRIDES, *permission_overrides(codex_home, run.workspace)):
         argv += ["-c", override]
     if run.no_shell:
         argv += [f"--disable={feature}" for feature in NO_SHELL_FEATURES]
@@ -278,7 +289,8 @@ class CodexCLI(SubprocessCLI):
         seccomp, ...) the run fails closed as `sandbox_unavailable` - there is no retry without it."""
         try:
             argv = [self.binary, "sandbox", "-P", PERMISSION_PROFILE,
-                    *(a for o in permission_overrides(self._env.get("CODEX_HOME")) for a in ("-c", o)),
+                    *(a for o in permission_overrides(self._env.get("CODEX_HOME"), run.workspace)
+                      for a in ("-c", o)),
                     "true"]
             rc, text = await self._sandbox_probe(argv, self.process_env(run), run.workspace)
         except Exception as exc:  # noqa: BLE001 - cannot tell -> unavailable (fail closed)
