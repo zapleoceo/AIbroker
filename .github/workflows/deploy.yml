@@ -5,11 +5,11 @@ on:
     branches:
       - master
   workflow_dispatch:
+  # Every PR runs the deploy gates (the deploy job itself is skipped): ruff strict, vulture,
+  # diff-cover and docs name-sync used to run only after the merge, so a green PR could fail there.
   pull_request:
     branches:
       - master
-    paths:
-      - '.github/workflows/deploy.yml'
 
 concurrency:
   group: ${{ github.event_name == 'pull_request' && format('aibroker-deploy-check-{0}', github.event.pull_request.number) || 'aibroker-deploy' }}

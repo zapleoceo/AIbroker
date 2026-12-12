@@ -275,10 +275,12 @@ class LocalVisionTransport:
         self, *, model: str, messages: list[dict[str, Any]], api_key: str,
         max_tokens: int = 1024, temperature: float = 0.7, **_ignored: Any,
     ) -> tuple[str, dict[str, Any]]:
+        del model, api_key      # part of the ChatTransport signature; one local model, no key
         return await _describe_via_local_vision(
             messages=messages, max_tokens=max_tokens, temperature=temperature)
 
     def call_timeout(self, capability: str) -> float | None:
+        del capability          # same ceiling for every lane
         # Deliberately above the HTTP client's own timeout so the client times out
         # FIRST with a labelled TimeoutError, plus the bounded wait for the single
         # local slot (the semaphore wait happens inside the call).
