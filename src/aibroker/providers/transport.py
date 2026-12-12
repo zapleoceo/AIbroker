@@ -61,7 +61,8 @@ class LiveTransport(Protocol):
     """Opens a set-up speech-to-speech session (providers/gemini_live.py); the
     session object carries the audio both ways and the running usage."""
     async def open_live(self, *, model: str, voice: str, system: str, language: str | None,
-                        api_key: str, timeout: float) -> Any: ...
+                        api_key: str, timeout: float, tools: list[dict[str, Any]] | None = None,
+                        ) -> Any: ...
 
 
 @runtime_checkable
@@ -166,12 +167,13 @@ async def generate_image(*, model: str, request: Any,
 
 
 async def open_live(*, model: str, voice: str, system: str, language: str | None,
-                    api_key: str, timeout: float) -> Any:
+                    api_key: str, timeout: float, tools: list[dict[str, Any]] | None = None,
+                    ) -> Any:
     """A connected live session through the model's transport (no payload/meta pair:
     the session streams, and its usage is read when it ends)."""
     return await transport_for(model).open_live(
         model=model, voice=voice, system=system, language=language, api_key=api_key,
-        timeout=timeout)
+        timeout=timeout, tools=tools)
 
 
 async def decide(*, model: str, state: str, questions: dict[str, Any],

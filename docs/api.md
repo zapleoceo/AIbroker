@@ -1094,7 +1094,8 @@ the model's voice + transcript in real time. Chain: `gemini` only. Scope `llm:li
 
 ```
 client → {"type": "start", "voice": "Kore", "system": "...", "language": "ru-RU",
-          "greeting": "...", "model": null, "workflow": "call", "max_seconds": 300}
+          "greeting": "...", "model": null, "workflow": "call", "max_seconds": 300,
+          "tools": [{"name", "description", "parameters"}]}   (tools optional)
 broker → {"type": "ready", "model", "voice", "input_rate_hz": 16000,
           "output_rate_hz": 24000, "max_seconds"}
 client → binary frames: audio 16 kHz mono 16-bit PCM little-endian
@@ -1104,6 +1105,9 @@ broker → binary frames: audio 24 kHz mono 16-bit PCM little-endian
          {"type": "transcript", "role": "user" | "assistant", "text": "..."}
          {"type": "interrupted"}         (caller talked over audio)
          {"type": "turn_complete"}
+         {"type": "tool_call", "id", "name", "args"}   (model asks for a tool; needs a tool_result)
+         {"type": "tool_cancel", "id"}                 (the pending call was cancelled, e.g. caller talked over it)
+client → {"type": "tool_result", "id", "result": "..."}  (answer for a tool_call id; forwarded to Gemini as toolResponse)
 broker → {"type": "done", "transcript": [...], "duration_s", "tokens_in", "tokens_out",
           "cost_usd", "request_id", "end_reason"}, then close 1000.
 ```
@@ -1122,7 +1126,11 @@ Errors: `{"type": "error", "code": ..., "detail": "..."}` then close with `4000 
 
 - **start.** `voice` (one of 30 prebuilt voices, default `Kore`; a replicated `voice_…` id is `422`, since Live needs Paid Quota Tier 3 for replicated voices on `gemini-4-live`, see [history](history/provider-choices.md)); `system` (system prompt, max 60k chars);
   `language` (BCP-47, e.g. `ru-RU`); `greeting` (optional typed first user turn — model speaks first);
-  `model` (optional pin: `gemini-4-live` is a valid pin besides the default `gemini-3.8-live`, 2026-12-06); `workflow` (optional tag); `max_seconds` (session ceiling in seconds, default/max `LIVE_MAX_SESSION_S`=540); `key_tier` (optional: `auto` default, `paid` accepted and changes nothing since live runs on paid keys only; `free` or any unknown value is `422` and the socket closes, see [Key tier](#key-tier-2026-11-21)).
+  `model` (optional pin: `gemini-4-live` is a valid pin besides the default `gemini-3.8-live`, 2026-12-06); `workflow` (optional tag); `max_seconds` (session ceiling in seconds, default/max `LIVE_MAX_SESSION_S`=540); `key_tier` (optional: `auto` default, `paid` accepted and changes nothing since live runs on paid keys only; `free` or any unknown value is `422` and the socket closes, see [Key tier](#key-tier-2026-11-21));
+  `tools` (optional, default `[]`; max 16, names unique). Each item: `name` (regex `^[A-Za-z_][A-Za-z0-9_.-]{0,63}$`), `description` (max 1000 chars), `parameters` (JSON Schema object, default `{"type":"object","properties":{}}`). Sent to Gemini as function declarations. Invalid tools are `422` and the socket closes with `4422`. Without `tools` nothing changes.
+- **tool_call.** `id`, `name`, `args` (the model's arguments object). Reply with one `tool_result`.
+- **tool_cancel.** `id`. The model cancelled that pending call (e.g. caller talked over it); do not answer it.
+- **tool_result.** `id` (from `tool_call`), `result` (string). Forwarded to Gemini as a `toolResponse` for that id. A result for an unknown or already-cancelled id is dropped silently.
 - **ready.** `input_rate_hz` (16000), `output_rate_hz` (24000), `max_seconds` (effective ceiling after constraints).
 - **transcript.** `role` (`user`|`assistant`), `text` (one fragment; consecutive same-role fragments are merged in the final transcript).
 - **done.** `transcript` (cleaned: fragments merged, whitespace normalized, blank turns dropped); `model`, `voice`, `duration_s` (wall-clock), `tokens_in`, `tokens_out`, `cost_usd`, `key_label`, `request_id` (usage row id), `end_reason` (`caller_hung_up`, `caller_ended`, `upstream_closed`, `upstream_error`, `time_limit`, `upstream_go_away`).

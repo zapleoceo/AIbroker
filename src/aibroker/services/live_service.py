@@ -54,6 +54,9 @@ class LiveRequest:
     workflow: str | None = None
     greeting: str | None = None          # typed first user turn: the model speaks first
     max_seconds: float | None = None     # capped by LIVE_MAX_SESSION_S
+    # Function declarations ({name, description, parameters}) the caller answers over
+    # the socket: tool_call -> caller, tool_cancel -> caller, tool_result <- caller.
+    tools: list[dict[str, Any]] | None = None
 
 
 class LiveClient(Protocol):
@@ -116,6 +119,11 @@ async def _forward(event: LiveEvent, client: LiveClient, transcript: Transcript)
                                  "text": event.text})
     elif event.kind in ("interrupted", "turn_complete"):
         await client.send_event({"type": event.kind})
+    elif event.kind == "tool_call":
+        await client.send_event({"type": "tool_call", "id": event.tool_id,
+                                 "name": event.name, "args": event.args})
+    elif event.kind == "tool_cancel":
+        await client.send_event({"type": "tool_cancel", "id": event.tool_id})
 
 
 async def _pump_client(session: Any, client: LiveClient) -> str:
@@ -130,6 +138,8 @@ async def _pump_client(session: Any, client: LiveClient) -> str:
             return "caller_ended"
         elif message.get("type") == "text" and str(message.get("text") or "").strip():
             await session.send_text(str(message["text"]))
+        elif message.get("type") == "tool_result" and message.get("id"):
+            await session.send_tool_result(str(message["id"]), str(message.get("result") or ""))
 
 
 async def relay(session: Any, client: LiveClient, *, max_seconds: float) -> tuple[Transcript, str]:
@@ -165,7 +175,8 @@ def _session_call(req: LiveRequest, model: str, client: LiveClient, max_seconds:
     async def call(plain: str) -> tuple[Any, dict[str, Any]]:
         session = await open_live(model=model, voice=req.voice, system=req.system,
                                   language=req.language, api_key=plain,
-                                  timeout=get_settings().LIVE_CONNECT_TIMEOUT_S)
+                                  timeout=get_settings().LIVE_CONNECT_TIMEOUT_S,
+                                  tools=req.tools or None)
         await client.send_event({"type": "ready", "model": model, "voice": req.voice,
                                  "input_rate_hz": INPUT_RATE_HZ,
                                  "output_rate_hz": OUTPUT_RATE_HZ,

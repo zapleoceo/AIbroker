@@ -3,16 +3,20 @@
 Protocol (one socket = one call; `X-Project-Key` header on the handshake):
 
   client → {"type": "start", "voice": "Kore", "system": "...", "language": "ru-RU",
-            "greeting": "...", "model": null, "workflow": "call", "max_seconds": 300}
+            "greeting": "...", "model": null, "workflow": "call", "max_seconds": 300,
+            "tools": [{"name", "description", "parameters"}]}  (tools optional, max 16)
   broker → {"type": "ready", "model", "voice", "input_rate_hz": 16000,
             "output_rate_hz": 24000, "max_seconds"}
   client → binary frames: caller audio, 16 kHz mono 16-bit little-endian PCM
            {"type": "text", "text": "..."}  (optional typed turn)
            {"type": "end"}                  (hang up; closing the socket does too)
+           {"type": "tool_result", "id", "result": "..."}  (answer to a tool_call)
   broker → binary frames: model audio, 24 kHz mono 16-bit little-endian PCM
            {"type": "transcript", "role": "user" | "assistant", "text": "..."}
            {"type": "interrupted"}    (caller talked over: drop the audio you buffered)
            {"type": "turn_complete"}
+           {"type": "tool_call", "id", "name", "args"}  (model asks for a tool)
+           {"type": "tool_cancel", "id"}                (pending call cancelled; ignore it)
   broker → {"type": "done", "transcript": [...], "duration_s", "tokens_in", "tokens_out",
             "cost_usd", "request_id", "end_reason"}, then close 1000.
 
@@ -44,6 +48,15 @@ log = logging.getLogger(__name__)
 router = APIRouter(tags=["live"])
 
 LIVE_SYSTEM_MAX_CHARS = 60_000
+LIVE_MAX_TOOLS = 16
+
+
+class LiveTool(BaseModel):
+    """One function the model may call during the call (Gemini functionDeclarations)."""
+    name: str = Field(pattern=r"^[A-Za-z_][A-Za-z0-9_.-]{0,63}$")
+    description: str = Field("", max_length=1000)
+    parameters: dict[str, Any] = Field(default_factory=lambda: {"type": "object",
+                                                                 "properties": {}})
 
 
 class LiveStart(BaseModel):
@@ -57,6 +70,15 @@ class LiveStart(BaseModel):
     max_seconds: float | None = Field(None, gt=0)
     # docs/api.md "Key tier": live runs on paid keys only, so "free" is refused (422).
     key_tier: KeyTier = "auto"
+    tools: list[LiveTool] = Field(default_factory=list, max_length=LIVE_MAX_TOOLS)
+
+    @field_validator("tools")
+    @classmethod
+    def _unique_tool_names(_cls, v: list[LiveTool]) -> list[LiveTool]:
+        names = [t.name for t in v]
+        if len(set(names)) != len(names):
+            raise ValueError("tool names must be unique")
+        return v
 
     @field_validator("key_tier")
     @classmethod
@@ -147,7 +169,8 @@ async def live_endpoint(ws: WebSocket) -> None:
             outcome = await run_live(project=project, client=client, req=LiveRequest(
                 voice=start.voice, system=start.system, language=start.language,
                 model=start.model, workflow=start.workflow, greeting=start.greeting,
-                max_seconds=start.max_seconds))
+                max_seconds=start.max_seconds,
+                tools=[t.model_dump() for t in start.tools] or None))
         except LiveFailed as e:
             raise _Refused(502, f"live failed: {e}") from e
         if outcome is None:

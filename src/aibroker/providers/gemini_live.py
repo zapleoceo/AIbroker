@@ -98,8 +98,10 @@ def estimate_live_cost(model: str, max_seconds: float) -> float:
                                       audio_out=int(seconds * AUDIO_OUT_TOKENS_PER_S)))
 
 
-def setup_message(*, model: str, voice: str, system: str, language: str | None) -> dict[str, Any]:
-    """The first frame of a session."""
+def setup_message(*, model: str, voice: str, system: str, language: str | None,
+                  tools: list[dict[str, Any]] | None = None) -> dict[str, Any]:
+    """The first frame of a session. `tools` are function declarations
+    ({name, description, parameters}) the model may call mid-call."""
     speech: dict[str, Any] = {"voiceConfig": {"prebuiltVoiceConfig": {"voiceName": voice}}}
     if language:
         speech["languageCode"] = language
@@ -111,12 +113,20 @@ def setup_message(*, model: str, voice: str, system: str, language: str | None) 
     }
     if system.strip():
         setup["systemInstruction"] = {"parts": [{"text": system}]}
+    if tools:
+        setup["tools"] = [{"functionDeclarations": tools}]
     return {"setup": setup}
 
 
 def audio_message(pcm: bytes) -> dict[str, Any]:
     return {"realtimeInput": {"audio": {"data": base64.b64encode(pcm).decode(),
                                         "mimeType": INPUT_MIME}}}
+
+
+def tool_response_message(*, tool_id: str, name: str, result: str) -> dict[str, Any]:
+    """The caller's answer to one `toolCall` (Gemini maps it by id)."""
+    return {"toolResponse": {"functionResponses": [
+        {"id": tool_id, "name": name, "response": {"result": result}}]}}
 
 
 def text_message(text: str) -> dict[str, Any]:
@@ -128,10 +138,14 @@ def text_message(text: str) -> dict[str, Any]:
 @dataclass(frozen=True)
 class LiveEvent:
     """One thing the upstream said. kind: audio | input_text | output_text |
-    interrupted | turn_complete | go_away."""
+    interrupted | turn_complete | go_away | tool_call | tool_cancel.
+    tool_call carries tool_id, name, args; tool_cancel carries tool_id."""
     kind: str
     audio: bytes = b""
     text: str = ""
+    tool_id: str = ""
+    name: str = ""
+    args: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass
@@ -160,6 +174,13 @@ def parse_server_message(msg: dict[str, Any]) -> ParsedMessage:
         out.events.append(LiveEvent("turn_complete"))
     if "goAway" in msg:
         out.events.append(LiveEvent("go_away"))
+    for call in ((msg.get("toolCall") or {}).get("functionCalls") or []):
+        if isinstance(call, dict) and call.get("id"):
+            args = call.get("args") if isinstance(call.get("args"), dict) else {}
+            out.events.append(LiveEvent("tool_call", tool_id=str(call["id"]),
+                                        name=str(call.get("name") or ""), args=args))
+    for tool_id in ((msg.get("toolCallCancellation") or {}).get("ids") or []):
+        out.events.append(LiveEvent("tool_cancel", tool_id=str(tool_id)))
     return out
 
 
@@ -181,12 +202,15 @@ class GeminiLiveSession:
         self.model = model
         self.usage = LiveUsage()
         self.model_served: str | None = None
+        self._pending_tools: dict[str, str] = {}   # open tool call id -> function name
 
-    async def setup(self, *, voice: str, system: str, language: str | None) -> None:
+    async def setup(self, *, voice: str, system: str, language: str | None,
+                    tools: list[dict[str, Any]] | None = None) -> None:
         """Send `setup` and wait for `setupComplete`. Errors carry the reason so
         classify_provider_error can tell auth from quota."""
         await self.ws.send(json.dumps(setup_message(model=self.model, voice=voice,
-                                                    system=system, language=language)))
+                                                    system=system, language=language,
+                                                    tools=tools)))
         reply = _decode(await self.ws.recv())
         if "setupComplete" not in reply:
             raise RuntimeError(f"gemini-live setup refused: {json.dumps(reply)[:200]}")
@@ -196,6 +220,16 @@ class GeminiLiveSession:
 
     async def send_text(self, text: str) -> None:
         await self.ws.send(json.dumps(text_message(text)))
+
+    async def send_tool_result(self, tool_id: str, result: str) -> bool:
+        """Answer an open tool call. False (nothing sent) for an unknown or already
+        answered / cancelled id: Google would reject it and end the session."""
+        name = self._pending_tools.pop(tool_id, None)
+        if name is None:
+            return False
+        await self.ws.send(json.dumps(tool_response_message(tool_id=tool_id, name=name,
+                                                            result=result)))
+        return True
 
     async def events(self) -> AsyncIterator[LiveEvent]:
         """Upstream events until the socket closes; usage is folded in as it comes."""
@@ -212,6 +246,10 @@ class GeminiLiveSession:
             if parsed.usage:
                 self.usage.add(parsed.usage)
             for event in parsed.events:
+                if event.kind == "tool_call":
+                    self._pending_tools[event.tool_id] = event.name
+                elif event.kind == "tool_cancel":
+                    self._pending_tools.pop(event.tool_id, None)
                 yield event
 
     async def close(self) -> None:
@@ -228,7 +266,7 @@ def _decode(raw: str | bytes) -> dict[str, Any]:
 
 async def connect_gemini_live(  # pragma: no cover — thin network I/O, the session is tested on a fake socket
     *, model: str, voice: str, system: str, language: str | None, api_key: str,
-    timeout: float,
+    timeout: float, tools: list[dict[str, Any]] | None = None,
 ) -> GeminiLiveSession:
     """Open the socket (key in a header, never the URL) and run setup."""
     import asyncio
@@ -245,8 +283,8 @@ async def connect_gemini_live(  # pragma: no cover — thin network I/O, the ses
         raise RuntimeError(f"gemini-live {status}: {body}") from e
     session = GeminiLiveSession(ws, model)
     try:
-        await asyncio.wait_for(session.setup(voice=voice, system=system, language=language),
-                               timeout)
+        await asyncio.wait_for(session.setup(voice=voice, system=system, language=language,
+                                             tools=tools), timeout)
     except BaseException:
         await session.close()
         raise
@@ -257,6 +295,8 @@ class GeminiLiveTransport:
     """LiveTransport for the Gemini Live models."""
 
     async def open_live(self, *, model: str, voice: str, system: str, language: str | None,
-                        api_key: str, timeout: float) -> GeminiLiveSession:
+                        api_key: str, timeout: float,
+                        tools: list[dict[str, Any]] | None = None) -> GeminiLiveSession:
         return await connect_gemini_live(model=model, voice=voice, system=system,
-                                         language=language, api_key=api_key, timeout=timeout)
+                                         language=language, api_key=api_key, timeout=timeout,
+                                         tools=tools)
