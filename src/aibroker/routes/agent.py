@@ -24,7 +24,6 @@ from aibroker.agent.runs import (
 from aibroker.agent.tools import tool_problem
 from aibroker.auth import ProjectCtx, require_project
 from aibroker.config import get_settings
-from aibroker.services.request_cap import admit_request
 from aibroker.telemetry.request_context import REQUEST_ID_HEADER, job_request_id
 
 router = APIRouter(tags=["agent"], prefix="/agent")
@@ -187,14 +186,12 @@ async def agent_run_submit(
             idle_timeout_s=body.idle_timeout_s, allowed_tools=body.allowed_tools,
             model=body.model, deadline_s=body.deadline_s, run_mode=body.run_mode,
             accept_paid_continuation_risk=body.accept_paid_continuation_risk,
-            attachments=[a.model_dump() for a in body.attachments],
+            attachments=[a.model_dump() for a in body.attachments], charge_request=True,
         )
     except RunRejected as e:
         raise HTTPException(400, str(e)) from e
     except RunConflict as e:
         raise HTTPException(409, str(e)) from e
-    if created:
-        await admit_request(ctx.project)
     await wake_worker(body.capability, run_id)
     response.headers[REQUEST_ID_HEADER] = job_request_id(run_id)
     return AgentRunSubmitResponse(run_id=run_id, status="pending", deduplicated=not created,
