@@ -23,7 +23,6 @@ from aibroker.logging_setup import configure_logging
 from aibroker.routes import (
     admin,
     agent,
-    compare,
     dashboard,
     health,
     images,
@@ -213,7 +212,6 @@ async def _request_cap_exhausted(_: Request, exc: RequestCapExhausted) -> JSONRe
 
 
 app.include_router(landing.router)
-app.include_router(compare.router)
 app.include_router(health.router)
 app.include_router(proxy.router, prefix="/v1")
 app.include_router(images.router, prefix="/v1")
