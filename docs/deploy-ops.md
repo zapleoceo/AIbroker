@@ -115,6 +115,57 @@ callers poll their result within seconds.
 Tune per environment with `JOB_RETENTION_DAYS` / `JOB_RETENTION_BATCH` /
 `JOB_RETENTION_EVERY_TICKS`.
 
+## Retention
+
+`infra/aibroker-retention.sh` is a nightly host script (owner decision 2026-12-12) that
+deletes old rows from the broker database:
+
+- `usage_log` rows older than `RETENTION_DAYS` (default **90**);
+- `agent_run_events` older than `RETENTION_DAYS`;
+- finished `deep_jobs` (not `pending` or `running`) older than `RETENTION_DAYS`;
+- expired `deep_job_files`.
+
+`RETENTION_DAYS` must be a whole number of at least **35**; the script refuses smaller values
+because the monthly caps add up the current month's `usage_log` rows. Deleting a `deep_jobs` row
+cascades to `agent_runs`, their events and `deep_job_files`.
+
+Consequence: `GET /v1/usage` and the dashboard show no history older than the retention window.
+Caps are unaffected: they read the current day and month and the request counter.
+
+Install on the server (as root):
+
+```
+install -m 0755 infra/aibroker-retention.sh /usr/local/bin/aibroker-retention
+```
+
+`/etc/cron.d/aibroker-retention`:
+
+```
+45 4 * * * root /usr/local/bin/aibroker-retention >> /var/log/aibroker-retention.log 2>&1
+```
+
+Before the first real run:
+
+1. Run `aibroker-retention --dry-run`. It prints the row count per rule and deletes nothing.
+2. Take a full dump. Keep it in a directory with mode 700 and the file with mode 600:
+   ```
+   install -d -m 700 /var/backups/aibroker
+   umask 077
+   docker exec aibroker-postgres pg_dump -U aibroker -Fc aibroker > /var/backups/aibroker/<name>.dump
+   ```
+
+To restore a single table from that dump:
+
+```
+docker exec -i aibroker-postgres pg_restore -U aibroker -d aibroker --data-only --table=<name> < /var/backups/aibroker/<name>.dump
+```
+
+`--data-only` adds rows and does not clear the table first, so empty the table or restore into
+a copy before you rely on the result.
+
+The older host cron job that prunes `done`/`error` `deep_jobs` after 7 days (see "Job retention")
+is separate. This script does not replace it.
+
 ## Graceful shutdown returns in-flight jobs (2026-10-13)
 
 A deploy recreates `aibroker-api`. Before this, a job it was executing stayed
