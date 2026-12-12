@@ -945,6 +945,10 @@ offline in a throwaway container):
   extending `:workspace` that DENIES `CODEX_HOME` (the ChatGPT `auth.json`) and `/proc` (other
   processes' environ) to every command the model runs, next to `sandbox_mode="workspace-write"`. The
   CLI itself still reads its own auth: the sandbox wraps only the model's commands.
+- Per run: the profile also DENIES the workspace root (all runs of a worker sit side by side under it)
+  and re-allows write on the run's own workspace only (the most specific path wins), so a run cannot
+  read another run's files. An unusable workspace path fails the run closed, and the start probe uses
+  the same profile. Checked offline with codex-cli 0.171.0 and fake canary files, not in a real run.
 - NOT available: a separate uid for the auth files (same uid as the worker; the CLI reads auth
   outside the sandbox). Redaction is only a second net.
 - Verified on the image: the profile syntax is accepted (an unknown access value is rejected, an

@@ -101,7 +101,7 @@ async def _app_server_events(monkeypatch, tmp_path, thread_result):
     async def take(*_a):
         return True, "{}"
     monkeypatch.setattr("aibroker.agent.codex_app_server.asyncio.create_subprocess_exec", spawn)
-    monkeypatch.setattr("aibroker.agent.codex_app_server.permission_overrides", lambda _h: ["a=b"])
+    monkeypatch.setattr("aibroker.agent.codex_app_server.permission_overrides", lambda _h, _w: ["a=b"])
     monkeypatch.setattr("aibroker.agent.codex_app_server.publish_call", publish)
     monkeypatch.setattr("aibroker.agent.codex_app_server.take_result", take)
     return [e async for e in run_tool_turn(_Adapter(home), run)]

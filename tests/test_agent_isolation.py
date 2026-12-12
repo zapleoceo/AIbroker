@@ -234,7 +234,7 @@ def test_codex_home_for_a_run_is_a_fresh_empty_dir_inside_the_workspace(tmp_path
 
 
 def test_permission_profile_denies_codex_home_and_proc_and_extends_workspace():
-    default, profile = permission_overrides("/home/app/codex-state")
+    default, profile = permission_overrides("/home/app/codex-state", "/srv/ws/run-1")
     assert default == f'default_permissions="{PERMISSION_PROFILE}"'
     assert 'extends=":workspace"' in profile
     assert '"/home/app/codex-state"="deny"' in profile and '"/proc"="deny"' in profile
@@ -244,7 +244,21 @@ def test_permission_profile_denies_codex_home_and_proc_and_extends_workspace():
 @pytest.mark.parametrize("bad", [None, "", "relative/dir", "/a/../b", '/x"y', "/x y", "/x\n"])
 def test_the_profile_refuses_an_unusable_codex_home(bad):
     with pytest.raises(ValueError, match="CODEX_HOME"):
-        permission_overrides(bad)
+        permission_overrides(bad, "/srv/ws/run-1")
+
+
+def test_the_profile_hides_other_runs_and_opens_only_its_own_workspace():
+    """Runs share one worker: without these two rules a run could read a sibling's inputs and
+    outputs (ids are sequential). The most specific path wins, so the own directory stays usable."""
+    _default, profile = permission_overrides("/home/app/codex-state", "/srv/ws/run-42")
+    assert '"/srv/ws"="deny"' in profile
+    assert '"/srv/ws/run-42"="write"' in profile
+
+
+@pytest.mark.parametrize("bad", [None, "", "run-1", "/run-1", '/srv/ws/a"b', "/srv/ws/a b"])
+def test_the_profile_refuses_an_unusable_workspace(bad):
+    with pytest.raises(ValueError, match="workspace"):
+        permission_overrides("/home/app/codex-state", bad)
 
 
 # --- redaction -----------------------------------------------------------------------------------------------------
