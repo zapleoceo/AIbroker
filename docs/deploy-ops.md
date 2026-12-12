@@ -272,61 +272,37 @@ recorded from the first request. The index line should be run separately with
 `CREATE INDEX CONCURRENTLY` on the live table. Also new, no action needed: setting
 `AFFINITY_TTL_S` (default 7200) and Redis keys `aib:raff:*` (route affinity; fail-open).
 
-### Compare page: migration 021 and project provisioning (2026-10-14)
+### Removing the compare page (migration 034)
 
-Migration 021 (`021_compare_page.sql`) adds `compare_requests` and `compare_results` for the
-public `/ask2many` page. It is additive: no existing table is touched, and only the `/ask2many`
-routes read the new tables. Apply it BEFORE deploying the code that reads them:
+Migration 034 (`034_drop_compare_tables.sql`) drops `compare_requests` and `compare_results`, the
+tables of the removed public `/ask2many` page. It is destructive and is applied by hand, in this order:
 
-```
-docker exec -i aibroker-postgres psql -v ON_ERROR_STOP=1 -U aibroker aibroker \
-  < /var/www/aibroker/infra/sql/migrations/021_compare_page.sql
-```
+(a) BEFORE deploying this code, ideally before merging (a merge to `master` deploys): deactivate
+project `model-compare` in the dashboard, so the old page accepts no new questions. Then wait until
+this query returns no rows:
 
-`infra/sql/init.sql` mirrors the DDL. After the deploy, provision the dedicated project once,
-inside the API container, the same way as `bootstrap`:
-
-```
-docker exec -it aibroker-api python -m aibroker.scripts.provision_compare
+```sql
+SELECT id, status, created_at FROM deep_jobs WHERE labels->>'page' = 'compare' AND status IN ('pending','running');
 ```
 
-It prints `project 'model-compare': created` (or `updated`, with the caps at 0). The script is
-idempotent: it creates the project on the first run and then re-asserts the scopes (`llm:chat`, `llm:edit`,
-`llm:deep`, `llm:agent`) and the two money caps, without rotating anything. Until it has run, `POST /ask2many/api/requests`
-returns `503`.
+Reason: the new worker no longer removes command tools from jobs based on the `page=compare` label.
+Runs waiting for quota end at their job deadline (6 h by default).
 
-Subscription models on the page need access settings that the script does not set.
-For legacy env-managed access, add the `model-compare` project's numeric id to `AGENT_ALLOWED_PROJECT_IDS`
-and its approved models/accounts to `AGENT_PROJECT_POLICY`; a legacy dashboard policy can override the env entry.
-For a converted `accounts-v1` project, only the confirmed dashboard enable/account choices apply, with no env fallback.
-In either mode, configure the subscription catalog, verified models and `AGENT_SUBSCRIPTION_CODEX_ENABLED`
-as for any subscription client. Do not convert the project merely as part of deployment.
-`codex-sub` is enabled by the owner's decision of 15.10: its agent runs in the separate container
-`aibroker-agent-worker-codex`, and the shell of `codex exec` stays (sandbox `workspace-write`, approval never,
-`allowed_tools=[]` does not switch it off); the owner accepted that. Subscription jobs cost $0, so the money caps (0)
-do not limit them; only the project request cap does (owner decision). The formats are in [subscription-models.md](subscription-models.md) and [auth.md](auth.md#scopes). Until then a
-subscription model shows `отказ: проект не допущен к подписочным моделям (agent_project_not_allowed)` or
-`отказ: политика проекта (<code>)` as its result; other models are unaffected.
+(b) Deploy.
 
-The project's daily and monthly caps are 0. The cost guard then refuses paid models and free
-models run. To raise the limit, change the caps on the `model-compare` project in the dashboard
-(Projects) or in SQL. Do not raise it by re-running the script: each run sets both caps back to
-0. The project key is generated, hashed and discarded by the script. Nobody can read it
-afterwards, and it is never printed or sent to a browser.
-
-### Compare page: migration 022 (usage columns, 2026-10-15)
-
-Migration 022 (`022_compare_usage.sql`) adds nullable columns `tokens_in`, `tokens_out`, `cost_usd`,
-`finish_reason` and `billing_type` to `compare_results`. It is additive and does not rewrite the table. Apply it
-BEFORE deploying the code that writes them: the ORM model names these columns, so the code fails against a
-database without them (see the pgbouncer rule below):
+(c) Back up both tables, then apply migration 034 by hand, using the exact commands in the header of
+the migration file. The dump contains user prompts and IP addresses: keep it private.
 
 ```
-docker exec -i aibroker-postgres psql -v ON_ERROR_STOP=1 -U aibroker aibroker \
-  < /var/www/aibroker/infra/sql/migrations/022_compare_usage.sql
+docker exec aibroker-postgres pg_dump -U aibroker -t compare_requests -t compare_results \
+  aibroker > /root/aibroker-compare-tables.sql
+docker exec -i -e PGOPTIONS='-c aibroker.allow_destructive_ddl=on' aibroker-postgres \
+  psql -v ON_ERROR_STOP=1 -U aibroker aibroker \
+  < /var/www/aibroker/infra/sql/migrations/034_drop_compare_tables.sql
 ```
 
-`infra/sql/init.sql` mirrors the DDL. Existing rows stay NULL (shown as «неизвестно»); nothing is backfilled.
+(d) Optional: remove the `model-compare` project id from `AGENT_ALLOWED_PROJECT_IDS`. Keep the
+project row: its jobs and `usage_log` rows stay.
 
 ### Key tier: migration 032 (2026-11-21)
 
@@ -477,8 +453,7 @@ Notes. (a) Only PNG was measured (100% of inline content); jpeg/webp/gif are an 
 compressed), pdf/zip/gz are deliberately left inline (a PDF can be uncompressed). (b) After a full code revert the old
 reader would also pass the internal key `content_ref` through to clients for such jobs. (c) `deep_jobs` TOAST does not
 shrink physically: freed space is reused after retention, and the files only shrink with `VACUUM FULL` (separate
-decision, takes an exclusive lock). (d) `services/compare.py` calls the sync `_job_response(row)`, which would show
-`content_b64: null` for a table-stored file; compare does not read files today. (e) `SET LOCAL` timeouts end with the
+decision, takes an exclusive lock). (d) `SET LOCAL` timeouts end with the
 transaction, which is the same effect as `SET` + `RESET` in 020/022/023.
 
 Verify after enabling (still to be measured live): `pg_total_relation_size('deep_job_files')` against the growth of

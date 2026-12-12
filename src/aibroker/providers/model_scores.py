@@ -30,8 +30,7 @@ class Score(NamedTuple):
 
 # Broker canonical model name -> AA row (exact name + version).
 SCORES: dict[str, Score] = {
-    # Added 2026-10-15 from the live leaderboard (SOURCE) for the owner's /ask2many shortlist;
-    # the AA variant is in aa_name.
+    # Added 2026-10-15 from the live leaderboard (SOURCE); the AA variant is in aa_name.
     "muse-wonder": Score(56.0, "muse-wonder", "Meta Muse Wonder Full (max)"),
     "grok-4.7": Score(46.0, "grok-4-7", "Grok 4.7 (xhigh)"),
     "mimo-v2.6-pro": Score(46.0, "mimo-v2-6-pro", "Xiaomi MiMo-V2.6-Pro"),

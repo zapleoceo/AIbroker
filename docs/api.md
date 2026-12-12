@@ -158,69 +158,6 @@ may own at most `SIGNUP_PER_TELEGRAM` (2) projects, lifetime.
 | `POST` | `/logout` | Clears session cookie, redirects to `/login` |
 | `GET` | `/logout` | Does NOT log out (2026-10-02, so a stray `<img src=/logout>` cannot sign the owner out) — redirects to `/dashboard` |
 | `GET` | `/dashboard/assets.css`, `/dashboard/assets.js` | Dashboard CSS/JS, public, versioned by content hash (`?v=`), cached for a year |
-| `GET` | `/ask2many` | Compare page: one question to many models. Without a login it shows the Telegram login widget; with one it sets the `aib_compare` cookie. See below |
-| `GET` | `/ask2many/auth/tg` | Telegram Login Widget callback (`tg_callback`): a valid signature from ANY Telegram user sets the `aib_ask` cookie (30 days, path `/ask2many`) and redirects to `/ask2many`; a bad signature is `401` with the login page |
-| `POST` | `/ask2many/logout` | Drops the `aib_ask` cookie |
-| `GET` | `/ask2many/api/models` | Models offered on the page (`page_models`: top 20, one per name): `{data:[{id, name, provider, intelligence_index, subscription}], attribution, source, captured_on, limits}` |
-| `POST` | `/ask2many/api/requests` | Body `{prompt, models}`; `202` with `{id}`. `429` while this browser or IP has an unfinished question; `422` for an empty prompt or unknown models; `503` if the project is not provisioned |
-| `GET` | `/ask2many/api/requests/{id}` | Poll: `{id, prompt, created_at, done, results:[…], usage:{…}}`, one result per model. `404` for an unknown id |
-| `GET` | `/ask2many/api/history?q=&page=` | Past requests, newest first, 20 per page; `q` is a case-insensitive substring of the prompt. Items have the poll shape, with `usage` |
-
-### `/ask2many` — compare page (2026-10-14)
-
-Codex runs from this page have no command tools (2026-10-16): the page labels its jobs
-`page=compare`, the worker sets `AgentRunSpec.no_shell`, and `build_codex_argv` adds
-`--disable` for every `NO_SHELL_FEATURES` entry (shell, unified exec, code mode, browser, computer
-use, apps). Reason: on 2026-10-16 anonymous prompts made Codex run `id`, `uname`, `ls` and `which`
-in the worker sandbox (no secrets or network were reachable).
-
-Login (2026-10-16): any Telegram user, through the same bot and signature check
-(`verify_telegram_widget`) as the dashboard. The session is its own HMAC cookie `aib_ask`
-(`ask_user` / `require_ask_user`); every `/ask2many/api/*` call without it is `401`. It grants
-nothing on the dashboard, which still admits only `OWNER_TELEGRAM_ID`. The HTML shell is static; everything dynamic is rendered with `textContent`, so
-prompts and answers from strangers cannot inject markup. One prompt (up to 4000 characters;
-a whitespace-only prompt is `422`) goes to 1-12 ticked chat models at once. Each model call is a
-Broker job submitted with the same logic as `POST /v1/jobs`, in process, as the dedicated project
-`model-compare`. Its daily and monthly money caps are 0. The page does no price checks of its own:
-every ticked model is dispatched and Broker's cost guard decides by the project caps set in the
-dashboard; a refusal ends as `refused` with the reason shown. The project key is generated
-once and discarded at provisioning (see [deploy-ops.md](deploy-ops.md#compare-page-migration-021-and-project-provisioning-2026-10-14)),
-so it is never printed, stored in plaintext or sent to the browser.
-
-**Output limit.** API models are sent with `max_tokens` = 16384 (`JOB_MAX_TOKENS_MAX`). The Broker default of 1024 was spent on reasoning, which gave empty or cut-off answers. Subscription models are sent without `max_tokens` (see below).
-
-**Subscription models.** Claude and Codex subscription models (`claude-sub/*`, `codex-sub/*`) are offered too
-when the Broker catalog does not mark them `available: false`. `codex-sub` is enabled by the owner's decision of
-15.10: the agent runs in the separate container `aibroker-agent-worker-codex`, and the shell of `codex exec` stays
-(sandbox `workspace-write`, approval never); the owner accepted that. Subscription rows carry `subscription: true` and the page
-shows them with a thin «подписка» label. They are sent like any client sends them: the `POST /v1/jobs`
-logic with capability `chat:smart` and the pinned model id, without `max_tokens` (the subscription contract rejects any value other than the default), so Broker runs them as `agent:claude` / `agent:codex`.
-Text only, no tools. The lane is chosen by `subscription_lane`. Answer, error and timeout show like any other model.
-They need `llm:agent` on the project and the deploy-time allowlist and policy
-([deploy-ops.md](deploy-ops.md#compare-page-migration-021-and-project-provisioning-2026-10-14)). Until those are set,
-a subscription model ends `refused` with `отказ: проект не допущен к подписочным моделям (agent_project_not_allowed)`
-or `отказ: политика проекта (<code>)`; other models are unaffected.
-
-The page offers the top 20 models by `intelligence_index` (`page_models`), one per model name (a subscription route first, then a free-provider route), unscored last, ties by name.
-On desktop (>=1024px) the page has two columns: the question, the selected-model chips with a counter and the Ask button on the left, and a scrolling, filterable model table (model, score, «подписка» tag; click a row to select or deselect; Enter/Space on a row; Ctrl+Enter submits) on the right, with answers and history below; it is one column on phones, with a dark theme that follows `prefers-color-scheme` and no external assets. The score column has an ⓘ tooltip and a caption: Artificial Analysis Intelligence Index, a combined intelligence score across benchmarks, higher is smarter. The score is shown only in that table, not on the chips or the answer cards. Each answer card shows its input and output tokens and the request cost («по подписке» for subscription models).
-
-**Guard.** One unfinished question at a time, per browser (`aib_compare`, httpOnly, 365 days)
-and per client IP, enforced on the server. A request is unfinished until every selected model
-is `done`, `truncated`, `error` or `refused`; a second submit meanwhile gets `429` with a Russian message.
-Safety net: after 300 s a request counts as finished, and its still-pending results become
-`error` with `таймаут: модель не ответила за 5 минут`. A background tracker saves answers even
-if the page is closed.
-
-Results carry `status` (`pending`, `done`, `truncated`, `error`, `refused`), `answer` or `error`,
-`model_served` (`"unknown"` when not known), `latency_ms` and the model's
-`intelligence_index` as it was at submit time. `truncated` is a job that finished with `finish_reason` `length`: it is terminal and counts as finished for the guard. The page shows it as «обрезано: модель упёрлась в лимит длины ответа» with the partial text, or «пусто — всё ушло на рассуждение» when the text is empty. It is not shown as done.
-
-Each result also has `tokens_in`, `tokens_out`, `cost_usd` and `finish_reason`, all taken from `result_meta` of the job. `null` means Broker reported nothing and the page shows «неизвестно»; it is never 0, and a real `0.0` stays `0`. `subscription` is `true` for `claude-sub/*` and `codex-sub/*`: the page shows «по подписке» instead of a price, and no API price is invented.
-
-The request carries `usage`: `{tokens_in, tokens_out, cost_usd, tokens_unknown, cost_unknown, subscription}`. It is computed by `usage_totals` over the finished (`done` and `truncated`) models that reported values. Subscription models are never priced; they are counted in `subscription`. `tokens_unknown` and `cost_unknown` count the finished models that reported nothing. The page shows the sums as «Итого: …», with a note for the unknown ones.
-
-Every request and its results are stored in `compare_requests` and `compare_results` (migrations 021 and 022, see [domain-model.md](domain-model.md)). No retention job covers them yet.
-
 ### `/v1/health` — content negotiation (2026-07-11)
 
 Same public endpoint, two representations, chosen by `Accept`:
@@ -1425,8 +1362,7 @@ It is looked up by the model's exact canonical name (`providers.catalog.canonica
 path segment, lower-cased, version included) in the static table in `providers/model_scores.py`.
 That table is a snapshot captured 2026-10-03 from Orchestra's `aa_snapshot_2026-10-03.yaml`, plus rows added 2026-11-21 from the live leaderboard: `claude-fable-5-2` 65, `gpt-6.2-astra` 62, `gemini-4-neon` 61, `gemini-4-carbon` 60, `gpt-6.2-sol` 57, `gemini-4-hydrogen` 54, `gpt-6.1-terra` 51, `gemini-4-argon` 50, `kimi-k3.1-pro` 46, `glm-5.3` 32, `minimax-m3.1-flash` 29, `glm-5.3-flash` 28, `deepseek-v4-pro` 23 and `qwen3.8-27b` 20. `gemini-3.8-flash` has no AA row, so it is `null`. The rows are the same in the `/v1/models` `intelligence_index` field; the attribution above applies.
 There is no fuzzy or nearest-version matching: a model missing from the table is `null`, not a
-guess. Wherever a score is shown, the attribution `Benchmarks: Artificial Analysis` goes with it;
-the `/ask2many` page shows it.
+guess. Wherever a score is shown, the attribution `Benchmarks: Artificial Analysis` goes with it.
 
 Subscription rows also carry two informational fields: `tested` (bool) and `evidence`
 (object mapping a capability to a job id or a short note, or `null`). `tested: true` means

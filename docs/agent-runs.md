@@ -440,7 +440,7 @@ writes files into the workspace.
    compared normalised (`./out/a.png` == `out/a.png`) and bytes by sha256, also against `files`
    that carry content. `AGENT_IMAGES_TOTAL_BYTES` (24 MiB) is one budget for the generated export
    and this collector together. `no_shell` on the request
-   (`client_job.no_shell`, or the `page=compare` label) sets `AgentRunSpec.no_shell`.
+   (`client_job.no_shell`) sets `AgentRunSpec.no_shell`.
 
 ## Models, usage, billing separation
 

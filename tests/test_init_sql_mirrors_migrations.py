@@ -12,6 +12,7 @@ SQL_DIR = Path(__file__).resolve().parent.parent / "infra" / "sql"
 
 _ALTER = re.compile(r"ALTER\s+TABLE\s+(?:IF\s+EXISTS\s+)?(\w+)\s+(.*?);", re.I | re.S)
 _ADD = re.compile(r"ADD\s+COLUMN\s+IF\s+NOT\s+EXISTS\s+(\w+)", re.I)
+_DROP = re.compile(r"DROP\s+TABLE\s+(?:IF\s+EXISTS\s+)?(\w+)", re.I)
 _CREATE = re.compile(r"CREATE\s+TABLE\s+IF\s+NOT\s+EXISTS\s+(\w+)\s*\((.*?)\n\)\s*;", re.I | re.S)
 
 
@@ -26,6 +27,9 @@ def _migration_columns() -> set[tuple[str, str]]:
         for table, body in _ALTER.findall(sql):
             for col in _ADD.findall(body):
                 found.add((table.lower(), col.lower()))
+        # a later migration that drops a table retires the columns added to it
+        dropped = {t.lower() for t in _DROP.findall(sql)}
+        found = {(t, c) for t, c in found if t not in dropped}
     return found
 
 
@@ -50,6 +54,15 @@ def test_migrations_declare_some_columns():
 def test_init_sql_has_every_migration_column():
     missing = sorted(_migration_columns() - _init_columns())
     assert not missing, f"init.sql lacks columns added by migrations: {missing}"
+
+
+def test_init_sql_does_not_recreate_dropped_tables():
+    dropped = {t.lower()
+               for path in (SQL_DIR / "migrations").glob("*.sql")
+               for t in _DROP.findall(_strip_comments(path.read_text(encoding="utf-8")))}
+    init = _strip_comments((SQL_DIR / "init.sql").read_text(encoding="utf-8"))
+    revived = sorted(dropped & {table.lower() for table, _ in _CREATE.findall(init)})
+    assert not revived, f"init.sql creates tables that a migration drops: {revived}"
 
 
 def test_init_sql_usage_log_has_model_served():
