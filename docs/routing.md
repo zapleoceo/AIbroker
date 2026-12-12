@@ -139,6 +139,13 @@
 > force-alive — a dead key of an unprobed provider stays dead until real
 > traffic or an operator proves otherwise.
 
+> **2026-12-12 (inconclusive probe answers no longer read as alive)**: a key
+> health probe that gets an unrecognised error answer (400 bad request, 404
+> retired probe model, 5xx outage) used to return `alive`, so the monitor
+> revived dead keys and wiped their `last_error`. It now returns the verdict
+> **`unknown`** (dashboard chip "inconclusive"), and the monitor leaves such a
+> key exactly as it was: a dead key stays dead, a live key stays live.
+
 > **2026-07-16 (openrouter chat model delisted)**: `openai/gpt-oss-120b:free`
 > now 404s on OpenRouter (48 NotFoundErrors/75min; same fate as
 > llama-3.2-vision) — its whole chat presence was dead, shortening every chat

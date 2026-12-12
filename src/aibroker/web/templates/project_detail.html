@@ -14,7 +14,7 @@
     <a href="/dashboard/projects?{{ rng.qs }}" class="btn btn-sm btn-ghost">← {{ t("Projects", "Проекты") }}</a>
     {% if project.is_active %}<span class="chip ok">{{ t("active", "активен") }}</span>{% else %}<span class="chip off">{{ t("disabled", "отключён") }}</span>{% endif %}
     <code title="project key prefix">{{ project.project_key_prefix }}…</code>
-    {% if project.self_signup %}<span class="chip info plain" title="{{ t('Created via POST /v1/signup', 'Создан через POST /v1/signup') }}">self-signup</span>{% endif %}
+    {% if project.self_signup %}<span class="chip info plain" title="{{ t('Created by the former public self-signup', 'Создан через прежнюю открытую регистрацию') }}">self-signup</span>{% endif %}
     {% if project.owner_email %}<span class="muted trunc">{{ project.owner_email }}</span>{% endif %}
   </div>
   <form method="post" action="/dashboard/projects/{{ project.id }}/rotate-token" class="inline"

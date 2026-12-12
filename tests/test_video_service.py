@@ -274,7 +274,7 @@ async def test_heygen_requires_dedicated_project_scope_before_admission(monkeypa
 
 async def test_heygen_api_queues_idempotently_with_provider_defaults(monkeypatch):
     plain, _ = await _make_project(["llm:video", "llm:video:heygen"])
-    admit = AsyncMock(return_value=SimpleNamespace(job_id=321))
+    admit = AsyncMock(return_value=SimpleNamespace(job_id=321, replayed=False))
     monkeypatch.setattr(proxy, "submit_job_ex", admit)
     auth = {"X-Project-Key": plain}
     body = {"provider": "heygen", "prompt": "One short spoken line"}
@@ -308,5 +308,29 @@ async def test_heygen_submission_replay_does_not_consume_another_request():
     assert one.status_code == two.status_code == 202
     assert one.json()["job_id"] == two.json()["job_id"]
     assert conflict.status_code == 409
+    async with get_session() as session:
+        assert (await session.get(ProjectRow, project_id)).total_requests_used == 1
+
+
+async def test_gemini_submission_with_a_key_is_not_paid_twice():
+    """A client that lost the answer retries with the same Idempotency-Key: it must get the same
+    job, marked as a replay, without a second render or a second request-cap unit."""
+    from aibroker.db.engine import get_session
+    from aibroker.db.models import ProjectRow
+
+    plain, project_id = await _make_project(["llm:video"])
+    async with get_session() as session:
+        project = await session.get(ProjectRow, project_id)
+        project.total_request_cap = 1
+    auth = {"X-Project-Key": plain, "Idempotency-Key": "gemini-replay-1"}
+    body = {"prompt": "A paper boat in the rain", "workflow": "replay"}
+    one = client.post("/v1/video/jobs", json=body, headers=auth)
+    two = client.post("/v1/video/jobs", json=body, headers=auth)
+    conflict = client.post("/v1/video/jobs", json={**body, "prompt": "Other"}, headers=auth)
+    assert one.status_code == two.status_code == 202
+    assert one.json()["job_id"] == two.json()["job_id"]
+    assert "Idempotent-Replay" not in one.headers and two.headers["Idempotent-Replay"] == "true"
+    assert conflict.status_code == 409
+    assert conflict.json()["detail"]["existing_job_id"] == one.json()["job_id"]
     async with get_session() as session:
         assert (await session.get(ProjectRow, project_id)).total_requests_used == 1

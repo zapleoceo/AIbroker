@@ -66,7 +66,7 @@ SPEC = build_provider(
         # OpenRouter public catalog: prompt/completion 0 (checked 2026-10-11).
         "openrouter/google/gemma-4-31b-it:free": {"pricing": "free"},
         # Confirmed 2026-10-10: .../models/inception/mercury-decide:free/endpoints → prompt 0, completion 0.
-        # Owner's /ask2many shortlist (2026-10-15). List prices per Mtok from OpenRouter's public
+        # Added 2026-10-15. List prices per Mtok from OpenRouter's public
         # /api/v1/models (checked 2026-10-15). Paid: a project with a 0 money cap is refused.
         # Lane chat:code: the only chat lane whose chain includes openrouter.
         "openrouter/meta/muse-wonder": {"pricing": "override", "capabilities": ("chat:code",),

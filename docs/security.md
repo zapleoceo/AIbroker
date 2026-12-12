@@ -15,58 +15,13 @@
 | Telegram login | Spoofed user_id | Verify HMAC-SHA256 over sorted params with secret = `sha256(bot_token)`. Reject if user_id ≠ `OWNER_TELEGRAM_ID`. Reject if `auth_date > 24h old`. |
 | Cost cap (`daily_cost_cap_usd`) | Concurrent requests race past the per-key cap (TOCTOU) | `reserve_cost`/`release_cost` use a single atomic `UPDATE ... WHERE ... RETURNING` — Postgres row-locking serializes concurrent writers so the cap can never be overshot. See **Cost guard** in [`routing.md`](routing.md). |
 
-## Self-signup abuse limits
+## No public registration
 
-`POST /v1/signup` (`routes/signup.py`, logic in `services/signup.py`, anti-bot checks in
-`services/signup_guard.py`) is the one route that creates credentials without auth, so it is boxed in.
-The public form is `GET /signup`, which solves the proof of work in the browser.
+The broker has no self-service signup. The owner creates every project key (dashboard or `POST /admin/projects`), so no unauthenticated route creates credentials. The former public registration endpoints, the `GET /signup` form and their settings were removed. What still bounds a key:
 
-- **Blast radius per key.** A signed-up project has `daily_cost_cap_usd = 0` (free providers only;
-  `cost_guard` refuses any paid estimate) and a lifetime `total_request_cap`: 10 while unverified
-  (`SIGNUP_UNVERIFIED_REQUEST_CAP`), 100 once verified (`SIGNUP_REQUEST_CAP`). The cap is enforced
-  atomically by `admit_request` in `services/request_cap.py` (`UPDATE ... WHERE used < cap RETURNING`, so
-  concurrent requests cannot overshoot). Exhaustion answers `429 {"error": "request_cap_exhausted"}`.
-  Verification only ever raises a cap, never lowers it.
-- **Proof of work (cost for bots).** Each signup must carry a solved challenge from `GET /v1/signup/challenge`:
-  `<issued_unix>.<random hex>.<signature>`, HMAC-signed with `TOKEN_SECRET`, so no table is needed. The
-  nonce must give `SIGNUP_POW_BITS` (18) leading zero bits of `sha256(challenge + ":" + nonce)`, about
-  260k hashes per signup. A challenge is valid for `SIGNUP_POW_TTL_S` (600 s) and only once: the replay
-  guard is a Redis `SET NX` (when `REDIS_URL` is set, with a 0.5 s timeout) and falls back to a per-process
-  set. Without Redis, a challenge can be redeemed once per worker. `SIGNUP_POW_BITS=0` switches the check off.
-- **Telegram verification (cost for humans).** A project is verified when its owner proves a Telegram
-  account with the Login Widget payload, signed with the bot token and at most a day old. It is given at
-  signup (`telegram`) or later through `POST /v1/signup/verify`. The Telegram id is stored on the project
-  (`projects.signup_telegram_id`, migration 033) and bounds projects per account (`SIGNUP_PER_TELEGRAM`, 2,
-  lifetime). Why Telegram rather than email: the broker has no SMTP, the bot already powers the dashboard
-  login on this domain, and a Telegram account is phone-backed. Cloudflare Turnstile was not used because it
-  needs a site key from the owner's Cloudflare account (a possible follow-up).
-- **Disposable email.** A contact email on a built-in list of throwaway domains (`DISPOSABLE_DOMAINS`, subdomains
-  included) is refused (`422 disposable_email`). The list is not exhaustive; the per-domain limit and the
-  Telegram verification bound the rest.
-- **Signup rate.** Four limits, rolling 24h, counted from the `projects` rows (`self_signup`, `signup_ip`,
-  `owner_email`, `created_at`): `SIGNUP_PER_IP_PER_DAY` (3, client IP via `client_ip`, the first
-  `X-Forwarded-For` entry), `SIGNUP_PER_DAY` (50, global), `SIGNUP_PER_EMAIL_DOMAIN_PER_DAY` (5, per
-  contact-email domain), and `SIGNUP_PER_TELEGRAM` (2 projects per Telegram account, lifetime). A refusal is
-  `429 signup_rate_limited` with `scope` = `ip`, `global`, `email_domain` or `telegram` and `Retry-After: 3600`.
-  `SIGNUP_ENABLED=false` is the kill switch (`403 signup_disabled`). The count-then-insert is not serialised
-  across the two workers, so a burst can overshoot a limit by a request or two; the per-key caps bound the spend.
-- **Visibility.** Every signup writes an audit row `project.self_signup` (actor `signup`, with contact,
-  purpose, IP, Telegram id and whether it was verified). A verification writes `project.signup_verified`.
-  The owner gets a Telegram alert (`alert("self_signup")`, throttled to one per 5 minutes) saying whether
-  the project is verified. Self-signup projects carry a badge and a filter in the dashboard; delete or
-  disable one like any other project.
-- **Existing projects.** Manual projects and earlier self-signups are unaffected. Migration 033 adds only
-  nullable columns, and caps already stored are kept.
-- **Code map.** `signup_endpoint` (`POST /v1/signup`, body `SignupRequest`, answer `SignupResponse` /
-  `SignupLimits`) calls `self_signup` (returns `SignupResult`); `signup_challenge` issues the proof of work
-  through `issue_challenge`, and `check_pow` (`services/signup_guard.py`) verifies it; `signup_verify` calls
-  `verify_signup`. `slugify_name` builds the name. Refusals are the exceptions `SignupDisabled` (403),
-  `SignupRateLimited` (429), `SignupNameInvalid` and `SignupContactRefused` (422), `PowInvalid` and
-  `SignupTelegramInvalid` (400), and `SignupNotEligible` (409). The request cap raises `RequestCapExhausted`,
-  which `main.py` turns into the stable 429 body.
-- **Anti-bot names.** `ProofOfWork` is the `pow` object of the signup body; `VerifyRequest` / `VerifyResponse` are the models of `POST /v1/signup/verify`; `is_disposable()` is the throwaway-domain check; `leading_zero_bits()` is the PoW difficulty check; `signup_page` is the `GET /signup` web form handler.
-- The `X-Forwarded-For` header is only as trustworthy as the proxy in front; a spoofed header can
-  dodge the per-IP limit (not the global one). Lower `SIGNUP_PER_DAY` or flip the kill switch if abused.
+- **Blast radius per key.** `daily_cost_cap_usd = 0` (free providers only; `cost_guard` refuses any paid estimate) and, when set, a lifetime `total_request_cap`. The cap is enforced atomically by `admit_request` in `services/request_cap.py` (`UPDATE ... WHERE used < cap RETURNING`, so concurrent requests cannot overshoot). Exhaustion answers `429 {"error": "request_cap_exhausted"}`.
+- **Dashboard login.** The owner signs in with the Telegram Login Widget (see the Telegram login row in the threat model).
+- **Projects from the former registration.** They keep their stored caps and keep working. The dashboard still shows their self-signup badge and the `?signup=1` filter, and the video MCP refuses them. Their trail is the self-signup flag column (added by migration `016_projects_self_signup.sql`), `signup_ip`, and `signup_verified_at` / `signup_telegram_id` (migration 033). Disable or delete one like any other project.
 
 ## Audit log
 
@@ -74,7 +29,7 @@ Every admin op writes a row to `audit_log`:
 
 ```
 actor       — 'admin' | 'project:<name>' | 'tg:<user_id>' | 'dashboard'
-action      — 'project.create' | 'project.self_signup' | 'key.create' | 'key.disable' | 'cap_block' | 'login.success' | ...
+action      — 'project.create' | 'key.create' | 'key.disable' | 'cap_block' | 'login.success' | ...
 target      — what was acted on (e.g. 'cerebras/eatmeat', 'id=12')
 metadata    — JSONB, arbitrary
 ip          — best-effort client IP
@@ -83,6 +38,8 @@ created_at  — server time
 
 (The `vend` action disappeared with vending mode, removed 2026-07-12 —
 old `vend` rows remain in the table as history.)
+
+Audit rows with actor `signup` come from the removed public registration and are history only.
 
 `audit_log` rows are never updated. They are deleted only by retention:
 `purge_old_logs` (`services/job_queue.py`) drops `cap_block` rows after 14 days
@@ -135,3 +92,9 @@ If `X-Project-Key` leaks:
 - **Dashboard forms:** cost caps parse through `dashboard._parse_cost_cap` (blank = none; junk, negative, `nan`, `inf` -> flash instead of a 500 or a cap that never trips); flash redirects are percent-encoded (`dashboard._flash_url`); key labels and project names are capped at 100 characters (`_MAX_NAME_LEN`). `GET /logout` (`dashboard.logout_get`) no longer logs out — it redirects to `/dashboard`; the nav button POSTs `/logout`.
 - **Editing a key whose provider is in no chain** keeps its stored scopes (all of its scope boxes are disabled, so the form submits none).
 - **Privacy wording** on the landing page: request bodies are not logged, but async job payloads (`/v1/jobs`, `/v1/deep`, `/v1/transcribe/jobs`) are stored in `deep_jobs` and purged after `JOB_RETENTION_DAYS` (default 7).
+
+## HTTP client request-URL logging
+
+- `configure_logging()` (`aibroker.logging_setup`) is the single logging setup for every process: api, monitor and agent workers.
+- The `httpx` and `httpcore` loggers are pinned to WARNING whatever `LOG_LEVEL` says. At INFO they print every request URL, and some upstream URLs carry a credential in the path or query, so monitor and worker logs contain no `HTTP Request: ...` lines.
+- Do not lower these loggers to INFO or DEBUG for troubleshooting. Log the request outcome in application code instead, without the URL.

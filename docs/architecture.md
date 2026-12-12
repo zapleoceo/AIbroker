@@ -672,10 +672,8 @@ symbols are documented):
 - **Catalog** (`providers/catalog.py`): `PinTarget`, `canonical_name`, `capability_family`,
   `pinnable_models`, `price_info`, `listing` (rows of `GET /v1/models`, served by
   `routes/proxy.list_models` with the `ModelsResponse` schema).
-- **Compare page** (`routes/compare.py` + `services/compare.py`): public `/ask2many`; fans one
-  prompt out as in-process jobs of project `model-compare`; one-question guard under Postgres
-  advisory locks; offers the top 20 models by score, one per name (`page_models`), Claude/Codex subscription models included (text only, run as `agent:*` jobs);
-  `providers/model_scores.py` holds the static AA scores read by `listing`.
+- **Model scores** (`providers/model_scores.py`): `Score` and `SCORES`, the static Artificial
+  Analysis Intelligence Index table, read by `listing` (exact canonical name match only).
 - **Transports** (`providers/transport.py`): `transport_for`; implementations
   `LiteLLMTransport`, `LiteLLMChatAudioTransport` (`litellm_client.py`, with the functions
   `litellm_chat`, `litellm_embed`, `litellm_whisper`), `LocalVisionTransport`,

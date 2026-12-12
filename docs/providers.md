@@ -318,6 +318,7 @@ Verdicts:
 | `dead` | 401/403, "insufficient balance", "payment required" | `is_alive=false`, alert TG |
 | `neterr` | TCP/TLS failure | no-op, retried next tick |
 | `skip` | unprobeable key (no probe configured, or a cloudflare key missing its `account_id`) | no-op — key state left exactly as real traffic set it |
+| `unknown` | any other error answer (400 bad request, 404 retired probe model, 5xx outage) — "inconclusive", dashboard chip | no-op — not proof of life, so a dead key stays dead and a live key stays live |
 
 The `skip` verdict is 2026-07-16: the old default mapped "unprobeable" to
 `alive`, which force-revived a dead/revoked key every sweep — an eternal

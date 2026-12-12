@@ -12,139 +12,21 @@ Base URL (production): `https://aib.zapleo.com`
 OpenAPI live: [`GET /docs`](https://aib.zapleo.com/docs). Dashboard, admin and
 login routes are excluded from the public `/openapi.json` (2026-10-02).
 
-## Quick start: self-signup
+## Getting a project key
 
-Any service can get itself a working key without an approval queue, in one of two ways:
+There is no public registration. The owner creates every project key, in the dashboard (Projects, "New project") or through the admin API (`POST /admin/projects`, see the admin endpoints in this reference). Ask the owner for a key and say which project and purpose it is for. The key is returned once (`project_key`, `aib_prj_...`): store it and send it as `X-Project-Key` on every call.
 
-- **Web form:** [`/signup`](https://aib.zapleo.com/signup). The page solves the anti-bot proof of work in
-  the browser, offers the Telegram Login Widget to verify the project, and has a "verify an existing key"
-  box (paste the key, sign in with Telegram, press Verify).
-- **API:** fetch a challenge, solve it, then post the signup.
+The owner sets the limits on each key:
 
-**1. Get a challenge** (single use, valid 10 minutes, stateless):
+- **Cost caps.** `daily_cost_cap_usd = 0` means *free providers only*: a paid-tier key is refused unless the model is registry-known free (an unpriced model counts as paid). Free-tier and `trial` keys are unaffected. `0` is not "unlimited"; `NULL` is.
+- **Lifetime request cap.** `total_request_cap` is a lifetime count of **client requests**: one per `POST` to `/v1/jobs`, `/v1/deep`, `/v1/embed`, `/v1/decisions`, `/v1/speech`, `/v1/transcribe`, `/v1/video/jobs`, `/v1/images/jobs` and `/v1/transcribe/jobs`, however many providers the broker tries behind it. Polling (`GET /v1/jobs/{id}`), `/v1/models` and requests rejected for scope or body errors are free. A request counts once admitted, even if the provider then fails. `NULL` = unlimited. Once the cap is spent, later counted calls get `429` with the body `{"error": "request_cap_exhausted", "limit": 100, "used": 100, "message": "..."}`. A raised cap takes effect on the next request.
 
-```bash
-curl https://aib.zapleo.com/v1/signup/challenge
-```
-
-```json
-{
-  "challenge": "1795000000.5c1f0e9a7b3d2f4e8a6b1c0d.9e41f0c2a7b3d8e5f1a2b3c4d5e6f708",
-  "difficulty_bits": 18,
-  "expires_in_s": 600,
-  "algorithm": "sha256(challenge + ':' + nonce) must start with difficulty_bits zero bits; nonce is a decimal integer"
-}
-```
-
-`challenge` is `<issued_unix>.<hex>.<signature>`, HMAC-signed by the broker. Solve it: find a decimal
-`nonce` such that `sha256(challenge + ":" + nonce)` has at least `difficulty_bits` leading zero bits
-(18 bits is about 260k hashes: a second or two in a browser, well under a second in Python):
-
-```python
-import hashlib
-
-def solve(challenge: str, bits: int) -> str:
-    n = 0
-    while True:
-        digest = hashlib.sha256(f"{challenge}:{n}".encode()).digest()
-        if int.from_bytes(digest, "big") >> (256 - bits) == 0:  # top `bits` bits are zero
-            return str(n)
-        n += 1
-
-nonce = solve(challenge, 18)
-```
-
-**2. Sign up:**
-
-```bash
-curl -X POST https://aib.zapleo.com/v1/signup \
-  -H "Content-Type: application/json" \
-  -d '{"name": "my-service", "contact": "me@example.com", "purpose": "connect + test",
-       "pow": {"challenge": "1795000000.5c1f0e9a7b3d2f4e8a6b1c0d.9e41f0c2a7b3d8e5f1a2b3c4d5e6f708",
-               "nonce": "2940"}}'
-```
-
-```json
-{
-  "name": "my-service",
-  "project_key": "aib_prj_...",
-  "verified": false,
-  "limits": {"daily_cost_cap_usd": 0.0, "total_request_cap": 10,
-             "scopes": ["llm:chat", "llm:embed"]},
-  "docs_url": "https://aib.zapleo.com/docs",
-  "verify_url": "https://aib.zapleo.com/signup#verify",
-  "upgrade": "Verified projects get the full request cap; need more? Contact the owner with your project name to raise the limits."
-}
-```
-
-Send `project_key` as `X-Project-Key` on every other call. **It is shown once** - store it.
-
-- `name` (required, 2-100 chars) is normalised to a lowercase slug (`My Bot!` -> `my-bot`, 2-60 chars). It must
-  be unique: on a clash a `-<4 hex>` suffix is appended, so always read the returned `name`.
-- `contact` (email or handle) and `purpose` are optional and only help the owner decide on upgrades. An email
-  on a throwaway-mail domain (a built-in list such as `mailinator.com`, `yopmail.com`, `guerrillamail.com`;
-  subdomains included) is refused with `422 disposable_email`.
-- `pow` (required unless the owner set `SIGNUP_POW_BITS=0`) is the solved challenge: `challenge` and `nonce`.
-  A challenge is single use; a replayed, expired or forged one is refused with `400 pow_invalid`.
-- `telegram` (optional) is the Telegram Login Widget payload (`id`, `first_name`, `username`, `auth_date`,
-  `hash`, ...) signed with the broker's bot token and at most a day old. A valid payload verifies the project
-  at once; an invalid one is refused with `400 telegram_invalid`.
-
-**Verified or not.** An unverified project gets a lifetime cap of **10** requests
-(`SIGNUP_UNVERIFIED_REQUEST_CAP`); a verified one gets **100** (`SIGNUP_REQUEST_CAP`). Both are $0/day, free
-providers only, with scopes `llm:chat` and `llm:embed` (`SIGNUP_DEFAULT_SCOPES`).
-
-- **Limits.** `daily_cost_cap_usd = 0` means *free providers only* (a paid-tier key is refused unless the model is registry-known free, so an unpriced model priced at $0 is refused; free-tier and `trial` keys are unaffected; `0` is
-  not "unlimited" - `NULL` is). `total_request_cap` is a lifetime count of **client requests**:
-  one per `POST` to `/v1/jobs`, `/v1/deep`, `/v1/embed`, `/v1/decisions`, `/v1/speech`, `/v1/transcribe`, `/v1/video/jobs`, `/v1/images/jobs` and
-  `/v1/transcribe/jobs`, however many providers the broker tries behind it. Polling
-  (`GET /v1/jobs/{id}`), `/v1/models` and requests rejected for scope or body errors are free.
-  A request counts once admitted, even if the provider then fails.
-
-**3. Verify later (optional, raises the cap to 100).** An unverified project sends its key and a Telegram payload:
-
-```bash
-curl -X POST https://aib.zapleo.com/v1/signup/verify \
-  -H "X-Project-Key: aib_prj_..." \
-  -H "Content-Type: application/json" \
-  -d '{"telegram": {"id": 123456789, "first_name": "Ann", "username": "ann", "auth_date": 1795000000, "hash": "..."}}'
-```
-
-```json
-{"name": "my-service", "verified": true,
- "limits": {"daily_cost_cap_usd": 0.0, "total_request_cap": 100, "scopes": ["llm:chat", "llm:embed"]}}
-```
-
-The key does not change. The cap rises to `SIGNUP_REQUEST_CAP` and is never lowered. Each Telegram account
-may own at most `SIGNUP_PER_TELEGRAM` (2) projects, lifetime.
-
-- **Errors.**
-
-| Status | `error` | Meaning |
-|---|---|---|
-| `400` | `pow_invalid` | the proof of work is missing, forged, expired (older than `SIGNUP_POW_TTL_S`, 600 s), already used, or does not meet `SIGNUP_POW_BITS`: fetch a new challenge |
-| `400` | `telegram_invalid` | the Telegram payload is unsigned, forged, or older than a day (`/v1/signup` and `/v1/signup/verify`) |
-| `403` | `signup_disabled` | the owner turned self-signup off (`SIGNUP_ENABLED=false`) |
-| `422` | `invalid_name` | the name has fewer than 2 usable characters (`a-z`, `0-9`) |
-| `422` | `disposable_email` | the contact email is on a throwaway-mail domain |
-| `429` | `signup_rate_limited` | a limit is reached; `scope` is `ip` (`SIGNUP_PER_IP_PER_DAY`, 3/day per address), `global` (`SIGNUP_PER_DAY`, 50/day), `email_domain` (`SIGNUP_PER_EMAIL_DOMAIN_PER_DAY`, 5/day per contact domain) or `telegram` (`SIGNUP_PER_TELEGRAM`, 2 projects per Telegram account, lifetime); `Retry-After: 3600` is set |
-| `409` | `not_eligible` | `POST /v1/signup/verify` only: the project is already verified, or is not a self-signup |
-| `429` | `request_cap_exhausted` | on any later call: the project spent its lifetime allowance, body `{"error": "request_cap_exhausted", "limit": 100, "used": 100, "message": "..."}` |
-
-- **Settings.** `SIGNUP_ENABLED`, `SIGNUP_PER_IP_PER_DAY` (3), `SIGNUP_PER_DAY` (50), `SIGNUP_PER_EMAIL_DOMAIN_PER_DAY` (5),
-  `SIGNUP_PER_TELEGRAM` (2), `SIGNUP_POW_BITS` (18, `0` = off), `SIGNUP_POW_TTL_S` (600),
-  `SIGNUP_UNVERIFIED_REQUEST_CAP` (10), `SIGNUP_REQUEST_CAP` (100), `SIGNUP_DEFAULT_SCOPES`. See [deploy-ops](deploy-ops.md).
-- **Existing projects.** Projects created by hand or by earlier self-signups are unaffected: their stored caps are
-  kept, and the new `signup_verified_at` / `signup_telegram_id` columns (migration 033) are nullable.
-- **More limits.** Message the owner with the project `name`; they raise `total_request_cap` and the
-  daily cost cap in the dashboard (project -> Settings; a blank request cap = unlimited). Projects
-  created before this feature have no request cap.
+Projects created through the former public registration keep working with their stored caps and are otherwise ordinary projects.
 
 ## Public (no auth)
 
 | Method | Path | Description |
 |---|---|---|
-| `POST` | `/v1/signup` | Self-signup: returns a restricted project key once ($0/day; 10 requests, 100 once verified with Telegram; needs a solved `pow` challenge) - see [Quick start](#quick-start-self-signup) |
 | `GET` | `/` | Public bilingual (EN/RU) landing page — product overview, OG/Twitter/Schema.org metadata |
 | `GET` | `/robots.txt` | Crawler policy — index everything except `/admin/`, `/dashboard`, `/api/` |
 | `GET` | `/sitemap.xml` | XML sitemap with hreflang EN/RU alternates |
@@ -158,69 +40,6 @@ may own at most `SIGNUP_PER_TELEGRAM` (2) projects, lifetime.
 | `POST` | `/logout` | Clears session cookie, redirects to `/login` |
 | `GET` | `/logout` | Does NOT log out (2026-10-02, so a stray `<img src=/logout>` cannot sign the owner out) — redirects to `/dashboard` |
 | `GET` | `/dashboard/assets.css`, `/dashboard/assets.js` | Dashboard CSS/JS, public, versioned by content hash (`?v=`), cached for a year |
-| `GET` | `/ask2many` | Compare page: one question to many models. Without a login it shows the Telegram login widget; with one it sets the `aib_compare` cookie. See below |
-| `GET` | `/ask2many/auth/tg` | Telegram Login Widget callback (`tg_callback`): a valid signature from ANY Telegram user sets the `aib_ask` cookie (30 days, path `/ask2many`) and redirects to `/ask2many`; a bad signature is `401` with the login page |
-| `POST` | `/ask2many/logout` | Drops the `aib_ask` cookie |
-| `GET` | `/ask2many/api/models` | Models offered on the page (`page_models`: top 20, one per name): `{data:[{id, name, provider, intelligence_index, subscription}], attribution, source, captured_on, limits}` |
-| `POST` | `/ask2many/api/requests` | Body `{prompt, models}`; `202` with `{id}`. `429` while this browser or IP has an unfinished question; `422` for an empty prompt or unknown models; `503` if the project is not provisioned |
-| `GET` | `/ask2many/api/requests/{id}` | Poll: `{id, prompt, created_at, done, results:[…], usage:{…}}`, one result per model. `404` for an unknown id |
-| `GET` | `/ask2many/api/history?q=&page=` | Past requests, newest first, 20 per page; `q` is a case-insensitive substring of the prompt. Items have the poll shape, with `usage` |
-
-### `/ask2many` — compare page (2026-10-14)
-
-Codex runs from this page have no command tools (2026-10-16): the page labels its jobs
-`page=compare`, the worker sets `AgentRunSpec.no_shell`, and `build_codex_argv` adds
-`--disable` for every `NO_SHELL_FEATURES` entry (shell, unified exec, code mode, browser, computer
-use, apps). Reason: on 2026-10-16 anonymous prompts made Codex run `id`, `uname`, `ls` and `which`
-in the worker sandbox (no secrets or network were reachable).
-
-Login (2026-10-16): any Telegram user, through the same bot and signature check
-(`verify_telegram_widget`) as the dashboard. The session is its own HMAC cookie `aib_ask`
-(`ask_user` / `require_ask_user`); every `/ask2many/api/*` call without it is `401`. It grants
-nothing on the dashboard, which still admits only `OWNER_TELEGRAM_ID`. The HTML shell is static; everything dynamic is rendered with `textContent`, so
-prompts and answers from strangers cannot inject markup. One prompt (up to 4000 characters;
-a whitespace-only prompt is `422`) goes to 1-12 ticked chat models at once. Each model call is a
-Broker job submitted with the same logic as `POST /v1/jobs`, in process, as the dedicated project
-`model-compare`. Its daily and monthly money caps are 0. The page does no price checks of its own:
-every ticked model is dispatched and Broker's cost guard decides by the project caps set in the
-dashboard; a refusal ends as `refused` with the reason shown. The project key is generated
-once and discarded at provisioning (see [deploy-ops.md](deploy-ops.md#compare-page-migration-021-and-project-provisioning-2026-10-14)),
-so it is never printed, stored in plaintext or sent to the browser.
-
-**Output limit.** API models are sent with `max_tokens` = 16384 (`JOB_MAX_TOKENS_MAX`). The Broker default of 1024 was spent on reasoning, which gave empty or cut-off answers. Subscription models are sent without `max_tokens` (see below).
-
-**Subscription models.** Claude and Codex subscription models (`claude-sub/*`, `codex-sub/*`) are offered too
-when the Broker catalog does not mark them `available: false`. `codex-sub` is enabled by the owner's decision of
-15.10: the agent runs in the separate container `aibroker-agent-worker-codex`, and the shell of `codex exec` stays
-(sandbox `workspace-write`, approval never); the owner accepted that. Subscription rows carry `subscription: true` and the page
-shows them with a thin «подписка» label. They are sent like any client sends them: the `POST /v1/jobs`
-logic with capability `chat:smart` and the pinned model id, without `max_tokens` (the subscription contract rejects any value other than the default), so Broker runs them as `agent:claude` / `agent:codex`.
-Text only, no tools. The lane is chosen by `subscription_lane`. Answer, error and timeout show like any other model.
-They need `llm:agent` on the project and the deploy-time allowlist and policy
-([deploy-ops.md](deploy-ops.md#compare-page-migration-021-and-project-provisioning-2026-10-14)). Until those are set,
-a subscription model ends `refused` with `отказ: проект не допущен к подписочным моделям (agent_project_not_allowed)`
-or `отказ: политика проекта (<code>)`; other models are unaffected.
-
-The page offers the top 20 models by `intelligence_index` (`page_models`), one per model name (a subscription route first, then a free-provider route), unscored last, ties by name.
-On desktop (>=1024px) the page has two columns: the question, the selected-model chips with a counter and the Ask button on the left, and a scrolling, filterable model table (model, score, «подписка» tag; click a row to select or deselect; Enter/Space on a row; Ctrl+Enter submits) on the right, with answers and history below; it is one column on phones, with a dark theme that follows `prefers-color-scheme` and no external assets. The score column has an ⓘ tooltip and a caption: Artificial Analysis Intelligence Index, a combined intelligence score across benchmarks, higher is smarter. The score is shown only in that table, not on the chips or the answer cards. Each answer card shows its input and output tokens and the request cost («по подписке» for subscription models).
-
-**Guard.** One unfinished question at a time, per browser (`aib_compare`, httpOnly, 365 days)
-and per client IP, enforced on the server. A request is unfinished until every selected model
-is `done`, `truncated`, `error` or `refused`; a second submit meanwhile gets `429` with a Russian message.
-Safety net: after 300 s a request counts as finished, and its still-pending results become
-`error` with `таймаут: модель не ответила за 5 минут`. A background tracker saves answers even
-if the page is closed.
-
-Results carry `status` (`pending`, `done`, `truncated`, `error`, `refused`), `answer` or `error`,
-`model_served` (`"unknown"` when not known), `latency_ms` and the model's
-`intelligence_index` as it was at submit time. `truncated` is a job that finished with `finish_reason` `length`: it is terminal and counts as finished for the guard. The page shows it as «обрезано: модель упёрлась в лимит длины ответа» with the partial text, or «пусто — всё ушло на рассуждение» when the text is empty. It is not shown as done.
-
-Each result also has `tokens_in`, `tokens_out`, `cost_usd` and `finish_reason`, all taken from `result_meta` of the job. `null` means Broker reported nothing and the page shows «неизвестно»; it is never 0, and a real `0.0` stays `0`. `subscription` is `true` for `claude-sub/*` and `codex-sub/*`: the page shows «по подписке» instead of a price, and no API price is invented.
-
-The request carries `usage`: `{tokens_in, tokens_out, cost_usd, tokens_unknown, cost_unknown, subscription}`. It is computed by `usage_totals` over the finished (`done` and `truncated`) models that reported values. Subscription models are never priced; they are counted in `subscription`. `tokens_unknown` and `cost_unknown` count the finished models that reported nothing. The page shows the sums as «Итого: …», with a note for the unknown ones.
-
-Every request and its results are stored in `compare_requests` and `compare_results` (migrations 021 and 022, see [domain-model.md](domain-model.md)). No retention job covers them yet.
-
 ### `/v1/health` — content negotiation (2026-07-11)
 
 Same public endpoint, two representations, chosen by `Accept`:
@@ -513,7 +332,7 @@ runs the call in the background, and you **poll** `GET /v1/jobs/{job_id}` until
 `status` is `done`, `error` or `cancelled`. Available for every chat capability
 (`chat:fast`/`smart`/`sales`/`code`/`edit`/`deep`, `structured`, `prefilter`,
 `translate`, `vision`) — `embedding` stays sync-only (fast, no held-connection
-problem to solve); transcription has its own `POST /v1/transcribe/jobs`.
+problem to address); transcription has its own `POST /v1/transcribe/jobs`.
 
 **Why migrate off sync `/v1/chat` onto this:** a synchronous call is bounded by
 your client read timeout and the broker's own nginx/Cloudflare read timeout
@@ -1052,6 +871,8 @@ See [Vivix integration and remaining gates](vivix.md).
 - **Price.** About $0.12 for a 5 s 360p clip, about $0.35 for a 5 s 720p clip. See [pricing.md](pricing.md).
 - **Errors.** `403` without `llm:video`; `422` invalid body; `400` bad image or a pinned model that does not serve video. Generation failures show on the job, not at submit.
 
+Optional headers: `Idempotency-Key` (1–128 characters of `[A-Za-z0-9._:-]`, else `400`). Same key with the same payload returns the same job with `202` and `Idempotent-Replay: true`, with no new render and no request-cap unit spent. Same key with another payload is `409 idempotency_key_conflict` with `existing_job_id`. A failed job stays under its key: retry with a new key to render again.
+
 ### `/v1/images/jobs` — prompt → image (2026-11-21)
 
 Asynchronous only: `202` with a `job_id` at once, then poll `GET /v1/jobs/{id}`. Lane `image`, scope `llm:image`, chain `gemini` only (`chains.CAPABILITY_CHAINS["image"]`). Submit is `images_submit` (`routes/images.py`). The job runs `run_image` (`services/image_service.py`), which calls `generate_image` (`providers/transport.py`, Protocol `ImageTransport`) and the raw Gemini transport `GeminiImageTransport` (`providers/gemini_image.py`). The Codex subscription image route (`POST /v1/jobs` with a `codex-sub` model) is unchanged and separate.
@@ -1425,8 +1246,7 @@ It is looked up by the model's exact canonical name (`providers.catalog.canonica
 path segment, lower-cased, version included) in the static table in `providers/model_scores.py`.
 That table is a snapshot captured 2026-10-03 from Orchestra's `aa_snapshot_2026-10-03.yaml`, plus rows added 2026-11-21 from the live leaderboard: `claude-fable-5-2` 65, `gpt-6.2-astra` 62, `gemini-4-neon` 61, `gemini-4-carbon` 60, `gpt-6.2-sol` 57, `gemini-4-hydrogen` 54, `gpt-6.1-terra` 51, `gemini-4-argon` 50, `kimi-k3.1-pro` 46, `glm-5.3` 32, `minimax-m3.1-flash` 29, `glm-5.3-flash` 28, `deepseek-v4-pro` 23 and `qwen3.8-27b` 20. `gemini-3.8-flash` has no AA row, so it is `null`. The rows are the same in the `/v1/models` `intelligence_index` field; the attribution above applies.
 There is no fuzzy or nearest-version matching: a model missing from the table is `null`, not a
-guess. Wherever a score is shown, the attribution `Benchmarks: Artificial Analysis` goes with it;
-the `/ask2many` page shows it.
+guess. Wherever a score is shown, the attribution `Benchmarks: Artificial Analysis` goes with it.
 
 Subscription rows also carry two informational fields: `tested` (bool) and `evidence`
 (object mapping a capability to a job id or a short note, or `null`). `tested: true` means

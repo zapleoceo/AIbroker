@@ -3,7 +3,8 @@
 ## Auto-deploy
 
 Push to `master` → `.github/workflows/deploy.yml` runs **five jobs** (`docs`,
-`test`, `integration`, `quality`, `deploy`):
+`test`, `integration`, `quality`, `deploy`). Every pull request to `master` runs the same
+gates (`docs`, `test`, `integration`, `quality`) before merge; the `deploy` job is skipped for PRs.
 
 1. **`docs` job** — any file under `src/`, `infra/`, `services/`, or
    `monitor/` changed must be matched by a `docs/` change. Opt-out per
@@ -24,14 +25,19 @@ Push to `master` → `.github/workflows/deploy.yml` runs **five jobs** (`docs`,
      set env before import). Diff-only: legacy code is grandfathered,
      strict rules apply to whatever this push touched.
    - **Vulture** `--min-confidence 80` on changed files — surfaces dead
-     funcs/classes ruff's F401/F841 doesn't see.
+     funcs/classes ruff's F401/F841 doesn't see. It checks each changed file as a whole,
+     so touching a file can surface unused names that were already in it.
    - **Diff-cover** — every changed line ≥75% covered by tests in this
      push (separate from the 85% repo gate). Catches "new function
      without a test".
-   - **Docs name-sync** — extract every public def/class from the diff
-     (skip `_private`, `test_*`). **Added** symbols must appear in
-     `docs/*.md`; **removed** symbols must NOT remain there. Opt-out:
-     `docs-not-needed`.
+   - **Docs name-sync** (`scripts/docs_name_sync.py`) — extract every public
+     def/class from the diff (skip `_private`, `test_*`). **Added** symbols must
+     be mentioned anywhere in `docs/`. A **removed** symbol is an orphan if `docs/`
+     writes it as code (in backticks, called, or imported in a code block). A reference
+     qualified with a `src/` module (dotted path, `file.py::`, or `from` import) is
+     checked against that module even if the name lives elsewhere, including for moved
+     functions; any other reference is fine while `src/` still has a function, class,
+     module or field of that name. Plain prose never counts. Opt-out: `docs-not-needed` commit message.
 5. **`deploy` job** — `needs: [docs, test, integration, quality]`. SSH to
    `aib.zapleo.com`; key on the server is wired to
    `command="/usr/local/bin/aibroker-deploy"` in `authorized_keys`.
@@ -48,12 +54,14 @@ runtime installs the production-only `requirements.lock` exported from that same
 lock. Do not install floating project dependencies in a release gate; the
 85% repo-wide coverage floor is checked before deployment.
 
-The release workflow also runs its gates for PRs that change the workflow
-itself, with deployment disabled and independent concurrency. Diff-only
+The release workflow runs its gates for every PR to `master`, with deployment
+disabled and independent concurrency. Diff-only
 quality checks compare the current commit with the last successful master
 deployment, so a merged but not deployed release cannot fall out of Ruff,
 Vulture or the 75% diff-coverage check. Missing deployment evidence or a
-non-ancestor baseline fails the quality job.
+non-ancestor baseline fails the quality job. The baseline lookup calls the GitHub
+Actions API with the job's `GITHUB_TOKEN` (`actions: read`), not anonymously: anonymous
+calls share a small per-IP rate limit and returned HTTP 403, which blocked deploys.
 
 The deploy-only Ruff (0.7.4), Vulture (2.13) and diff-cover (9.2.0) tools keep
 their existing versions and run in separate uv tool environments. Their tool
@@ -66,7 +74,7 @@ the actual diff, no dead code in the touched files, no syntax/import
 issues, every public name documented, no orphan refs to removed code.
 If any gate fails, deploy is blocked.
 
-If the deploy fails, a Telegram alert goes to `OWNER_TELEGRAM_ID` from the bot
+If any gate (docs, test, integration, quality) or the deploy itself fails on `master` (not on pull requests), the `notify-failure` job sends a Telegram alert to `OWNER_TELEGRAM_ID` from the bot
 behind the `TELEGRAM_BOT_TOKEN_VERA` GitHub secret (the Vera bot, not
 `@aibzapleo_bot`). `ci.yml` (unit + Postgres integration) and `docs-check.yml` (the docs gate)
 run on every push (including feature branches) so PRs see the verdict early.
@@ -112,6 +120,60 @@ callers poll their result within seconds.
 
 Tune per environment with `JOB_RETENTION_DAYS` / `JOB_RETENTION_BATCH` /
 `JOB_RETENTION_EVERY_TICKS`.
+
+## Retention
+
+`infra/aibroker-retention.sh` is a nightly host script (owner decision 2026-12-12) that
+deletes old rows from the broker database:
+
+- `usage_log` rows older than `RETENTION_DAYS` (default **90**);
+- `agent_run_events` older than `RETENTION_DAYS`;
+- finished `deep_jobs` (not `pending` or `running`) older than `RETENTION_DAYS`;
+- expired `deep_job_files`.
+
+`RETENTION_DAYS` must be a whole number of at least **35**; the script refuses smaller values
+because the monthly caps add up the current month's `usage_log` rows. Deleting a `deep_jobs` row
+cascades to `agent_runs`, their events and `deep_job_files`.
+
+Consequence: `GET /v1/usage` and the dashboard show no history older than the retention window.
+Caps are unaffected: they read the current day and month and the request counter.
+
+Install on the server (as root):
+
+```
+install -m 0755 infra/aibroker-retention.sh /usr/local/bin/aibroker-retention
+```
+
+`/etc/cron.d/aibroker-retention`:
+
+```
+45 4 * * * root /usr/local/bin/aibroker-retention >> /var/log/aibroker-retention.log 2>&1
+```
+
+Before the first real run:
+
+1. Run `aibroker-retention --dry-run`. It prints the row count per rule and deletes nothing.
+2. Take a full dump. Keep it in a directory with mode 700 and the file with mode 600:
+   ```
+   install -d -m 700 /var/backups/aibroker
+   umask 077
+   docker exec aibroker-postgres pg_dump -U aibroker -Fc aibroker > /var/backups/aibroker/<name>.dump
+   ```
+
+To restore a single table from that dump:
+
+```
+docker exec -i aibroker-postgres pg_restore -U aibroker -d aibroker --data-only --table=<name> < /var/backups/aibroker/<name>.dump
+```
+
+`--data-only` adds rows and does not clear the table first, so empty the table or restore into
+a copy before you rely on the result.
+
+The script vacuums with `PARALLEL 0`: parallel vacuum workers do not fit the container's
+`/dev/shm` and fail with "No space left on device".
+
+The older host cron job that prunes `done`/`error` `deep_jobs` after 7 days (see "Job retention")
+is separate. This script does not replace it.
 
 ## Graceful shutdown returns in-flight jobs (2026-10-13)
 
@@ -162,7 +224,7 @@ docker exec -i aibroker-postgres psql -U aibroker aibroker \
 
 Apply a migration BEFORE merging the code that depends on it (the deploy
 pipeline ships code only). Migration 016 (`016_projects_self_signup.sql`) adds
-`projects.total_request_cap`, `total_requests_used`, `self_signup` and `signup_ip` for self-signup -
+`projects.total_request_cap`, `total_requests_used`, the self-signup flag column and `signup_ip` (kept as they are for projects from the former public registration; no data change) -
 the ORM selects them on every authenticated request, so it MUST be applied before the code lands. `infra/sql/init.sql` mirrors every migration for
 fresh-DB bootstrap (enforced by `tests/test_init_sql_mirrors_migrations.py`;
 it now includes migration 011, `usage_log.model_served`). Migration 010 (2026-07-16) adds `deep_jobs.payload_hash`
@@ -170,7 +232,7 @@ plus the `ix_deep_jobs_dedup` index for in-flight job dedup — the code
 degrades to plain inserts (with a logged warning) if it lands first, but
 dedup stays off until the migration is applied.
 
-Migration 033 (`033_projects_signup_verification.sql`, 2026-11-21) adds the nullable `projects.signup_verified_at` and `projects.signup_telegram_id` columns, plus a partial index on the latter, for Telegram-verified self-signup and the per-Telegram project limit. Apply it BEFORE the code lands: the ORM selects both columns on every authenticated request. `infra/sql/init.sql` mirrors it too. Existing projects are unaffected: both columns are nullable and stored caps are kept.
+Migration 033 (`033_projects_signup_verification.sql`, 2026-11-21) adds the nullable `projects.signup_verified_at` and `projects.signup_telegram_id` columns, plus a partial index on the latter, for the former Telegram-verified public registration. The registration is removed, but the columns and the index stay (no new migration, no data change), and the ORM selects both columns on every authenticated request. `infra/sql/init.sql` mirrors it too. Existing projects are unaffected: both columns are nullable and stored caps are kept.
 
 **Rollout order for migration 020 (important).** On `master` the dispatcher claims with
 `UPDATE … RETURNING *` and builds `DeepJobRow(**row)` after the commit, so once the new columns exist
@@ -270,61 +332,37 @@ recorded from the first request. The index line should be run separately with
 `CREATE INDEX CONCURRENTLY` on the live table. Also new, no action needed: setting
 `AFFINITY_TTL_S` (default 7200) and Redis keys `aib:raff:*` (route affinity; fail-open).
 
-### Compare page: migration 021 and project provisioning (2026-10-14)
+### Removing the compare page (migration 034)
 
-Migration 021 (`021_compare_page.sql`) adds `compare_requests` and `compare_results` for the
-public `/ask2many` page. It is additive: no existing table is touched, and only the `/ask2many`
-routes read the new tables. Apply it BEFORE deploying the code that reads them:
+Migration 034 (`034_drop_compare_tables.sql`) drops `compare_requests` and `compare_results`, the
+tables of the removed public `/ask2many` page. It is destructive and is applied by hand, in this order:
 
-```
-docker exec -i aibroker-postgres psql -v ON_ERROR_STOP=1 -U aibroker aibroker \
-  < /var/www/aibroker/infra/sql/migrations/021_compare_page.sql
-```
+(a) BEFORE deploying this code, ideally before merging (a merge to `master` deploys): deactivate
+project `model-compare` in the dashboard, so the old page accepts no new questions. Then wait until
+this query returns no rows:
 
-`infra/sql/init.sql` mirrors the DDL. After the deploy, provision the dedicated project once,
-inside the API container, the same way as `bootstrap`:
-
-```
-docker exec -it aibroker-api python -m aibroker.scripts.provision_compare
+```sql
+SELECT id, status, created_at FROM deep_jobs WHERE labels->>'page' = 'compare' AND status IN ('pending','running');
 ```
 
-It prints `project 'model-compare': created` (or `updated`, with the caps at 0). The script is
-idempotent: it creates the project on the first run and then re-asserts the scopes (`llm:chat`, `llm:edit`,
-`llm:deep`, `llm:agent`) and the two money caps, without rotating anything. Until it has run, `POST /ask2many/api/requests`
-returns `503`.
+Reason: the new worker no longer removes command tools from jobs based on the `page=compare` label.
+Runs waiting for quota end at their job deadline (6 h by default).
 
-Subscription models on the page need access settings that the script does not set.
-For legacy env-managed access, add the `model-compare` project's numeric id to `AGENT_ALLOWED_PROJECT_IDS`
-and its approved models/accounts to `AGENT_PROJECT_POLICY`; a legacy dashboard policy can override the env entry.
-For a converted `accounts-v1` project, only the confirmed dashboard enable/account choices apply, with no env fallback.
-In either mode, configure the subscription catalog, verified models and `AGENT_SUBSCRIPTION_CODEX_ENABLED`
-as for any subscription client. Do not convert the project merely as part of deployment.
-`codex-sub` is enabled by the owner's decision of 15.10: its agent runs in the separate container
-`aibroker-agent-worker-codex`, and the shell of `codex exec` stays (sandbox `workspace-write`, approval never,
-`allowed_tools=[]` does not switch it off); the owner accepted that. Subscription jobs cost $0, so the money caps (0)
-do not limit them; only the project request cap does (owner decision). The formats are in [subscription-models.md](subscription-models.md) and [auth.md](auth.md#scopes). Until then a
-subscription model shows `отказ: проект не допущен к подписочным моделям (agent_project_not_allowed)` or
-`отказ: политика проекта (<code>)` as its result; other models are unaffected.
+(b) Deploy.
 
-The project's daily and monthly caps are 0. The cost guard then refuses paid models and free
-models run. To raise the limit, change the caps on the `model-compare` project in the dashboard
-(Projects) or in SQL. Do not raise it by re-running the script: each run sets both caps back to
-0. The project key is generated, hashed and discarded by the script. Nobody can read it
-afterwards, and it is never printed or sent to a browser.
-
-### Compare page: migration 022 (usage columns, 2026-10-15)
-
-Migration 022 (`022_compare_usage.sql`) adds nullable columns `tokens_in`, `tokens_out`, `cost_usd`,
-`finish_reason` and `billing_type` to `compare_results`. It is additive and does not rewrite the table. Apply it
-BEFORE deploying the code that writes them: the ORM model names these columns, so the code fails against a
-database without them (see the pgbouncer rule below):
+(c) Back up both tables, then apply migration 034 by hand, using the exact commands in the header of
+the migration file. The dump contains user prompts and IP addresses: keep it private.
 
 ```
-docker exec -i aibroker-postgres psql -v ON_ERROR_STOP=1 -U aibroker aibroker \
-  < /var/www/aibroker/infra/sql/migrations/022_compare_usage.sql
+docker exec aibroker-postgres pg_dump -U aibroker -t compare_requests -t compare_results \
+  aibroker > /root/aibroker-compare-tables.sql
+docker exec -i -e PGOPTIONS='-c aibroker.allow_destructive_ddl=on' aibroker-postgres \
+  psql -v ON_ERROR_STOP=1 -U aibroker aibroker \
+  < /var/www/aibroker/infra/sql/migrations/034_drop_compare_tables.sql
 ```
 
-`infra/sql/init.sql` mirrors the DDL. Existing rows stay NULL (shown as «неизвестно»); nothing is backfilled.
+(d) Optional: remove the `model-compare` project id from `AGENT_ALLOWED_PROJECT_IDS`. Keep the
+project row: its jobs and `usage_log` rows stay.
 
 ### Key tier: migration 032 (2026-11-21)
 
@@ -475,8 +513,7 @@ Notes. (a) Only PNG was measured (100% of inline content); jpeg/webp/gif are an 
 compressed), pdf/zip/gz are deliberately left inline (a PDF can be uncompressed). (b) After a full code revert the old
 reader would also pass the internal key `content_ref` through to clients for such jobs. (c) `deep_jobs` TOAST does not
 shrink physically: freed space is reused after retention, and the files only shrink with `VACUUM FULL` (separate
-decision, takes an exclusive lock). (d) `services/compare.py` calls the sync `_job_response(row)`, which would show
-`content_b64: null` for a table-stored file; compare does not read files today. (e) `SET LOCAL` timeouts end with the
+decision, takes an exclusive lock). (d) `SET LOCAL` timeouts end with the
 transaction, which is the same effect as `SET` + `RESET` in 020/022/023.
 
 Verify after enabling (still to be measured live): `pg_total_relation_size('deep_job_files')` against the growth of
@@ -873,6 +910,7 @@ KV cache at `-c 8192` + compute buffers.
 `_downscale` (Pillow), governed by `VISION_LOCAL_MAX_PX`. This is load-bearing,
 not an optimization: at native resolution the vision encoder does not fit in
 memory here.
+Guards in `local_vision`: images over 20 MB are refused by size; images over 40 megapixels are refused on the header check, before decoding. A refused image escalates to the next provider in the chain.
 
 ### Two failed configurations, recorded so they aren't retried
 
@@ -1152,6 +1190,8 @@ docker compose up -d
 
 ### Server `.env` (at `/var/www/aibroker/.env`, mode 600)
 
+Obsolete `SIGNUP_*` variables (settings of the removed public registration) may still be in this file. Settings ignores them, so start-up is not affected, and they can be deleted.
+
 | Var | Purpose |
 |---|---|
 | `POSTGRES_PASSWORD` | broker postgres root |
@@ -1163,14 +1203,6 @@ docker compose up -d
 | `TELEGRAM_BOT_USERNAME` | for embedding the widget on `/login` |
 | `OWNER_TELEGRAM_ID` | only this Telegram user can log into dashboard |
 | `GLOBAL_DAILY_CAP_USD` | global daily spend cap |
-| `SIGNUP_ENABLED` | kill switch for `POST /v1/signup` (default `true`) |
-| `SIGNUP_PER_IP_PER_DAY` / `SIGNUP_PER_DAY` | self-signup rate limits (defaults 3 / 50, rolling 24h) |
-| `SIGNUP_REQUEST_CAP` | lifetime request cap of a verified self-signup project (default 100) |
-| `SIGNUP_UNVERIFIED_REQUEST_CAP` | lifetime request cap of an unverified self-signup project (default 10); Telegram verification raises it to `SIGNUP_REQUEST_CAP` |
-| `SIGNUP_POW_BITS` / `SIGNUP_POW_TTL_S` | proof-of-work difficulty of `POST /v1/signup` (default 18 leading zero bits, `0` = off) and challenge lifetime, single use (default 600 s) |
-| `SIGNUP_PER_TELEGRAM` | self-signup projects per Telegram account, lifetime (default 2) |
-| `SIGNUP_PER_EMAIL_DOMAIN_PER_DAY` | self-signups per contact-email domain, rolling 24h (default 5) |
-| `SIGNUP_DEFAULT_SCOPES` | comma-separated scopes of a self-signup project (default `llm:chat,llm:embed`) |
 | `PUBLIC_HOST` | for absolute URLs on login page |
 | `LOG_LEVEL` | INFO / DEBUG; applied by `aibroker.logging_setup.configure_logging` in the api AND in every agent worker (`run_worker`) - before 2026-10-14 the workers never configured logging and dropped all INFO |
 | `AGENT_SUBSCRIPTION_IMAGE_OUTPUT_VERIFIED_MODELS` | JSON `{"codex-sub":[...]}` (api; default empty): verified Codex models whose live image generation was confirmed - the catalog lists them with `output_modalities` `["text", "image"]`; prod 2026-10-14: `gpt-6.1-sol` (PNG jobs 551063, 551214) |

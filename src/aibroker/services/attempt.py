@@ -267,16 +267,34 @@ async def _record_error(
     )
 
 
+async def _book_failed_attempt(a: Attempt, exc: Exception) -> None:
+    """The $0 row that settles a failed attempt's hold. If the row cannot be written the hold
+    is released instead: a held reservation counts against the caps with no expiry."""
+    try:
+        await _record_error(key=a.key, project=a.project, provider=a.provider, model=a.model,
+                            capability=a.capability, workflow=a.workflow, exc=exc,
+                            reservation_id=a.reservation_id)
+    except Exception:
+        if a.reservation_id is not None:
+            await _release_reservation(a.key, a.estimated_cost, a.reservation_id)
+        raise
+
+
 async def _handle_call_error(a: Attempt, exc: Exception) -> Flow:
-    """Classify a failed call, penalize/book it, return the walk verdict."""
-    book = {"key": a.key, "project": a.project, "provider": a.provider, "model": a.model,
-            "capability": a.capability, "workflow": a.workflow, "exc": exc,
-            "reservation_id": a.reservation_id}
+    """Classify a failed call, penalize the key, book it, return the walk verdict."""
+    try:
+        return await _failure_verdict(a, exc)
+    finally:
+        # Whatever happened above (a DB error while cooling the key, a cancel): book it.
+        await _shield_booking(_book_failed_attempt(a, exc), a)
+
+
+async def _failure_verdict(a: Attempt, exc: Exception) -> Flow:
+    """What to do with the key and the walk after a failed call."""
     # Model gone/unprovisioned (404): a MODEL problem, not a KEY one — this key's
     # other models work and sibling keys run the same dead model. Do NOT penalize
     # the key; move to the next provider.
     if is_model_unavailable(exc):
-        await _record_error(**book)
         log.warning("provider %s model %s unavailable (%s) — next provider",
                     a.provider, a.model, type(exc).__name__)
         return Flow.NEXT_PROVIDER
@@ -284,7 +302,6 @@ async def _handle_call_error(a: Attempt, exc: Exception) -> Flow:
     # payload). Not the key's fault - no penalty - and its sibling keys would refuse
     # it the same way, so the walk leaves this provider (2026-11-22).
     if is_request_rejected(exc, a.provider):
-        await _record_error(**book)
         log.warning("provider %s rejected the request (model %s, key %s): %s", a.provider,
                     a.model, a.key.label, _scrub_secrets(rejection_message(exc)))
         return Flow.REQUEST_REJECTED
@@ -295,9 +312,7 @@ async def _handle_call_error(a: Attempt, exc: Exception) -> Flow:
     if a.est_tokens and is_too_large_error(exc):
         await record_too_large(a.provider, a.est_tokens)
         log.info("learned: %s rejects ~%d tok prompts", a.provider, a.est_tokens)
-        await _record_error(**book)
         return Flow.NEXT_PROVIDER  # bigger keys won't help
-    await _record_error(**book)
     log.warning("provider %s key %s failed (%s): %s", a.provider, a.key.label, kind, exc)
     return Flow.NEXT_KEY
 

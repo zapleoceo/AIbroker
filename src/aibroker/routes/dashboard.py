@@ -583,6 +583,7 @@ _PROBE_CHIP: dict[str, tuple[str, str, str]] = {
     "dead": ("bad", "dead", "мёртв"),
     "neterr": ("warn", "network error", "ошибка сети"),
     "skip": ("off", "no probe for this provider", "для провайдера нет проверки"),
+    "unknown": ("warn", "inconclusive", "неясно"),
 }
 
 

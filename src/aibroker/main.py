@@ -23,7 +23,6 @@ from aibroker.logging_setup import configure_logging
 from aibroker.routes import (
     admin,
     agent,
-    compare,
     dashboard,
     health,
     images,
@@ -31,7 +30,6 @@ from aibroker.routes import (
     landing,
     live,
     proxy,
-    signup,
     video_mcp,
 )
 from aibroker.services import job_wait
@@ -107,7 +105,7 @@ app = FastAPI(
     description=("Universal router for LLM and media providers: one project key and one API "
                  "in front of many providers (chat, structured output, vision, embeddings, "
                  "transcription, speech, images, video) with free-first routing and "
-                 "per-project cost caps. Self-signup: POST /v1/signup."),
+                 "per-project cost caps."),
     lifespan=lifespan,
     redoc_url=None,  # Swagger UI at /docs is enough
 )
@@ -214,14 +212,11 @@ async def _request_cap_exhausted(_: Request, exc: RequestCapExhausted) -> JSONRe
 
 
 app.include_router(landing.router)
-app.include_router(compare.router)
 app.include_router(health.router)
 app.include_router(proxy.router, prefix="/v1")
 app.include_router(images.router, prefix="/v1")
 app.include_router(jobs_control.router, prefix="/v1")
 app.include_router(agent.router, prefix="/v1")
-app.include_router(signup.router, prefix="/v1")
-app.include_router(signup.page_router)
 app.include_router(live.router, prefix="/v1")
 app.include_router(admin.router, prefix="/admin")
 app.include_router(dashboard.router)

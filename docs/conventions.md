@@ -32,7 +32,6 @@ src/aibroker/
     job_list.py        read-only list of a project's jobs by one label (keyset + watermark)
     job_meta.py        trace_id / labels / Idempotency-Key validation
     response_cache.py  exact-match LRU+TTL for translate/prefilter
-    compare.py         /ask2many fan-out, one-question guard, history (project model-compare)
   providers/
     registry.py        ProviderSpec/ModelSpec + views (leaf)
     media_inputs.py    leaf: inline video/PDF helpers for vision (data_url_of, declared_mime, block_kind, media_kinds, media_chars, gemini_media_messages); ModelSpec.media_inputs / reads_media live in registry.py
@@ -54,7 +53,6 @@ src/aibroker/
     images.py          POST /v1/images/jobs (async image lane) — images_submit, ImageJobRequest, ImageReference, decode_references
     live.py            /v1/live (WebSocket) — live_endpoint
     jobs_control.py    GET /v1/jobs?label.k=v + /v1/jobs/{id}/cancel + /v1/jobs/cancel
-    compare.py         /ask2many public compare page + /ask2many/api/* (no login)
     admin.py           /admin/* (X-Admin-Key)
     dashboard*.py      /login + /dashboard + /dashboard/* (split: dashboard.py + dashboard_assets/data/render/scopes.py)
   telemetry/
@@ -62,7 +60,6 @@ src/aibroker/
     notifier.py        Telegram alert + throttle
   scripts/
     bootstrap.py       create admin-ops project
-    provision_compare.py  create/re-assert project model-compare (caps 0); deploy step, migration 021
   monitor.py           background health-probe loop (separate container)
 ```
 
