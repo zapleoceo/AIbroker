@@ -260,6 +260,8 @@ Status: `pending|running|completed|failed|cancelled|timed_out`. Events items are
 Rules enforced at submit:
 - **Dedupe**: same `idempotency_key` -> same run (`deduplicated: true`); the same key with a
   different payload -> 409. An identical payload still pending/running -> same run.
+- **Request cap**: the submit charges the project's `total_request_cap` in the same transaction that creates
+  the run; over the cap -> 429 `request_cap_exhausted` and no run is created. Deduplicated repeats are free.
 - **Resume** only with an **exact** `session_id` produced by a previous run of the same
   project, capability and `account_id`; otherwise 400. A session still used by an unfinished
   run -> 409. There is no "last" / "continue" anywhere.

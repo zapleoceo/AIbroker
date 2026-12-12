@@ -35,6 +35,7 @@ from aibroker.services.deep_jobs import (
     payload_hash,
     replayed_job_id,
 )
+from aibroker.services.request_cap import admit_keyed_request
 from aibroker.services.subscription_primary import revert_to_api, without_fallback_request
 
 IN_FLIGHT = ("pending", "running")
@@ -102,7 +103,7 @@ async def create_run(
     client_job: dict[str, Any] | None = None,
     job_idempotency_key: str | None = None, job_payload_hash: str | None = None,
     trace_id: str | None = None, labels: dict[str, str] | None = None,
-    priority: int = PRIORITY_BATCH,
+    priority: int = PRIORITY_BATCH, charge_request: bool = False,
 ) -> tuple[int, bool]:
     """Enqueue a run -> (run_id, created). created=False: an existing run was returned
     (same idempotency_key, or identical payload still in flight).
@@ -138,6 +139,9 @@ async def create_run(
         await _check_resume(project.id, capability, account_id, session_id)
     try:
         async with get_session() as s:
+            # in the insert's own transaction: a refused request must leave no run behind
+            if charge_request and project.total_request_cap is not None:
+                await admit_keyed_request(s, project.id)
             job = DeepJobRow(project_id=project.id, capability=capability, status="pending",
                              request=request, payload_hash=phash, trace_id=trace_id,
                              labels=labels, idempotency_key=job_idempotency_key,
