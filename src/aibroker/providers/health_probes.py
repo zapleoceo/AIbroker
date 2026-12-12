@@ -21,7 +21,8 @@ async def probe(
     billable: bool = False,
 ) -> tuple[str, int, str]:
     """Returns (verdict, http_status, hint).
-    verdict in {alive, cooldown, dead, neterr, skip}."""
+    verdict in {alive, cooldown, dead, neterr, skip, unknown}. "unknown" is an error answer
+    that says nothing about the key: the monitor leaves the key as it was."""
     verdict, code, hint, _ = await probe_with_headers(
         provider, plain_key, account_id, billable)
     return verdict, code, hint
@@ -88,7 +89,9 @@ async def probe_with_headers(
     # without this a revoked gemini key read "alive/uncertain" forever.
     if r.status_code == 400 and ("api key not valid" in b or "api_key_invalid" in b):
         return "dead", 400, "auth failed", h
-    return "alive", r.status_code, "uncertain", h
+    # Anything else (400 bad request, 404 retired probe model, 5xx outage) is not proof of
+    # life: reading it as "alive" revived dead keys and wiped their last_error.
+    return "unknown", r.status_code, "inconclusive", h
 
 
 # Headers different providers use to advertise their rate limits. Mostly
