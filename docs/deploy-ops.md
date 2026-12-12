@@ -70,7 +70,7 @@ the actual diff, no dead code in the touched files, no syntax/import
 issues, every public name documented, no orphan refs to removed code.
 If any gate fails, deploy is blocked.
 
-If the deploy fails, a Telegram alert goes to `OWNER_TELEGRAM_ID` from the bot
+If any gate (docs, test, integration, quality) or the deploy itself fails on `master` (not on pull requests), the `notify-failure` job sends a Telegram alert to `OWNER_TELEGRAM_ID` from the bot
 behind the `TELEGRAM_BOT_TOKEN_VERA` GitHub secret (the Vera bot, not
 `@aibzapleo_bot`). `ci.yml` (unit + Postgres integration) and `docs-check.yml` (the docs gate)
 run on every push (including feature branches) so PRs see the verdict early.
