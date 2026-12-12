@@ -192,6 +192,7 @@ class FakeSession:
         self.fail = fail
         self.audio: list[bytes] = []
         self.texts: list[str] = []
+        self.tool_results: list[tuple[str, str]] = []
         self.closed = False
         self.usage = gl.LiveUsage(text_in=100, audio_in=320, audio_out=250)
         self.model_served = "gemini-3.8-live"
@@ -209,6 +210,10 @@ class FakeSession:
 
     async def send_text(self, text: str) -> None:
         self.texts.append(text)
+
+    async def send_tool_result(self, tool_id: str, result: str) -> bool:
+        self.tool_results.append((tool_id, result))
+        return True
 
     async def close(self) -> None:
         self.closed = True
@@ -316,7 +321,7 @@ async def test_call_books_the_real_cost_and_returns_the_transcript(monkeypatch):
     assert (pick["scope"], pick["require_tier"], pick["models"]) == ("llm:live", "paid", [MODEL])
     assert opener.await_args.kwargs | {"api_key": None, "timeout": None} == {
         "model": MODEL, "voice": "Kore", "system": "Ты Марина", "language": None,
-        "api_key": None, "timeout": None}
+        "api_key": None, "timeout": None, "tools": None}
     assert caller.events[0]["type"] == "ready" and caller.events[0]["max_seconds"] == 540
     assert session.texts == ["Позвонили, поздоровайся"]
     assert out.transcript == [{"role": "user", "text": "Привет"},
@@ -452,3 +457,100 @@ async def test_route_happy_path_streams_and_reports():
     assert done["type"] == "done" and done["request_id"] == 91
     assert done["transcript"] == [{"role": "user", "text": "Алло"}]
     assert done["cost_usd"] == 0.001 and done["end_reason"] == "caller_ended"
+
+
+# ─── tool calling (Gemini functionDeclarations) ─────────────────────────
+
+SEARCH_TOOL = {"name": "search_vera", "description": "Найти факт в памяти",
+               "parameters": {"type": "object", "properties": {"q": {"type": "string"}}}}
+
+
+def test_setup_message_declares_tools_only_when_given():
+    with_tools = gl.setup_message(model=MODEL, voice="Kore", system="", language=None,
+                                  tools=[SEARCH_TOOL])["setup"]
+    assert with_tools["tools"] == [{"functionDeclarations": [SEARCH_TOOL]}]
+    bare = gl.setup_message(model=MODEL, voice="Kore", system="", language=None)["setup"]
+    assert "tools" not in bare   # backward compatible: no tools, no key
+
+
+def test_tool_call_and_cancel_are_parsed_into_events():
+    parsed = gl.parse_server_message({
+        "toolCall": {"functionCalls": [{"id": "c1", "name": "search_vera",
+                                        "args": {"q": "Лена"}}]}})
+    call = parsed.events[0]
+    assert (call.kind, call.tool_id, call.name, call.args) == (
+        "tool_call", "c1", "search_vera", {"q": "Лена"})
+    cancel = gl.parse_server_message({"toolCallCancellation": {"ids": ["c1", "c2"]}})
+    assert [(e.kind, e.tool_id) for e in cancel.events] == [("tool_cancel", "c1"),
+                                                           ("tool_cancel", "c2")]
+
+
+def test_tool_response_message_maps_by_id():
+    msg = gl.tool_response_message(tool_id="c1", name="search_vera", result="найдено")
+    assert msg == {"toolResponse": {"functionResponses": [
+        {"id": "c1", "name": "search_vera", "response": {"result": "найдено"}}]}}
+
+
+async def test_session_answers_only_open_tool_calls():
+    ws = FakeSocket([{"toolCall": {"functionCalls": [{"id": "c1", "name": "search_vera",
+                                                      "args": {}}]}},
+                     {"toolCallCancellation": {"ids": ["c1"]}},
+                     {"toolCall": {"functionCalls": [{"id": "c2", "name": "search_vera",
+                                                      "args": {}}]}},
+                     ConnectionClosedOK()])
+    session = gl.GeminiLiveSession(ws, MODEL)
+    events = [e async for e in session.events()]
+    assert [e.kind for e in events] == ["tool_call", "tool_cancel", "tool_call"]
+    assert await session.send_tool_result("c1", "поздно") is False   # cancelled
+    assert await session.send_tool_result("c2", "ок") is True
+    assert ws.sent[-1] == gl.tool_response_message(tool_id="c2", name="search_vera",
+                                                   result="ок")
+
+
+async def test_setup_sends_tools_in_the_first_frame():
+    ws = FakeSocket([{"setupComplete": {}}])
+    await gl.GeminiLiveSession(ws, MODEL).setup(voice="Kore", system="", language=None,
+                                                tools=[SEARCH_TOOL])
+    assert ws.sent[0]["setup"]["tools"] == [{"functionDeclarations": [SEARCH_TOOL]}]
+
+
+async def test_relay_forwards_tool_calls_and_returns_caller_results():
+    session = FakeSession([E("tool_call", tool_id="c1", name="search_vera", args={"q": "x"}),
+                           E("tool_cancel", tool_id="c0")], hang=True)
+    caller = FakeCaller([{"type": "tool_result", "id": "c1", "result": "Лена — бухгалтер"},
+                         {"type": "tool_result", "result": "без id"}], hang=True)
+    caller.messages.append({"type": "end"})
+    await svc.relay(session, caller, max_seconds=5)
+    assert {"type": "tool_call", "id": "c1", "name": "search_vera",
+            "args": {"q": "x"}} in caller.events
+    assert {"type": "tool_cancel", "id": "c0"} in caller.events
+    assert session.tool_results == [("c1", "Лена — бухгалтер")]
+
+
+async def test_route_passes_declared_tools_to_the_service():
+    plain, _ = await _make_project(["llm:live"])
+    seen = {}
+
+    async def fake_run(*, project, client, req):
+        seen["tools"] = req.tools
+        return None
+
+    with patch("aibroker.routes.live.run_live", fake_run), \
+            client.websocket_connect("/v1/live", headers={"X-Project-Key": plain}) as ws:
+        ws.send_json({"type": "start", "voice": "Kore", "tools": [SEARCH_TOOL]})
+        ws.receive_json()
+    assert seen["tools"] == [SEARCH_TOOL]
+
+
+@pytest.mark.parametrize("tools", [
+    [{"name": "bad name", "parameters": {}}],
+    [SEARCH_TOOL, SEARCH_TOOL],
+    [{"name": "x"}] * 17,
+])
+async def test_route_rejects_bad_tool_declarations(tools):
+    plain, _ = await _make_project(["llm:live"])
+    with patch("aibroker.routes.live.run_live", AsyncMock()) as run, \
+            client.websocket_connect("/v1/live", headers={"X-Project-Key": plain}) as ws:
+        ws.send_json({"type": "start", "voice": "Kore", "tools": tools})
+        assert ws.receive_json()["code"] == 422
+    run.assert_not_awaited()
