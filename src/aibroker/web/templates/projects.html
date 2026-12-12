@@ -27,7 +27,7 @@
   <a class="card pcard" href="/dashboard/projects/{{ p.id }}?{{ rng.qs }}">
     <div class="pcard-top">
       <h3 class="trunc" title="{{ p.name }}">{{ p.name }}</h3>
-      {% if p.self_signup %}<span class="chip info plain" title="{{ t('Created via POST /v1/signup', 'Создан через POST /v1/signup') }}">self-signup</span>{% endif %}
+      {% if p.self_signup %}<span class="chip info plain" title="{{ t('Created by the former public self-signup', 'Создан через прежнюю открытую регистрацию') }}">self-signup</span>{% endif %}
       {% if p.is_active %}<span class="chip ok">{{ t("active", "активен") }}</span>{% else %}<span class="chip off">{{ t("disabled", "отключён") }}</span>{% endif %}
     </div>
     <div class="pills">

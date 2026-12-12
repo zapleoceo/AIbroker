@@ -74,9 +74,7 @@ The bound is a transport limit, not a model context or subscription quota.
 
 Owner-only, personal-subscription use. This is **not a product backend**: it must not serve
 third parties or be offered as a service. Access needs the `llm:agent` scope
-(`AGENT_SCOPE`), granted explicitly by the owner (admin API). It is in `OWNER_ONLY_SCOPES`
-(`aibroker.agent.constants`) and is stripped from `SIGNUP_DEFAULT_SCOPES`, so self-signup
-can never grant it. Capabilities: `agent:codex`, `agent:claude` (`AGENT_CAPABILITIES`).
+(`AGENT_SCOPE`), granted explicitly by the owner (admin API) per project; no default grants it. Capabilities: `agent:codex`, `agent:claude` (`AGENT_CAPABILITIES`).
 
 **Server-side project gate (fail-closed).** The scope alone is not enough: `project_allowed`
 (`aibroker.agent.constants`) must also admit the project. Before the first successful access-snapshot

@@ -58,8 +58,8 @@ Capability scopes stay in sync across `chains.CAPABILITY_SCOPE`,
 invariant. Project forms additionally offer `llm:agent` through
 `dashboard_scopes._PROJECT_SCOPES`; provider key forms do not. The owner may
 grant it with the project checkbox, but subscription jobs also require the
-server project allowlist and exact model/account policy. Self-signup never
-grants this scope.
+server project allowlist and exact model/account policy. Only the owner can
+grant this scope.
 
 ## Scopes a provider can actually serve
 

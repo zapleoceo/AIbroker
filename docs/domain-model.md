@@ -18,7 +18,7 @@ Client apps. Each has its own scopes and cost caps.
 | `allowed_scopes` | JSONB array; routes check membership |
 | `daily_cost_cap_usd` / `monthly_cost_cap_usd` | NULL = no cap; `0` = free providers only (a paid-tier key is refused unless the model is registry-known free; an unpriced model counts as paid) |
 | `total_request_cap` / `total_requests_used` | Lifetime client-request cap and its atomic counter (migration 016); NULL cap = unlimited |
-| `self_signup` / `signup_ip` | Created via `POST /v1/signup`; origin IP for the per-IP signup limit |
+| the self-signup flag column (migration 016) / `signup_ip` | Set on projects made through the former public registration; origin IP recorded then. History only |
 | `is_active` | Soft-disable |
 
 ### `api_keys`
