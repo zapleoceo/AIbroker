@@ -3,7 +3,8 @@
 ## Auto-deploy
 
 Push to `master` → `.github/workflows/deploy.yml` runs **five jobs** (`docs`,
-`test`, `integration`, `quality`, `deploy`):
+`test`, `integration`, `quality`, `deploy`). Every pull request to `master` runs the same
+gates (`docs`, `test`, `integration`, `quality`) before merge; the `deploy` job is skipped for PRs.
 
 1. **`docs` job** — any file under `src/`, `infra/`, `services/`, or
    `monitor/` changed must be matched by a `docs/` change. Opt-out per
@@ -24,7 +25,8 @@ Push to `master` → `.github/workflows/deploy.yml` runs **five jobs** (`docs`,
      set env before import). Diff-only: legacy code is grandfathered,
      strict rules apply to whatever this push touched.
    - **Vulture** `--min-confidence 80` on changed files — surfaces dead
-     funcs/classes ruff's F401/F841 doesn't see.
+     funcs/classes ruff's F401/F841 doesn't see. It checks each changed file as a whole,
+     so touching a file can surface unused names that were already in it.
    - **Diff-cover** — every changed line ≥75% covered by tests in this
      push (separate from the 85% repo gate). Catches "new function
      without a test".
@@ -48,8 +50,8 @@ runtime installs the production-only `requirements.lock` exported from that same
 lock. Do not install floating project dependencies in a release gate; the
 85% repo-wide coverage floor is checked before deployment.
 
-The release workflow also runs its gates for PRs that change the workflow
-itself, with deployment disabled and independent concurrency. Diff-only
+The release workflow runs its gates for every PR to `master`, with deployment
+disabled and independent concurrency. Diff-only
 quality checks compare the current commit with the last successful master
 deployment, so a merged but not deployed release cannot fall out of Ruff,
 Vulture or the 75% diff-coverage check. Missing deployment evidence or a
