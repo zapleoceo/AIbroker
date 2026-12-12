@@ -285,3 +285,30 @@ async def test_registry_free_model_is_flagged_known_free_to_the_cap_guard(rig):
     await run_attempt(rig.attempt(key=_key("paid"), model="openrouter/unpriced/model",
                                   estimated_cost=0.0))
     assert rig.reserve.await_args.kwargs["known_free_model"] is False
+
+
+# --- a failed attempt must not leave its budget hold behind ------------------
+
+
+async def _upstream_429(plain):
+    raise RuntimeError("429 rate limit")
+
+
+@pytest.mark.parametrize("failure", [ConnectionError("db gone"), asyncio.CancelledError()])
+async def test_hold_is_settled_even_when_penalizing_the_key_fails(rig, failure):
+    """A held reservation counts against the caps with no expiry, so an error or a cancel while
+    cooling the key must still write the $0 row that settles it."""
+    rig.penalize.side_effect = failure
+    with pytest.raises(type(failure)):
+        await run_attempt(rig.attempt(_upstream_429, key=_key("paid"), estimated_cost=0.5))
+    assert rig.record.await_count == 1
+    assert rig.record.await_args.kwargs["reservation_id"] == "fixture-reservation"
+    assert rig.record.await_args.kwargs["cost_usd"] == 0.0
+
+
+async def test_hold_is_released_when_the_failure_row_cannot_be_written(rig):
+    rig.record.side_effect = ConnectionError("db gone")
+    with pytest.raises(ConnectionError):
+        await run_attempt(rig.attempt(_upstream_429, key=_key("paid"), estimated_cost=0.5))
+    rig.release.assert_awaited_once()
+    assert rig.release.await_args.kwargs["reservation_id"] == "fixture-reservation"

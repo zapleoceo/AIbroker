@@ -5,11 +5,11 @@ on:
     branches:
       - master
   workflow_dispatch:
+  # Every PR runs the deploy gates (the deploy job itself is skipped): ruff strict, vulture,
+  # diff-cover and docs name-sync used to run only after the merge, so a green PR could fail there.
   pull_request:
     branches:
       - master
-    paths:
-      - '.github/workflows/deploy.yml'
 
 concurrency:
   group: ${{ github.event_name == 'pull_request' && format('aibroker-deploy-check-{0}', github.event.pull_request.number) || 'aibroker-deploy' }}
@@ -283,8 +283,17 @@ jobs:
         run: |
           curl -sf -o /dev/null https://aib.zapleo.com/healthz \
             || echo "CF probe failed but origin OK"
+
+  # A failed gate skips `deploy`, so the alert has to be its own job: inside `deploy` it only ever
+  # saw a failure of the deploy itself, and a red gate after a merge went unnoticed.
+  notify-failure:
+    if: always() && github.event_name != 'pull_request' && contains(needs.*.result, 'failure')
+    needs: [docs, test, integration, quality, deploy]
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    permissions: {}
+    steps:
       - name: Notify on failure
-        if: failure()
         env:
           BOT: ${{ secrets.TELEGRAM_BOT_TOKEN_VERA }}
           OWNER: ${{ secrets.OWNER_TELEGRAM_ID }}
