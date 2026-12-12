@@ -163,6 +163,9 @@ docker exec -i aibroker-postgres pg_restore -U aibroker -d aibroker --data-only 
 `--data-only` adds rows and does not clear the table first, so empty the table or restore into
 a copy before you rely on the result.
 
+The script vacuums with `PARALLEL 0`: parallel vacuum workers do not fit the container's
+`/dev/shm` and fail with "No space left on device".
+
 The older host cron job that prunes `done`/`error` `deep_jobs` after 7 days (see "Job retention")
 is separate. This script does not replace it.
 
