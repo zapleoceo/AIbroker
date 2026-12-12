@@ -52,6 +52,8 @@ def test_real_run_deletes_by_age_and_never_open_jobs(tmp_path):
     assert "created_at < (now() at time zone 'utc') - interval '90 days'" in deletes[0]
     assert "status NOT IN ('pending', 'running')" in deletes[2]
     assert "expires_at < (now() at time zone 'utc')" in deletes[3]
+    # parallel vacuum workers need more /dev/shm than the postgres container has
+    assert [line for line in log if "VACUUM" in line and "PARALLEL 0" not in line] == []
 
 
 @needs_bash

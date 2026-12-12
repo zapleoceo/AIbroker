@@ -42,6 +42,7 @@ for rule in "${RULES[@]}"; do
     else
         out="$(sql "DELETE FROM $table WHERE $where")"
         echo "$table: $out"
-        sql "VACUUM ANALYZE $table" >/dev/null
+        # PARALLEL 0: parallel workers need more /dev/shm than the postgres container has
+        sql "VACUUM (PARALLEL 0, ANALYZE) $table" >/dev/null
     fi
 done
