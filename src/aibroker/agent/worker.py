@@ -145,6 +145,55 @@ async def fail_stale_agent_runs() -> int:
     return failed
 
 
+async def _fail_lost(run_ids: Iterable[int], message: str) -> int:
+    """End runs whose process is gone as `run.failed` worker_lost. A CLI run is never re-run; a
+    subscription-first chat job goes back to the API walk in the same transaction."""
+    failed = 0
+    for run_id in run_ids:
+        try:
+            await append_event(run_id, ev.RunFailed(error_class="worker_lost", message=message))
+            failed += 1
+        except RunConflict:
+            pass                        # it finished after all
+    return failed
+
+
+async def fail_orphaned_runs(capabilities: Iterable[str]) -> int:
+    """At start-up of a worker that is the only one for its login: a `running` run of that login
+    belongs to a process that is gone, so it fails now instead of after its wall timeout."""
+    stmt = select(DeepJobRow.id).where(DeepJobRow.status == "running",
+                                       DeepJobRow.capability.in_(list(capabilities)))
+    if account := get_settings().AGENT_ACCOUNT_ID.strip():
+        stmt = stmt.where(DeepJobRow.id.in_(
+            select(AgentRunRow.run_id).where(AgentRunRow.account_id == account)))
+    async with get_session() as s:
+        ids = list((await s.execute(stmt)).scalars())
+    failed = await _fail_lost(ids, "the worker restarted while this run was in flight")
+    if failed:
+        log.warning("failed %d run(s) left behind by a previous worker", failed)
+    return failed
+
+
+async def _drain(runs: dict[asyncio.Task[None], int], drain_s: float | None) -> None:
+    """Shutdown: give the runs in flight `drain_s` to finish, then stop their CLIs and fail them.
+    None waits for all of them (the in-process lane: its owner decides when to cancel)."""
+    if not runs:
+        return
+    if drain_s is None:
+        await asyncio.gather(*runs, return_exceptions=True)
+        return
+    log.info("agent worker draining %d run(s), at most %.0fs", len(runs), drain_s)
+    _done, left = await asyncio.wait(list(runs), timeout=drain_s)
+    if not left:
+        return
+    lost = [runs[task] for task in left if task in runs]
+    for task in left:
+        task.cancel()
+    await asyncio.gather(*left, return_exceptions=True)
+    await _fail_lost(lost, "the worker was stopped before the run finished")
+    log.warning("stopped %d run(s) that did not finish in time", len(lost))
+
+
 async def expire_overdue_waiting() -> int:
     """A run waiting for quota past its overall deadline ends `run.failed` (quota_exhausted) with
     the limit wording the CLI gave (kept on its last `run.waiting_quota` event)."""
@@ -247,9 +296,14 @@ async def _wait_stop_or_wake(stop: asyncio.Event | None, wake: asyncio.Event,
         await asyncio.gather(*waiters, return_exceptions=True)
 
 
-async def agent_worker_loop(stop: asyncio.Event,
-                            wake: asyncio.Event | None = None) -> None:  # pragma: no cover
-    """Forever: keep up to concurrency_for(cap) runs in flight per capability."""
+async def agent_worker_loop(stop: asyncio.Event, wake: asyncio.Event | None = None, *,
+                            sole_worker: bool = False,
+                            drain_s: float | None = None) -> None:  # pragma: no cover
+    """Forever: keep up to concurrency_for(cap) runs in flight per capability.
+
+    `sole_worker`: no other process serves this login, so leftover `running` runs are failed at
+    start-up (the agent-worker containers; not the api, which has two processes). `drain_s`:
+    how long shutdown waits for runs in flight before stopping them."""
     caps = worker_capabilities()
     problem = worker_image_problem(
         capabilities=caps, account_id=get_settings().AGENT_ACCOUNT_ID) if caps else "AGENT_WORKER_CAPABILITIES is empty"
@@ -259,6 +313,12 @@ async def agent_worker_loop(stop: asyncio.Event,
     cfg = exec_config_from_settings()
     inflight: dict[str, set[asyncio.Task[None]]] = {c: set() for c in caps}
     log.info("agent worker started (workspace=%s)", cfg.workspace_root)
+    if sole_worker:
+        try:
+            await fail_orphaned_runs(caps)
+        except Exception:  # noqa: BLE001 - the deadline reaper still closes them later
+            log.exception("could not fail the runs of a previous worker")
+    runs: dict[asyncio.Task[None], int] = {}
     last_housekeeping = float("-inf")       # first tick (startup) always sweeps
     refill = wake if wake is not None else asyncio.Event()
     while not stop.is_set():
@@ -273,7 +333,9 @@ async def agent_worker_loop(stop: asyncio.Event,
                 for run_id in await claim_for_lane(cap, free, concurrency_for(cap)):
                     t = asyncio.create_task(_guarded(run_id, cfg))
                     inflight[cap].add(t)
+                    runs[t] = run_id
                     t.add_done_callback(inflight[cap].discard)
+                    t.add_done_callback(lambda done: runs.pop(done, None))
                     # a finished run frees its slot: refill it now, not at the next 1 s tick
                     t.add_done_callback(lambda _t: refill.set())
             if housekeeping_due:
@@ -282,7 +344,5 @@ async def agent_worker_loop(stop: asyncio.Event,
         except Exception:  # noqa: BLE001 - a bad tick must not kill the lane
             log.exception("agent worker tick failed")
         await _wait_stop_or_wake(stop if wake is None else None, refill, 1.0)
-    pending = [t for ts in inflight.values() for t in ts]
-    if pending:
-        await asyncio.gather(*pending, return_exceptions=True)
+    await _drain(runs, drain_s)
     log.info("agent worker stopped")

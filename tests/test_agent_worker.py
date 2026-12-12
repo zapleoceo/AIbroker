@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import inspect
 import os
+import re
 from datetime import timedelta
 from pathlib import Path
 from types import SimpleNamespace
@@ -616,3 +618,102 @@ async def test_append_event_loads_the_job_request_only_where_it_is_read():
     assert job.result_meta["usage_observed"] == {"total_tokens": 7, "reasoning_tokens": 2}
     with pytest.raises(RunConflict):                      # fencing/conflict behaviour unchanged
         await append_event(rid, ev.MessageDelta(text="late"))
+
+
+# --- shutdown (deploy) and start-up of a dedicated worker -------------------
+
+
+def _dedicated(monkeypatch, cfg, account: str, fake) -> None:
+    """The real loop against the test database: one codex lane serving one login."""
+    monkeypatch.setattr(worker, "worker_capabilities", lambda: ("agent:codex",))
+    monkeypatch.setattr(worker, "worker_image_problem", lambda **_: None)
+    monkeypatch.setattr(worker, "register_real_adapters", lambda caps: None)
+    monkeypatch.setattr(worker, "exec_config_from_settings", lambda: cfg)
+    monkeypatch.setattr(get_settings(), "AGENT_ACCOUNT_ID", account)
+    _use(fake)
+
+
+async def _queued(account: str, **kw) -> int:
+    """A run waiting for a worker (`_run` hands out runs already claimed)."""
+    rid = await _run(account=account, **kw)
+    async with get_session() as s:
+        (await s.get(DeepJobRow, rid)).status = "pending"
+    return rid
+
+
+async def _stop_during_a_run(monkeypatch, cfg, account, fake, *, drain_s, client_job=None):
+    """Start the worker, stop it as soon as the run is underway, return the run id."""
+    _dedicated(monkeypatch, cfg, account, fake)
+    stop, wake = asyncio.Event(), asyncio.Event()
+    task = asyncio.create_task(
+        worker.agent_worker_loop(stop, wake, sole_worker=True, drain_s=drain_s))
+    await asyncio.sleep(0.2)                       # start-up sweep done before the run exists
+    rid = await _queued(account, client_job=client_job)
+    wake.set()
+    for _ in range(200):
+        if fake.started is not None:
+            break
+        await asyncio.sleep(0.02)
+    assert fake.started is not None, "the run never started"
+    stop.set()
+    await asyncio.wait_for(task, timeout=10)
+    return rid
+
+
+async def test_shutdown_lets_a_run_in_flight_finish(monkeypatch, cfg):
+    fake = FakeAgentCLI([("sleep", 0.6), ev.RunCompleted(final_text="ok")])
+    rid = await _stop_during_a_run(monkeypatch, cfg, "drain-ok", fake, drain_s=10)
+    run, job = await _row(rid)
+    assert (run.outcome, job.status) == ("completed", "done")
+
+
+async def test_shutdown_past_the_drain_time_stops_the_cli_and_fails_the_run(monkeypatch, cfg):
+    fake = FakeAgentCLI([ev.MessageDelta(text="a"), ("hang",)])
+    rid = await _stop_during_a_run(monkeypatch, cfg, "drain-over", fake, drain_s=0.2)
+    run, job = await _row(rid)
+    assert fake.cancel_calls >= 1
+    assert (run.outcome, job.status) == ("failed", "error")
+    assert (await _types(rid))[-1] == "run.failed"
+
+
+async def test_a_subscription_first_job_cut_off_by_shutdown_goes_back_to_the_api(monkeypatch, cfg):
+    """Vera's chat jobs: a deploy must not lose one. The cut-off run re-queues the original job."""
+    client_job = {"subscription_first": True, "model": "codex-sub/gpt-6.1-sol",
+                  "fallback_capability": "chat:fast",
+                  "fallback_request": {"messages": [{"role": "user", "content": "hi"}]}}
+    fake = FakeAgentCLI([("hang",)])
+    rid = await _stop_during_a_run(monkeypatch, cfg, "drain-sf", fake, drain_s=0.2,
+                                   client_job=client_job)
+    _run_row, job = await _row(rid)
+    assert (job.capability, job.status) == ("chat:fast", "pending")
+
+
+async def test_a_starting_worker_fails_the_orphans_of_its_own_login_only(monkeypatch, cfg):
+    """A killed worker leaves its runs `running`; they used to hang there until the wall
+    timeout (up to 35 minutes)."""
+    mine, other = await _run(account="boot-me"), await _run(account="boot-other")
+    waiting = await _queued("boot-me", task="later")
+    monkeypatch.setattr(get_settings(), "AGENT_ACCOUNT_ID", "boot-me")
+    assert await worker.fail_orphaned_runs(("agent:codex",)) == 1
+    assert (await _row(mine))[1].status == "error"
+    assert (await _row(other))[1].status == "running"
+    assert (await _row(waiting))[1].status == "pending"
+    assert await worker.fail_orphaned_runs(("agent:claude",)) == 0
+
+
+def test_the_api_process_neither_sweeps_nor_cancels_runs():
+    """Its two uvicorn processes each run a lane: a start-up sweep there would fail the
+    sibling's runs, so both behaviours are opt-in."""
+    params = inspect.signature(worker.agent_worker_loop).parameters
+    assert params["sole_worker"].default is False and params["drain_s"].default is None
+
+
+def test_compose_gives_every_agent_worker_longer_than_the_drain():
+    compose = (Path(__file__).resolve().parents[1] / "docker-compose.yml").read_text(encoding="utf-8")
+    services = re.split(r"^  ([a-z0-9-]+):\n", compose, flags=re.M)
+    blocks = dict(zip(services[1::2], services[2::2], strict=False))
+    workers = [name for name in blocks if name.startswith("agent-worker")]
+    assert len(workers) == 3
+    for name in workers:
+        grace = int(re.search(r"stop_grace_period: (\d+)s", blocks[name]).group(1))
+        assert grace > get_settings().AGENT_DRAIN_S, name

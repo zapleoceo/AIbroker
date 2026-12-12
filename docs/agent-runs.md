@@ -345,6 +345,15 @@ writes files into the workspace.
 - `fail_stale_agent_runs`: a `running` run past `started_at + wall_timeout + 300 s`
   becomes `run.failed worker_lost`. It is **never re-run** (a CLI run has side effects).
   The scan selects only `id`, `started_at` and `request->wall_timeout_s`, never whole rows.
+- **Shutdown drain (agent-worker containers).** On SIGTERM (every deploy that rebuilds code) the worker
+  stops claiming and lets runs in flight finish for up to `AGENT_DRAIN_S` (default 180 s; `_drain`). Runs still
+  going are stopped and end `run.failed worker_lost`; a subscription-first chat job goes back to the API walk,
+  so it is not lost. Compose gives the three worker services `stop_grace_period: 200s`, so a deploy can take up
+  to about 3 minutes longer while they drain. Keep `AGENT_DRAIN_S` below `stop_grace_period`.
+- **Start-up orphans.** A worker that is the only one for its login calls `fail_orphaned_runs`: each `running`
+  run of that login left by a previous process of its own ends `run.failed worker_lost` (message: the worker
+  restarted). This assumes one worker per capability and account. Never start a second one (e.g.
+  `docker compose run`) beside a live worker. The in-process worker of the api (`AGENT_WORKER_ENABLED`) does neither.
 - Reserved interactive slots: `claim_for_lane(capability, free, concurrency)` first claims up to
   `free - reserve` runs of any priority, then the remaining slots interactive-only, where
   `reserve = effective_interactive_reserve(AGENT_INTERACTIVE_RESERVE, concurrency)` (= `min(reserve,
