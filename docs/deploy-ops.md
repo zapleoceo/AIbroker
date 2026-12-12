@@ -926,6 +926,7 @@ KV cache at `-c 8192` + compute buffers.
 `_downscale` (Pillow), governed by `VISION_LOCAL_MAX_PX`. This is load-bearing,
 not an optimization: at native resolution the vision encoder does not fit in
 memory here.
+Guards in `local_vision`: images over 20 MB are refused by size; images over 40 megapixels are refused on the header check, before decoding. A refused image escalates to the next provider in the chain.
 
 ### Two failed configurations, recorded so they aren't retried
 

@@ -128,6 +128,18 @@ def test_split_handles_plain_string_content():
 # ─── downscaling ────────────────────────────────────────────────────────────
 
 
+def test_an_image_with_too_many_pixels_is_refused_before_decoding():
+    """A few hundred bytes of PNG can claim 100+ megapixels; decoding it would take the whole
+    memory of the API container. The header alone tells the size."""
+    from PIL import Image
+
+    buf = io.BytesIO()
+    Image.new("1", (10_000, 10_000)).save(buf, "PNG")
+    assert len(buf.getvalue()) < 100_000
+    with pytest.raises(RuntimeError, match="too many pixels"):
+        _downscale(buf.getvalue(), 1024)
+
+
 def test_downscale_shrinks_long_edge_and_keeps_aspect():
     from PIL import Image
 

@@ -46,6 +46,9 @@ _VISION_SYSTEM = (
 # Guard mirroring the old ASR service's audio cap: a caller must not be able to
 # push an arbitrarily large blob through the resize step.
 _MAX_IMAGE_BYTES = 20 * 1024 * 1024
+# Decoding takes several bytes per pixel and the api container has 1 GB: a tiny file can claim
+# hundreds of megapixels. 40 MP covers any phone photo or screenshot.
+_MAX_IMAGE_PIXELS = 40_000_000
 
 
 def _split_vision_messages(
@@ -103,11 +106,18 @@ def _downscale(image: bytes, max_px: int) -> bytes:
     import io as _io
 
     try:
-        im = Image.open(_io.BytesIO(image))
-        if max(im.size) <= max_px:
-            return image          # already small enough — do not touch a pixel
-        im = im.convert("RGB")
+        im = Image.open(_io.BytesIO(image))       # reads the header only
+    except Image.DecompressionBombError as exc:
+        raise RuntimeError("image has too many pixels") from exc
     except Exception:  # noqa: BLE001 — any unreadable image: pass it through
+        return image
+    if im.width * im.height > _MAX_IMAGE_PIXELS:
+        raise RuntimeError(f"image has too many pixels (> {_MAX_IMAGE_PIXELS})")
+    if max(im.size) <= max_px:
+        return image          # already small enough — do not touch a pixel
+    try:
+        im = im.convert("RGB")
+    except Exception:  # noqa: BLE001 — a broken body behind a good header: pass it through
         return image
     scale = max_px / max(im.size)
     im = im.resize((max(1, round(im.width * scale)),
