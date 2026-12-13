@@ -16,7 +16,7 @@ import aibroker.services.image_service as svc
 from aibroker.main import app
 from aibroker.providers import catalog
 from aibroker.providers import transport as t
-from aibroker.providers.provider_errors import classify_provider_error
+from aibroker.providers.provider_errors import billed_usage_of, classify_provider_error
 from aibroker.providers.registry import model_for, model_spec
 from aibroker.routes import images, proxy
 from aibroker.routing.chains import CAPABILITY_CHAINS, scope_for
@@ -182,6 +182,38 @@ async def test_a_reply_without_an_image_is_a_rejection(monkeypatch, payload, nee
     with pytest.raises(gi.ImageRejected, match=needle):
         await gi.generate_via_gemini(model=MODEL, request=REQ, api_key="k")
 
+
+@pytest.mark.parametrize("payload", [
+    _reply(parts=[{"text": "no"}]),
+    {"promptFeedback": {"blockReason": "SAFETY"},
+     "usageMetadata": {"promptTokenCount": 544, "candidatesTokenCount": 1429}},
+], ids=["no-image", "blocked"])
+async def test_a_reply_without_an_image_carries_the_reported_usage(monkeypatch, payload):
+    _post_returns(monkeypatch, 200, payload)
+    with pytest.raises(gi.ImageRejected) as e:
+        await gi.generate_via_gemini(model=MODEL, request=REQ, api_key="k")
+    billed = billed_usage_of(e.value)
+    assert (billed["tokens_in"], billed["tokens_out"]) == (544, 1429)
+    assert billed["cost_usd"] == pytest.approx(gi.image_cost(MODEL, 544, 1429))
+
+
+@pytest.mark.parametrize("model", [MODEL, gi.NANO_BANANA_3])
+async def test_a_reply_without_an_image_never_assumes_image_tokens(monkeypatch, model):
+    """Only what Google counted: the size table stands in for a RETURNED image only."""
+    _post_returns(monkeypatch, 200, {"usageMetadata": {"promptTokenCount": 100}})
+    with pytest.raises(gi.ImageRejected) as e:
+        await gi.generate_via_gemini(model=model, request=REQ, api_key="k")
+    billed = billed_usage_of(e.value)
+    assert (billed["tokens_in"], billed["tokens_out"]) == (100, 0)
+    assert billed["cost_usd"] == pytest.approx(gi.image_cost(model, 100, 0))
+
+
+@pytest.mark.parametrize("usage", [None, {}, {"promptTokenCount": 0}])
+async def test_a_reply_without_an_image_or_usage_bills_nothing(monkeypatch, usage):
+    _post_returns(monkeypatch, 200, {"candidates": [], "usageMetadata": usage})
+    with pytest.raises(gi.ImageRejected) as e:
+        await gi.generate_via_gemini(model=MODEL, request=REQ, api_key="k")
+    assert billed_usage_of(e.value) is None
 
 async def test_http_errors(monkeypatch):
     _post_returns(monkeypatch, 400, "bad aspect")

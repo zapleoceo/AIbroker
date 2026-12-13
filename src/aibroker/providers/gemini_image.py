@@ -26,7 +26,7 @@ import httpx
 
 from aibroker.config import get_settings
 from aibroker.providers.model_identity import served_model
-from aibroker.providers.provider_errors import is_bad_key
+from aibroker.providers.provider_errors import is_bad_key, with_billed_usage
 from aibroker.providers.registry import model_spec
 
 log = logging.getLogger(__name__)
@@ -130,6 +130,25 @@ def _image_part(data: dict[str, Any]) -> tuple[dict[str, Any] | None, str]:
     return None, reason
 
 
+def _usage_cost(model: str, usage: dict[str, Any], image_tokens: int) -> tuple[int, int, float]:
+    """(tokens_in, tokens_out, cost) of one reply's `usageMetadata`. `image_tokens` stands
+    in for output Google did not count: the size table for a returned image, 0 without one."""
+    tokens_in = int(usage.get("promptTokenCount") or 0)
+    tokens_out = (int(usage.get("candidatesTokenCount") or 0)
+                  + int(usage.get("thoughtsTokenCount") or 0)
+                  or image_tokens)
+    if model != NANO_BANANA_3:
+        return tokens_in, tokens_out, image_cost(model, tokens_in, tokens_out)
+    tokens_out = (int(usage.get("candidatesTokenCount") or image_tokens)
+                  + int(usage.get("thoughtsTokenCount") or 0))
+    # Unknown candidate modalities are conservatively billed as image, not text.
+    text = sum(int(d.get("tokenCount") or 0) for d in usage.get("candidatesTokensDetails") or []
+               if d.get("modality") == "TEXT")
+    cheap = min(tokens_out, text + int(usage.get("thoughtsTokenCount") or 0))
+    cost = image_cost(model, tokens_in, tokens_out - cheap) + cheap * _NB3_TEXT_USD_PER_MTOK / 1e6
+    return tokens_in, tokens_out, cost
+
+
 async def generate_via_gemini(
     *, model: str, request: ImageRequest, api_key: str,
 ) -> tuple[bytes, dict[str, Any]]:
@@ -155,25 +174,16 @@ async def generate_via_gemini(
     if resp.status_code >= 400:
         raise RuntimeError(f"gemini-image HTTP {resp.status_code}: {resp.text[:200]}")
     data = resp.json()
+    usage = data.get("usageMetadata") or {}
     part, why = _image_part(data)
     if part is None:
-        raise ImageRejected(f"gemini-image returned no image ({why})")
+        # Answered and billed with no image: the error carries what Google counted.
+        tokens_in, tokens_out, cost = _usage_cost(model, usage, 0)
+        raise with_billed_usage(
+            ImageRejected(f"gemini-image returned no image ({why})"),
+            {"model": model, "tokens_in": tokens_in, "tokens_out": tokens_out, "cost_usd": cost})
     image = base64.b64decode(part["data"])
-    usage = data.get("usageMetadata") or {}
-    tokens_in = int(usage.get("promptTokenCount") or 0)
-    tokens_out = (int(usage.get("candidatesTokenCount") or 0)
-                  + int(usage.get("thoughtsTokenCount") or 0)
-                  or _IMAGE_OUT_TOKENS[request.image_size])
-    if model == NANO_BANANA_3:
-        tokens_out = (int(usage.get("candidatesTokenCount") or _IMAGE_OUT_TOKENS[request.image_size])
-                      + int(usage.get("thoughtsTokenCount") or 0))
-        # Unknown candidate modalities are conservatively billed as image, not text.
-        text = sum(int(d.get("tokenCount") or 0) for d in usage.get("candidatesTokensDetails") or []
-                   if d.get("modality") == "TEXT")
-        cheap = min(tokens_out, text + int(usage.get("thoughtsTokenCount") or 0))
-        cost = image_cost(model, tokens_in, tokens_out - cheap) + cheap * _NB3_TEXT_USD_PER_MTOK / 1e6
-    else:
-        cost = image_cost(model, tokens_in, tokens_out)
+    tokens_in, tokens_out, cost = _usage_cost(model, usage, _IMAGE_OUT_TOKENS[request.image_size])
     return image, {
         "model": model,
         "model_served": served_model(model, data.get("modelVersion")),

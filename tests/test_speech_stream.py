@@ -16,8 +16,8 @@ import aibroker.providers.gemini_tts_stream as stream
 import aibroker.routes.speech_stream as route
 import aibroker.services.speech_stream as svc
 from aibroker.main import app
-from aibroker.providers.gemini_tts import tts_body
-from aibroker.providers.provider_errors import classify_provider_error
+from aibroker.providers.gemini_tts import tts_body, tts_cost
+from aibroker.providers.provider_errors import billed_usage_of, classify_provider_error
 from aibroker.routing.cooldown import is_model_scoped_quota
 from tests.test_routes_proxy import _make_project
 
@@ -152,6 +152,19 @@ async def test_a_stream_without_audio_raises(monkeypatch):
     with pytest.raises(RuntimeError, match="no audio"):
         await _collect()
 
+
+async def test_a_stream_without_audio_carries_the_reported_usage(monkeypatch):
+    with monkeypatch.context() as m:
+        _google(m, 200, _event(usage={"promptTokenCount": 3, "candidatesTokenCount": 40}))
+        with pytest.raises(RuntimeError, match="no audio") as e:
+            await _collect()
+    billed = billed_usage_of(e.value)
+    assert (billed["tokens_in"], billed["tokens_out"]) == (3, 40)
+    assert billed["cost_usd"] == pytest.approx(tts_cost(MODEL, 3, 40))
+    _google(monkeypatch, 200, _event())
+    with pytest.raises(RuntimeError, match="no audio") as e:
+        await _collect()
+    assert billed_usage_of(e.value) is None
 
 # ─── service ─────────────────────────────────────────────────────────────
 

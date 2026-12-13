@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 import re
+from typing import Any
 
 from aibroker.providers.registry import spec_or_default
 
@@ -149,6 +150,20 @@ def http_status_of(exc: BaseException) -> int | None:
         return attr
     found = _STATUS_RE.findall(str(exc).lower())
     return next((int(c) for c in found if 100 <= int(c) <= 599), None)
+
+
+def with_billed_usage(exc: Exception, meta: dict[str, Any]) -> Exception:
+    """Attach the usage the provider reported for an answered call that produced no
+    usable result (tokens_in, tokens_out, cost_usd, model), so the attempt's error row
+    books it (services/attempt.py). No tokens reported: nothing is attached."""
+    if meta["tokens_in"] or meta["tokens_out"]:
+        exc.billed_usage = meta
+    return exc
+
+
+def billed_usage_of(exc: BaseException) -> dict[str, Any] | None:
+    """What `with_billed_usage` attached, else None."""
+    return getattr(exc, "billed_usage", None)
 
 
 def is_bad_key(body: str) -> bool:
