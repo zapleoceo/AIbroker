@@ -165,3 +165,35 @@ async def test_too_many_waiters_is_a_429_with_retry_after(monkeypatch):
     r = client.post("/v1/jobs/wait", headers={"X-Project-Key": plain},
                     json={"ids": [job], "wait": 1})
     assert r.status_code == 429
+
+
+async def test_the_status_query_stays_under_the_drivers_parameter_limit(monkeypatch):
+    """asyncpg refuses more than 32767 bind parameters; one sweep may watch more ids."""
+    seen: list[int] = []
+
+    class _Rows:
+        def __init__(self, ids):
+            self.ids = ids
+
+        def all(self):
+            return self.ids
+
+    class _Session:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc):
+            return False
+
+        async def scalars(self, statement):
+            params = statement.compile().params
+            ids = next(v for v in params.values() if len(v) > len(job_wait.TERMINAL_STATUSES))
+            seen.append(len(ids) + len(job_wait.TERMINAL_STATUSES))
+            return _Rows([ids[0], ids[-1]])
+
+    monkeypatch.setattr(job_wait, "get_session", _Session)
+    ids = list(range(1, 45_001))
+    found = await job_wait.terminal_ids(ids)
+    assert len(seen) > 1 and max(seen) <= 32767
+    assert {1, 45_000} <= found
+

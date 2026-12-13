@@ -35,6 +35,7 @@ CHANNEL = "aib:jobs:terminal"
 TERMINAL_STATUSES = ("done", "error", "cancelled")
 MAX_WAIT_S = 25          # well below nginx (120 s proxy_read_timeout) and Cloudflare (100 s)
 MAX_IDS = 100
+_ID_BATCH = 10_000       # ids per status query
 MAX_WAITERS_PER_PROJECT = 200
 RETRY_AFTER_S = 2
 SWEEP_S = 1.0
@@ -110,12 +111,18 @@ async def _subscribe_while_waiting() -> None:  # pragma: no cover — needs a li
 
 
 async def terminal_ids(ids: list[int]) -> set[int]:
+    """Which of `ids` are terminal. Queried in batches: asyncpg caps one statement at 32767
+    bind parameters, and a sweep over more waiters than that would fail as a whole."""
+    found: set[int] = set()
     if not ids:
-        return set()
+        return found
     async with get_session() as s:
-        rows = await s.scalars(select(DeepJobRow.id).where(
-            DeepJobRow.id.in_(ids), DeepJobRow.status.in_(TERMINAL_STATUSES)))
-        return set(rows.all())
+        for start in range(0, len(ids), _ID_BATCH):
+            rows = await s.scalars(select(DeepJobRow.id).where(
+                DeepJobRow.id.in_(ids[start:start + _ID_BATCH]),
+                DeepJobRow.status.in_(TERMINAL_STATUSES)))
+            found.update(rows.all())
+    return found
 
 
 async def _sweep_while_waiting() -> None:
