@@ -16,6 +16,7 @@ from sqlalchemy import select
 from aibroker.agent import events as ev
 from aibroker.agent.constants import AGENT_CAPABILITIES
 from aibroker.agent.executor import ExecConfig, exec_config_from_settings, execute_run
+from aibroker.agent.lock import expired_owner_leases, owner_key
 from aibroker.agent.real_cli import register_real_adapters
 from aibroker.agent.runs import RunConflict, append_event
 from aibroker.config import get_settings
@@ -122,27 +123,62 @@ async def claim_for_lane(capability: str, free: int, concurrency: int) -> list[i
 
 async def fail_stale_agent_runs() -> int:
     """A `running` run whose worker died is FAILED (worker_lost), never re-run: a CLI run
-    has side effects. Deadline = started_at + its wall timeout + grace."""
+    has side effects. Either its ownership lease expired, or it is past its deadline
+    (started_at + its wall timeout + grace) and no executor holds a live lease on it."""
+    abandoned = await fail_abandoned_runs()
     now = _now()
     async with get_session() as s:
         # Only the columns the deadline needs: never the whole row with its request JSON.
         rows = (await s.execute(
             select(DeepJobRow.id, DeepJobRow.started_at,
-                   DeepJobRow.request["wall_timeout_s"]).where(
-                DeepJobRow.status == "running", DeepJobRow.capability.like("agent:%"))
+                   DeepJobRow.request["wall_timeout_s"], AgentRunRow.account_id)
+            .join(AgentRunRow, AgentRunRow.run_id == DeepJobRow.id)
+            .where(DeepJobRow.status == "running", DeepJobRow.capability.like("agent:%"))
         )).all()
-        stale = [run_id for run_id, started_at, wall in rows if started_at is not None
-                 and now > started_at + timedelta(
-                     seconds=float(1800 if wall is None else wall) + STALE_GRACE_S)]
     failed = 0
-    for run_id in stale:
-        try:
-            await append_event(run_id, ev.RunFailed(
-                error_class="worker_lost", message="worker died or overran its deadline"))
-            failed += 1
-        except RunConflict:
-            pass
+    for run_id, started_at, wall, account in rows:
+        if started_at is None or now <= started_at + timedelta(
+                seconds=float(1800 if wall is None else wall) + STALE_GRACE_S):
+            continue
+        message = "worker died or overran its deadline"
+        failed += await _fail_unowned(account, owner_key(run_id, started_at), run_id, message)
+    return abandoned + failed
+
+
+async def fail_abandoned_runs() -> int:
+    """Fail the `running` runs whose executor is provably gone: its ownership lease expired (it
+    renews every heartbeat, and stops its CLI if it cannot)."""
+    failed = 0
+    for account, key, run_id in await expired_owner_leases():
+        failed += await _fail_unowned(account, key, run_id, "the process running it stopped")
     return failed
+
+
+async def _fail_unowned(account_id: str, key: str, run_id: int, message: str) -> int:
+    seq = await append_event(run_id, ev.RunFailed(error_class="worker_lost", message=message),
+                             only_if_unowned=(account_id, key))
+    return int(seq > 0)
+
+
+async def _drain(runs: dict[asyncio.Task[None], int], drain_s: float | None) -> None:
+    """Shutdown: give the runs in flight `drain_s` to finish, then cancel them, which stops their
+    CLIs. Nothing terminal is written here: their ownership leases expire after this process is
+    gone and fail_abandoned_runs fails them then. None waits for all of them (the in-process
+    lane: its owner decides when to cancel)."""
+    if not runs:
+        return
+    if drain_s is None:
+        await asyncio.gather(*runs, return_exceptions=True)
+        return
+    log.info("agent worker draining %d run(s), at most %.0fs", len(runs), drain_s)
+    _done, left = await asyncio.wait(list(runs), timeout=drain_s)
+    if not left:
+        return
+    stopped = sorted(runs[task] for task in left if task in runs)
+    for task in left:
+        task.cancel()
+    await asyncio.gather(*left, return_exceptions=True)
+    log.warning("stopped runs that did not finish in time: %s", stopped)
 
 
 async def expire_overdue_waiting() -> int:
@@ -247,9 +283,10 @@ async def _wait_stop_or_wake(stop: asyncio.Event | None, wake: asyncio.Event,
         await asyncio.gather(*waiters, return_exceptions=True)
 
 
-async def agent_worker_loop(stop: asyncio.Event,
-                            wake: asyncio.Event | None = None) -> None:  # pragma: no cover
-    """Forever: keep up to concurrency_for(cap) runs in flight per capability."""
+async def agent_worker_loop(stop: asyncio.Event, wake: asyncio.Event | None = None, *,
+                            drain_s: float | None = None) -> None:  # pragma: no cover
+    """Forever: keep up to concurrency_for(cap) runs in flight per capability.
+    `drain_s`: how long shutdown waits for runs in flight before stopping them."""
     caps = worker_capabilities()
     problem = worker_image_problem(
         capabilities=caps, account_id=get_settings().AGENT_ACCOUNT_ID) if caps else "AGENT_WORKER_CAPABILITIES is empty"
@@ -259,6 +296,7 @@ async def agent_worker_loop(stop: asyncio.Event,
     cfg = exec_config_from_settings()
     inflight: dict[str, set[asyncio.Task[None]]] = {c: set() for c in caps}
     log.info("agent worker started (workspace=%s)", cfg.workspace_root)
+    runs: dict[asyncio.Task[None], int] = {}
     last_housekeeping = float("-inf")       # first tick (startup) always sweeps
     refill = wake if wake is not None else asyncio.Event()
     while not stop.is_set():
@@ -273,7 +311,9 @@ async def agent_worker_loop(stop: asyncio.Event,
                 for run_id in await claim_for_lane(cap, free, concurrency_for(cap)):
                     t = asyncio.create_task(_guarded(run_id, cfg))
                     inflight[cap].add(t)
+                    runs[t] = run_id
                     t.add_done_callback(inflight[cap].discard)
+                    t.add_done_callback(lambda done: runs.pop(done, None))
                     # a finished run frees its slot: refill it now, not at the next 1 s tick
                     t.add_done_callback(lambda _t: refill.set())
             if housekeeping_due:
@@ -282,7 +322,5 @@ async def agent_worker_loop(stop: asyncio.Event,
         except Exception:  # noqa: BLE001 - a bad tick must not kill the lane
             log.exception("agent worker tick failed")
         await _wait_stop_or_wake(stop if wake is None else None, refill, 1.0)
-    pending = [t for ts in inflight.values() for t in ts]
-    if pending:
-        await asyncio.gather(*pending, return_exceptions=True)
+    await _drain(runs, drain_s)
     log.info("agent worker stopped")

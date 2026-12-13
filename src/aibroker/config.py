@@ -229,6 +229,9 @@ class Settings(BaseSettings):
     AGENT_SESSION_LEASE_HEARTBEAT_S: float = 30.0
     AGENT_CANCEL_POLL_S: float = 1.0
     AGENT_CANCEL_GRACE_S: float = 15.0     # how long adapter.cancel() may take
+    # On SIGTERM an agent worker waits this long for runs in flight, then stops them. Keep it
+    # below the workers' stop_grace_period in docker-compose.yml.
+    AGENT_DRAIN_S: float = 180.0
     AGENT_FILE_MAX_BYTES: int = 256 * 1024     # per returned file
     AGENT_FILES_TOTAL_BYTES: int = 1024 * 1024
     AGENT_FILES_MAX_COUNT: int = 20
