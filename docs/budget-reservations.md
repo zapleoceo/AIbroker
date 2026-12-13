@@ -9,6 +9,9 @@ check every key/project/global limit against settled spend and unresolved holds.
 The explicit free-tier zero-estimate bypass remains. `known_free_model` exempts
 the special paid cap-0 refusal only; it does not bypass an already exceeded cap.
 Unknown provider prices are not inferred from this accounting mechanism.
+For a `paid` key, a call on a model with no known price is refused before this path
+(`UnpricedModelError`, `REFUSE_UNPRICED_PAID_CALLS`; see [pricing.md](pricing.md)), so
+it reserves nothing.
 
 `admit_ordinary` acquires `lock_budget`, reloads the key, checks daily/monthly key
 and project limits and the global daily limit, then inserts the hold and updates

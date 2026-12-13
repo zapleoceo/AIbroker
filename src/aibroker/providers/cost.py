@@ -60,6 +60,26 @@ def bills_on_free_key(model: str | None) -> bool:
                      or (spec.output_usd_per_mtok or 0) > 0))
 
 
+def has_known_price(model: str) -> bool:
+    """False when a call on `model` would book $0 only because nobody priced it.
+
+    A declared $0 (registry pricing "free" / "local") is a price. A LiteLLM entry
+    with both token rates at 0 is not: for an unknown model of a known provider
+    `get_model_info` answers 0/0 instead of failing."""
+    spec = model_spec(model)
+    if spec and spec.pricing in ("free", "local"):
+        return True
+    if spec and spec.pricing == "per_minute":
+        return bool(spec.usd_per_minute)
+    if spec and spec.pricing == "override":
+        return bool(spec.input_usd_per_mtok or spec.output_usd_per_mtok)
+    try:
+        info = litellm.get_model_info(model)
+    except Exception:  # noqa: BLE001 - not in litellm's map
+        return False
+    return bool(info.get("input_cost_per_token") or info.get("output_cost_per_token"))
+
+
 def estimate_llm_cost(
     model: str, tokens_in: int, tokens_out: int, *,
     at: datetime | None = None,

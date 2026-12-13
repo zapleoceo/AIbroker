@@ -1217,6 +1217,7 @@ Obsolete `SIGNUP_*` variables (settings of the removed public registration) may 
 | `TELEGRAM_BOT_USERNAME` | for embedding the widget on `/login` |
 | `OWNER_TELEGRAM_ID` | only this Telegram user can log into dashboard |
 | `GLOBAL_DAILY_CAP_USD` | global daily spend cap |
+| `REFUSE_UNPRICED_PAID_CALLS` | api (set by `docker-compose.yml`; default `true`): a call on a `paid` key whose model has no known price is refused before the provider request (`UnpricedModelError`) instead of booking $0 past every cap; `false` restores the old behaviour. See [pricing](pricing.md) |
 | `PUBLIC_HOST` | for absolute URLs on login page; must be the dashboard's host, matched as the exact origin `https://PUBLIC_HOST` (http and `null` refused), otherwise every dashboard POST answers 403 (`require_same_origin`) |
 | `LOG_LEVEL` | INFO / DEBUG; applied by `aibroker.logging_setup.configure_logging` in the api AND in every agent worker (`run_worker`) - before 2026-10-14 the workers never configured logging and dropped all INFO |
 | `AGENT_SUBSCRIPTION_IMAGE_OUTPUT_VERIFIED_MODELS` | JSON `{"codex-sub":[...]}` (api; default empty): verified Codex models whose live image generation was confirmed - the catalog lists them with `output_modalities` `["text", "image"]`; prod 2026-10-14: `gpt-6.1-sol` (PNG jobs 551063, 551214) |

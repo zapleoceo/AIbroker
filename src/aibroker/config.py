@@ -63,6 +63,9 @@ class Settings(BaseSettings):
 
     # Limits
     GLOBAL_DAILY_CAP_USD: float = 20.0
+    # A paid-tier call on a model with no price would reserve and book $0, so no cost cap
+    # would apply: it is refused before the provider request (docs/pricing.md).
+    REFUSE_UNPRICED_PAID_CALLS: bool = True
 
     # Hard wall-clock ceilings (asyncio.wait_for) on the non-chat provider
     # calls, like call_llm's timeout (2026-10-03 review): litellm's own

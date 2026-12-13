@@ -702,6 +702,12 @@
 > (`_max_keys("deepseek")` is 5) so a genuine provider outage fails over instead
 > of spending every key. After the cap it's a normal miss → next provider. Root
 > trigger is still the caller's oversized system prompt, not the broker.
+> **Unpriced paid models are refused (2026-12-13).** A paid-key call on a model with no
+> known price raises `UnpricedModelError` before the provider request
+> (`REFUSE_UNPRICED_PAID_CALLS`, default on). Chat, embedding and transcription walks
+> then try only the free keys of the same provider, like a cap block; a chat walk whose
+> only failures are such refusals returns `RequestRejected` at once. See
+> [pricing.md](pricing.md).
 > **A cap-blocked paid key no longer disqualifies its provider's free keys
 > (2026-08-26).** On `CostGuardError` the walk downgrades to `require_tier=
 > "free"` and now RETRIES THE SAME PROVIDER before moving on, instead of

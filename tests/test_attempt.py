@@ -41,6 +41,8 @@ class _Rig:
             monkeypatch.setattr(att, name, mock)
         monkeypatch.setattr(att, "decrypt", lambda t: "plain")
         monkeypatch.setattr(att.affinity, "note_success", self.note)
+        # "groq/m" is a fake id; the unpriced refusal is in test_unpriced_refusal.py.
+        monkeypatch.setattr(att, "has_known_price", lambda m: True)
 
     @staticmethod
     def attempt(call=None, **kw) -> Attempt:
