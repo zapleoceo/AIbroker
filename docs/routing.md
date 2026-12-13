@@ -2155,7 +2155,11 @@ Fixes from the project review; each is pinned by a regression test.
   `mark_model_cooldown` (table `api_key_model_cooldowns`, migration 014, extend-only
   upsert), not the whole key. `pick_and_reserve(models=[...])` skips a key only
   when it is cooled for every model of the request; chat rotation skips cooled
-  models via `cooled_models`. Other 429s still cool the whole key.
+  models via `cooled_models`. Since 2026-12-13 it also recognises a PAID project's
+  per-minute per-model quota (`quotaId=GenerateRequestsPerMinutePerProjectPerModel`, no
+  `-FreeTier` suffix; the TTS models allow 10 a minute on tier 1): a busy TTS model must
+  not park the paid key that also carries live calls. The free tier's per-minute quota
+  and other 429s still cool the whole key.
 - **Monitor probes** (`monitor.py`, `providers/health_probes.py`). A probe 429
   only ever extends `cooldown_until`. gemini, cohere, mistral and openrouter
   probe through free key-validation/list endpoints instead of spending metered

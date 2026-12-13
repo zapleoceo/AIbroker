@@ -5,14 +5,16 @@ The same lane as /v1/speech (services/speech_service.py): PAID gemini keys carry
 with the cost booked from Google's usage. The audio goes to the caller's `sink` part by
 part while Google generates it (providers/gemini_tts_stream.py).
 
-Key rotation happens only before the first part reached the caller: after that the
-caller already plays this key's audio, so a later failure ends the stream (booked like
-any failed attempt) instead of starting the phrase again on another key.
-
-A failed attempt never parks the key (`penalize=False`): a phrase stream is short and
-frequent, Google meters TTS requests per minute per model (10 on tier 1), and a cooled
-paid key would also stop the live calls and voice notes it carries. The 429 is booked and
-answered (502 with Google's quota id), and the caller decides (SIM tries the other model).
+- Key rotation happens only before the first part reached the caller: after that the
+  caller already plays this key's audio, so a later failure ends the stream (booked like
+  any failed attempt) instead of starting the phrase again on another key.
+- A failed attempt is penalized like on every lane: a bad credential takes the key out, a
+  throttle cools it. Google's per-model quotas of a paid project (10 TTS requests a
+  minute and 100 a day per model on tier 1) park only that (key, model) pair
+  (routing/cooldown.is_model_scoped_quota), so a busy TTS model never stops the live
+  calls and the other models the same key carries.
+- A failure is reported by its category only (`SpeechStreamFailed.reason`), never with the
+  provider's text.
 """
 from __future__ import annotations
 
@@ -22,12 +24,26 @@ from aibroker.db.models import ProjectRow
 from aibroker.providers.catalog import resolve_pin
 from aibroker.providers.gemini_tts import estimate_speech_cost
 from aibroker.providers.gemini_tts_stream import Sink
+from aibroker.providers.provider_errors import classify_provider_error
 from aibroker.providers.registry import model_for
 from aibroker.providers.transport import stream_speech
 from aibroker.routing import chain_for, pick_and_reserve, scope_for
-from aibroker.services.attempt import Attempt, Flow, run_attempt
-from aibroker.services.llm_service import _failure_text, _max_keys, cap_message
+from aibroker.services.attempt import Attempt, AttemptResult, Flow, run_attempt
+from aibroker.services.llm_service import _max_keys
 from aibroker.services.speech_service import CAPABILITY, SpeechFailed
+
+RATE_LIMITED = "rate_limited"      # the caller may ask another model
+BUDGET = "budget"                  # a spent cap
+CUT = "cut_after_audio"            # the stream broke after audio went out
+FAILED = "provider_error"          # anything else
+
+
+class SpeechStreamFailed(SpeechFailed):
+    """No audio (or not all of it): `reason` is one of the categories above."""
+
+    def __init__(self, reason: str) -> None:
+        super().__init__(reason)
+        self.reason = reason
 
 
 @dataclass
@@ -64,12 +80,20 @@ def _stream_call(model: str, text: str, voice: str, style: str | None, sink: Sin
     return call
 
 
+def category(res: AttemptResult, provider: str) -> str:
+    if res.flow is Flow.BUDGET_EXHAUSTED:
+        return BUDGET
+    if res.error is not None and classify_provider_error(res.error, provider) == "rate_limit":
+        return RATE_LIMITED
+    return FAILED
+
+
 async def run_speech_stream(
     *, project: ProjectRow, text: str, voice: str, style: str | None, model: str | None,
     workflow: str | None, sink: Sink,
 ) -> SpeechStreamOutcome | None:
-    """None → no paid key carries llm:speech (503); SpeechFailed → every key failed
-    before any audio, or the stream broke after audio went out (502 / a cut stream)."""
+    """None → no paid key carries llm:speech (503); SpeechStreamFailed → every key failed
+    before any audio, or the stream broke after audio went out."""
     provider = chain_for(CAPABILITY)[0]
     use_model = (resolve_pin(model, CAPABILITY, [provider])[0].model if model
                  else model_for(provider, CAPABILITY))
@@ -77,7 +101,7 @@ async def run_speech_stream(
         return None
     started = _Started(sink)
     any_key_seen = False
-    last_error: str | None = None
+    last = FAILED
     for _ in range(_max_keys(provider)):
         key = await pick_and_reserve(provider, scope=scope_for(CAPABILITY),
                                       require_tier="paid", project_id=project.id,
@@ -91,7 +115,6 @@ async def run_speech_stream(
             estimated_cost=estimate_speech_cost(use_model, text),
             call=_stream_call(use_model, text, voice, style, started),
             cap_flow=Flow.NEXT_KEY, pinned_model=model, note_affinity=False,
-            penalize=False,
         ))
         if res.flow is Flow.SUCCESS:
             meta = res.meta
@@ -103,11 +126,11 @@ async def run_speech_stream(
                 first_audio_ms=meta.get("first_audio_ms"), key_label=key.label,
                 request_id=res.usage_id or 0,
             )
-        last_error = _failure_text(res)
-        if res.flow is Flow.BUDGET_EXHAUSTED:
-            raise SpeechFailed(cap_message(getattr(res.error, "window", "daily")))
         if started.parts:
-            raise SpeechFailed(f"stream broke after audio was sent: {last_error}")
+            raise SpeechStreamFailed(CUT)
+        last = category(res, provider)
+        if last == BUDGET:
+            raise SpeechStreamFailed(BUDGET)
     if not any_key_seen:
         return None
-    raise SpeechFailed(last_error or "all keys failed")
+    raise SpeechStreamFailed(last)

@@ -25,7 +25,7 @@ src/aibroker/
     live_service.py    relay — relay audio both ways; LiveRequest/LiveOutcome/Transcript
     video_service.py   run_video (the video lane), VideoOutcome, VideoFailed, video_job_payload / video_request_from_job
     image_service.py   run_image (the image lane), ImageOutcome, ImageFailed, image_job_payload / image_request_from_job
-    speech_stream.py   run_speech_stream — the /v1/speech/stream key walk (rotation only before the first audio part), SpeechStreamOutcome
+    speech_stream.py   run_speech_stream — the /v1/speech/stream key walk (rotation only before the first audio part), SpeechStreamOutcome, SpeechStreamFailed (reason = category: rate_limited / budget / cut_after_audio / provider_error)
     attempt.py         the ONE key-attempt template (reserve→call→release→gate→record→affinity)
     job_queue.py       dispatcher_loop — claims + drains pending jobs
     deep_jobs.py       submit/poll + payload-hash dedup + Idempotency-Key replay
@@ -41,7 +41,7 @@ src/aibroker/
     catalog.py         pin-able models, resolve_pin, GET /v1/models rows
     transport.py       Chat/Embed/Transcribe/Decide/Live/Video/Image Protocols + registered dispatch (VideoTransport, generate_video, ImageTransport, generate_image; stream_speech for a transport that streams speech)
     litellm_client.py  litellm chat/embed/whisper transport
-    local_vision.py / gemini_asr.py / gemini_tts.py (tts_body: the one request body of a phrase) / gemini_tts_stream.py (streamGenerateContent?alt=sse, PCM parts: stream_via_gemini, audio_parts, stream_meta, error_text with the quota id of a 429) / gemini_live.py / gemini_video.py   raw-HTTP/WebSocket: GeminiVideoTransport, VideoRequest, VideoRejected, generate_via_gemini, interaction_body; GeminiLiveSession / GeminiLiveTransport, connect_gemini_live; LiveEvent, ParsedMessage, LiveClosed, WebSocketLike, setup_message, audio_message, text_message, parse_server_message
+    local_vision.py / gemini_asr.py / gemini_tts.py (tts_body: the one request body of a phrase) / gemini_tts_stream.py (streamGenerateContent?alt=sse, PCM parts: stream_via_gemini, audio_parts, stream_meta, error_text: identifiers only, never the provider's message; StopStream: a sink's hang-up) / gemini_live.py / gemini_video.py   raw-HTTP/WebSocket: GeminiVideoTransport, VideoRequest, VideoRejected, generate_via_gemini, interaction_body; GeminiLiveSession / GeminiLiveTransport, connect_gemini_live; LiveEvent, ParsedMessage, LiveClosed, WebSocketLike, setup_message, audio_message, text_message, parse_server_message
     gemini_image.py    raw-HTTP image generation: GeminiImageTransport, ImageRequest, ImageRejected, image_body, image_cost, estimate_image_cost, generate_via_gemini
     cost.py            pricing (litellm map + registry overrides, per-minute audio, live cost)
     prompt_cache.py    anthropic marks, cache-token parsing, stable cache-key param
@@ -52,7 +52,7 @@ src/aibroker/
     health.py          / + /healthz + /v1/health
     proxy.py           /v1/jobs + /v1/embed + /v1/speech + /v1/video/jobs
     images.py          POST /v1/images/jobs (async image lane) — images_submit, ImageJobRequest, ImageReference, decode_references
-    speech_stream.py   POST /v1/speech/stream (streamed raw PCM) — speech_stream_endpoint
+    speech_stream.py   POST /v1/speech/stream (streamed raw PCM) — speech_stream_endpoint, Relay (bounded parts queue; leave() on hang-up)
     live.py            /v1/live (WebSocket) — live_endpoint
     jobs_control.py    GET /v1/jobs?label.k=v + /v1/jobs/{id}/cancel + /v1/jobs/cancel
     admin.py           /admin/* (X-Admin-Key)

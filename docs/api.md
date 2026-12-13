@@ -789,24 +789,31 @@ POST /v1/speech/stream
   (16-bit little-endian mono PCM at 24 kHz) and `X-Audio-Rate: 24000`. Chunks are sent as Google produces them,
   so the caller can start playback before the phrase is complete. Cost, tokens and key are not in the body;
   they are booked to the usage row like the other lanes.
-- **Errors before the first audio** are ordinary HTTP answers, as on `/v1/speech`: `403` without `llm:speech`;
-  `422` invalid body or unknown voice; `400` pinned model that does not serve speech; `503` no paid key carries
-  `llm:speech`; `502` every key failed before audio, or a spent cap.
+- **Errors before the first audio** are HTTP answers with a FIXED text, never the provider's own: `403`
+  without `llm:speech`; `422` invalid body or unknown voice; `400` pinned model that does not serve speech;
+  `503` no paid key carries `llm:speech` for this model right now (also while its quota parks the model);
+  `502` `speech failed: <category>` — `rate_limited` (the caller may ask the other TTS model), `budget` (a spent
+  cap) or `provider_error` (`services/speech_stream.SpeechStreamFailed.reason`, `category`).
 - **Failure after audio started** cuts the stream short (the connection ends without the rest of the phrase).
   Rotation to another key happens only before the first audio chunk reached the caller; after that the
   phrase is not started again on another key, and the failed attempt is booked like any other.
-- **Barge-in.** The synthesis runs in its own task. If the caller hangs up mid-phrase, the task keeps reading
-  from Google to the end, so the phrase is still booked at its real cost (usage from `usageMetadata`, or by
-  audio length at 25 audio tokens per second when Google omits it). The caller's disconnect does not cancel it.
+- **Hang-up (barge-in), before the first chunk or after it.** The synthesis stops: the next part raises
+  `StopStream` (`providers/gemini_tts_stream.py`) out of the caller's sink, which closes Google's stream, and
+  the one attempt is booked ONCE with what Google already produced (usage from `usageMetadata`, or by the
+  produced audio at 25 audio tokens per second). The parts wait for the caller in a bounded `Relay`
+  (`routes/speech_stream.py`, `QUEUE_PARTS` = 256, ~18 s of audio): a slow reader slows the synthesis down,
+  memory never grows without limit.
 - **Latency (measured live 2026-12-13, paid key, replicated voice included):** first audio 0.37–0.45 s on
   `gemini-3.8-flash-lite-tts`, 0.54–0.62 s on `gemini-3.8-flash-tts`. `/v1/speech` returns the whole phrase
   in about 2–3 s.
 - **Price and timeout** as `/v1/speech` (see above); `GEMINI_TTS_TIMEOUT_S` bounds the whole stream.
-- **The key is never parked by a stream failure** (`penalize=False`). Google meters TTS requests per minute
-  per model (10 on tier 1, `quotaId=GenerateRequestsPerMinutePerProjectPerModel`); cooling the paid key on
-  such a 429 would also stop the live calls and voice notes it carries. The failure is booked and answered
-  `502`, its text starting `gemini-tts 429: RESOURCE_EXHAUSTED quotaId=… limit=… retryDelay=…`, and the
-  caller decides what to do (SIM speaks the phrase with the other TTS model).
+- **Penalties as on every lane.** A bad credential (Google's `reason=API_KEY_INVALID`) takes the key out, a
+  throttle cools it. Google's per-model quotas of a paid project — TTS: 10 requests a minute and 100 a day
+  per model on tier 1 (`quotaId=GenerateRequestsPerMinutePerProjectPerModel` / `…PerDayPerProjectPerModel`)
+  — park only that (key, model) pair (`routing/cooldown.is_model_scoped_quota`), so a busy TTS model does not
+  stop the live calls and the other models the key carries. The free tier's per-minute quota still cools the
+  whole key. Error texts carry only Google's status, reason, quota id, limit and retry delay
+  (`gemini_tts_stream.error_text`), never its message.
 
 ### `/v1/speech/jobs` — queued text to speech
 
