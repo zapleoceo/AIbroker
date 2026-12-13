@@ -94,7 +94,7 @@ def verify_session_cookie(value: str | None) -> int | None:
     expected = hmac.new(_session_secret().encode(),
                         f"{user_id}.{exp}".encode(),
                         hashlib.sha256).hexdigest()
-    if not hmac.compare_digest(expected, sig):
+    if not hmac.compare_digest(expected.encode(), sig.encode()):
         return None
     return user_id
 
@@ -106,7 +106,9 @@ _SAFE_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
 
 def _has_admin_key(request: Request) -> bool:
     admin_hdr = request.headers.get("x-admin-key")
-    return bool(admin_hdr) and hmac.compare_digest(admin_hdr, get_settings().ADMIN_KEY)
+    # Bytes, not str: compare_digest raises TypeError on non-ASCII str (a 500).
+    return bool(admin_hdr) and hmac.compare_digest(admin_hdr.encode(),
+                                                   get_settings().ADMIN_KEY.encode())
 
 
 def _is_own_url(url: str) -> bool:

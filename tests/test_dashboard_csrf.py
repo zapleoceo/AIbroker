@@ -5,6 +5,7 @@ from __future__ import annotations
 import pytest
 from fastapi.testclient import TestClient
 
+from aibroker.auth_session import COOKIE_NAME
 from aibroker.config import get_settings
 from aibroker.db import get_session
 from aibroker.db.models import ApiKeyRow
@@ -117,3 +118,19 @@ def test_logout_from_own_origin_works_and_from_elsewhere_without_cookie_does_not
     assert r.status_code == 403 and "set-cookie" not in r.headers
     r = client.post("/logout", headers={"Origin": OWN}, follow_redirects=False)
     assert r.status_code == 303 and r.headers["location"] == "/login"
+
+
+@pytest.mark.parametrize("path", ["/logout", "/dashboard/keys/1/disable"])
+@pytest.mark.parametrize("headers", [
+    {"X-Admin-Key": "k\u00e9y", "Origin": "https://evil.example"},
+    {"Origin": "https://\u00e9vil.example"},
+    {"Referer": "https://\u00e9vil.example/x"},
+    {"Cookie": f"{COOKIE_NAME}=1.9999999999.s\u00edg", "Origin": "https://evil.example"},
+])
+def test_non_ascii_headers_and_cookies_are_refused_never_a_500(path, headers):
+    ds.seed(ds.key(1, "gemini", "k"))
+    raw = {k: v.encode("latin-1") for k, v in headers.items()}
+    r = TestClient(app, raise_server_exceptions=False).post(path, headers=raw, follow_redirects=False)
+    assert r.status_code in (401, 403)
+    assert _key_active()
+
