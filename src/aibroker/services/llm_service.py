@@ -67,6 +67,7 @@ from aibroker.routing import (
 )
 from aibroker.routing.chains import free_first_walk
 from aibroker.routing.model_cooldown import cooled_models
+from aibroker.routing.selector import has_free_key
 from aibroker.services import response_cache
 from aibroker.services.attempt import (
     Attempt,
@@ -80,7 +81,7 @@ from aibroker.services.tool_contract import TOOL_PROVIDERS, tool_model_provider,
 
 __all__ = [
     "BUDGET_EXHAUSTED", "BUDGET_EXHAUSTED_MONTHLY", "CONTENT_FAILED", "ChatOutcome", "RequestRejected", "DecisionFailed", "DecisionOutcome", "EmbedFailed",
-    "EmbedOutcome", "EmbedRequestInvalid", "TranscribeFailed", "TranscribeOutcome", "classify_provider_error",
+    "EmbedOutcome", "EmbedRequestInvalid", "TranscribeBudgetExhausted", "TranscribeFailed", "TranscribeOutcome", "classify_provider_error",
     "run_chat", "run_decision", "run_embed", "run_transcribe",
 ]
 
@@ -925,6 +926,16 @@ class TranscribeFailed(Exception):
     """All transcription providers in the chain failed — route maps to 502."""
 
 
+class TranscribeBudgetExhausted(TranscribeFailed):
+    """A project/global cap is spent and no free key served. `retryable`: a free key
+    exists and may serve a later attempt."""
+
+    def __init__(self, window: str, *, retryable: bool) -> None:
+        super().__init__(cap_message(window))
+        self.window = window
+        self.retryable = retryable
+
+
 def _transcribe_call(model: str, audio: bytes, filename: str):
     async def call(plain: str):
         return await transcribe(model=model, audio=audio, filename=filename, api_key=plain)
@@ -941,14 +952,24 @@ async def run_transcribe(
 ) -> TranscribeOutcome | None:
     """Audio → text, walking the 'transcription' chain, rotating keys within each
     provider. None → no key anywhere (503); TranscribeFailed → every provider
-    errored (502). `key_tier` "paid"/"free" restricts every pick to that key tier."""
+    errored (502). `key_tier` "paid"/"free" restricts every pick to that key tier.
+    A spent project/global cap moves the rest of the walk to free keys, as in
+    run_chat; TranscribeBudgetExhausted when none of them serves."""
     scope = scope_for("transcription")
+    require_tier = None if key_tier == "auto" else key_tier
+    capped: str | None = None    # window of the project/global cap that blocked a key
     last_error: str | None = None
     any_key_seen = False
     # Same finish-by gate as run_chat: without it a storm walk (13 attempts x
     # 120s) outlasts job_queue's stale-reclaim and a second worker re-runs the
     # paid whisper call.
     finish_by = _now() + _TRANSCRIBE_WALL_DEADLINE_S
+
+    async def failure(reason: str) -> TranscribeFailed:
+        if capped is None:
+            return TranscribeFailed(reason)
+        retryable = key_tier != "paid" and await has_free_key(chain_for("transcription"), scope)
+        return TranscribeBudgetExhausted(capped, retryable=retryable)
 
     for provider in chain_for("transcription"):
         # Rotate KEYS within the provider before moving on — one transient 429/
@@ -961,7 +982,7 @@ async def run_transcribe(
                             "finish-by deadline; stop starting attempts so the job "
                             "finishes before stale-reclaim (no double-execution)",
                             provider)
-                raise TranscribeFailed(last_error or "transcription deadline reached")
+                raise await failure(last_error or "transcription deadline reached")
             key = await pick_and_reserve(provider, scope=scope, project_id=project.id,
                                           models=[use_model] if use_model else None,
                                           require_tier=require_tier)
@@ -994,10 +1015,16 @@ async def run_transcribe(
                     break
                 require_tier = "free"
             if res.flow is Flow.BUDGET_EXHAUSTED:
-                raise TranscribeFailed(cap_message(getattr(res.error, "window", "daily")))
+                capped = capped or _exhausted_for(res.error).window
+                if require_tier is None:
+                    require_tier = "free"    # free keys cost nothing: try this provider's
+                    continue
+                if require_tier == "paid":    # paid only: every other paid key is capped too
+                    raise await failure(cap_message(capped))
+                break
             if res.flow is Flow.NEXT_PROVIDER:
                 break  # deterministic for this audio/model → next provider
 
     if not any_key_seen:
         return None
-    raise TranscribeFailed(last_error or "all providers failed")
+    raise await failure(last_error or "all providers failed")

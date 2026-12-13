@@ -12,7 +12,7 @@ from collections.abc import Sequence
 from datetime import UTC, date, datetime
 from typing import Any
 
-from sqlalchemy import text
+from sqlalchemy import select, text
 from sqlalchemy.exc import OperationalError, ProgrammingError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -349,6 +349,16 @@ async def pick_and_reserve(
     if row is None:
         return None
     return _hydrate_key_row(row)  # pragma: no cover — Postgres-only pick path
+
+
+async def has_free_key(providers: Sequence[str], scope: str) -> bool:
+    """Is there a live free-tier key for `scope`? Cooling or out of quota for today still
+    counts: it can serve a later attempt."""
+    async with get_session() as s:
+        rows = await s.scalars(select(ApiKeyRow.scopes).where(
+            ApiKeyRow.provider.in_(providers), ApiKeyRow.tier == "free",
+            ApiKeyRow.is_active.is_(True), ApiKeyRow.is_alive.is_(True)))
+        return any(scope in (scopes or []) for scopes in rows)
 
 
 def _hydrate_key_row(row) -> ApiKeyRow:  # pragma: no cover — Postgres row → ORM-like
