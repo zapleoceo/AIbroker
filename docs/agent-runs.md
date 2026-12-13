@@ -1121,7 +1121,7 @@ synced to its branch, not in a throwaway `run-<id>` workspace. Opt-in: the defau
 
 **Submit rules** (agent-executor only, checked in this order; the ephemeral path has none of them):
 - 503: profile disabled (`AGENT_EXECUTOR_REPOS` empty or malformed, including a repo without a
-  `project_ids` or with a non-positive or non-integer id, or `AGENT_EXECUTOR_SLOTS=0`).
+  `project_ids` or with a non-positive or non-integer id, or no repo bound to any broker project, i.e. all `project_ids` empty, or `AGENT_EXECUTOR_SLOTS=0`).
 - 403: the broker project is in no repo's `project_ids`, or the `project_key`'s repo does not list it
   (`this project is not bound to that project_key`).
 - 422: unknown `project_key`; non-empty `allowed_tools` (the profile's list is used instead);
@@ -1200,7 +1200,7 @@ path or credential. Failures before the CLI starts end the run with `run.failed`
 (capacity route). `agent/executor.py` opens, prepares and closes the workspace around `run.started`.
 
 **Off by default.** The profile is off while `AGENT_EXECUTOR_REPOS` is empty or malformed (a repo without a
-`project_ids` or with a non-positive or non-integer id makes all of it malformed), or while `AGENT_EXECUTOR_SLOTS=0`. The ephemeral
+`project_ids` or with a non-positive or non-integer id makes all of it malformed), or while no repo is bound to any broker project, i.e. all `project_ids` empty, or while `AGENT_EXECUTOR_SLOTS=0`. The ephemeral
 `run-<id>` path is unchanged.
 
 **Owner decisions before enabling.** Not done by this change:

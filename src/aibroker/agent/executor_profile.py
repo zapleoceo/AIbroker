@@ -61,7 +61,8 @@ class ExecutorProfileConfig:
 
     @property
     def enabled(self) -> bool:
-        return bool(self.repos) and self.slots > 0
+        """Off while no repo is bound to any project (all project_ids empty) or no slots."""
+        return bool(self.project_ids) and self.slots > 0
 
     def repo_for(self, project_id: int, project_key: str | None) -> ExecutorRepo | None:
         """The repo only if THIS project is bound to it; read again at submit and at worker
