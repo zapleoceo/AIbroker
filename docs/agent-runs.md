@@ -1121,7 +1121,7 @@ synced to its branch, not in a throwaway `run-<id>` workspace. Opt-in: the defau
 
 **Submit rules** (agent-executor only, checked in this order; the ephemeral path has none of them):
 - 503: profile disabled (`AGENT_EXECUTOR_REPOS` empty or malformed, including a repo without a
-  non-empty `project_ids`, or `AGENT_EXECUTOR_SLOTS=0`).
+  `project_ids` or with a non-positive or non-integer id, or `AGENT_EXECUTOR_SLOTS=0`).
 - 403: the broker project is in no repo's `project_ids`, or the `project_key`'s repo does not list it
   (`this project is not bound to that project_key`).
 - 422: unknown `project_key`; non-empty `allowed_tools` (the profile's list is used instead);
@@ -1151,7 +1151,7 @@ runs are discarded. A workspace whose `origin` is a different URL is refused
 
 **Credentials.** `AGENT_EXECUTOR_REPOS` is JSON:
 `{"<key>": {"url": "git@github.com:owner/repo.git", "credential": "<name>", "branch": "master", "project_ids": [<broker project id>, ...]}}`.
-`branch` defaults to `master`. `project_ids` is required and non-empty: the broker projects that may submit this key. No HTTPS and no PAT: `url` is an SSH remote of github.com in that
+`branch` defaults to `master`. `project_ids` is required and may be empty: the broker projects that may submit this key. `[]` means nobody (every submit gets 403). Revoke a binding by removing its project id or emptying the list. No HTTPS and no PAT: `url` is an SSH remote of github.com in that
 form (or `file:///...`, accepted only with `AGENT_EXECUTOR_ALLOW_FILE_REMOTES=true`, which is for tests; production keeps it `false`), and an SSH remote must name a `credential`. The credential
 is the repo's own write deploy key: the private key file `AGENT_EXECUTOR_CREDENTIALS_DIR/<name>`
 (default `/run/secrets/aibroker-executor`), a regular file (not a symlink), mode 0400 or 0600,
@@ -1200,7 +1200,7 @@ path or credential. Failures before the CLI starts end the run with `run.failed`
 (capacity route). `agent/executor.py` opens, prepares and closes the workspace around `run.started`.
 
 **Off by default.** The profile is off while `AGENT_EXECUTOR_REPOS` is empty or malformed (a repo without a
-non-empty `project_ids` makes all of it malformed), or while `AGENT_EXECUTOR_SLOTS=0`. The ephemeral
+`project_ids` or with a non-positive or non-integer id makes all of it malformed), or while `AGENT_EXECUTOR_SLOTS=0`. The ephemeral
 `run-<id>` path is unchanged.
 
 **Owner decisions before enabling.** Not done by this change:

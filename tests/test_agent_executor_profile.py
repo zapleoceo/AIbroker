@@ -147,10 +147,14 @@ def test_parse_repos_takes_only_bound_deploy_key_ssh_remotes_of_github():
                 '{"v": {"url": "git@github.com:o/r.git", "credential": "known_hosts"' + tail,
                 '{"v": {"url": "git@github.com:o/r.git", "credential": "muai"}}',
                 '{"v": {"url": "git@github.com:o/r.git", "credential": "muai", '
-                '"project_ids": []}}',
-                '{"v": {"url": "git@github.com:o/r.git", "credential": "muai", '
                 '"project_ids": [true]}}', "not json"):
         assert parse_repos(bad) == {}
+
+
+def test_an_empty_binding_keeps_the_repo_but_lets_nobody_run_it():
+    repos = parse_repos('{"v": {"url": "git@github.com:o/r.git", "credential": "muai", '
+                        '"project_ids": []}}')
+    assert repos["v"].project_ids == frozenset()
 
 
 def test_file_remotes_only_in_the_test_environment():

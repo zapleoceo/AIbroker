@@ -82,9 +82,9 @@ def parse_repos(raw: str, *, allow_file_remotes: bool = False) -> dict[str, Exec
         out: dict[str, ExecutorRepo] = {}
         for key, spec in data.items():
             ids = spec["project_ids"]
-            if (not isinstance(ids, list) or not ids
-                    or not all(isinstance(i, int) and not isinstance(i, bool) and i > 0
-                               for i in ids)):
+            # [] is an explicit "nobody": the repo stays configured, every run of it is refused
+            if not isinstance(ids, list) or not all(
+                    isinstance(i, int) and not isinstance(i, bool) and i > 0 for i in ids):
                 raise ValueError(f"repo {key!r}: project_ids must list broker project ids")
             repo = ExecutorRepo(project_key=key, url=spec["url"], credential=spec.get("credential"),
                                 branch=spec.get("branch", "master"), project_ids=frozenset(ids))
