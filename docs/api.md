@@ -75,7 +75,7 @@ adaptive cooldowns), so a CDN/browser must never cache a snapshot.
 | `POST` | `/v1/jobs?capability=<cap>` | `ChatRequest` (+ `key_tier`) | `JobSubmitResponse` (async — `202` + `job_id`). **The way to do chat.** |
 | `GET` | `/v1/jobs/{job_id}` | — | `JobResponse` (poll: `pending`\|`done`\|`error`\|`cancelled`; also `trace_id`, `labels`) |
 | `GET` | `/v1/jobs/{job_id}?wait=<seconds>` | — | same `JobResponse` as the plain poll; long poll: returns as soon as the job is terminal, else the pending state after `wait` s (optional, number ≥ 0, clamped to 25; default 0 = immediate). See "Long-poll job results" |
-| `POST` | `/v1/jobs/wait` | `{"ids": [int \| numeric string, 1..100], "wait": number ≥ 0 (default 25, clamped to 25)}` | `{done, pending, unknown}`: batch long poll, returns as soon as ANY listed job is terminal. See "Long-poll job results" |
+| `POST` | `/v1/jobs/wait` | `{"ids": [int \| numeric string, 1..100], "wait": number ≥ 0 (default 25, clamped to 25)}` | `{done, pending, unknown, deferred}`: batch long poll, returns as soon as ANY listed job is terminal. See "Long-poll job results" |
 | `POST` | `/v1/jobs/{job_id}/cancel` | — | `{job_id, state, status}` — `state` is `cancelled`, `cancel_requested` or `already_terminal`; `404` for another project's job. See "Cancel" below |
 | `POST` | `/v1/jobs/cancel` | `{"trace_id": …}` **or** `{"labels": {…}}` | `{cancelled: [ids], cancel_requested: [ids], already_terminal: n}` — bulk cancel of this project's in-flight jobs |
 | `POST` | `/v1/jobs/{job_id}/tool-results` | `{call_id, success, content, terminal?}` (`terminal: true` requires `success: true` and a tool the job named in `terminal_tools`: the job then ends `done` with empty text instead of another model turn) | `202` with `{accepted: bool}` for the authenticated project's pending Codex subscription tool call; an accepted result is always delivered, while a call past its deadline (`AGENT_TOOL_WAIT_S`: 90 s in production, code default 300 s) without a result, or a still-waiting call withdrawn after lease loss, gets `409`; see [subscription tool loop](subscription-tool-loop.md) |
@@ -577,15 +577,24 @@ Body: `{"ids": [123, "124"], "wait": 25}`
 Response `200`:
 
 ```
-{"done":    [ <job payload, exactly as GET /v1/jobs/{id} returns it>, ... ],
- "pending": [ 125, ... ],
- "unknown": [ "999", "abc" ]}
+{"done":     [ <job payload, exactly as GET /v1/jobs/{id} returns it>, ... ],
+ "pending":  [ 125, 126, ... ],
+ "unknown":  [ "999", "abc" ],
+ "deferred": [ 126, ... ]}
 ```
 
-- The call returns as soon as ANY listed job is terminal. All terminal jobs are returned in
-  `done`, in request order. If some are already terminal it returns immediately.
+- The call returns as soon as ANY listed job is terminal. Terminal jobs are returned in `done`,
+  in request order, up to a size budget. If some are already terminal it returns immediately.
 - After `wait` seconds with nothing finished: `done: []` and all of the caller's jobs in `pending`.
-- `pending` is a list of integer ids of the caller's jobs that are not terminal yet.
+- `deferred` (integer ids, always present, usually empty): finished jobs whose results did not fit
+  this response. They are also listed in `pending`.
+- Size budget: one response carries at most 16 MiB of stored results (result text/base64, stored
+  result metadata, produced files as base64; approximate). The constant is `MAX_RESPONSE_BYTES`
+  and is not configurable. Finished jobs that do not fit are put in `deferred`, not in `done`.
+  The budget goes to the longest-finished job first. That job is always delivered even if it alone
+  exceeds 16 MiB, so every call makes progress.
+- `pending` is a list of integer ids of the caller's jobs not delivered in `done`: jobs that are not
+  terminal yet, plus `deferred` jobs.
 - `unknown` lists ids that are not this project's pollable jobs: another project's, pruned,
   malformed, typed speech jobs and keyed transcription jobs (they have their own poll routes), and
   agent jobs the project may no longer read. They never fail the whole batch, and the broker
@@ -600,6 +609,11 @@ both forms answer `429` with `Retry-After: 2`. Plain polls are never limited by 
 **Client guidance.** Run one waiter per process that calls `POST /v1/jobs/wait` with all of its
 outstanding ids and `wait=25` in a loop. This replaces per-job 1–2 s polling. The `poll_after_s`
 of submit responses still applies to plain `GET /v1/jobs/{id}` polling.
+
+Remove ids delivered in `done` from the outstanding list before the next call. A `deferred` job
+then arrives on a following call, which returns immediately. Alternatively, fetch it with
+`GET /v1/jobs/{id}`, which is not limited by the budget. A client that keeps re-sending already
+delivered ids may never receive the deferred ones.
 
 How the wake-up works (in-process waiters, Redis channel, sweep) is described in
 [architecture.md](architecture.md#long-poll-waiters-servicesjob_waitpy).
