@@ -18,7 +18,7 @@ from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import RedirectResponse, Response
 
 from aibroker import __version__
-from aibroker.auth_session import require_owner_session
+from aibroker.auth_session import StoreUnavailable, require_owner_session
 from aibroker.config import get_settings
 from aibroker.crypto import decrypt, encrypt
 from aibroker.providers.registry import default_models, provider_names
@@ -78,6 +78,8 @@ async def _guard(request: Request) -> Response | None:
     drawer."""
     try:
         await require_owner_session(request)
+    except StoreUnavailable:
+        raise                   # 503 in plain text: a redirect to /login would hide why
     except HTTPException:
         if request.headers.get("hx-request"):
             return Response(status_code=204, headers={"HX-Redirect": "/login"})

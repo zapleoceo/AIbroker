@@ -9,7 +9,7 @@ Flow:
 
 A payload is accepted once and only for a few minutes; logout revokes every session
 issued so far (state shared between workers: session_store). If that store is down no
-session is issued and cookie sessions are read-only (503).
+session is issued and no cookie session is accepted (503).
 """
 from __future__ import annotations
 
@@ -158,20 +158,20 @@ class OwnerSession:
 
 
 class StoreUnavailable(HTTPException):
-    """503: a cookie session asked for a change while logouts cannot be checked.
+    """503: a cookie session was presented while logouts cannot be checked.
     main.py answers it in plain text."""
 
     def __init__(self) -> None:
         super().__init__(status_code=503, detail=(
-            "The session store (database) is unavailable, so this change was refused: it "
+            "The session store (database) is unavailable, so this request was refused: it "
             "cannot be checked that your session has not been logged out. Nothing was "
-            "changed. Try again later."))
+            "shown or changed. Try again later."))
 
 
 async def require_owner_session(request: Request) -> OwnerSession:
     """Accept either a live session cookie OR X-Admin-Key (for curl/CI). A cookie
-    session may change state only from our own origin (require_same_origin), and only
-    while the session store can be read (StoreUnavailable)."""
+    session may change state only from our own origin (require_same_origin), and is
+    accepted only while the session store can be read (StoreUnavailable)."""
     s = get_settings()
     # 1. Admin key fallback — for curl/ops without browser
     if _has_admin_key(request):
@@ -182,11 +182,8 @@ async def require_owner_session(request: Request) -> OwnerSession:
     if uid is not None and uid == s.OWNER_TELEGRAM_ID:
         require_same_origin(request)
         cutoff = await session_store.revoked_before()
-        stale = cutoff is None
-        if stale:
-            cutoff = session_store.last_known_cutoff()
+        if cutoff is None:
+            raise StoreUnavailable
         if int(cookie.split(".")[1]) - SESSION_TTL_S > cutoff:
-            if stale and request.method not in _SAFE_METHODS:
-                raise StoreUnavailable
             return OwnerSession(user_id=uid)
     raise HTTPException(status_code=401, detail="login required")

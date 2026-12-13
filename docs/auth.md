@@ -42,11 +42,11 @@ Three independent layers of access. None overlap.
 - TTL: 30 days. `httponly`, `secure`, `samesite=lax`, `path=/`.
 - Store outage (fail closed): if the database errors or takes more than 3 s, `/api/tg_login`
   answers `503` as plain text and issues no session; the widget payload is not consumed (unless
-  the write itself succeeded late). Cookie-authenticated non-GET/HEAD/OPTIONS requests answer
-  `503` as plain text and change nothing (`StoreUnavailable` in `auth_session.py`, answered by
-  `main.py`); the same-origin `403` still applies first. Cookie-authenticated reads continue against
-  `session_store.last_known_cutoff()`, the newest cutoff this worker has seen. A freshly started
-  worker has seen none, so an already logged-out cookie can read until the store is back.
+  the write itself succeeded late). While the store cannot be read, every cookie-authenticated
+  request, reads included (dashboard pages, fragments, CSV), answers `503` as plain text and
+  changes nothing (`StoreUnavailable` in `auth_session.py`, answered by `main.py`); the same-origin
+  `403` still applies first. No cookie is trusted during the outage, so a logged-out cookie cannot
+  read either. There is no cached cutoff: `session_store.last_known_cutoff()` no longer exists.
   `X-Admin-Key` requests are unaffected.
 - CSRF: `samesite=lax` alone lets sibling subdomains post with the cookie, so
   a cookie session may change state only from our own origin. `require_same_origin`

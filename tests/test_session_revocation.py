@@ -330,7 +330,7 @@ def test_store_down_cookie_post_is_refused_and_changes_nothing(take_down):
     ds.seed(ds.key(1, "gemini", "k"))
     cookie = _cookie()
     take_down()
-    _refused(_post(_as(cookie)), "Nothing was changed")
+    _refused(_post(_as(cookie)), "Nothing was shown or changed")
     assert _key_active()
 
 
@@ -342,14 +342,53 @@ def test_store_down_does_not_change_the_same_origin_rule(take_down):
     assert _key_active()
 
 
-def test_store_down_reads_use_the_last_known_cutoff(take_down):
-    revoked = _cookie(_payload(2))
-    _logout(_as(revoked))
-    live = _cookie(_payload())
-    assert _status(live) == 200
+PRIVATE = "very-private-key-label"
+PRIVATE_PAGES = ["/dashboard", "/dashboard/providers", "/dashboard/projects",
+                 "/dashboard/requests", "/dashboard/requests.csv", "/dashboard/audit",
+                 "/dashboard/settings", "/dashboard/keys/1/edit", "/dashboard/subscriptions"]
+
+
+@pytest.mark.parametrize("path", PRIVATE_PAGES)
+def test_store_down_a_fresh_worker_shows_nothing_private_to_a_revoked_cookie(
+        workers, take_down, monkeypatch, path):
+    """The worker never saw the logout: it must not guess that the cookie is still good."""
+    a, _, on = workers
+    ds.seed(ds.key(1, "gemini", PRIVATE))
+    with on(a):
+        revoked = _cookie()
+        _logout(_as(revoked))
+    fresh = _load_worker()
+    real = session_store.get_session
+
+    def _broken():
+        raise OSError("database down")
+
+    monkeypatch.setattr(fresh, "get_session", _broken)
+    with on(fresh):
+        for headers in (_as(revoked), {**_as(revoked), "HX-Request": "true"}):
+            r = client.get(path, headers=headers, follow_redirects=False)
+            assert r.status_code == 503, path
+            assert PRIVATE not in r.text and "set-cookie" not in r.headers
+    assert session_store.get_session is real
+
+
+def test_store_down_refuses_reads_of_a_live_session_too(take_down):
+    cookie = _cookie()
+    assert _status(cookie) == 200
     take_down()
-    assert _status(live) == 200
-    assert _status(revoked) == 303
+    r = client.get("/dashboard", headers=_as(cookie), follow_redirects=False)
+    _refused(r, "refused")
+
+
+def test_store_down_admin_key_and_public_health_keep_working(take_down):
+    ds.seed(ds.key(1, "gemini", PRIVATE))
+    cookie = _cookie()
+    take_down()
+    admin = {"X-Admin-Key": get_settings().ADMIN_KEY}
+    assert client.get("/dashboard/providers", headers=admin).status_code == 200
+    r = client.get("/health", headers=_as(cookie))
+    assert r.status_code == client.get("/health").status_code
+    assert PRIVATE not in r.text
 
 
 def test_store_down_logout_reports_failure_and_revokes_nothing(take_down):

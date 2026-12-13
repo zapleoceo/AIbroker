@@ -3,9 +3,8 @@ logout cutoff, kept as audit_log rows in Postgres. Redis is not used: it is opti
 evicts and is not persisted, so a logout could be forgotten.
 
 Fail-closed: when the database errors or hangs, the functions say so (None / False) and
-the callers issue and change nothing. Each worker only remembers the last logout cutoff
-it saw, so reads with a session cookie keep working during an outage. X-Admin-Key never
-depends on this store.
+the callers issue nothing and accept no cookie session. X-Admin-Key never depends on
+this store.
 """
 from __future__ import annotations
 
@@ -73,7 +72,7 @@ async def _read_cutoff() -> int:
 
 async def revoked_before() -> int | None:
     """Sessions issued at or before this Unix second are dead (0: no logout yet).
-    None if the store cannot be read now: see last_known_cutoff()."""
+    None if the store cannot be read now: no cookie session can be trusted then."""
     global _revoked_before
     try:
         stored = await asyncio.wait_for(_read_cutoff(), STORE_TIMEOUT_S)
@@ -81,11 +80,6 @@ async def revoked_before() -> int | None:
         _unavailable(e)
         return None
     _revoked_before = max(_revoked_before, stored)
-    return _revoked_before
-
-
-def last_known_cutoff() -> int:
-    """The newest cutoff this worker has seen; good enough for reads only."""
     return _revoked_before
 
 
