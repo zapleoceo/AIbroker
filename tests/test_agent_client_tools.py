@@ -7,9 +7,10 @@ from types import SimpleNamespace
 
 import pytest
 from fastapi import HTTPException
-from test_agent_codex_app_server import TOOL, _Adapter, _Process
+from test_agent_codex_app_server import TOOL, _Adapter, _Dyn, _Process
 
 from aibroker.agent import events as ev
+from aibroker.agent.accounts import quota_resets
 from aibroker.agent.adapter import AgentRunSpec
 from aibroker.agent.client_tools import (
     ClientToolConflict,
@@ -18,9 +19,17 @@ from aibroker.agent.client_tools import (
     take_result,
 )
 from aibroker.agent.codex_app_server import run_tool_turn
-from aibroker.agent.executor import _stream, exec_config_from_settings
+from aibroker.agent.executor import (
+    ExecConfig,
+    _stream,
+    exec_config_from_settings,
+    execute_run,
+)
+from aibroker.agent.fake import FakeAgentCLI
 from aibroker.agent.lock import Lease, StaleLease
+from aibroker.agent.registry import clear_adapters, register_adapter
 from aibroker.auth import generate_project_key, hash_project_key
+from aibroker.config import get_settings
 from aibroker.db import get_session
 from aibroker.db.models import AgentRunRow, DeepJobRow, ProjectRow
 from aibroker.providers import subscriptions
@@ -194,6 +203,59 @@ async def test_cancel_during_tool_wait_yields_cancelled_outcome(monkeypatch, tmp
     assert ev.OUTCOME_BY_TYPE[terminal.type] == "cancelled"
 
 
+async def test_usage_limit_of_a_tool_run_pauses_the_account_and_keeps_usage(
+        monkeypatch, tmp_path):
+    """The executor sees the App Server tool path exactly like the plain path: the run parks,
+    the account is paused until the reported reset and the turn's tokens are on the run."""
+    job_id = await _job()
+    async with get_session() as s:
+        job = await s.get(DeepJobRow, job_id)
+        job.request = {**job.request, "prompt": "Find id 7", "client_job": {
+            **job.request["client_job"], "model": "gpt-6.1-sol",
+            "provider": "openai-chatgpt-subscription"}}
+    home = tmp_path / "codex-home"
+    home.mkdir()
+    limit = "You've hit your usage limit. Try again in 30 minutes."
+    process = _Process()
+    process.stdin = _Dyn(process.stdout, lambda m: [
+        {"id": 3, "result": {"turn": {"id": "turn-1"}}},
+        {"method": "thread/tokenUsage/updated", "params": {
+            "threadId": "thread-1", "turnId": "turn-1", "tokenUsage": {"total": {
+                "inputTokens": 40, "outputTokens": 12, "cachedInputTokens": 8}}}},
+        {"method": "turn/completed", "params": {"threadId": "thread-1", "turn": {
+            "id": "turn-1", "status": "failed",
+            "error": {"message": limit, "codexErrorInfo": "usageLimitExceeded"}}}},
+    ] if m.get("method") == "turn/start" else [])
+
+    async def spawn(*args, **kwargs):
+        return process
+
+    monkeypatch.setattr("aibroker.agent.codex_app_server.asyncio.create_subprocess_exec", spawn)
+    monkeypatch.setattr("aibroker.agent.codex_app_server.permission_overrides",
+                        lambda home, workspace: [])   # the POSIX path checks are not under test
+
+    class Cli(FakeAgentCLI):
+        def start(self, run):
+            return run_tool_turn(_Adapter(home), run)
+
+    register_adapter("agent:codex", lambda: Cli([]))
+    # the route, canary and project gates are not under test
+    monkeypatch.setattr(get_settings(), "AGENT_SUBSCRIPTION_CODEX_ENABLED", True)
+    monkeypatch.setattr("aibroker.agent.executor.subscription_tools_accepted", lambda *_a: True)
+    monkeypatch.setattr("aibroker.agent.executor._access_problem", lambda _run: None)
+    cfg = ExecConfig(workspace_root=str(tmp_path / "ws"), cancel_poll_s=0.05, env={},
+                     codex_paid_continuation_verified_off=True)
+    try:
+        assert await execute_run(job_id, cfg) == "waiting_quota"
+    finally:
+        clear_adapters()
+    async with get_session() as s:
+        run = await s.get(AgentRunRow, job_id)
+    assert (run.usage_input_tokens, run.usage_output_tokens,
+            run.usage_cache_read_tokens) == (40, 12, 8)
+    assert "owner" in await quota_resets(["owner"], "agent:codex")
+
+
 async def test_lease_loss_keeps_accepted_ready_result():
     job_id = await _job()
     await publish_call(job_id, "c1", "lookup", {"id": 3})
@@ -230,7 +292,6 @@ async def test_lease_loss_still_raises_when_withdrawing_the_call_fails(monkeypat
 async def test_tool_call_deadline_follows_agent_tool_wait_s(monkeypatch, wait_s):
     from datetime import UTC, datetime
 
-    from aibroker.config import get_settings
     monkeypatch.setattr(get_settings(), "AGENT_TOOL_WAIT_S", wait_s)
     job_id = await _job()
     before = datetime.now(UTC).replace(tzinfo=None)

@@ -19,6 +19,7 @@ from aibroker.agent.client_tools import (
     take_result,
 )
 from aibroker.agent.codex_cli import CONFIG_OVERRIDES, permission_overrides
+from aibroker.agent.parsers import classify_failure, parse_reset_at
 from aibroker.config import get_settings
 
 log = logging.getLogger(__name__)
@@ -26,6 +27,11 @@ log = logging.getLogger(__name__)
 # After a terminal client result the turn must be confirmed stopped (turn/completed) within this.
 TERMINAL_STOP_S = 30.0
 _INTERRUPT = 1000          # our turn/interrupt request id: above every turn/start id (3..6)
+# TurnError.codexErrorInfo of a spent subscription limit (public app-server protocol, UNVERIFIED
+# against a real run; the message wording is classified too, like `codex exec`).
+_USAGE_LIMIT = "usageLimitExceeded"
+# how long to wait for the last stderr lines of an App Server that closed its stdout
+_STDERR_DRAIN_S = 1.0
 # The App Server sends one JSON object per line. A 3 MB UTF-8 prompt may expand
 # several-fold when escaped into JSON, and the server may echo it in a frame.
 # Keep a hard bound rather than relying on StreamReader's 1 MiB default.
@@ -112,6 +118,33 @@ def _reported_count(usage: dict[str, Any], name: str) -> int | None:
     return value if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else None
 
 
+def _quota_failure(error: Any) -> ev.RunFailed | None:
+    """``run.failed quota_exhausted`` (with the reset time, which pauses the account) when a
+    TurnError or JSON-RPC error says the subscription limit is reached, else None."""
+    if not isinstance(error, dict):
+        return None
+    message = error.get("message")
+    message = message if isinstance(message, str) else ""
+    if error.get("codexErrorInfo") != _USAGE_LIMIT and classify_failure(message) != "quota_exhausted":
+        return None
+    return ev.RunFailed(error_class="quota_exhausted",
+                        message=message[:2000] or "Codex usage limit reached",
+                        reset_at=parse_reset_at(message))
+
+
+def _spent(thread_usage: dict[str, Any] | None) -> list[ev.Usage]:
+    """The thread's cumulative token usage as at most one event; nothing when none was reported."""
+    if thread_usage is None:
+        return []
+    counts = {field: _reported_count(thread_usage, name) for field, name in (
+        ("input_tokens", "inputTokens"), ("output_tokens", "outputTokens"),
+        ("total_tokens", "totalTokens"), ("cache_read_tokens", "cachedInputTokens"),
+        ("reasoning_tokens", "reasoningOutputTokens"))}
+    if all(value is None for value in counts.values()):
+        return []
+    return [ev.Usage(**counts, turns=1, source="codex_app_server")]
+
+
 async def run_tool_turn(adapter: Any, run: AgentRunSpec) -> AsyncIterator[StreamEvent]:
     """Only dynamic tool callbacks cross into the client; no worker tool execution."""
     home = adapter._env.get("CODEX_HOME")
@@ -156,6 +189,7 @@ async def run_tool_turn(adapter: Any, run: AgentRunSpec) -> AsyncIterator[Stream
                 raise ClientToolConflict("App Server requested an unexpected operation")
         raise ClientToolConflict("App Server closed before answering")
 
+    thread_usage: dict[str, Any] | None = None    # reported on every way out, also a failed one
     try:
         await send({"id": 1, "method": "initialize", "params": {
             "clientInfo": {"name": "aibroker", "title": "AIbroker", "version": "1"},
@@ -189,7 +223,7 @@ async def run_tool_turn(adapter: Any, run: AgentRunSpec) -> AsyncIterator[Stream
         turn_id: str | None = None
         seen_requests: set[Any] = set()
         seen_calls: set[str] = set()
-        thread_usage: dict[str, Any] | None = None
+        turn_error: Any = None       # last `error` notification the App Server will not retry
         loop = asyncio.get_running_loop()
         stop_deadline: float | None = None     # set once a terminal result was acknowledged
         interrupt_confirmed = False
@@ -223,6 +257,11 @@ async def run_tool_turn(adapter: Any, run: AgentRunSpec) -> AsyncIterator[Stream
                 if turn_id is not None:
                     raise ClientToolConflict("duplicate turn response")
                 if message.get("error"):
+                    if quota := _quota_failure(message["error"]):
+                        for usage in _spent(thread_usage):
+                            yield usage
+                        yield quota
+                        return
                     raise ClientToolConflict("App Server refused the turn")
                 turn_id = ((message.get("result") or {}).get("turn") or {}).get("id")
                 if not isinstance(turn_id, str) or not turn_id:
@@ -301,6 +340,11 @@ async def run_tool_turn(adapter: Any, run: AgentRunSpec) -> AsyncIterator[Stream
                 observed = (params.get("tokenUsage") or {}).get("total")
                 if isinstance(observed, dict):
                     thread_usage = observed
+            elif method == "error":
+                if (params.get("threadId") in (None, thread_id)
+                        and params.get("turnId") in (None, turn_id)
+                        and not params.get("willRetry")):
+                    turn_error = params.get("error")
             elif method == "item/completed":
                 if (params.get("threadId") not in (None, thread_id)
                         or params.get("turnId") not in (None, turn_id)):
@@ -314,6 +358,12 @@ async def run_tool_turn(adapter: Any, run: AgentRunSpec) -> AsyncIterator[Stream
                     raise ClientToolConflict("completion has wrong turn identity")
                 turn = params.get("turn") or {}
                 stopped = stop_deadline is not None
+                if turn.get("status") == "failed" and (
+                        quota := _quota_failure(turn.get("error") or turn_error)):
+                    for usage in _spent(thread_usage):
+                        yield usage
+                    yield quota
+                    return
                 if turn.get("status") not in (("completed", "interrupted") if stopped
                                               else ("completed",)):
                     raise ClientToolConflict("App Server turn did not complete")
@@ -330,28 +380,33 @@ async def run_tool_turn(adapter: Any, run: AgentRunSpec) -> AsyncIterator[Stream
                     old_turn_requests.add(turn_request)
                     turn_request += 1
                     turn_id = None
+                    turn_error = None
                     await send({"id": turn_request, "method": "turn/start", "params": {
                         "threadId": thread_id, "cwd": run.workspace, "approvalPolicy": "never",
                         "model": run.model,
                         "input": [{"type": "text", "text": _reminder_text(run)}]}})
                     continue
-                if thread_usage is not None:
-                    usage = ev.Usage(input_tokens=_reported_count(thread_usage, "inputTokens"),
-                                     output_tokens=_reported_count(thread_usage, "outputTokens"),
-                                     total_tokens=_reported_count(thread_usage, "totalTokens"),
-                                     cache_read_tokens=_reported_count(thread_usage, "cachedInputTokens"),
-                                     reasoning_tokens=_reported_count(thread_usage, "reasoningOutputTokens"),
-                                     turns=1, source="codex_app_server")
-                    if any(getattr(usage, key) is not None for key in
-                           ("input_tokens", "output_tokens", "total_tokens",
-                            "cache_read_tokens", "reasoning_tokens")):
-                        yield usage
+                for usage in _spent(thread_usage):
+                    yield usage
                 yield ev.RunCompleted(final_text=final_text)
                 return
+        # closed without turn/completed: its last error, else (as `codex exec`) its stderr tail
+        with contextlib.suppress(TimeoutError):
+            await asyncio.wait_for(asyncio.shield(stderr_task), _STDERR_DRAIN_S)
+        if quota := _quota_failure(turn_error or {
+                "message": adapter._stderr.decode(errors="replace").strip()}):
+            for usage in _spent(thread_usage):
+                yield usage
+            yield quota
+            return
         raise ClientToolConflict("App Server closed before turn completion")
     except ClientToolCancelled:
+        for usage in _spent(thread_usage):
+            yield usage
         yield ev.RunCancelled()
     except (ClientToolConflict, ValueError, OSError, json.JSONDecodeError) as exc:
+        for usage in _spent(thread_usage):
+            yield usage
         yield ev.RunFailed(error_class="client_tool_protocol", message=str(exc)[:500])
     finally:
         await adapter.cancel()
