@@ -182,6 +182,98 @@ async def test_transport_opens_through_connect(monkeypatch):
     assert out == "session" and connect.await_args.kwargs["api_key"] == "k"
 
 
+# ─── local audio count (a turn whose usageMetadata never arrives) ────────
+
+
+SECOND_IN = bytes(gl.INPUT_RATE_HZ * 2)      # one second of 16-bit mono microphone
+SECOND_OUT = bytes(gl.OUTPUT_RATE_HZ * 2)    # one second of 16-bit mono answer
+
+
+def _frame(*, audio: bytes = b"", usage: tuple[int, int] | None = None) -> dict:
+    msg: dict = {}
+    if audio:
+        part = {"inlineData": {"data": base64.b64encode(audio).decode()}}
+        msg["serverContent"] = {"modelTurn": {"parts": [part]}}
+    if usage:
+        msg["usageMetadata"] = {"promptTokenCount": usage[0], "responseTokenCount": usage[1]}
+    return msg
+
+
+async def _drain(session) -> None:
+    async for _ in session.events():
+        pass
+
+
+async def test_audio_without_any_usage_frame_is_still_counted():
+    session = gl.GeminiLiveSession(FakeSocket([_frame(audio=SECOND_OUT * 2)]), MODEL)
+    await session.send_audio(SECOND_IN)
+    await _drain(session)
+    usage = session.billed_usage()
+    assert (usage.audio_in, usage.audio_out) == (
+        gl.AUDIO_IN_TOKENS_PER_S, 2 * gl.AUDIO_OUT_TOKENS_PER_S)
+    assert (session.usage.tokens_in, session.usage.tokens_out) == (0, 0)   # reported: untouched
+
+
+async def test_the_unfinished_turn_is_added_to_the_reported_ones():
+    ws = FakeSocket([_frame(audio=SECOND_OUT, usage=(500, 200))])
+    session = gl.GeminiLiveSession(ws, MODEL)
+    await session.send_audio(SECOND_IN)
+    await _drain(session)
+    reported = session.billed_usage()
+    assert (reported.audio_in, reported.audio_out) == (500, 200)   # covered: nothing added
+    ws.incoming.append(_frame(audio=SECOND_OUT))                   # next turn, cut off
+    await session.send_audio(SECOND_IN)
+    await _drain(session)
+    usage = session.billed_usage()
+    assert (usage.audio_in, usage.audio_out) == (
+        500 + gl.AUDIO_IN_TOKENS_PER_S, 200 + gl.AUDIO_OUT_TOKENS_PER_S)
+
+
+async def test_the_local_count_wins_when_the_report_is_smaller():
+    session = gl.GeminiLiveSession(FakeSocket([_frame(audio=SECOND_OUT, usage=(3, 4))]), MODEL)
+    await session.send_audio(SECOND_IN)
+    await _drain(session)
+    usage = session.billed_usage()
+    assert (usage.audio_in, usage.audio_out) == (
+        gl.AUDIO_IN_TOKENS_PER_S, gl.AUDIO_OUT_TOKENS_PER_S)
+
+
+async def test_a_call_cut_by_the_time_limit_books_the_audio_heard(monkeypatch):
+    class HangingSocket(FakeSocket):
+        async def recv(self):
+            if not self.incoming:
+                await asyncio.Event().wait()
+            return await super().recv()
+
+    session = gl.GeminiLiveSession(HangingSocket([_frame(audio=SECOND_OUT)]), MODEL)
+    record = AsyncMock(return_value=91)
+    _wire(monkeypatch, picks=[_paid_key()], opener=AsyncMock(return_value=session), record=record)
+    out = await svc.run_live(project=PROJECT, req=_req(max_seconds=0.2),
+                             client=FakeCaller([SECOND_IN], hang=True))
+    heard = gl.LiveUsage(audio_in=gl.AUDIO_IN_TOKENS_PER_S, audio_out=gl.AUDIO_OUT_TOKENS_PER_S)
+    assert out.end_reason == "time_limit"
+    assert (out.tokens_in, out.tokens_out) == (heard.tokens_in, heard.tokens_out)
+    assert record.await_args.kwargs["cost_usd"] == pytest.approx(gl.live_cost(MODEL, heard))
+
+
+@pytest.mark.parametrize("fails_on", ["ready", "greeting"])
+async def test_a_failure_before_the_relay_closes_the_upstream(monkeypatch, fails_on):
+    class Broken(FakeSession):
+        async def send_text(self, text: str) -> None:
+            raise RuntimeError("greeting failed")
+
+    class Gone(FakeCaller):
+        async def send_event(self, event: dict) -> None:
+            raise RuntimeError("caller gone")
+
+    session = (Broken if fails_on == "greeting" else FakeSession)(hang=True)
+    _wire(monkeypatch, picks=[_paid_key()], opener=AsyncMock(return_value=session))
+    with pytest.raises(svc.LiveFailed):
+        await svc.run_live(project=PROJECT, req=_req(greeting="hi"),
+                           client=(Gone if fails_on == "ready" else FakeCaller)())
+    assert session.closed
+
+
 # ─── relay ──────────────────────────────────────────────────────────────
 
 
@@ -214,6 +306,9 @@ class FakeSession:
     async def send_tool_result(self, tool_id: str, result: str) -> bool:
         self.tool_results.append((tool_id, result))
         return True
+
+    def billed_usage(self) -> gl.LiveUsage:
+        return self.usage
 
     async def close(self) -> None:
         self.closed = True

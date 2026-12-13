@@ -156,7 +156,7 @@ services/attempt.py        ONE key attempt: reserve → decrypt → call → rel
   │    ├─ gemini_asr.py            gemini-3.5-transcribe + in-transport fallback
   │    ├─ gemini_tts.py            gemini-3.8-flash-tts (raw HTTP, /v1/speech)
   │    ├─ gemini_tts_stream.py     the same TTS as a stream (raw HTTP, /v1/speech/stream, PCM parts)
-  │    ├─ gemini_live.py           GeminiLiveSession (setup, send_audio, send_text, events, close) / GeminiLiveTransport / connect_gemini_live (WebSocket, /v1/live)
+  │    ├─ gemini_live.py           GeminiLiveSession (setup, send_audio, send_text, events, close, billed_usage; PcmBytes counts sent/received PCM for billing) / GeminiLiveTransport / connect_gemini_live (WebSocket, /v1/live)
   │    ├─ gemini_video.py          gemini-omni-1.2-flash, Interactions API (raw HTTP, /v1/video/jobs): GeminiVideoTransport / generate_via_gemini
   │    └─ decisions.py             OpenRouter decisions endpoint
   ├─ providers/registry.py         ProviderSpec / ModelSpec / ProbeSpec + views (LEAF)

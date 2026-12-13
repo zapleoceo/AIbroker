@@ -4,7 +4,8 @@ A phone call between a caller (the client project relays its microphone) and a
 Gemini Live voice. Same money rules as /v1/speech: PAID gemini keys carrying
 `llm:live` only, the project and key caps apply. The whole session is ONE
 key attempt (services/attempt.py): the reservation covers the longest allowed
-session, the booked cost is what Google reports when the session ends.
+session, the booked cost is what Google reports during it, completed with the
+audio counted locally (a turn cut off by the end of the call is never reported).
 
 Key rotation happens only while connecting: once the session is set up, the
 caller's audio has gone to that key, so a later upstream failure ends the call
@@ -177,16 +178,20 @@ def _session_call(req: LiveRequest, model: str, client: LiveClient, max_seconds:
                                   language=req.language, api_key=plain,
                                   timeout=get_settings().LIVE_CONNECT_TIMEOUT_S,
                                   tools=req.tools or None)
-        await client.send_event({"type": "ready", "model": model, "voice": req.voice,
-                                 "input_rate_hz": INPUT_RATE_HZ,
-                                 "output_rate_hz": OUTPUT_RATE_HZ,
-                                 "max_seconds": max_seconds})
-        if req.greeting and req.greeting.strip():
-            await session.send_text(req.greeting)
+        try:
+            await client.send_event({"type": "ready", "model": model, "voice": req.voice,
+                                     "input_rate_hz": INPUT_RATE_HZ,
+                                     "output_rate_hz": OUTPUT_RATE_HZ,
+                                     "max_seconds": max_seconds})
+            if req.greeting and req.greeting.strip():
+                await session.send_text(req.greeting)
+        except BaseException:
+            await session.close()      # relay, which closes it, was never reached
+            raise
         t0 = time.monotonic()
         transcript, reason = await relay(session, client, max_seconds=max_seconds)
         duration = time.monotonic() - t0
-        usage = session.usage
+        usage = session.billed_usage()
         return (transcript, reason), {
             "model": model, "model_served": session.model_served,
             "tokens_in": usage.tokens_in, "tokens_out": usage.tokens_out,

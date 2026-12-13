@@ -11,7 +11,9 @@ a text record of the call.
 Cost: Live bills per token by modality. Every `usageMetadata` reports the tokens
 of one model turn (the whole context the turn read, so later turns re-bill the
 history); the session total is their sum. Text and audio tokens have separate
-list prices (ModelSpec input/output + audio_input/audio_output).
+list prices (ModelSpec input/output + audio_input/audio_output). A call that ends
+mid-turn never gets that turn's frame, so the session also counts the PCM it
+carried (`GeminiLiveSession.billed_usage`).
 
 `websockets` arrives with `uvicorn[standard]` (the server already depends on it).
 """
@@ -21,7 +23,7 @@ import base64
 import json
 import logging
 from collections.abc import AsyncIterator
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any, Protocol
 
 from aibroker.providers.registry import model_spec
@@ -37,6 +39,7 @@ INPUT_MIME = f"audio/pcm;rate={INPUT_RATE_HZ}"
 # in and 25 out (2026-11 pricing page); 32 in keeps the reservation on the high side.
 AUDIO_IN_TOKENS_PER_S = 32
 AUDIO_OUT_TOKENS_PER_S = 25
+_BYTES_PER_SAMPLE = 2   # mono 16-bit PCM, both directions
 
 
 @dataclass
@@ -76,6 +79,19 @@ def _modality(details: Any, modality: str) -> int | None:
         return None
     return sum(int(d.get("tokenCount") or 0) for d in details
                if isinstance(d, dict) and d.get("modality") == modality)
+
+
+@dataclass
+class PcmBytes:
+    """PCM carried by a session: the caller's audio in, the model's audio out."""
+    heard: int = 0
+    spoken: int = 0
+
+    def usage(self) -> LiveUsage:
+        """The same audio as tokens, at the per-second rates above."""
+        return LiveUsage(
+            audio_in=self.heard * AUDIO_IN_TOKENS_PER_S // (INPUT_RATE_HZ * _BYTES_PER_SAMPLE),
+            audio_out=self.spoken * AUDIO_OUT_TOKENS_PER_S // (OUTPUT_RATE_HZ * _BYTES_PER_SAMPLE))
 
 
 def live_cost(model: str, usage: LiveUsage) -> float:
@@ -200,7 +216,9 @@ class GeminiLiveSession:
     def __init__(self, ws: WebSocketLike, model: str) -> None:
         self.ws = ws
         self.model = model
-        self.usage = LiveUsage()
+        self.usage = LiveUsage()                   # as reported by usageMetadata
+        self._carried = PcmBytes()                 # the whole session
+        self._unreported = PcmBytes()              # since the last usageMetadata
         self.model_served: str | None = None
         self._pending_tools: dict[str, str] = {}   # open tool call id -> function name
 
@@ -217,6 +235,8 @@ class GeminiLiveSession:
 
     async def send_audio(self, pcm: bytes) -> None:
         await self.ws.send(json.dumps(audio_message(pcm)))
+        self._carried.heard += len(pcm)
+        self._unreported.heard += len(pcm)
 
     async def send_text(self, text: str) -> None:
         await self.ws.send(json.dumps(text_message(text)))
@@ -243,14 +263,26 @@ class GeminiLiveSession:
                     return
                 raise
             parsed = parse_server_message(_decode(raw))
-            if parsed.usage:
+            spoken = sum(len(event.audio) for event in parsed.events)
+            self._carried.spoken += spoken
+            self._unreported.spoken += spoken
+            if parsed.usage:       # after the count: it covers this frame's audio too
                 self.usage.add(parsed.usage)
+                self._unreported = PcmBytes()
             for event in parsed.events:
                 if event.kind == "tool_call":
                     self._pending_tools[event.tool_id] = event.name
                 elif event.kind == "tool_cancel":
                     self._pending_tools.pop(event.tool_id, None)
                 yield event
+
+    def billed_usage(self) -> LiveUsage:
+        """What to book. Audio is the larger of the reported tokens plus the audio no
+        frame has covered yet, and the whole session's audio counted locally."""
+        tail, total = self._unreported.usage(), self._carried.usage()
+        return replace(self.usage,
+                       audio_in=max(self.usage.audio_in + tail.audio_in, total.audio_in),
+                       audio_out=max(self.usage.audio_out + tail.audio_out, total.audio_out))
 
     async def close(self) -> None:
         try:
