@@ -342,9 +342,13 @@ writes files into the workspace.
   with the LLM dispatcher, whose claim and stale-requeue SQL exclude `agent:%`.
 - **Refresh proof** (`codex_refresh_proof.PROOF`, a `RefreshProof`: `record`, `covers`, `clear`; single Codex worker only - it is process memory). When a gated run releases the lease on its first model event and the login's `last_refresh` (`CodexCLI.last_refresh`, read once per decision; `refresh_due` decides) did not change during the call, the timestamp is recorded. For `AGENT_CODEX_REFRESH_PROOF_S` (default 1800 s, 0 disables) new runs with the same timestamp skip the gate, but never once it is older than `AGENT_CODEX_REFRESH_PROOF_MAX_AGE_S` (6.5 days): near Codex's own ~8-day interval (UNVERIFIED) every start-up is gated again. Reason: for days between 4 and 8 days every start-up was serialised (prod 2026-10-21: last_refresh 142 h, one run in five waited ~96 s, a 120 s client timed out).
   RESIDUAL RISK: runs that skip the gate hold no lease, so a refresh they trigger - in particular a 401-triggered one, which no timestamp predicts - is not serialised with other runs. The time-based refresh stays under the lease while max_age + window is below Codex's interval.
-- `fail_stale_agent_runs`: a `running` run past `started_at + wall_timeout + 300 s`
-  becomes `run.failed worker_lost`. It is **never re-run** (a CLI run has side effects).
+- `fail_stale_agent_runs`: a `running` run past `started_at + wall_timeout + 300 s` becomes `run.failed worker_lost`, but only when no executor holds a live ownership lease on that attempt: the sweep takes the lease first (atomically) and writes the terminal event while holding it. A live lease leaves the run untouched; a run with no lease row is ended by the deadline as before.
+  It is **never re-run** (a CLI run has side effects).
   The scan selects only `id`, `started_at` and `request->wall_timeout_s`, never whole rows.
+- **Shutdown drain (agent-worker containers).** On SIGTERM (every deploy that rebuilds code) the worker stops claiming and lets runs in flight finish for up to `AGENT_DRAIN_S` (default 180 s; `_drain`). Every execution of a claimed run holds an ownership lease in `agent_session_leases` (`run_ownership`, key from `owner_key`: run id + attempt start), renewed by heartbeat; a clean end deletes it (`delete_lease`). If the lease cannot be assumed ours, the CLI is stopped and nothing is written.
+  When the drain time runs out, the run tasks are cancelled and NOTHING terminal is written. The lease (TTL 120 s) expires only after the old container is gone, so the run is failed about 5 minutes after SIGTERM (the last heartbeat plus the TTL, then the next sweep). A run is never put back into the queue for the CLI. Keep `AGENT_DRAIN_S` below the `stop_grace_period` of 200 s that compose gives the three worker services.
+- **Abandoned runs.** `fail_abandoned_runs` (part of the stale-run sweep, every housekeeping tick, any worker) fails as `run.failed worker_lost` only `running` runs whose ownership lease has expired (`expired_owner_leases`); it takes that lease over atomically and writes the terminal event while holding it, and account strings play no part. A run with no lease row is left to the old deadline reaper (`fail_stale_agent_runs`).
+  Both sweeps use `reap_attempt_session` to acquire the lease generation and lock the current attempt in the transaction that records `worker_lost`. A replacement attempt or live holder keeps running. If the event write fails, the lease takeover rolls back and the next sweep can retry.
 - Reserved interactive slots: `claim_for_lane(capability, free, concurrency)` first claims up to
   `free - reserve` runs of any priority, then the remaining slots interactive-only, where
   `reserve = effective_interactive_reserve(AGENT_INTERACTIVE_RESERVE, concurrency)` (= `min(reserve,
@@ -1095,6 +1099,15 @@ de-duplicated by content. Each is returned by the API as a normal run file under
 `width`, `height` and the content, subject to the usual TTL. `run.completed` events contain only file
 metadata; PNG bytes remain in `deep_jobs.result_meta` until the normal 7-day job purge, even though
 the API hides them after the 1-hour file TTL. A failing export never fails the run.
+The copy into `out/` goes through `_write_out_file`, which never writes through a link the run left in its
+workspace. The workspace is opened once without following links; `out/` is created and opened relative to that
+descriptor, and the file relative to the `out/` descriptor, so swapping either directory for a link after the
+check cannot redirect the write. If the workspace, `out/` or the target is a symlink, `out/` is not a directory,
+or the target is not a regular file, nothing is written: the image is listed with `skipped: "unsafe_path"` and
+no content (path `out/<call id>.png`). An existing regular file at the target is unlinked and recreated, so a
+hardlink to an outside file is replaced, not written into. New files are created with `O_EXCL` and `O_NOFOLLOW`.
+A platform without `dir_fd`, `O_NOFOLLOW` or `O_DIRECTORY` (for example Windows) refuses: every generated image
+is skipped as `unsafe_path`, with no path-based fallback. Other OS errors behave as before.
 **Readiness criterion:** a real decodable PNG (dimensions + sha256 in the run result) that the critic
 receives as an actual image - not a description. Direct worker run `551063`
 met the PNG generation and export criterion. Delivery through the universal

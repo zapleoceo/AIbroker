@@ -258,6 +258,9 @@ class DeepJobRow(Base):
     error_message: Mapped[str | None] = mapped_column(Text)
     # Queue state (migration 009): submit only enqueues; a dispatcher drains.
     retry_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    # Stale reclaims and media parkings after a dead worker (migration 035); capped per capability.
+    worker_deaths: Mapped[int] = mapped_column(Integer, default=0, server_default=text("0"),
+                                               nullable=False)
     run_after: Mapped[datetime | None] = mapped_column(DateTime)   # backoff; NULL = eligible now
     started_at: Mapped[datetime | None] = mapped_column(DateTime)  # claimed → running
     created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now(), nullable=False)
