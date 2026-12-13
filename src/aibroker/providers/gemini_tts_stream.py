@@ -37,6 +37,23 @@ ERROR_BODY_CHARS = 200
 Sink = Callable[[bytes], Awaitable[None]]
 
 
+def error_text(status: int, body: str) -> str:
+    """`gemini-tts <status>: …` with Google's quota id and retry delay up front when the
+    body has them (a 429 names the exhausted quota only deep in its details)."""
+    try:
+        error = json.loads(body).get("error") or {}
+    except (ValueError, AttributeError):
+        return f"gemini-tts {status}: {body[:ERROR_BODY_CHARS]}"
+    found = [str(error.get("status") or "")]
+    for detail in error.get("details") or []:
+        for violation in detail.get("violations") or []:
+            found.append(f"quotaId={violation.get('quotaId')} limit={violation.get('quotaValue')}")
+        if detail.get("retryDelay"):
+            found.append(f"retryDelay={detail['retryDelay']}")
+    found.append(str(error.get("message") or ""))
+    return f"gemini-tts {status}: " + " ".join(f for f in found if f)[:ERROR_BODY_CHARS]
+
+
 def audio_parts(event: dict[str, Any]) -> list[bytes]:
     """The PCM parts of one server-sent event, in order."""
     parts = ((event.get("candidates") or [{}])[0].get("content") or {}).get("parts") or []
@@ -72,8 +89,8 @@ async def _read_stream(url: str, api_key: str, body: dict[str, Any], timeout: fl
         client.stream("POST", url, json=body, headers={"x-goog-api-key": api_key}) as response,
     ):
         if response.status_code >= 400:
-            text = (await response.aread()).decode(errors="replace")[:ERROR_BODY_CHARS]
-            raise RuntimeError(f"gemini-tts {response.status_code}: {text}")
+            text = (await response.aread()).decode(errors="replace")
+            raise RuntimeError(error_text(response.status_code, text))
         async for line in response.aiter_lines():
             if not line.startswith("data:"):
                 continue

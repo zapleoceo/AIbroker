@@ -802,6 +802,11 @@ POST /v1/speech/stream
   `gemini-3.8-flash-lite-tts`, 0.54–0.62 s on `gemini-3.8-flash-tts`. `/v1/speech` returns the whole phrase
   in about 2–3 s.
 - **Price and timeout** as `/v1/speech` (see above); `GEMINI_TTS_TIMEOUT_S` bounds the whole stream.
+- **The key is never parked by a stream failure** (`penalize=False`). Google meters TTS requests per minute
+  per model (10 on tier 1, `quotaId=GenerateRequestsPerMinutePerProjectPerModel`); cooling the paid key on
+  such a 429 would also stop the live calls and voice notes it carries. The failure is booked and answered
+  `502`, its text starting `gemini-tts 429: RESOURCE_EXHAUSTED quotaId=… limit=… retryDelay=…`, and the
+  caller decides what to do (SIM speaks the phrase with the other TTS model).
 
 ### `/v1/speech/jobs` — queued text to speech
 

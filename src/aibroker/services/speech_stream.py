@@ -8,6 +8,11 @@ part while Google generates it (providers/gemini_tts_stream.py).
 Key rotation happens only before the first part reached the caller: after that the
 caller already plays this key's audio, so a later failure ends the stream (booked like
 any failed attempt) instead of starting the phrase again on another key.
+
+A failed attempt never parks the key (`penalize=False`): a phrase stream is short and
+frequent, Google meters TTS requests per minute per model (10 on tier 1), and a cooled
+paid key would also stop the live calls and voice notes it carries. The 429 is booked and
+answered (502 with Google's quota id), and the caller decides (SIM tries the other model).
 """
 from __future__ import annotations
 
@@ -86,6 +91,7 @@ async def run_speech_stream(
             estimated_cost=estimate_speech_cost(use_model, text),
             call=_stream_call(use_model, text, voice, style, started),
             cap_flow=Flow.NEXT_KEY, pinned_model=model, note_affinity=False,
+            penalize=False,
         ))
         if res.flow is Flow.SUCCESS:
             meta = res.meta

@@ -84,9 +84,24 @@ async def test_a_stream_without_usage_is_billed_by_its_audio(monkeypatch):
 
 
 async def test_an_http_error_carries_status_and_body(monkeypatch):
-    _google(monkeypatch, 429, '{"error": {"status": "RESOURCE_EXHAUSTED"}}')
-    with pytest.raises(RuntimeError, match="gemini-tts 429: .*RESOURCE_EXHAUSTED"):
+    _google(monkeypatch, 500, "upstream exploded")
+    with pytest.raises(RuntimeError, match="gemini-tts 500: upstream exploded"):
         await _collect()
+
+
+async def test_a_429_names_the_quota_and_the_retry_delay(monkeypatch):
+    body = json.dumps({"error": {"code": 429, "status": "RESOURCE_EXHAUSTED",
+                                 "message": "You exceeded your current quota " + "x" * 300,
+                                 "details": [
+        {"@type": "type.googleapis.com/google.rpc.QuotaFailure", "violations": [{
+            "quotaId": "GenerateRequestsPerMinutePerProjectPerModel", "quotaValue": "10"}]},
+        {"@type": "type.googleapis.com/google.rpc.RetryInfo", "retryDelay": "23s"}]}})
+    _google(monkeypatch, 429, body)
+    with pytest.raises(RuntimeError) as err:
+        await _collect()
+    text = str(err.value)
+    assert text.startswith("gemini-tts 429: RESOURCE_EXHAUSTED quotaId=GenerateRequests")
+    assert "limit=10" in text and "retryDelay=23s" in text
 
 
 async def test_a_stream_without_audio_raises(monkeypatch):
@@ -173,6 +188,19 @@ async def test_service_does_not_restart_a_phrase_after_audio_went_out(monkeypatc
     with pytest.raises(SpeechFailed, match="after audio"):
         await _run(AsyncMock())
     assert len(calls) == 1
+
+
+async def test_service_never_parks_the_key(monkeypatch):
+    """A per-minute TTS 429 must not cool the paid key that also carries live calls."""
+    async def call(**kw):
+        raise RuntimeError("gemini-tts 429: RESOURCE_EXHAUSTED quotaId=GenerateRequests"
+                           "PerMinutePerProjectPerModel limit=10 retryDelay=23s")
+    _wire(monkeypatch, picks=[_paid_key()], call=call)
+    penalize = AsyncMock(return_value="rate_limit")
+    monkeypatch.setattr("aibroker.services.attempt._penalize", penalize)
+    with pytest.raises(SpeechFailed, match="429"):
+        await _run(AsyncMock())
+    penalize.assert_not_awaited()
 
 
 async def test_service_without_a_paid_key_returns_none(monkeypatch):
