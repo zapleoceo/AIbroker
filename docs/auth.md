@@ -31,17 +31,23 @@ Three independent layers of access. None overlap.
   60 s of future skew tolerated (`auth_session.TG_AUTH_FRESHNESS_S`, `TG_AUTH_SKEW_S`).
 - Single use: a verified payload is accepted once. `session_store.claim_login(proof, *, actor, ip)`
   returns `True` the first time and records it: the SHA-256 digest of the payload hash is stored as the
-  `target` of the `login.success` audit_log row. A Postgres advisory lock makes the check-and-record
-  atomic across workers (`session_store.py`).
+  `target` of the `login.success` audit_log row. It returns `False` if the payload was already used, and
+  `None` when the database cannot answer. The database is the only record of used payloads; no process
+  keeps its own. A Postgres advisory lock makes the check-and-record atomic across workers (`session_store.py`).
   A refused payload (stale, forged, already used, or another user) redirects to
   `/login` with an error.
 - The server clock must be accurate (NTP): a skewed clock makes widget login refuse.
 - On success → `aib_session` cookie with payload `<user_id>.<exp>.<hmac>`
   where `hmac = HMAC-SHA256(SESSION_SECRET, "<user_id>.<exp>")`.
 - TTL: 30 days. `httponly`, `secure`, `samesite=lax`, `path=/`.
-- Store outage: if the database errors or takes more than 3 s, login and valid sessions
-  keep working (fail open). Each worker then enforces single use only from its own memory,
-  bounded by the 5-minute window.
+- Store outage (fail closed): if the database errors or takes more than 3 s, `/api/tg_login`
+  answers `503` as plain text and issues no session; the widget payload is not consumed (unless
+  the write itself succeeded late). Cookie-authenticated non-GET/HEAD/OPTIONS requests answer
+  `503` as plain text and change nothing (`StoreUnavailable` in `auth_session.py`, answered by
+  `main.py`); the same-origin `403` still applies first. Cookie-authenticated reads continue against
+  `session_store.last_known_cutoff()`, the newest cutoff this worker has seen. A freshly started
+  worker has seen none, so an already logged-out cookie can read until the store is back.
+  `X-Admin-Key` requests are unaffected.
 - CSRF: `samesite=lax` alone lets sibling subdomains post with the cookie, so
   a cookie session may change state only from our own origin. `require_same_origin`
   (`auth_session.py`) answers 403 `cross-origin request refused` to any non-GET/HEAD/OPTIONS
@@ -50,20 +56,21 @@ Three independent layers of access. None overlap.
   `require_owner_session` applies it to cookie sessions; an `X-Admin-Key` is exempt.
   Consequence: `PUBLIC_HOST` must equal the host the dashboard is opened on. Scripts that
   post with only a cookie must send an `Origin` header.
-- `POST /logout` is covered by the same-origin check and always deletes the cookie and
-  redirects to `/login`. A caller with a live session cookie (or `X-Admin-Key`) also ends
-  **all** sessions issued so far: a `session.revoke` audit_log row stores the cutoff (Unix
-  second), and any cookie issued at or before it is rejected. The logout path calls
-  `session_store.revoke_sessions(*, actor, ip)`, which returns `False` if only this worker
-  learned of the cutoff. Without a live session, logout only clears the cookie. `GET /logout`
-  does not log out (2026-10-02) — it just redirects to `/dashboard`.
+- `POST /logout` is covered by the same-origin check and always deletes the cookie. A caller
+  with a live session cookie (or `X-Admin-Key`) also ends **all** sessions issued so far: a
+  `session.revoke` audit_log row stores the cutoff (Unix second), and any cookie issued at or
+  before it is rejected. The logout path calls `session_store.revoke_sessions(*, actor, ip)`,
+  which returns `False` when nothing was revoked because the store is unavailable. In that case
+  the response is `503` as plain text: this browser is signed out, the other sessions were NOT
+  revoked. Sign in and log out again once the store is back. Without a live session, logout only
+  clears the cookie and redirects to `/login`. `GET /logout` does not log out (2026-10-02) — it
+  just redirects to `/dashboard`.
 - Cookie format is unchanged, so sessions issued before this mechanism stay valid until
   the next logout. On every cookie-authenticated request, `session_store.revoked_before()`
-  (async, returns the Unix-second cutoff, `0` when no logout has happened) is compared with
-  the cookie's issue time.
-- Revocation during a store outage: the worker uses the last cutoff it saw. A logout
-  applied only by that worker is lost on restart, and `/login` then shows that other
-  sessions could not be revoked.
+  (async, returns the Unix-second cutoff, `0` when no logout has happened, `None` when the store
+  cannot be read) is compared with the cookie's issue time.
+- No logout is recorded in process memory: a logout counts only once its `session.revoke` row is
+  written. A worker never reports a revocation it could not store.
 - Retention: `AUDIT_RETENTION_DAYS` (default 365) must stay above the 30-day cookie
   lifetime, or the login and revoke records would be purged while sessions still exist.
 - Redis is not used for this state (it is optional, evicts, and is not persisted).

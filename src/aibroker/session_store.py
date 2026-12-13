@@ -2,9 +2,10 @@
 logout cutoff, kept as audit_log rows in Postgres. Redis is not used: it is optional,
 evicts and is not persisted, so a logout could be forgotten.
 
-A store outage never blocks the owner. Each worker falls back to what it remembers: a
-used payload is refused by that worker (others only until the freshness window closes),
-and sessions stay valid unless this worker already knows they were revoked.
+Fail-closed: when the database errors or hangs, the functions say so (None / False) and
+the callers issue and change nothing. Each worker only remembers the last logout cutoff
+it saw, so reads with a session cookie keep working during an outage. X-Admin-Key never
+depends on this store.
 """
 from __future__ import annotations
 
@@ -21,24 +22,21 @@ from aibroker.db.models import AuditLogRow
 log = logging.getLogger(__name__)
 
 STORE_TIMEOUT_S = 3.0      # a hung database counts as down
-_USED_TTL_S = 3600.0       # in memory; well past the login freshness window
 _LOGIN = "login.success"
 _REVOKE = "session.revoke"
 _IP_LEN = 45    # audit_log.ip; X-Forwarded-For is caller-supplied, a long one must not fail the write
 
-_used: dict[str, float] = {}
 _revoked_before = 0
 
 
 def reset() -> None:
     """Forget the in-memory state (tests)."""
     global _revoked_before
-    _used.clear()
     _revoked_before = 0
 
 
 def _unavailable(exc: Exception) -> None:
-    log.warning("session store unavailable (%s); using this worker's memory", type(exc).__name__)
+    log.warning("session store unavailable (%s)", type(exc).__name__)
 
 
 async def _claim_row(digest: str, actor: str, ip: str | None) -> bool:
@@ -54,20 +52,15 @@ async def _claim_row(digest: str, actor: str, ip: str | None) -> bool:
     return True
 
 
-async def claim_login(proof: str, *, actor: str, ip: str | None) -> bool:
-    """True the first time a verified login payload is presented; records the login."""
+async def claim_login(proof: str, *, actor: str, ip: str | None) -> bool | None:
+    """True the first time a verified login payload is presented (records the login),
+    False if it was used before, None if that cannot be checked."""
     digest = hashlib.sha256(proof.encode()).hexdigest()
-    now = time.monotonic()
-    for key in [k for k, expires in _used.items() if expires <= now]:
-        del _used[key]
-    if digest in _used:
-        return False
-    _used[digest] = now + _USED_TTL_S    # before the first await: atomic within a worker
     try:
         return await asyncio.wait_for(_claim_row(digest, actor, ip), STORE_TIMEOUT_S)
     except Exception as e:
         _unavailable(e)
-        return True
+        return None
 
 
 async def _read_cutoff() -> int:
@@ -78,15 +71,21 @@ async def _read_cutoff() -> int:
         return int(row.scalar() or 0)
 
 
-async def revoked_before() -> int:
-    """Sessions issued at or before this Unix second are dead (0: no logout yet)."""
+async def revoked_before() -> int | None:
+    """Sessions issued at or before this Unix second are dead (0: no logout yet).
+    None if the store cannot be read now: see last_known_cutoff()."""
     global _revoked_before
     try:
         stored = await asyncio.wait_for(_read_cutoff(), STORE_TIMEOUT_S)
     except Exception as e:
         _unavailable(e)
-    else:
-        _revoked_before = max(_revoked_before, stored)
+        return None
+    _revoked_before = max(_revoked_before, stored)
+    return _revoked_before
+
+
+def last_known_cutoff() -> int:
+    """The newest cutoff this worker has seen; good enough for reads only."""
     return _revoked_before
 
 
@@ -96,13 +95,13 @@ async def _write_cutoff(cutoff: int, actor: str, ip: str | None) -> None:
 
 
 async def revoke_sessions(*, actor: str, ip: str | None) -> bool:
-    """End every session issued until now. False: only this worker knows about it."""
+    """End every session issued until now. False: nothing was revoked."""
     global _revoked_before
     cutoff = int(time.time())
-    _revoked_before = max(_revoked_before, cutoff)
     try:
         await asyncio.wait_for(_write_cutoff(cutoff, actor, ip), STORE_TIMEOUT_S)
     except Exception as e:
         _unavailable(e)
         return False
+    _revoked_before = max(_revoked_before, cutoff)
     return True

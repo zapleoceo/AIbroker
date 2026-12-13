@@ -1,19 +1,24 @@
-"""Login payloads work once and only while fresh; logout ends sessions server-side."""
+"""Login payloads work once and only while fresh; logout ends sessions server-side; with the
+store down nothing is issued or changed (fail-closed).
+
+audit_log is made writable on SQLite (writable_audit_log), so every test goes through the
+database. Only the simultaneous-claim test is Postgres-only."""
 from __future__ import annotations
 
 import asyncio
 import hashlib
 import hmac
+import importlib.util
 import logging
 import os
 import time
+from contextlib import contextmanager
 
 import pytest
-import pytest_asyncio
 from fastapi.testclient import TestClient
-from sqlalchemy import select, text
+from sqlalchemy import select
 
-from aibroker import session_store
+from aibroker import auth_session, session_store
 from aibroker.auth_session import (
     COOKIE_NAME,
     SESSION_TTL_S,
@@ -24,26 +29,16 @@ from aibroker.auth_session import (
 )
 from aibroker.config import get_settings
 from aibroker.db import get_session
-from aibroker.db.models import AuditLogRow
+from aibroker.db.models import ApiKeyRow, AuditLogRow
 from aibroker.main import app
+from aibroker.routes import dashboard
 from tests import dash_seed as ds
 
 ON_SQLITE = "sqlite" in os.environ.get("DATABASE_URL", "")
 BOT = "111:test-token"
+pytestmark = pytest.mark.usefixtures("writable_audit_log")
 
 client = TestClient(app, headers=ds.same_origin())
-
-
-@pytest_asyncio.fixture(autouse=True)
-async def _writable_audit_log(db):
-    """SQLite autoincrements only an INTEGER primary key; audit_log declares BIGINT."""
-    if ON_SQLITE:
-        async with get_session() as s:
-            await s.execute(text("DROP TABLE audit_log"))
-            await s.execute(text(
-                "CREATE TABLE audit_log (id INTEGER PRIMARY KEY, actor VARCHAR(100) NOT NULL, "
-                "action VARCHAR(50) NOT NULL, target VARCHAR(120), metadata JSON NOT NULL, "
-                "ip VARCHAR(45), created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP)"))
 
 
 @pytest.fixture(autouse=True)
@@ -90,17 +85,24 @@ def _as(cookie: str) -> dict[str, str]:
     return {"Cookie": f"{COOKIE_NAME}={cookie}"}
 
 
+def _post(headers: dict[str, str]):
+    client.cookies.clear()
+    return client.post("/dashboard/keys/1/disable", headers=headers, follow_redirects=False)
+
+
+def _key_active() -> bool:
+    async def _q():
+        async with get_session() as s:
+            return (await s.get(ApiKeyRow, 1)).is_active
+    return ds.run(_q())
+
+
 def _rows(action: str) -> list[AuditLogRow]:
     async def _q():
         async with get_session() as s:
             return list((await s.execute(
                 select(AuditLogRow).where(AuditLogRow.action == action))).scalars())
     return ds.run(_q())
-
-
-def _new_worker() -> None:
-    """What another uvicorn worker (or a restart) knows in memory: nothing."""
-    session_store.reset()
 
 
 # ─── A login payload is short-lived and single-use ──────────────────────────
@@ -130,13 +132,6 @@ def test_payload_logs_in_once():
     assert "set-cookie" not in r.headers
 
 
-def test_used_payload_is_refused_by_another_worker():
-    data = _payload()
-    _cookie(data)
-    _new_worker()
-    assert "set-cookie" not in _login(data).headers
-
-
 def test_padding_the_query_does_not_make_a_used_payload_new():
     """Empty params are outside the signature; the identity is the signature."""
     data = _payload()
@@ -159,12 +154,6 @@ def test_an_oversized_forwarded_address_is_cut_to_the_column_width():
     assert row.ip == "a" * 45
 
 
-async def test_memory_admits_one_of_two_simultaneous_claims():
-    got = await asyncio.gather(*(session_store.claim_login("p", actor="tg:1", ip=None)
-                                 for _ in range(2)))
-    assert sorted(got) == [False, True]
-
-
 @pytest.mark.skipif(ON_SQLITE, reason="advisory lock is Postgres-only")
 async def test_database_admits_one_of_many_simultaneous_claims():
     got = await asyncio.gather(*(session_store._claim_row("d", "tg:1", None)
@@ -175,12 +164,12 @@ async def test_database_admits_one_of_many_simultaneous_claims():
 # ─── Logout revokes server-side ─────────────────────────────────────────────
 
 
-def test_logout_kills_every_session_on_every_worker():
+def test_logout_kills_every_session():
     first, second = _cookie(_payload(2)), _cookie(_payload(1))
     assert _status(first) == _status(second) == 200
     r = _logout(_as(first))
     assert r.headers["location"] == "/login"
-    _new_worker()
+    session_store.reset()                                     # a restart remembers nothing
     assert _status(first) == _status(second) == 303
     assert len(_rows("session.revoke")) == 1
 
@@ -189,7 +178,6 @@ def test_login_right_after_logout_works():
     old = _cookie(_payload(1))
     _logout(_as(old))
     new = _cookie(_payload())
-    _new_worker()
     assert _status(new) == 200
     assert _status(old) == 303
 
@@ -197,9 +185,7 @@ def test_login_right_after_logout_works():
 def test_revoked_cookie_cannot_post():
     cookie = _cookie()
     _logout(_as(cookie))
-    client.cookies.clear()
-    r = client.post("/dashboard/keys/1/disable", headers=_as(cookie), follow_redirects=False)
-    assert r.status_code == 401
+    assert _post(_as(cookie)).status_code == 401
 
 
 def test_logout_without_a_live_session_revokes_nothing():
@@ -227,11 +213,63 @@ def test_cookie_format_is_unchanged_so_existing_sessions_survive_the_upgrade():
     assert _status(f"{payload}.{sig}") == 200
 
 
-# ─── Store outage: the owner stays able to log in ───────────────────────────
+# ─── Two workers: separate memory, one database ─────────────────────────────
+
+
+def _load_worker():
+    """A second copy of session_store: its own in-memory state, the same database."""
+    spec = importlib.util.spec_from_file_location("session_store_copy", session_store.__file__)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+@pytest.fixture
+def workers(monkeypatch):
+    """(a, b, on): requests made inside `with on(worker):` are served with that worker's state."""
+    @contextmanager
+    def on(worker):
+        with monkeypatch.context() as m:
+            m.setattr(auth_session, "session_store", worker)
+            m.setattr(dashboard, "session_store", worker)
+            yield
+
+    return _load_worker(), _load_worker(), on
+
+
+def test_payload_claimed_on_one_worker_is_refused_on_the_other(workers):
+    a, b, on = workers
+    data = _payload()
+    with on(a):
+        _cookie(data)
+    with on(b):
+        r = _login(data)
+    assert r.headers["location"].startswith("/login?error=Login+link+already+used")
+    assert "set-cookie" not in r.headers
+    assert len(_rows("login.success")) == 1
+
+
+def test_logout_on_one_worker_revokes_the_session_on_the_other(workers):
+    a, b, on = workers
+    with on(a):
+        cookie = _cookie()
+    with on(b):
+        assert _status(cookie) == 200
+    with on(a):
+        assert _logout(_as(cookie)).headers["location"] == "/login"
+    with on(b):
+        assert _status(cookie) == 303
+        assert _post(_as(cookie)).status_code == 401
+    assert b._revoked_before == a._revoked_before > 0
+    assert session_store._revoked_before == 0                 # neither used the app's own copy
+
+
+# ─── Store down: nothing is issued or changed (fail-closed) ─────────────────
 
 
 @pytest.fixture(params=["error", "hang"])
-def outage(request, monkeypatch):
+def take_down(request, monkeypatch):
+    """Call it to make the session store fail or hang; the rest of the database stays up."""
     def _broken():
         if request.param == "error":
             raise OSError("database down")
@@ -244,39 +282,113 @@ def outage(request, monkeypatch):
                 return False
         return _Hang()
 
-    monkeypatch.setattr(session_store, "get_session", _broken)
-    monkeypatch.setattr(session_store, "STORE_TIMEOUT_S", 0.05)
+    real = session_store.get_session, session_store.STORE_TIMEOUT_S
+
+    def _set(get_session, timeout_s):
+        monkeypatch.setattr(session_store, "get_session", get_session)
+        monkeypatch.setattr(session_store, "STORE_TIMEOUT_S", timeout_s)
+
+    def _take_down():
+        _set(_broken, 0.05)
+
+    _take_down.restore = lambda: _set(*real)
+    return _take_down
 
 
-def test_outage_does_not_block_login_or_a_live_session(outage, caplog):
+def _refused(r, *said: str) -> None:
+    assert r.status_code == 503
+    assert r.headers["content-type"].startswith("text/plain")
+    assert "database" in r.text and "unavailable" in r.text
+    for words in said:
+        assert words in r.text
+
+
+def test_store_down_login_is_refused_and_the_payload_is_not_spent(take_down, caplog):
+    data = _payload()
     with caplog.at_level(logging.WARNING, logger="aibroker.session_store"):
-        data = _payload()
-        cookie = _cookie(data)
-        assert _status(cookie) == 200
-        assert "set-cookie" not in _login(data).headers      # this worker still remembers
+        take_down()
+        r = _login(data)
+    _refused(r, "no session was issued")
+    assert "set-cookie" not in r.headers
     assert "session store unavailable" in caplog.text
     assert data["hash"] not in caplog.text
+    take_down.restore()
+    _cookie(data)
 
 
-def test_outage_logout_says_it_is_local_only(outage):
+def test_login_is_refused_when_only_the_claim_cannot_be_written(monkeypatch):
+    async def _broken(*args):
+        raise OSError("read-only database")
+
+    monkeypatch.setattr(session_store, "_claim_row", _broken)
+    r = _login(_payload())
+    _refused(r, "no session was issued")
+    assert "set-cookie" not in r.headers
+
+
+def test_store_down_cookie_post_is_refused_and_changes_nothing(take_down):
+    ds.seed(ds.key(1, "gemini", "k"))
     cookie = _cookie()
+    take_down()
+    _refused(_post(_as(cookie)), "Nothing was changed")
+    assert _key_active()
+
+
+def test_store_down_does_not_change_the_same_origin_rule(take_down):
+    ds.seed(ds.key(1, "gemini", "k"))
+    cookie = _cookie()
+    take_down()
+    assert _post({**_as(cookie), "Origin": "https://evil.example"}).status_code == 403
+    assert _key_active()
+
+
+def test_store_down_reads_use_the_last_known_cutoff(take_down):
+    revoked = _cookie(_payload(2))
+    _logout(_as(revoked))
+    live = _cookie(_payload())
+    assert _status(live) == 200
+    take_down()
+    assert _status(live) == 200
+    assert _status(revoked) == 303
+
+
+def test_store_down_logout_reports_failure_and_revokes_nothing(take_down):
+    cookie = _cookie()
+    take_down()
     r = _logout(_as(cookie))
-    assert r.headers["location"].startswith("/login?error=")
+    _refused(r, "NOT revoked")
     assert "Max-Age=0" in r.headers["set-cookie"]
-    assert _status(cookie) == 303                            # revoked on this worker
+    take_down.restore()
+    assert _status(cookie) == 200                             # any copy of it is still live
+    assert not _rows("session.revoke")
 
 
-def test_known_revocation_survives_a_later_outage(monkeypatch):
+def test_logout_that_cannot_be_written_reports_failure(monkeypatch):
     cookie = _cookie()
-    _logout(_as(cookie))
-    _new_worker()
-    assert _status(cookie) == 303                            # read from the store, then cached
 
-    def _down():
-        raise OSError("database down")
+    async def _broken(*args):
+        raise OSError("read-only database")
 
-    monkeypatch.setattr(session_store, "get_session", _down)
-    assert _status(cookie) == 303
+    monkeypatch.setattr(session_store, "_write_cutoff", _broken)
+    r = _logout(_as(cookie))
+    _refused(r, "NOT revoked")
+    assert "Max-Age=0" in r.headers["set-cookie"]
+    assert _status(cookie) == 200
+
+
+def test_store_down_logout_without_a_session_only_clears_the_cookie(take_down):
+    take_down()
+    assert _logout({}).headers["location"] == "/login"
+
+
+def test_store_down_admin_key_is_unaffected(take_down):
+    ds.seed(ds.key(1, "gemini", "k"))
+    admin = {"X-Admin-Key": get_settings().ADMIN_KEY}
+    take_down()
+    assert client.get("/dashboard/settings", headers=admin, follow_redirects=False).status_code == 200
+    assert _post(admin).status_code == 303
+    assert not _key_active()
+    _refused(_logout(admin), "NOT revoked")                   # but it cannot claim a revocation
 
 
 def test_fresh_cookie_has_the_full_lifetime():

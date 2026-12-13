@@ -394,7 +394,7 @@ def test_fetch_projects_and_keys_return_seeded_rows():
 # ─── Logout ─────────────────────────────────────────────────────────────────
 
 
-def test_logout_clears_cookie():
+def test_logout_clears_cookie(writable_audit_log):
     """Logout is POST-only since 2026-10-02 (a GET could be fired cross-site)."""
     r = client.post("/logout", cookies=_logged_in_cookies(), follow_redirects=False)
     assert r.status_code == 303

@@ -103,6 +103,22 @@ def _reset_session_store():
     session_store.reset()
 
 
+@pytest_asyncio.fixture
+async def writable_audit_log(db):
+    """SQLite autoincrements only an INTEGER primary key and audit_log declares BIGINT, so
+    ORM inserts into it fail there. Opt in where a login or logout must really be stored."""
+    if _IS_PG:
+        return
+    from sqlalchemy import text
+
+    async with engine_mod._engine.begin() as conn:
+        await conn.execute(text("DROP TABLE audit_log"))
+        await conn.execute(text(
+            "CREATE TABLE audit_log (id INTEGER PRIMARY KEY, actor VARCHAR(100) NOT NULL, "
+            "action VARCHAR(50) NOT NULL, target VARCHAR(120), metadata JSON NOT NULL, "
+            "ip VARCHAR(45), created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP)"))
+
+
 _SQLITE_TEMPLATE: list = []
 
 
