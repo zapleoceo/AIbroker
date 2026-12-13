@@ -7,13 +7,14 @@ import base64
 import inspect
 import os
 import re
-from datetime import timedelta
+from dataclasses import replace
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
-from sqlalchemy import insert, select
+from sqlalchemy import insert, select, update
 
 from aibroker.agent import events as ev
 from aibroker.agent import worker
@@ -21,7 +22,7 @@ from aibroker.agent.adapter import ModelInfo
 from aibroker.agent.constants import AGENT_SCOPE
 from aibroker.agent.executor import ExecConfig, execute_run
 from aibroker.agent.fake import FakeAgentCLI
-from aibroker.agent.lock import session_lock
+from aibroker.agent.lock import acquire_lease, owner_key, session_lock
 from aibroker.agent.registry import clear_adapters, register_adapter
 from aibroker.agent.runs import (
     RunConflict,
@@ -35,7 +36,7 @@ from aibroker.agent.workspace import collect_files, create_workspace
 from aibroker.auth import generate_project_key, hash_project_key
 from aibroker.config import get_settings
 from aibroker.db import get_session
-from aibroker.db.models import AgentRunRow, DeepJobRow, ProjectRow
+from aibroker.db.models import AgentRunRow, AgentSessionLeaseRow, DeepJobRow, ProjectRow
 
 _PID = [9000]
 
@@ -620,7 +621,7 @@ async def test_append_event_loads_the_job_request_only_where_it_is_read():
         await append_event(rid, ev.MessageDelta(text="late"))
 
 
-# --- shutdown (deploy) and start-up of a dedicated worker -------------------
+# --- shutdown (deploy) and runs whose executor is gone ----------------------
 
 
 def _dedicated(monkeypatch, cfg, account: str, fake) -> None:
@@ -641,20 +642,45 @@ async def _queued(account: str, **kw) -> int:
     return rid
 
 
+async def _claimed(account: str, **kw) -> int:
+    """A run as a worker holds it after claiming: running, with its start time."""
+    rid = await _run(account=account, **kw)
+    async with get_session() as s:
+        (await s.get(DeepJobRow, rid)).started_at = datetime.now(UTC).replace(tzinfo=None)
+    return rid
+
+
+async def _until(condition) -> None:
+    for _ in range(250):
+        if condition():
+            return
+        await asyncio.sleep(0.02)
+    raise AssertionError("timed out waiting")
+
+
+async def _owner_leases(rid: int) -> list[AgentSessionLeaseRow]:
+    async with get_session() as s:
+        return list((await s.execute(select(AgentSessionLeaseRow).where(
+            AgentSessionLeaseRow.run_id == rid,
+            AgentSessionLeaseRow.session_id.startswith("__run__:", autoescape=True)))).scalars())
+
+
+async def _expire_owner_lease(rid: int) -> None:
+    """What the passing of the TTL does once nobody renews."""
+    async with get_session() as s:
+        await s.execute(update(AgentSessionLeaseRow).where(AgentSessionLeaseRow.run_id == rid)
+                        .values(lease_until=datetime(2000, 1, 1)))
+
+
 async def _stop_during_a_run(monkeypatch, cfg, account, fake, *, drain_s, client_job=None):
     """Start the worker, stop it as soon as the run is underway, return the run id."""
     _dedicated(monkeypatch, cfg, account, fake)
     stop, wake = asyncio.Event(), asyncio.Event()
-    task = asyncio.create_task(
-        worker.agent_worker_loop(stop, wake, sole_worker=True, drain_s=drain_s))
-    await asyncio.sleep(0.2)                       # start-up sweep done before the run exists
+    task = asyncio.create_task(worker.agent_worker_loop(stop, wake, drain_s=drain_s))
+    await asyncio.sleep(0.2)
     rid = await _queued(account, client_job=client_job)
     wake.set()
-    for _ in range(200):
-        if fake.started is not None:
-            break
-        await asyncio.sleep(0.02)
-    assert fake.started is not None, "the run never started"
+    await _until(lambda: fake.started is not None)
     stop.set()
     await asyncio.wait_for(task, timeout=10)
     return rid
@@ -665,15 +691,28 @@ async def test_shutdown_lets_a_run_in_flight_finish(monkeypatch, cfg):
     rid = await _stop_during_a_run(monkeypatch, cfg, "drain-ok", fake, drain_s=10)
     run, job = await _row(rid)
     assert (run.outcome, job.status) == ("completed", "done")
+    assert await _owner_leases(rid) == []          # a clean end leaves no lease behind
 
 
-async def test_shutdown_past_the_drain_time_stops_the_cli_and_fails_the_run(monkeypatch, cfg):
+async def test_past_the_drain_time_the_cli_is_stopped_and_nothing_terminal_is_written(
+        monkeypatch, cfg):
+    """No terminal status while the process that ran the CLI may still be alive: the lease is
+    left to expire, and only then is the run failed. It never goes back to the queue."""
     fake = FakeAgentCLI([ev.MessageDelta(text="a"), ("hang",)])
     rid = await _stop_during_a_run(monkeypatch, cfg, "drain-over", fake, drain_s=0.2)
     run, job = await _row(rid)
     assert fake.cancel_calls >= 1
+    assert (run.outcome, job.status) == (None, "running")
+    assert len(await _owner_leases(rid)) == 1
+    assert await worker.claim_agent_runs("agent:codex", 5) == []
+    assert await worker.fail_abandoned_runs() == 0          # not expired yet
+
+    await _expire_owner_lease(rid)
+    assert await worker.fail_abandoned_runs() == 1
+    run, job = await _row(rid)
     assert (run.outcome, job.status) == ("failed", "error")
     assert (await _types(rid))[-1] == "run.failed"
+    assert await _owner_leases(rid) == [] and await worker.fail_abandoned_runs() == 0
 
 
 async def test_a_subscription_first_job_cut_off_by_shutdown_goes_back_to_the_api(monkeypatch, cfg):
@@ -684,31 +723,59 @@ async def test_a_subscription_first_job_cut_off_by_shutdown_goes_back_to_the_api
     fake = FakeAgentCLI([("hang",)])
     rid = await _stop_during_a_run(monkeypatch, cfg, "drain-sf", fake, drain_s=0.2,
                                    client_job=client_job)
+    await _expire_owner_lease(rid)
+    assert await worker.fail_abandoned_runs() == 1
     _run_row, job = await _row(rid)
     assert (job.capability, job.status) == ("chat:fast", "pending")
 
 
-async def test_a_starting_worker_fails_the_orphans_of_its_own_login_only(monkeypatch, cfg):
-    """A killed worker leaves its runs `running`; they used to hang there until the wall
-    timeout (up to 35 minutes)."""
-    mine, other = await _run(account="boot-me"), await _run(account="boot-other")
-    waiting = await _queued("boot-me", task="later")
-    monkeypatch.setattr(get_settings(), "AGENT_ACCOUNT_ID", "boot-me")
-    assert await worker.fail_orphaned_runs(("agent:codex",)) == 1
-    assert (await _row(mine))[1].status == "error"
-    assert (await _row(other))[1].status == "running"
-    assert (await _row(waiting))[1].status == "pending"
-    assert await worker.fail_orphaned_runs(("agent:claude",)) == 0
+async def test_a_live_executor_is_never_swept_whatever_its_account_is(cfg):
+    """Ownership is the lease, not the account string: two runs of one login, one executing and
+    one abandoned - only the abandoned one fails, with AGENT_ACCOUNT_ID empty or not."""
+    live, dead = await _claimed("same-login"), await _claimed("same-login", task="dead")
+    fake = _use(FakeAgentCLI([("hang",)]))
+    running = asyncio.create_task(execute_run(live, cfg))
+    await _until(lambda: fake.started is not None)
+    async with get_session() as s:
+        started = (await s.get(DeepJobRow, dead)).started_at
+    assert await acquire_lease("same-login", owner_key(dead, started), dead, 0.01) is not None
+    await asyncio.sleep(0.05)
+
+    assert await worker.fail_abandoned_runs() == 1
+    assert (await _row(dead))[1].status == "error"
+    assert (await _row(live))[1].status == "running" and fake.cancel_calls == 0
+    running.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await running
 
 
-def test_the_api_process_neither_sweeps_nor_cancels_runs():
-    """Its two uvicorn processes each run a lane: a start-up sweep there would fail the
-    sibling's runs, so both behaviours are opt-in."""
-    params = inspect.signature(worker.agent_worker_loop).parameters
-    assert params["sole_worker"].default is False and params["drain_s"].default is None
+async def test_a_running_run_without_a_lease_is_left_to_the_deadline_reaper(cfg):
+    rid = await _claimed("no-lease")
+    assert await worker.fail_abandoned_runs() == 0
+    assert (await _row(rid))[1].status == "running"
 
 
-def test_compose_gives_every_agent_worker_longer_than_the_drain():
+async def test_losing_the_ownership_lease_stops_the_cli_and_writes_nothing(cfg):
+    rid = await _claimed("lost-owner")
+    fake = _use(FakeAgentCLI([("hang",)]))
+    running = asyncio.create_task(execute_run(rid, replace(cfg, lease_heartbeat_s=0.05)))
+    await _until(lambda: fake.started is not None)
+    async with get_session() as s:                       # another process took the run over
+        await s.execute(update(AgentSessionLeaseRow).where(AgentSessionLeaseRow.run_id == rid)
+                        .values(fence=AgentSessionLeaseRow.fence + 1))
+    assert await asyncio.wait_for(running, timeout=5) is None
+    run, job = await _row(rid)
+    assert fake.cancel_calls >= 1 and (run.outcome, job.status) == (None, "running")
+
+
+def test_the_api_process_does_not_cancel_its_runs():
+    assert inspect.signature(worker.agent_worker_loop).parameters["drain_s"].default is None
+
+
+def test_the_grace_period_and_the_lease_outlive_the_drain():
+    """The container must live past the drain, and the lease of a run cut off at the end of the
+    drain must not expire before the container is killed."""
+    s = get_settings()
     compose = (Path(__file__).resolve().parents[1] / "docker-compose.yml").read_text(encoding="utf-8")
     services = re.split(r"^  ([a-z0-9-]+):\n", compose, flags=re.M)
     blocks = dict(zip(services[1::2], services[2::2], strict=False))
@@ -716,4 +783,6 @@ def test_compose_gives_every_agent_worker_longer_than_the_drain():
     assert len(workers) == 3
     for name in workers:
         grace = int(re.search(r"stop_grace_period: (\d+)s", blocks[name]).group(1))
-        assert grace > get_settings().AGENT_DRAIN_S, name
+        assert grace > s.AGENT_DRAIN_S, name
+        margin = s.AGENT_SESSION_LEASE_TTL_S - s.AGENT_SESSION_LEASE_HEARTBEAT_S
+        assert grace - s.AGENT_DRAIN_S < margin, name

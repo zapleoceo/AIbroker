@@ -58,8 +58,7 @@ async def run_worker() -> None:
     # login health + dashboard re-login: separate task, so a sign-in never blocks a run
     login = asyncio.create_task(login_loop(stop, caps))
     try:
-        await agent_worker_loop(stop, wake, sole_worker=True,
-                                drain_s=get_settings().AGENT_DRAIN_S)
+        await agent_worker_loop(stop, wake, drain_s=get_settings().AGENT_DRAIN_S)
     finally:
         access.cancel()
         login.cancel()

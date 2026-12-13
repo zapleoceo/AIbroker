@@ -18,6 +18,9 @@ no session-level state of any kind.
   lease was taken over - a zombie worker can never write after its successor started;
 - release: the row is expired in place (never deleted), so the fence counter survives and a
   later holder always gets a larger token.
+
+The same table also records who is EXECUTING a run (`run_ownership`, one key per claimed
+attempt). There an expired row is the proof that the executor is gone; a clean end deletes it.
 """
 from __future__ import annotations
 
@@ -170,6 +173,62 @@ async def _heartbeat(lease: Lease, ttl_s: float, every_s: float) -> None:
                       lease.account_id, lease.session_id, lease.run_id, ttl_s)
             lease.lost.set()
             return
+
+
+_OWNER_PREFIX = "__run__:"
+
+
+def owner_key(run_id: int, started_at: datetime | None) -> str:
+    """The lease key of one claimed attempt of a run: a later attempt has another key."""
+    attempt = started_at.strftime("%Y%m%d%H%M%S%f") if started_at else "0"
+    return f"{_OWNER_PREFIX}{run_id}:{attempt}"
+
+
+async def delete_lease(lease: Lease) -> None:
+    """Remove the row of this exact lease (ownership rows do not need their fence afterwards)."""
+    async with get_session() as s:
+        await s.execute(text(
+            "DELETE FROM agent_session_leases "
+            "WHERE account_id = :a AND session_id = :s AND run_id = :r AND fence = :f"),
+            {"a": lease.account_id, "s": lease.session_id, "r": lease.run_id, "f": lease.fence})
+
+
+async def expired_owner_leases() -> list[tuple[str, str, int]]:
+    """(account_id, lease key, run_id) of every run whose executor stopped renewing."""
+    async with get_session() as s:
+        now, _until, _past, params = _clock(s, 0)
+        rows = await s.execute(text(
+            "SELECT account_id, session_id, run_id FROM agent_session_leases "
+            f"WHERE substr(session_id, 1, {len(_OWNER_PREFIX)}) = :prefix AND lease_until < {now}"),
+            {"prefix": _OWNER_PREFIX, **params})
+        return [(r[0], r[1], int(r[2])) for r in rows]
+
+
+@contextlib.asynccontextmanager
+async def run_ownership(account_id: str, run_id: int, started_at: datetime | None, *,
+                        ttl_s: float = DEFAULT_TTL_S,
+                        heartbeat_s: float = DEFAULT_HEARTBEAT_S) -> AsyncIterator[Lease | None]:
+    """Hold the ownership of one attempt while its CLI may exist. Yields None when another
+    executor holds it. The row is deleted only when the block ends normally; after an error or a
+    cancel it is left to expire, so nobody else touches the run before this process is surely
+    done with it."""
+    lease = await acquire_lease(account_id, owner_key(run_id, started_at), run_id, ttl_s)
+    if lease is None:
+        yield None
+        return
+    beat = asyncio.create_task(_heartbeat(lease, ttl_s, min(heartbeat_s, ttl_s / 3)))
+    try:
+        yield lease
+    except BaseException:
+        beat.cancel()
+        raise
+    beat.cancel()
+    with contextlib.suppress(asyncio.CancelledError, Exception):
+        await beat
+    if lease.lost.is_set():
+        return                             # not ours to delete: the sweep fails the run
+    with contextlib.suppress(Exception):   # a row left behind is cleared by the sweep
+        await delete_lease(lease)
 
 
 @contextlib.asynccontextmanager

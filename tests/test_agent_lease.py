@@ -254,7 +254,8 @@ async def test_zombie_run_stops_writing_after_takeover(tmp_path):
             yield ev.MessageDelta(text="before")
             await asyncio.sleep(0.4)                             # let the executor store it first
             async with get_session() as s:                       # lease expires, a newer run wins it
-                row = (await s.execute(select(AgentSessionLeaseRow))).scalar_one()
+                row = (await s.execute(select(AgentSessionLeaseRow).where(
+                    AgentSessionLeaseRow.session_id == "SL"))).scalar_one()
                 row.lease_until = row.lease_until.replace(year=2000)
             assert await acquire_lease("acc", "SL", 8888, ttl_s=60) is not None
             yield ev.MessageDelta(text="after takeover")

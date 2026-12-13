@@ -16,6 +16,7 @@ from sqlalchemy import select
 from aibroker.agent import events as ev
 from aibroker.agent.constants import AGENT_CAPABILITIES
 from aibroker.agent.executor import ExecConfig, exec_config_from_settings, execute_run
+from aibroker.agent.lock import acquire_lease, delete_lease, expired_owner_leases, owner_key
 from aibroker.agent.real_cli import register_real_adapters
 from aibroker.agent.runs import RunConflict, append_event
 from aibroker.config import get_settings
@@ -122,7 +123,9 @@ async def claim_for_lane(capability: str, free: int, concurrency: int) -> list[i
 
 async def fail_stale_agent_runs() -> int:
     """A `running` run whose worker died is FAILED (worker_lost), never re-run: a CLI run
-    has side effects. Deadline = started_at + its wall timeout + grace."""
+    has side effects. Either its ownership lease expired, or (no lease to tell by) its deadline
+    passed: started_at + its wall timeout + grace."""
+    abandoned = await fail_abandoned_runs()
     now = _now()
     async with get_session() as s:
         # Only the columns the deadline needs: never the whole row with its request JSON.
@@ -142,6 +145,23 @@ async def fail_stale_agent_runs() -> int:
             failed += 1
         except RunConflict:
             pass
+    return abandoned + failed
+
+
+async def fail_abandoned_runs() -> int:
+    """Fail the `running` runs whose executor is provably gone: its ownership lease expired (it
+    renews every heartbeat, and stops its CLI if it cannot). The expired lease is taken over
+    first, atomically, so a live executor is never touched, whatever its account."""
+    failed = 0
+    for account, key, run_id in await expired_owner_leases():
+        owner = await acquire_lease(account, key, run_id)
+        if owner is None:
+            continue                    # renewed meanwhile
+        async with get_session() as s:
+            job = await s.get(DeepJobRow, run_id)
+        if job is not None and job.status == "running" and key == owner_key(run_id, job.started_at):
+            failed += await _fail_lost([run_id], "the process running it stopped")
+        await delete_lease(owner)
     return failed
 
 
@@ -158,25 +178,11 @@ async def _fail_lost(run_ids: Iterable[int], message: str) -> int:
     return failed
 
 
-async def fail_orphaned_runs(capabilities: Iterable[str]) -> int:
-    """At start-up of a worker that is the only one for its login: a `running` run of that login
-    belongs to a process that is gone, so it fails now instead of after its wall timeout."""
-    stmt = select(DeepJobRow.id).where(DeepJobRow.status == "running",
-                                       DeepJobRow.capability.in_(list(capabilities)))
-    if account := get_settings().AGENT_ACCOUNT_ID.strip():
-        stmt = stmt.where(DeepJobRow.id.in_(
-            select(AgentRunRow.run_id).where(AgentRunRow.account_id == account)))
-    async with get_session() as s:
-        ids = list((await s.execute(stmt)).scalars())
-    failed = await _fail_lost(ids, "the worker restarted while this run was in flight")
-    if failed:
-        log.warning("failed %d run(s) left behind by a previous worker", failed)
-    return failed
-
-
 async def _drain(runs: dict[asyncio.Task[None], int], drain_s: float | None) -> None:
-    """Shutdown: give the runs in flight `drain_s` to finish, then stop their CLIs and fail them.
-    None waits for all of them (the in-process lane: its owner decides when to cancel)."""
+    """Shutdown: give the runs in flight `drain_s` to finish, then cancel them, which stops their
+    CLIs. Nothing terminal is written here: their ownership leases expire after this process is
+    gone and fail_abandoned_runs fails them then. None waits for all of them (the in-process
+    lane: its owner decides when to cancel)."""
     if not runs:
         return
     if drain_s is None:
@@ -186,12 +192,11 @@ async def _drain(runs: dict[asyncio.Task[None], int], drain_s: float | None) -> 
     _done, left = await asyncio.wait(list(runs), timeout=drain_s)
     if not left:
         return
-    lost = [runs[task] for task in left if task in runs]
+    stopped = sorted(runs[task] for task in left if task in runs)
     for task in left:
         task.cancel()
     await asyncio.gather(*left, return_exceptions=True)
-    await _fail_lost(lost, "the worker was stopped before the run finished")
-    log.warning("stopped %d run(s) that did not finish in time", len(lost))
+    log.warning("stopped runs that did not finish in time: %s", stopped)
 
 
 async def expire_overdue_waiting() -> int:
@@ -297,13 +302,9 @@ async def _wait_stop_or_wake(stop: asyncio.Event | None, wake: asyncio.Event,
 
 
 async def agent_worker_loop(stop: asyncio.Event, wake: asyncio.Event | None = None, *,
-                            sole_worker: bool = False,
                             drain_s: float | None = None) -> None:  # pragma: no cover
     """Forever: keep up to concurrency_for(cap) runs in flight per capability.
-
-    `sole_worker`: no other process serves this login, so leftover `running` runs are failed at
-    start-up (the agent-worker containers; not the api, which has two processes). `drain_s`:
-    how long shutdown waits for runs in flight before stopping them."""
+    `drain_s`: how long shutdown waits for runs in flight before stopping them."""
     caps = worker_capabilities()
     problem = worker_image_problem(
         capabilities=caps, account_id=get_settings().AGENT_ACCOUNT_ID) if caps else "AGENT_WORKER_CAPABILITIES is empty"
@@ -313,11 +314,6 @@ async def agent_worker_loop(stop: asyncio.Event, wake: asyncio.Event | None = No
     cfg = exec_config_from_settings()
     inflight: dict[str, set[asyncio.Task[None]]] = {c: set() for c in caps}
     log.info("agent worker started (workspace=%s)", cfg.workspace_root)
-    if sole_worker:
-        try:
-            await fail_orphaned_runs(caps)
-        except Exception:  # noqa: BLE001 - the deadline reaper still closes them later
-            log.exception("could not fail the runs of a previous worker")
     runs: dict[asyncio.Task[None], int] = {}
     last_housekeeping = float("-inf")       # first tick (startup) always sweeps
     refill = wake if wake is not None else asyncio.Event()
