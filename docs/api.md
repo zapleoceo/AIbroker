@@ -87,6 +87,7 @@ adaptive cooldowns), so a CDN/browser must never cache a snapshot.
 | `POST` | `/v1/transcribe` | multipart `file` (+ `?key_tier=`) | `TranscribeResponse` (**sync — stays sync**) |
 | `POST` | `/v1/decisions` | `DecisionRequest` | `DecisionResponse` (**sync**, typed choice — see below) |
 | `POST` | `/v1/speech` | `SpeechRequest` (+ `key_tier`) | `SpeechResponse` (**sync**, text → WAV audio as base64 — see below) |
+| `POST` | `/v1/speech/stream` | `SpeechRequest` (+ `key_tier`) | raw PCM `audio/l16;rate=24000;channels=1` in chunks as generated (**streamed**, `X-Audio-Rate: 24000` — see below) |
 | `POST` | `/v1/video/jobs` | `VideoJobRequest` (+ `key_tier`) | `JobSubmitResponse` (**async** — `202` + `job_id`, poll `GET /v1/jobs/{id}`; clip as `video_base64`, see below) |
 | `POST` | `/v1/images/jobs` | `ImageJobRequest` (+ `key_tier`) | `202` `{job_id, status: "pending", poll_url, poll_after_s: 5, trace_id, labels}` (**async** — poll `GET /v1/jobs/{id}`; image as `image_base64`, see `/v1/images/jobs` below) |
 | `WebSocket` | `/v1/live` | `LiveStart` + audio/text frames | streaming audio + transcript — see below |
@@ -359,7 +360,7 @@ GET /v1/jobs/123
 Every poll body also carries `trace_id` and `labels` (see below), and `cancel_requested: true` while a
 cancel is pending on a running job.
 
-**Caps apply to `/v1/embed`, `/v1/transcribe`, `/v1/decisions` (2026-09-07), `/v1/speech` (2026-11-11), `/v1/live` (2026-11-13), and `/v1/video/jobs` (2026-11-14).** Until
+**Caps apply to `/v1/embed`, `/v1/transcribe`, `/v1/decisions` (2026-09-07), `/v1/speech` (2026-11-11), `/v1/speech/stream` (2026-12-13), `/v1/live` (2026-11-13), and `/v1/video/jobs` (2026-11-14).** Until
 then the cost guard had exactly one caller — the chat path — so a project could
 spend past its daily cap through embeddings or transcription, and a PAID
 whisper key was always booked at $0.00 (its own cap was decorative). These
@@ -769,6 +770,55 @@ live 2026-11-11); `audio_s` is the duration in seconds.
 - **Timeout.** `GEMINI_TTS_TIMEOUT_S` (default 60 s).
 - **Errors.** `403` without `llm:speech`; `422` invalid body or unknown voice; `400` pinned model that does not serve speech; `503` no paid key carries `llm:speech`; `502` every key failed, or a spent cap.
 
+### `/v1/speech/stream` — streamed text to speech (2026-12-13)
+
+Same lane, keys, caps and body as `/v1/speech` (scope `llm:speech`, paid gemini keys only, the same
+key walk as `run_speech`), but the audio is streamed while Google generates it. Gemini `streamGenerateContent?alt=sse`
+(`providers/gemini_tts_stream.py`), same models and voices.
+
+```json
+POST /v1/speech/stream
+{"text": "Доброе утро! Сегодня без сюрпризов.", "voice": "voice_o5dxpbotuar3",
+ "model": "gemini/gemini-3.8-flash-lite-tts", "key_tier": "paid"}
+```
+
+- **Body:** the `SpeechRequest` of `/v1/speech`, field for field: `text`, `voice` (a prebuilt voice or a
+  replicated `voice_…` id), `style`, `model` (pin to `gemini/gemini-3.8-flash-tts` or
+  `gemini/gemini-3.8-flash-lite-tts`), `workflow`, and `key_tier` (`auto` or `paid`; `free` is `422`).
+- **Response:** HTTP `200` with a raw body, not JSON, no WAV header: `Content-Type: audio/l16;rate=24000;channels=1`
+  (16-bit little-endian mono PCM at 24 kHz) and `X-Audio-Rate: 24000`. Chunks are sent as Google produces them,
+  so the caller can start playback before the phrase is complete. Cost, tokens and key are not in the body;
+  they are booked to the usage row like the other lanes.
+- **Errors before the first audio** are HTTP answers with a FIXED text, never the provider's own: `403`
+  without `llm:speech`; `422` invalid body or unknown voice; `400` pinned model that does not serve speech;
+  `503` no paid key carries `llm:speech` for this model right now (also while its quota parks the model);
+  `502` `speech failed: <category>` — `rate_limited` (the caller may ask the other TTS model), `budget` (a spent
+  cap) or `provider_error` (`services/speech_stream.SpeechStreamFailed.reason`, `category`).
+- **Failure after audio started** cuts the stream short (the connection ends without the rest of the phrase).
+  Rotation to another key happens only before the first audio chunk reached the caller; after that the
+  phrase is not started again on another key, and the failed attempt is booked like any other.
+- **Hang-up (barge-in), before the first chunk or after it.** Before the first chunk the route itself waits
+  for the ASGI `http.disconnect` next to the synthesis and answers `499` (`CLIENT_GONE`, nobody reads it;
+  `first_part`: a hang-up wins even a race it ties with the first part, and no wait is left behind);
+  after it the streaming response's disconnect closes the reader. Either way the synthesis stops: the next part raises
+  `StopStream` (`providers/gemini_tts_stream.py`) out of the caller's sink, which closes Google's stream, and
+  the one attempt is booked ONCE with what Google already produced (usage from `usageMetadata`, or by the
+  produced audio at 25 audio tokens per second). The parts wait for the caller in a bounded `Relay`
+  (`routes/speech_stream.py`, `QUEUE_PARTS` = 256, ~18 s of audio): a slow reader slows the synthesis down,
+  memory never grows without limit. The end of the synthesis is a flag of its own (`Relay.finish`), not a
+  queue item, so a full buffer never swallows it: a slow reader gets every part and then the end.
+- **Latency (measured live 2026-12-13, paid key, replicated voice included):** first audio 0.37–0.45 s on
+  `gemini-3.8-flash-lite-tts`, 0.54–0.62 s on `gemini-3.8-flash-tts`. `/v1/speech` returns the whole phrase
+  in about 2–3 s.
+- **Price and timeout** as `/v1/speech` (see above); `GEMINI_TTS_TIMEOUT_S` bounds the whole stream.
+- **Penalties as on every lane.** A bad credential (Google's `reason=API_KEY_INVALID`) takes the key out, a
+  throttle cools it. Google's per-model quotas of a paid project — TTS: 10 requests a minute and 100 a day
+  per model on tier 1 (`quotaId=GenerateRequestsPerMinutePerProjectPerModel` / `…PerDayPerProjectPerModel`)
+  — park only that (key, model) pair (`routing/cooldown.is_model_scoped_quota`), so a busy TTS model does not
+  stop the live calls and the other models the key carries. The free tier's per-minute quota still cools the
+  whole key. Error texts carry only Google's status, reason, quota id, limit and retry delay
+  (`gemini_tts_stream.error_text`), never its message.
+
 ### `/v1/speech/jobs` — queued text to speech
 
 `speech_job_submit` takes the same JSON as `/v1/speech` and requires
@@ -1088,6 +1138,7 @@ instead of grepping timestamps against provider/model/workflow.
 | `/v1/transcribe` | `llm:audio` |
 | `/v1/decisions` | `llm:decision` |
 | `/v1/speech` | `llm:speech` |
+| `/v1/speech/stream` | `llm:speech` |
 | `/v1/live` | `llm:live` |
 | `/v1/video/jobs` | `llm:video` |
 | `/v1/images/jobs` | `llm:image` |

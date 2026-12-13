@@ -47,7 +47,7 @@ Defined in `projects.allowed_scopes` (JSON array of strings).
 | `llm:deep` | `/v1/deep` — deep-reasoning models |
 | `llm:agent` | Subscription Claude/Codex backends selected by `model` on `/v1/jobs`, and `/v1/agent/runs`. Re-checked on every read of an `agent:*` job and of `/v1/agent/runs` results, so revoking it closes existing results |
 | `llm:audio` | `/v1/transcribe` (`capability=transcription`) — Whisper voice → text |
-| `llm:speech` | `/v1/speech` (`capability=speech`) — Gemini text → speech; paid gemini keys only |
+| `llm:speech` | `/v1/speech` and `/v1/speech/stream` (`capability=speech`) — Gemini text → speech (the stream as raw PCM); paid gemini keys only |
 | `llm:live` | `/v1/live` (WebSocket) — Gemini Live real-time voice call; paid gemini keys only |
 | `llm:video` | `/v1/video/jobs` (`capability=video`) — Gemini Omni video clips; paid gemini keys only; not in the default scopes |
 | `llm:image` | `/v1/images/jobs` (lane `image`) — Gemini image generation (Nano Banana models, `gemini/gemini-3.1-flash-image` and siblings); paid gemini keys only; not in the default scopes. The key and the project both need it |

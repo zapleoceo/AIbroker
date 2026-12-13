@@ -106,12 +106,20 @@ def parse_retry_after(msg: str) -> float | None:
 # quotaDimensions.model. Free-tier daily quota is metered PER MODEL per key, so
 # the cooldown belongs to (key, model), not the whole key.
 _GEMINI_PER_DAY_QUOTA_RE = re.compile(r"quotaid\W{0,8}[\w-]*?perday", re.IGNORECASE)
+# A PAID project's per-minute quota is metered per model too (quotaId
+# "GenerateRequestsPerMinutePerProjectPerModel", no -FreeTier suffix; seen on the TTS
+# models, 10 a minute on tier 1, 2026-12-13): parking the whole paid key for it would
+# also stop the live calls and voice notes the key carries. The free tier's per-minute
+# quota (…PerModel-FreeTier) still cools the whole key, as before.
+_GEMINI_PAID_PER_MINUTE_RE = re.compile(
+    r"quotaid\W{0,8}GenerateRequestsPerMinutePerProjectPerModel(?![\w-])", re.IGNORECASE)
 
 
 def is_model_scoped_quota(provider: str, msg: str) -> bool:
     """True if this 429 exhausted a quota that is metered per (key, model) — so
     only that model should be parked, not the key's other models."""
-    return provider == "gemini" and bool(_GEMINI_PER_DAY_QUOTA_RE.search(msg))
+    return provider == "gemini" and bool(_GEMINI_PER_DAY_QUOTA_RE.search(msg)
+                                         or _GEMINI_PAID_PER_MINUTE_RE.search(msg))
 
 
 def is_daily_quota_error(msg: str) -> bool:

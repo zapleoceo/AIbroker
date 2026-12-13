@@ -30,6 +30,7 @@ from aibroker.routes import (
     landing,
     live,
     proxy,
+    speech_stream,
     video_mcp,
 )
 from aibroker.services import job_wait
@@ -214,6 +215,7 @@ async def _request_cap_exhausted(_: Request, exc: RequestCapExhausted) -> JSONRe
 app.include_router(landing.router)
 app.include_router(health.router)
 app.include_router(proxy.router, prefix="/v1")
+app.include_router(speech_stream.router, prefix="/v1")
 app.include_router(images.router, prefix="/v1")
 app.include_router(jobs_control.router, prefix="/v1")
 app.include_router(agent.router, prefix="/v1")
