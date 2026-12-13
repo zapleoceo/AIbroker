@@ -18,6 +18,7 @@ import functools
 import logging
 import re
 from collections.abc import Awaitable, Callable
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from enum import Enum, auto
@@ -54,6 +55,17 @@ from aibroker.telemetry.request_context import current_request_id
 log = logging.getLogger(__name__)
 
 _COOLDOWN = timedelta(minutes=5)
+
+
+@dataclass
+class PaidCall:
+    """True once a paid call went out and may be billed. A failed call resets it; media
+    with a dispatch fence is excluded (its receipt rules decide what may be re-run)."""
+    sent: bool = False
+
+
+# Bound per claimed job by the queue. Mutable, so child tasks mark the same object.
+paid_call: ContextVar[PaidCall | None] = ContextVar("aibroker_paid_call", default=None)
 
 
 class Flow(Enum):
@@ -369,12 +381,16 @@ async def run_attempt(a: Attempt) -> AttemptResult:
                                known_free_model=spec is not None and spec.pricing == "free")
         except CostGuardError as e:
             return AttemptResult(await _block_on_cap(a, e), error=e)
+    mark = paid_call.get() or PaidCall()
+    sent_before = mark.sent
     try:
         # decrypt INSIDE the try: it runs after reserve_cost, so a failure here
         # must release the reservation like any other attempt failure.
         if a.media_dispatch is not None:
             a.media_dispatch.bind(a.key, a.reservation_id, a.model)
         plain = decrypt(a.key.token_encrypted)
+        if a.media_dispatch is None and (a.key.tier != "free" or bills_on_free_key(a.model)):
+            mark.sent = True
         payload, meta = await a.call(plain)
         meta["cost_usd"] = _billed_cost(a.key, meta, model=a.model)
     except BaseException as e:  # noqa: BLE001 — classify, cool the key, try next
@@ -384,6 +400,8 @@ async def run_attempt(a: Attempt) -> AttemptResult:
             if not isinstance(e, Exception):
                 raise
             raise MediaUnknown("media result uncertain; hold retained, no key rotation") from e
+        if isinstance(e, Exception):
+            mark.sent = sent_before    # no answer: left to the normal retry budget
         # The attempt is over however it ends — fully release the reservation so
         # an answerless call (incl. a paid timeout) consumes NO admission budget.
         # BaseException so a cancelled request (CancelledError) releases too; it
