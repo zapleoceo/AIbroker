@@ -140,6 +140,7 @@ CREATE TABLE IF NOT EXISTS deep_jobs (
   result_meta JSONB,
   error_message TEXT,
   retry_count INTEGER NOT NULL DEFAULT 0,
+  worker_deaths INTEGER NOT NULL DEFAULT 0,  -- runs lost to a dead worker (035)
   run_after TIMESTAMP,          -- earliest eligible time (backoff); NULL = now
   started_at TIMESTAMP,         -- when a dispatcher claimed it (→ running)
   created_at TIMESTAMP NOT NULL DEFAULT now(),

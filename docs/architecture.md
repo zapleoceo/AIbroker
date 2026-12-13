@@ -156,7 +156,7 @@ services/attempt.py        ONE key attempt: reserve → decrypt → call → rel
   │    ├─ gemini_asr.py            gemini-3.5-transcribe + in-transport fallback
   │    ├─ gemini_tts.py            gemini-3.8-flash-tts (raw HTTP, /v1/speech)
   │    ├─ gemini_tts_stream.py     the same TTS as a stream (raw HTTP, /v1/speech/stream, PCM parts)
-  │    ├─ gemini_live.py           GeminiLiveSession (setup, send_audio, send_text, events, close) / GeminiLiveTransport / connect_gemini_live (WebSocket, /v1/live)
+  │    ├─ gemini_live.py           GeminiLiveSession (setup, send_audio, send_text, events, close, billed_usage; PcmBytes counts sent/received PCM for billing) / GeminiLiveTransport / connect_gemini_live (WebSocket, /v1/live)
   │    ├─ gemini_video.py          gemini-omni-1.2-flash, Interactions API (raw HTTP, /v1/video/jobs): GeminiVideoTransport / generate_via_gemini
   │    └─ decisions.py             OpenRouter decisions endpoint
   ├─ providers/registry.py         ProviderSpec / ModelSpec / ProbeSpec + views (LEAF)
@@ -306,6 +306,17 @@ broker finishes its fallback chain). See `docs/api.md`.
     `running` row whose worker was hard-killed (SIGKILL, crash) is detected
     (`started_at` past `_STALE_RUNNING_S`) and re-queued by the next tick —
     a few minutes of broker downtime delays answers, never drops them.
+  - *Worker-death retry limit.* The stale reclaim caps dead-worker losses per capability
+    (`job_queue._max_worker_deaths`, counted in `deep_jobs.worker_deaths`): video and image use
+    `VIDEO_MAX_RETRIES` and `IMAGE_MAX_RETRIES` (2), transcription `_TRANSCRIPTION_MAX_WORKER_DEATHS`
+    (2), and everything else `JOB_MAX_RETRIES` (8). Capacity waits, failed attempts and graceful
+    shutdown do not count. A stale reclaim still bumps `retry_count`, so the failed-attempt caps
+    and the final paid-tier retry are unchanged. A video job with a known provider receipt past
+    the video cap is parked for manual reconciliation, not reclaimed.
+  - *Maintenance sweeps are isolated.* Stale requeue, job retention, speech audio purge and log
+    retention each run through `_run_sweep`. A failure is logged and never stops claiming or
+    another sweep. A failed stale requeue is retried after an exponential backoff (1 s, up to
+    30 s); a failed purge waits for its next scheduled round.
   - *Backpressure.* A flood of submits no longer means a flood of concurrent
     provider calls — at most `JOB_MAX_CONCURRENCY` per worker; the rest wait.
   - *Retries transient no-capacity.* If `run_chat` returns None (whole pool

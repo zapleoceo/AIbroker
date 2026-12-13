@@ -14,7 +14,7 @@ import hashlib
 import logging
 import os
 import time
-from collections.abc import Mapping
+from collections.abc import Coroutine, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -29,7 +29,7 @@ from aibroker.agent.codex_refresh_proof import PROOF as REFRESH_PROOF
 from aibroker.agent.codex_refresh_proof import RefreshProof
 from aibroker.agent.constants import project_allowed
 from aibroker.agent.images import collect_out_images
-from aibroker.agent.lock import Lease, StaleLease, check_fence, session_lock
+from aibroker.agent.lock import Lease, StaleLease, check_fence, run_ownership, session_lock
 from aibroker.agent.policy import policy_violation
 from aibroker.agent.project_access import refresh_access
 from aibroker.agent.registry import make_adapter
@@ -175,7 +175,32 @@ async def execute_run(run_id: int, cfg: ExecConfig) -> str | None:
     # No global lease: Codex runs execute in parallel. Generated images are exported from the
     # run's own thread directory (generated_images/<thread UUID>) against a per-run baseline, so
     # concurrent runs cannot take each other's PNGs. Only a resumed session is exclusive.
-    return await _execute_with_session(run, job, adapter, cfg)
+    async with run_ownership(run.account_id, run_id, job.started_at, ttl_s=cfg.lease_ttl_s,
+                             heartbeat_s=cfg.lease_heartbeat_s) as owner:
+        if owner is None:
+            log.warning("agent run %d is already being executed", run_id)
+            return None
+        return await _while_owned(owner, _execute_with_session(run, job, adapter, cfg))
+
+
+async def _while_owned(owner: Lease, work: Coroutine[Any, Any, str | None]) -> str | None:
+    """Run `work` as long as the ownership lease can be assumed ours; otherwise cancel it (which
+    stops the CLI) and write nothing."""
+    task = asyncio.ensure_future(work)
+    lost = asyncio.ensure_future(owner.lost.wait())
+    try:
+        await asyncio.wait({task, lost}, return_when=asyncio.FIRST_COMPLETED)
+        if not task.done():
+            log.error("run %d lost its ownership lease; stopping without further writes",
+                      owner.run_id)
+            return None
+        return task.result()
+    finally:
+        lost.cancel()
+        if not task.done():
+            task.cancel()
+            with contextlib.suppress(BaseException):
+                await task
 
 
 async def _execute_with_session(run: AgentRunRow, job: DeepJobRow, adapter: AgentCLI,
@@ -559,12 +584,13 @@ async def _stream(run_id: int, adapter: AgentCLI, spec: AgentRunSpec,
         with contextlib.suppress(asyncio.CancelledError, Exception):
             await task
         # Released only now: a waiting run must not start while this CLI is still in its TERM->KILL window.
-        # In the run_worker deployment (every agent-worker* service) nothing cancels a run task:
-        # SIGTERM/SIGINT only set the stop event and agent_worker_loop gathers in-flight runs without
-        # cancelling them; a hard container kill runs no finally and takes the CLI with it (the
-        # lease then expires by TTL). Only the in-API worker (main.py, AGENT_WORKER_ENABLED in the
-        # api process - not set in compose) cancels the loop after 30 s; there a cancel during
-        # _stop_adapter would leave here early and _drive's finally would open the gate.
+        # A run task is cancelled when the drain time of a stopping agent-worker runs out
+        # (agent/worker._drain), when the ownership lease is lost (_while_owned), and by the
+        # in-API worker (main.py, AGENT_WORKER_ENABLED - not set in compose) after 30 s. Nothing
+        # terminal is written then: the ownership lease is left to expire and the sweep fails the
+        # run. A cancel that lands during _stop_adapter would leave here early and _drive's
+        # finally would open the gate. A hard container kill runs no finally and takes the CLI
+        # with it.
         if gate is not None:
             await gate.close()
         if lease_lost:

@@ -185,7 +185,7 @@ async def test_stale_media_boundary_and_restart_waiting(media_job, monkeypatch, 
         async with get_session() as session:
             job = await session.get(DeepJobRow, 1)
             job.status, job.error_message = "running", None
-            job.retry_count = job_queue._MAX_RETRIES
+            job.worker_deaths = VIDEO_MAX_RETRIES
     await job_queue._reconcile_stale_media()
     # Reconstructed worker ticks cannot make manual waiting eligible again.
     await job_queue._reconcile_stale_media()
@@ -196,6 +196,52 @@ async def test_stale_media_boundary_and_restart_waiting(media_job, monkeypatch, 
         assert (await session.get(BudgetReservationRow, receipt.reservation_id)).state == "held"
 
 
+async def test_stale_media_parks_at_the_video_cap(media_job, monkeypatch):
+    """A dead worker must park a known receipt at the video cap, the same one the
+    reclaim UPDATE excludes it by - otherwise the row stays `running` forever."""
+    mock_transport(monkeypatch, "known_id_poll_failure")
+    with pytest.raises(MediaUnknown):
+        await run_media(media_job)
+    async with get_session() as session:
+        (await session.get(DeepJobRow, 1)).worker_deaths = VIDEO_MAX_RETRIES
+    await job_queue._reconcile_stale_media()
+    async with get_session() as session:
+        job = await session.get(DeepJobRow, 1)
+        assert job.status == "error" and job.error_message == RECONCILIATION_REQUIRED
+        assert (job.worker_deaths, job.retry_count) == (VIDEO_MAX_RETRIES + 1, 0)
+
+
+async def test_failed_attempts_do_not_count_as_worker_deaths(media_job, monkeypatch):
+    """Retries spent on failures or capacity waits leave the worker-death cap whole,
+    and parking after a failed attempt is not a worker death."""
+    mock_transport(monkeypatch, "known_id_poll_failure")
+    with pytest.raises(MediaUnknown):
+        await run_media(media_job)
+    async with get_session() as session:
+        (await session.get(DeepJobRow, 1)).retry_count = job_queue._MAX_RETRIES
+    await job_queue._reconcile_stale_media()
+    async with get_session() as session:
+        job = await session.get(DeepJobRow, 1)
+        assert (job.status, job.worker_deaths) == ("running", 0)
+    await job_queue._requeue_or_fail(1, VIDEO_MAX_RETRIES, "GET unavailable", media_job[2].claim,
+                                     max_retries=VIDEO_MAX_RETRIES)
+    async with get_session() as session:
+        job = await session.get(DeepJobRow, 1)
+        assert (job.status, job.worker_deaths) == ("error", 0)
+
+
+async def test_stale_quarantine_counts_a_worker_death(media_job):
+    dispatch = media_job[2]
+    await dispatch.load()
+    async with get_session() as session:
+        (await session.get(MediaDispatchRow, 1)).phase = "submitting"   # POST outcome unknown
+    await job_queue._reconcile_stale_media()
+    await job_queue._reconcile_stale_media()
+    async with get_session() as session:
+        job = await session.get(DeepJobRow, 1)
+        assert (job.status, job.worker_deaths) == ("error", 1)
+
+
 @pytest.mark.skipif(not os.environ.get("TEST_DATABASE_URL", "").startswith("postgres"),
                     reason="NOT RUN: authorized isolated PostgreSQL unavailable")
 async def test_real_stale_death_cap_parks_known_receipt(media_job, monkeypatch):
@@ -203,9 +249,9 @@ async def test_real_stale_death_cap_parks_known_receipt(media_job, monkeypatch):
     with pytest.raises(MediaUnknown):
         await run_media(media_job)
     async with get_session() as session:
-        (await session.get(DeepJobRow, 1)).retry_count = job_queue._MAX_RETRIES
+        (await session.get(DeepJobRow, 1)).worker_deaths = VIDEO_MAX_RETRIES
     await job_queue._requeue_stale_running()
     async with get_session() as session:
         job = await session.get(DeepJobRow, 1)
         assert job.status == "error" and job.error_message == RECONCILIATION_REQUIRED
-        assert job.retry_count == job_queue._MAX_RETRIES
+        assert (job.worker_deaths, job.retry_count) == (VIDEO_MAX_RETRIES + 1, 0)
