@@ -371,7 +371,7 @@ per-key cap just moves to the provider's next key. Whisper calls are priced
 per audio-minute (`whisper_cost`; the pre-call reservation uses
 `estimate_transcription_cost`) (`openai/whisper-1` $0.006/min; groq whisper at list) from
 the provider-reported duration, or a bitrate estimate when it is absent. Free
-keys are unchanged: $0, no reservation. Live calls reserve `estimate_live_cost` for the whole session ceiling and book `live_cost` after the call ends.
+keys are unchanged: $0, no reservation. Live calls reserve `estimate_live_cost` for the whole session ceiling and book `live_cost` after the call ends, from the larger of Google-reported usage and a local PCM-byte estimate (see `/v1/live` Constraints).
 
 **Monthly caps (2026-10-13).** `monthly_cost_cap_usd`, on the project and on its keys, is enforced on every reserving endpoint (`/v1/jobs`, `/v1/embed`, `/v1/transcribe`, `/v1/decisions`) over the current UTC calendar month. It was stored but ignored before. `0` means the same as for the daily cap: free providers only at project level, and that key is excluded at key level. A spent monthly cap returns `monthly budget cap reached — retry after the 1st of next month, 00:00 UTC` (a spent daily cap still returns `daily budget cap reached — retry after 00:00 UTC`). On the monthly text, stop resubmitting until the first day of the next UTC month.
 
@@ -1015,8 +1015,9 @@ Errors: `{"type": "error", "code": ..., "detail": "..."}` then close with `4000 
 
 - **Paid keys only.** The lane rotates gemini keys with `tier='paid'` and scope `llm:live` (`run_live`). A free key is never picked.
 - **Session ceiling.** `LIVE_MAX_SESSION_S` (default 540 s / 9 min). Google's Live socket closes with `goAway` after ~10 min; we enforce a hard wall-clock timeout at the session ceiling. Reservation covers the full ceiling.
-- **Key rotation only while connecting.** Once the session is set up (`ready` sent), the caller's audio has committed to that key. An upstream failure later ends the call (booked with usage so far) instead of silently rotating to another key.
+- **Key rotation only while connecting.** Once the session is set up (`ready` sent), the caller's audio has committed to that key. An upstream failure later ends the call (booked with usage so far) instead of silently rotating to another key. If sending `ready` or the greeting fails, the upstream session is closed.
 - **Costs split by modality.** Text tokens in/out are billed at the text rate; audio tokens in/out at the audio rate. See [pricing.md](pricing.md).
+- **Billing covers what was sent and received.** Audio is counted from PCM bytes as well as Google's usage frames, so `tokens_in`, `tokens_out` and `cost_usd` in `done` and in usage_log can exceed what Google reported (e.g. a turn cut off by hang-up or the time limit, or trailing silence after the last frame). Per direction, booked audio is the larger of Google-reported audio tokens plus uncovered local estimate and the local estimate for the whole session; the exact rule is in [pricing.md](pricing.md). The counting is deliberately conservative; the WebSocket protocol is unchanged.
 - **Connect timeout.** `LIVE_CONNECT_TIMEOUT_S` (default 15 s) per key attempt (socket open + setup).
 - **Errors.** `403` without `llm:live`; `422` invalid start body or unknown voice; `400` pinned model that does not serve live; `408` start message did not arrive in time; `429` project/global cap exhausted; `503` no paid key carries `llm:live`; `502` all paid keys failed to open.
 
