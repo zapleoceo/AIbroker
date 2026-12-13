@@ -130,8 +130,10 @@ async def resolve_unknown_without_submission(job_id: int, project_id: int,
             "reservation_id": reservation_id, "reservation_state": hold_state}
 
 
-async def media_wait(job_id: int, claim: datetime | None, *, force: bool = False) -> bool:
-    """Park a known receipt at a cap, or an interrupted explicit manual pass."""
+async def media_wait(job_id: int, claim: datetime | None, *, force: bool = False,
+                     worker_died: bool = False) -> bool:
+    """Park a known receipt at a cap, or an interrupted explicit manual pass.
+    `worker_died` (the stale reclaim) counts the parking in `worker_deaths`."""
     async with get_session() as session:
         job = (await session.scalars(select(DeepJobRow).where(
             DeepJobRow.id == job_id, DeepJobRow.status == "running",
@@ -144,6 +146,7 @@ async def media_wait(job_id: int, claim: datetime | None, *, force: bool = False
             return False
         job.status, job.error_message = "error", RECONCILIATION_REQUIRED
         job.completed_at, job.run_after = None, None
+        job.worker_deaths += int(worker_died)
         return True
 
 
@@ -339,8 +342,9 @@ async def media_resume_key(state: dict, project_id: int) -> ApiKeyRow:
         return key
 
 
-async def media_quarantine(job_id: int, claim: datetime | None) -> bool:
-    """True blocks retry, including an already quarantined terminal job."""
+async def media_quarantine(job_id: int, claim: datetime | None, *, worker_died: bool = False) -> bool:
+    """True blocks retry, including an already quarantined terminal job.
+    `worker_died` (the stale reclaim) counts the parking in `worker_deaths`."""
     async with get_session() as session:
         result = await session.execute(update(DeepJobRow).where(
             DeepJobRow.id == job_id, DeepJobRow.status == "running", DeepJobRow.started_at == claim
@@ -357,4 +361,5 @@ async def media_quarantine(job_id: int, claim: datetime | None) -> bool:
         job.status = "error"
         job.error_message = (UNKNOWN_OUTCOME + _last_response_summary(job.result_meta))[:1000]
         job.completed_at = None
+        job.worker_deaths += int(worker_died)
         return True

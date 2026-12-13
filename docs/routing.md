@@ -1494,7 +1494,7 @@ apply on these lanes exactly as on chat — until then `reserve_cost` had a
 single caller in the chat path and a paid embed or whisper key was gated only
 by its own per-key cap. Whisper is priced per audio minute
 (`estimate_transcription_cost` before the call, `whisper_cost` after). Free
-keys still cost $0 and are exempt inside `reserve_cost`. **Speech (2026-11-11):** `run_speech` reserves the same way through `run_attempt`, with `estimate_speech_cost` before the call and the billed `tts_cost` after. **Live (2026-11-13):** `run_live` reserves `estimate_live_cost` for the whole session ceiling (the longest allowed call) and books `live_cost` after the session ends; key rotation happens only while connecting. **Video (2026-11-14):** `run_video` reserves `estimate_video_cost` through `run_attempt` before the call and books `video_cost` after it. **Image (2026-11-21):** `run_image` reserves `estimate_image_cost` through `run_attempt` before the call and books `image_cost` after it.
+keys still cost $0 and are exempt inside `reserve_cost`. **Speech (2026-11-11):** `run_speech` reserves the same way through `run_attempt`, with `estimate_speech_cost` before the call and the billed `tts_cost` after. **Live (2026-11-13):** `run_live` reserves `estimate_live_cost` for the whole session ceiling (the longest allowed call) and books `live_cost` after the session ends, using `GeminiLiveSession.billed_usage()` (larger of Google-reported and local PCM-byte estimate, so hang-up or time-limit calls are booked too); key rotation happens only while connecting. **Video (2026-11-14):** `run_video` reserves `estimate_video_cost` through `run_attempt` before the call and books `video_cost` after it. **Image (2026-11-21):** `run_image` reserves `estimate_image_cost` through `run_attempt` before the call and books `image_cost` after it.
 
 **Daily counters that never reset (2026-07-03, found while fixing the above).**
 `api_keys.daily_used`/`daily_cost_used_usd` were never actually reset day to
@@ -2251,8 +2251,20 @@ Classification (`providers/provider_errors.py`):
 - `is_request_rejected(exc, provider)` is true when the provider refused the **request itself**:
   HTTP 400 or 422, or no status code and an `INVALID_ARGUMENT` body. It is false for anything
   `classify_provider_error` files as `rate_limit` or `auth` (a bad key, such as Gemini's 400
-  "API key not valid", stays an auth failure), for billing states, for a gone model
+  "API key not valid", or a 400 whose body carries the JSON pair `"reason": "API_KEY_INVALID"`,
+  stays an auth failure), for billing states, for a gone model
   (`is_model_unavailable`) and for an over-size prompt (`is_too_large_error`).
+- Only a structured credential refusal marks a key. Free error text never does: the phrase
+  "API key expired" is not a bad-key sign, and `api_key_invalid` inside a message
+  string (quotes escaped) is not matched. The older phrases "API key not valid", "invalid api key"
+  and "incorrect api key" behave as before.
+- `is_bad_key(body)` runs a stricter test on a raw Google error body, for transports that raise no
+  provider exception. It parses the body as JSON and is true only when `error.details[].reason` is
+  `API_KEY_INVALID`; a non-JSON body is false. The raw Gemini image and unary TTS transports
+  (`gemini_image.py`, `gemini_tts.py`) use it on the HTTP 400 body. A 400 that is not a bad key stays
+  a refused request (`ImageRejected` on the image lane).
+- An exception with a truthy `request_refused` attribute (`ImageRejected`) classifies as `error`
+  before the phrase tables are read. Model reply text therefore never penalises a key.
 - `rejection_message(exc)` returns the provider's own text: the JSON `message` when the body
   carries one, whitespace collapsed, at most 600 characters.
 

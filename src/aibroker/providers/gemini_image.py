@@ -26,6 +26,7 @@ import httpx
 
 from aibroker.config import get_settings
 from aibroker.providers.model_identity import served_model
+from aibroker.providers.provider_errors import is_bad_key
 from aibroker.providers.registry import model_spec
 
 log = logging.getLogger(__name__)
@@ -50,6 +51,8 @@ _REFERENCE_TOKENS = 1200
 class ImageRejected(ValueError):
     """The request itself was refused (HTTP 400, a blocked prompt, a reply with no
     image): another key or a retry would be refused the same way."""
+
+    request_refused = True  # classify_provider_error: never the key's fault
 
 
 @dataclass(frozen=True)
@@ -131,7 +134,8 @@ async def generate_via_gemini(
     *, model: str, request: ImageRequest, api_key: str,
 ) -> tuple[bytes, dict[str, Any]]:
     """Prompt (+ references) -> image bytes. ImageRejected on a refusal or HTTP 400;
-    RuntimeError (status in the text, for classify_provider_error) on anything else."""
+    RuntimeError (status in the text, for classify_provider_error) on anything else,
+    a bad or expired key included (Google answers that with HTTP 400 too)."""
     timeout = get_settings().GEMINI_IMAGE_TIMEOUT_S
     url = _GEMINI_IMAGE_URL.format(name=model.split("/", 1)[1])
     t0 = time.time()
@@ -143,6 +147,9 @@ async def generate_via_gemini(
         raise RuntimeError(f"gemini-image gave up after {timeout:g}s") from e
     except httpx.HTTPError as e:
         raise RuntimeError(f"gemini-image unreachable: {e}") from e
+    if resp.status_code == 400 and is_bad_key(resp.text):
+        # Another key may work. "invalid api key" survives the cut of a long body.
+        raise RuntimeError(f"gemini-image HTTP 400 invalid api key: {resp.text[:200]}")
     if resp.status_code == 400:
         raise ImageRejected(f"gemini-image HTTP 400: {resp.text[:300]}")
     if resp.status_code >= 400:

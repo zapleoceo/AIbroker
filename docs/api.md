@@ -182,7 +182,7 @@ so voice notes never accumulate in the database or the nightly backup. The 25 MB
 Whisper ceiling is enforced before queueing; transport limits are under
 "Request body limits" below.
 
-A transcription job runs under a finish-by budget: it stops starting new attempts once 18 minutes of its wall budget is spent (the same gate as chat, below the 25-minute stale-job window) and fails with `502 TranscribeFailed`. A stale reclaim therefore cannot re-run the paid call and book it twice.
+A transcription job runs under a finish-by budget: it stops starting new attempts once 18 minutes of its wall budget is spent (the same gate as chat, below the 25-minute stale-job window) and fails with `502 TranscribeFailed`. A stale reclaim therefore cannot re-run the paid call and book it twice. If the worker itself dies mid-job, the reclaim re-queues it only while `worker_deaths` is below 2 (`_TRANSCRIPTION_MAX_WORKER_DEATHS`); failed attempts keep the usual limit.
 
 #### Recover a keyed asynchronous transcription
 
@@ -371,7 +371,7 @@ per-key cap just moves to the provider's next key. Whisper calls are priced
 per audio-minute (`whisper_cost`; the pre-call reservation uses
 `estimate_transcription_cost`) (`openai/whisper-1` $0.006/min; groq whisper at list) from
 the provider-reported duration, or a bitrate estimate when it is absent. Free
-keys are unchanged: $0, no reservation. Live calls reserve `estimate_live_cost` for the whole session ceiling and book `live_cost` after the call ends.
+keys are unchanged: $0, no reservation. Live calls reserve `estimate_live_cost` for the whole session ceiling and book `live_cost` after the call ends, from the larger of Google-reported usage and a local PCM-byte estimate (see `/v1/live` Constraints).
 
 **Monthly caps (2026-10-13).** `monthly_cost_cap_usd`, on the project and on its keys, is enforced on every reserving endpoint (`/v1/jobs`, `/v1/embed`, `/v1/transcribe`, `/v1/decisions`) over the current UTC calendar month. It was stored but ignored before. `0` means the same as for the daily cap: free providers only at project level, and that key is excluded at key level. A spent monthly cap returns `monthly budget cap reached — retry after the 1st of next month, 00:00 UTC` (a spent daily cap still returns `daily budget cap reached — retry after 00:00 UTC`). On the monthly text, stop resubmitting until the first day of the next UTC month.
 
@@ -540,7 +540,9 @@ after that (`next_poll_after_s`). A job belongs to exactly one project — polli
 a job whose worker died mid-run sits in `running` past the stale window and is
 re-queued by the next tick (so a deploy delays answers, never drops them), and
 a job with no capacity is re-queued with backoff until it succeeds or gives up
-after the retry cap. The job's **final retry escalates to paid-tier keys only**
+after the retry cap. A dead-worker reclaim uses a per-capability cap (`worker_deaths`): 2 for
+video, image and transcription, 8 for the rest (see architecture.md, Resilience).
+The job's **final retry escalates to paid-tier keys only**
 (`paid_only`, 2026-07-16) — the last attempt may be billed even when free
 capacity would eventually recover, so a job never dies while a paid key has
 budget. `chat:deep` is **async-only** (nemotron runs minutes);
@@ -768,6 +770,7 @@ live 2026-11-11); `audio_s` is the duration in seconds.
 - **Caps apply.** The reservation goes through `run_attempt` like the other lanes. A spent project or global daily cap returns `502` with the cap message (not `503`).
 - **Price.** `gemini-3.8-flash-tts`: $0.50 per million text tokens in, $9.00 per million audio tokens out (25 audio tokens per second, about $0.0135 per minute of speech). Google list price through 2026-12-31; it doubles from 2027-01-01. The lite model is $0.50 / $6.00 per million (about $0.009 per minute). See [pricing.md](pricing.md).
 - **Timeout.** `GEMINI_TTS_TIMEOUT_S` (default 60 s).
+- **Bad key.** Only a 400 whose JSON body has `error.details[].reason` `API_KEY_INVALID` marks the key as bad (expired keys too); the walk then tries the next paid key. Other HTTP 400 responses are not read as a bad key.
 - **Errors.** `403` without `llm:speech`; `422` invalid body or unknown voice; `400` pinned model that does not serve speech; `503` no paid key carries `llm:speech`; `502` every key failed, or a spent cap.
 
 ### `/v1/speech/stream` — streamed text to speech (2026-12-13)
@@ -915,7 +918,7 @@ See [Vivix integration and remaining gates](vivix.md).
 
 - **Paid keys only.** `run_video` rotates gemini keys with `tier='paid'` and scope `llm:video`; a free key is never picked. With no such key the job is requeued like any job with no capacity.
 - **Caps apply.** The reservation is `estimate_video_cost`, through `run_attempt`. A spent project or global cap ends the job with the normal budget message.
-- **Retries.** `VideoRejected` (HTTP 400, a blocked prompt, or an answer with no clip) ends the job in `error` at once: no other key, no retry. `VideoFailed` (every key failed) is retried at most `VIDEO_MAX_RETRIES` (2) times instead of the usual eight, because every finished generation is billed.
+- **Retries.** `VideoRejected` (HTTP 400, a blocked prompt, or an answer with no clip) ends the job in `error` at once: no other key, no retry. `VideoFailed` (every key failed) is retried at most `VIDEO_MAX_RETRIES` (2) times instead of the usual eight, because every finished generation is billed. A worker that dies mid-render is reclaimed at most 2 times (`worker_deaths`).
 - **Timeout.** One ceiling, `GEMINI_VIDEO_TIMEOUT_S` (default 420 s), covers the create call, polling of a still-running interaction, the wait for the hosted file to become `ACTIVE`, and the MP4 download. Poll interval: `GEMINI_VIDEO_POLL_S` (default 5 s). Running out of time raises a plain `RuntimeError`, not `TimeoutError`, so the paid key (shared with speech and live) is not cooled.
 - **Output.** Clips always carry a native audio track (the API has no switch for it) and Google's invisible SynthID watermark.
 - **Price.** About $0.12 for a 5 s 360p clip, about $0.35 for a 5 s 720p clip. See [pricing.md](pricing.md).
@@ -951,8 +954,8 @@ Poll `GET /v1/jobs/{id}`. A finished image job has `text: null` and carries `ima
 
 - **Paid keys only.** `run_image` rotates gemini keys with `tier='paid'` that hold scope `llm:image`. The key and the project both need the scope. A free key is never picked. With no such key the job is requeued like any job with no capacity.
 - **Caps apply.** The spend goes through the usual reservation (`estimate_image_cost`) and is booked with `image_cost` after the call. A spent project or global cap ends the job with the normal budget message. On Nano Banana 3, the broker reserves estimated spend including headroom for extra output; the Google endpoint does not accept a caller-set `maxOutputTokens` for this model. If candidate usage is missing but an image was returned, the broker counts the preset's output tokens (1,120 at 1K; 1,680 at 2K) plus any reported thinking tokens.
-- **Refusals and retries.** `ImageRejected` (HTTP 400, a prompt blocked through `promptFeedback.blockReason`, or a reply with no image) ends the job in `error` at once, with no other key and no retry. Other failures are retried at most `IMAGE_MAX_RETRIES` (2) times (`job_queue._max_retries_for`, the same cap as video), because every finished image is billed. `ImageFailed` is the outcome when every key failed.
-- **No media fence.** The generation is one synchronous Google call with no remote job id to resume. A worker that dies after Google has answered runs the call again and pays for one more image; the retry cap bounds that.
+- **Refusals and retries.** `ImageRejected` (HTTP 400, a prompt blocked through `promptFeedback.blockReason`, or a reply with no image) ends the job in `error` at once, with no other key and no retry. A bad or expired key is also HTTP 400 at Google. It is an auth failure only when the JSON body's `error.details[].reason` is `API_KEY_INVALID` (Google sends it for expired keys too); then a plain error is raised, the key is marked dead (`auth`) and the job tries the next paid key. Any other 400, including a non-JSON body or free text such as "API key expired", stays `ImageRejected`. Other failures are retried at most `IMAGE_MAX_RETRIES` (2) times (`job_queue._max_retries_for`, the same cap as video), because every finished image is billed. `ImageFailed` is the outcome when every key failed.
+- **No media fence.** The generation is one synchronous Google call with no remote job id to resume. A worker that dies after Google has answered runs the call again and pays for one more image; the worker-death cap (2) bounds that.
 - **Timeout.** `GEMINI_IMAGE_TIMEOUT_S` (default 180 s). Running out of time raises a plain `RuntimeError`, not `TimeoutError`, so the paid key is not cooled.
 - **Errors.** `403` without `llm:image`; `422` invalid body (blank prompt, unknown `aspect_ratio` or `image_size`, more than 8 references); `400` bad reference or a pinned model that does not serve `image`. Generation failures show on the job, not at submit.
 
@@ -1012,8 +1015,9 @@ Errors: `{"type": "error", "code": ..., "detail": "..."}` then close with `4000 
 
 - **Paid keys only.** The lane rotates gemini keys with `tier='paid'` and scope `llm:live` (`run_live`). A free key is never picked.
 - **Session ceiling.** `LIVE_MAX_SESSION_S` (default 540 s / 9 min). Google's Live socket closes with `goAway` after ~10 min; we enforce a hard wall-clock timeout at the session ceiling. Reservation covers the full ceiling.
-- **Key rotation only while connecting.** Once the session is set up (`ready` sent), the caller's audio has committed to that key. An upstream failure later ends the call (booked with usage so far) instead of silently rotating to another key.
+- **Key rotation only while connecting.** Once the session is set up (`ready` sent), the caller's audio has committed to that key. An upstream failure later ends the call (booked with usage so far) instead of silently rotating to another key. If sending `ready` or the greeting fails, the upstream session is closed.
 - **Costs split by modality.** Text tokens in/out are billed at the text rate; audio tokens in/out at the audio rate. See [pricing.md](pricing.md).
+- **Billing covers what was sent and received.** Audio is counted from PCM bytes as well as Google's usage frames, so `tokens_in`, `tokens_out` and `cost_usd` in `done` and in usage_log can exceed what Google reported (e.g. a turn cut off by hang-up or the time limit, or trailing silence after the last frame). Per direction, booked audio is the larger of Google-reported audio tokens plus uncovered local estimate and the local estimate for the whole session; the exact rule is in [pricing.md](pricing.md). The counting is deliberately conservative; the WebSocket protocol is unchanged.
 - **Connect timeout.** `LIVE_CONNECT_TIMEOUT_S` (default 15 s) per key attempt (socket open + setup).
 - **Errors.** `403` without `llm:live`; `422` invalid start body or unknown voice; `400` pinned model that does not serve live; `408` start message did not arrive in time; `429` project/global cap exhausted; `503` no paid key carries `llm:live`; `502` all paid keys failed to open.
 
@@ -1353,7 +1357,7 @@ workspace only: an absolute path inside the workspace is listed relative, one ou
 listed at all), the PNGs Codex generated, and every PNG/JPEG/WebP the run wrote under `out/`
 itself (`collect_out_images`: sha256, width, height and content like a generated image, never twice
 for the same bytes or path). A rejected file is listed with `skipped` and no content:
-`unsafe_path` (a symlink, a hardlinked or non-regular file), `empty`, `too_large`, `not_an_image`,
+`unsafe_path` (a symlink, a hardlinked or non-regular file; for a generated PNG also a link in the workspace or `out/`, or a platform without the pinned-directory open, e.g. Windows), `empty`, `too_large`, `not_an_image`,
 `total_budget` (all images of one job together are capped by `AGENT_IMAGES_TOTAL_BYTES`, 24 MiB).
 The catalog builds the fields with `input_modalities()`, `output_modalities()` and `supports_tools()`. The image flag comes from `subscription_image_output_verified()`, which fails closed (`False`) on an invalid setting without touching the catalog or routing; it lists only verified `codex-sub` models.
 `job_request` describes the Broker's validation of `POST /v1/jobs` for each

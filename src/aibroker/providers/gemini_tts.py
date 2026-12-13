@@ -24,6 +24,7 @@ import httpx
 from aibroker.config import get_settings
 from aibroker.providers.litellm_client import _bounded
 from aibroker.providers.model_identity import served_model
+from aibroker.providers.provider_errors import is_bad_key
 from aibroker.providers.registry import model_spec
 
 log = logging.getLogger(__name__)
@@ -135,6 +136,9 @@ async def synthesize_via_gemini(
     except httpx.HTTPError as e:
         raise RuntimeError(f"gemini-tts unreachable: {e}") from e
     latency_ms = int((time.time() - t0) * 1000)
+    if resp.status_code == 400 and is_bad_key(resp.text):
+        # The reason sits past the cut below: say it up front for the classifier.
+        raise RuntimeError(f"gemini-tts 400 invalid api key: {resp.text[:200]}")
     if resp.status_code >= 400:
         raise RuntimeError(f"gemini-tts {resp.status_code}: {resp.text[:200]}")
     data = resp.json()
