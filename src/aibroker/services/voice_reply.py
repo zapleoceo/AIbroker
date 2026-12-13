@@ -35,6 +35,16 @@ __all__ = ["BUDGET", "FAILED", "RATE_LIMITED", "VoiceReplyFailed", "VoiceReplyOu
            "run_voice_reply"]
 
 
+GONE = "client_gone"               # the caller left before the provider was asked again
+TIMED_OUT = "timeout"              # the walk's deadline came before an attempt could start
+
+
+class Abandoned(BaseException):  # noqa: N818 — a signal, not an error
+    """Raised by an attempt's call BEFORE the provider is asked: the caller left, or too
+    little of the walk's deadline is left. A BaseException, so `run_attempt` releases the
+    reservation, books nothing and penalizes no key."""
+
+
 class VoiceReplyFailed(Exception):
     def __init__(self, reason: str) -> None:
         super().__init__(reason)
@@ -53,10 +63,18 @@ class VoiceReplyOutcome:
     request_id: int
 
 
-def _call(model: str, system: str, turns: list[Turn], max_tokens: int, timeout: float):
+def _call(model: str, system: str, turns: list[Turn], max_tokens: int, *, deadline: float,
+          gone: asyncio.Event | None, monotonic: Callable[[], float]):
+    """The provider call, checked right before it goes out — after the key pick and the
+    reservation, which may both take time: a caller gone meanwhile, or a deadline too close,
+    and the provider is not asked (Astra #9303)."""
     async def call(plain: str):
+        left = deadline - monotonic()
+        if (gone is not None and gone.is_set()) or left < MIN_ATTEMPT_S:
+            raise Abandoned
         return await reply_via_gemini(model=model, system=system, turns=turns,
-                                      max_tokens=max_tokens, api_key=plain, timeout=timeout)
+                                      max_tokens=max_tokens, api_key=plain,
+                                      timeout=min(VOICE_REPLY_TIMEOUT_S, left))
     return call
 
 
@@ -87,20 +105,29 @@ async def run_voice_reply(*, project: ProjectRow, system: str, turns: list[Turn]
     last = FAILED
     for _ in range(_max_keys(PROVIDER)):
         left = deadline - monotonic()
-        if left < MIN_ATTEMPT_S or (gone is not None and gone.is_set()):
+        if gone is not None and gone.is_set():
+            last = GONE
+            break
+        if left < MIN_ATTEMPT_S:
+            last = TIMED_OUT
             break
         key = await pick_and_reserve(PROVIDER, scope=scope_for(CAPABILITY), require_tier="paid",
                                       project_id=project.id, models=[use_model])
         if key is None:
             break
         any_key_seen = True
-        res = await run_attempt(Attempt(
-            key=key, project=project, provider=PROVIDER, model=use_model,
-            capability=CAPABILITY, workflow=workflow,
-            estimated_cost=_estimate(use_model, system, turns, max_tokens),
-            call=_call(use_model, system, turns, max_tokens, min(VOICE_REPLY_TIMEOUT_S, left)),
-            cap_flow=Flow.NEXT_KEY, pinned_model=model, note_affinity=False,
-        ))
+        try:
+            res = await run_attempt(Attempt(
+                key=key, project=project, provider=PROVIDER, model=use_model,
+                capability=CAPABILITY, workflow=workflow,
+                estimated_cost=_estimate(use_model, system, turns, max_tokens),
+                call=_call(use_model, system, turns, max_tokens, deadline=deadline,
+                           gone=gone, monotonic=monotonic),
+                cap_flow=Flow.NEXT_KEY, pinned_model=model, note_affinity=False,
+            ))
+        except Abandoned:
+            last = GONE if gone is not None and gone.is_set() else TIMED_OUT
+            break
         if res.flow is Flow.SUCCESS:
             meta = res.meta
             return VoiceReplyOutcome(

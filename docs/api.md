@@ -909,11 +909,17 @@ POST /v1/voice/reply
   `estimate_llm_cost` on Google's usage (thoughts counted as output).
 - **Hang-up.** The walk runs in its own task, awaited shielded: a request cancelled because the caller hung
   up (or a shutdown) does not cancel the attempt mid-call — it ends on its own deadline and books what Google
-  answered once, through `services/attempt.py`. Once the request is cancelled no other key is tried (the walk's `gone`
-  event): a failure of the attempt in flight is booked and the walk stops there.
+  answered once, through `services/attempt.py`. The caller leaving is seen two ways: the request is cancelled, or —
+  under a real server, which does not cancel a non-streaming handler — the route's watcher gets the ASGI
+  `http.disconnect` after the body; both set the walk's `gone` event. Each attempt's call checks `gone` and
+  the time left RIGHT BEFORE it asks the provider (after the key pick and the reservation, which may both
+  take time): a caller gone or less than `MIN_ATTEMPT_S` left raises `Abandoned` (a BaseException), so
+  `run_attempt` releases the reservation, books nothing and penalizes no key; the walk ends with the
+  category `client_gone` (`GONE`) or `timeout` (`TIMED_OUT`). A failure of the attempt already in flight
+  is booked once and no other key is tried.
 - **Errors** carry a fixed text only, never Google's: `403` without `llm:chat`; `422` invalid body; `400` a
   pin gemini does not serve; `503` no paid key for the model now; `502` `voice reply failed: <category>`
-  (`rate_limited`, `budget`, `provider_error`; `VoiceReplyFailed.reason`). The caller (SIM) answers with
+  (`rate_limited`, `budget`, `provider_error`, `timeout`, `client_gone`; `VoiceReplyFailed.reason`). The caller (SIM) answers with
   the live model's own voice on any failure, so failures are meant to be fast.
 
 ### `/v1/speech/jobs` — queued text to speech

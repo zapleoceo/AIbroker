@@ -29,7 +29,7 @@ src/aibroker/
     image_unknown.py   end_unknown_image, IMAGE_UNKNOWN, RESOLVED_BILLED, resolve_unknown_billed (a timed-out image call: job ends unknown, hold kept)
     media_dispatch.py  media receipts: resolve_unknown_without_submission, job_allows_resolution (resolves an unknown receipt with or without its job row)
     speech_stream.py   run_speech_stream — the /v1/speech/stream key walk (rotation only before the first audio part), SpeechStreamOutcome, SpeechStreamFailed (reason = category: rate_limited / budget / cut_after_audio / provider_error)
-    voice_reply.py     run_voice_reply — the sync /v1/voice/reply walk (paid gemini, hard timeout), VoiceReplyOutcome, VoiceReplyFailed (reason = category)
+    voice_reply.py     run_voice_reply — the sync /v1/voice/reply walk (paid gemini, hard timeout), VoiceReplyOutcome, VoiceReplyFailed (reason = category; GONE, TIMED_OUT), Abandoned (an attempt not sent: caller gone or no time left)
     attempt.py         the ONE key-attempt template (reserve→call→release→gate→record→affinity), may_be_billed (can a call on this key cost money: paid key, or free key on a charged model)
     job_queue.py       dispatcher_loop — claims + drains pending jobs
     deep_jobs.py       submit/poll + payload-hash dedup + Idempotency-Key replay

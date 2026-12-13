@@ -8,9 +8,10 @@ the caller or the logs.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 from typing import Any, Literal
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Request, status
 from pydantic import BaseModel, Field
 
 from aibroker.auth import ProjectCtx, require_project
@@ -61,10 +62,18 @@ class VoiceReplyResponse(BaseModel):
     request_id: int
 
 
+async def _hang_up(request: Request, gone: asyncio.Event) -> None:
+    """Sets `gone` when the client disconnects (the body was already read)."""
+    while (await request.receive()).get("type") != "http.disconnect":
+        pass
+    gone.set()
+
+
 @router.post("/voice/reply", response_model=VoiceReplyResponse)
 async def voice_reply_endpoint(
     body: VoiceReplyRequest,
     ctx: ProjectCtx = Depends(require_project),
+    request: Request = None,  # type: ignore[assignment]  # FastAPI injects it
 ) -> VoiceReplyResponse:
     """One short reply text for a live call, or a fast, fixed failure."""
     _require_capability_scope(ctx, scope_for(CAPABILITY))
@@ -77,6 +86,9 @@ async def voice_reply_endpoint(
         max_tokens=body.max_tokens, workflow=body.workflow, gone=gone))
     _running.add(task)
     task.add_done_callback(_running.discard)
+    # Under a real server a non-streaming handler is not cancelled when the client goes
+    # away: watch for the ASGI http.disconnect after the body (Astra #9303).
+    watcher = asyncio.ensure_future(_hang_up(request, gone)) if request is not None else None
     try:
         # Shielded: a cancelled request (the caller hung up, a shutdown) does not cancel the
         # attempt mid-call; it ends on its own deadline and books what Google answered.
@@ -84,6 +96,11 @@ async def voice_reply_endpoint(
     except asyncio.CancelledError:
         gone.set()                    # the attempt in flight ends; no other key is tried
         raise
+    finally:
+        if watcher is not None:
+            watcher.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await watcher
     except VoiceReplyFailed as e:
         raise HTTPException(502, f"voice reply failed: {e.reason}") from None
     if outcome is None:
