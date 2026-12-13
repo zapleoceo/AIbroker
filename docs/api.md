@@ -36,8 +36,8 @@ Projects created through the former public registration keep working with their 
 | `GET` | `/healthz` | `{ok: true, service, ts}` — liveness probe |
 | `GET` | `/v1/health` | alive/cooldown/dead/total counts — one aggregate row for anonymous callers, per-provider rows with `X-Admin-Key` or the owner session; content-negotiated (see below) |
 | `GET` | `/login` | Telegram Login Widget for `/dashboard` |
-| `GET` | `/api/tg_login` | TG widget callback — sets HMAC cookie, redirects to `/dashboard` |
-| `POST` | `/logout` | Clears session cookie, redirects to `/login`. Cross-origin requests get 403 (`require_same_origin`) |
+| `GET` | `/api/tg_login` | TG widget callback — accepts a payload only if `auth_date` is at most 5 minutes old and not yet used; sets HMAC cookie, redirects to `/dashboard`. A refused payload redirects to `/login` with an error |
+| `POST` | `/logout` | Clears session cookie, redirects to `/login`. A caller with a live session (or `X-Admin-Key`) also ends all sessions issued so far. Cross-origin requests get 403 (`require_same_origin`) |
 | `GET` | `/logout` | Does NOT log out (2026-10-02, so a stray `<img src=/logout>` cannot sign the owner out) — redirects to `/dashboard` |
 | `GET` | `/dashboard/assets.css`, `/dashboard/assets.js` | Dashboard CSS/JS, public, versioned by content hash (`?v=`), cached for a year |
 ### `/v1/health` — content negotiation (2026-07-11)

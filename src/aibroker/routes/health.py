@@ -54,11 +54,11 @@ async def _fetch_provider_health() -> list[dict[str, Any]]:  # pragma: no cover
     ]
 
 
-def _is_privileged(request: Request) -> bool:
+async def _is_privileged(request: Request) -> bool:
     """True for a valid X-Admin-Key or owner session cookie (same check as the
     dashboard). RuntimeError = SESSION_SECRET unset with a cookie present."""
     try:
-        require_owner_session(request)
+        await require_owner_session(request)
     except (HTTPException, RuntimeError):
         return False
     return True
@@ -207,7 +207,7 @@ async def health_summary(request: Request) -> Response:  # pragma: no cover
     content-negotiation branch and both render paths are separately unit-
     tested SQLite-safe via _render_health_html/_health_provider_card."""
     providers = await _fetch_provider_health()
-    detail = _is_privileged(request)
+    detail = await _is_privileged(request)
     if not detail:
         providers = _aggregate_health(providers)
     if "text/html" in request.headers.get("accept", ""):

@@ -754,13 +754,13 @@ def test_tg_login_success_audits_xff_client_ip(monkeypatch):
     secret = _h.sha256(b"111:test-token").digest()
     data["hash"] = _hm.new(secret, check.encode(), _h.sha256).hexdigest()
 
-    with patch("aibroker.routes.dashboard.audit", AsyncMock()) as fake_audit:
+    with patch("aibroker.session_store.claim_login", AsyncMock(return_value=True)) as claim:
         r = client.get("/api/tg_login", params=data,
                        headers={"X-Forwarded-For": "203.0.113.7, 172.68.1.1"},
                        follow_redirects=False)
     assert r.status_code == 303
     assert r.headers["location"] == "/dashboard"
-    assert fake_audit.await_args.kwargs["ip"] == "203.0.113.7"
+    assert claim.await_args.kwargs["ip"] == "203.0.113.7"
 
 
 def test_delete_key_audits_xff_client_ip():

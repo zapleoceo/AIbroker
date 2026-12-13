@@ -94,6 +94,15 @@ def _reset_affinity():
     affinity.reset()
 
 
+@pytest.fixture(autouse=True)
+def _reset_session_store():
+    """A logout cutoff remembered by one test must not end the next test's sessions."""
+    from aibroker import session_store
+    session_store.reset()
+    yield
+    session_store.reset()
+
+
 _SQLITE_TEMPLATE: list = []
 
 

@@ -6,6 +6,9 @@ Flow:
   3. We verify HMAC-SHA256 signature using bot_token-derived key
   4. We check user_id == OWNER_TELEGRAM_ID (single-owner broker)
   5. We set an HMAC-signed cookie with TTL — browser is now authenticated
+
+A payload is accepted once and only for a few minutes; logout revokes every session
+issued so far (state shared between workers: session_store).
 """
 from __future__ import annotations
 
@@ -18,13 +21,15 @@ from urllib.parse import urlsplit
 
 from fastapi import HTTPException, Request
 
+from aibroker import session_store
 from aibroker.config import get_settings
 
 log = logging.getLogger(__name__)
 
 COOKIE_NAME = "aib_session"
 SESSION_TTL_S = 30 * 24 * 3600   # 30 days
-TG_AUTH_FRESHNESS_S = 24 * 3600  # accept TG widget auth_date within 1 day
+TG_AUTH_FRESHNESS_S = 5 * 60     # oldest auth_date accepted from the TG widget
+TG_AUTH_SKEW_S = 60              # tolerated clock difference for a future auth_date
 
 
 def verify_telegram_widget(data: dict[str, str]) -> int | None:
@@ -49,8 +54,9 @@ def verify_telegram_widget(data: dict[str, str]) -> int | None:
         auth_date = int(data.get("auth_date", "0"))
     except ValueError:
         return None
-    if abs(time.time() - auth_date) > TG_AUTH_FRESHNESS_S:
-        log.warning("TG widget auth_date too old")
+    age = time.time() - auth_date
+    if age > TG_AUTH_FRESHNESS_S or age < -TG_AUTH_SKEW_S:
+        log.warning("TG widget auth_date outside the accepted window")
         return None
     try:
         return int(data["id"])
@@ -68,9 +74,10 @@ def _session_secret() -> str:
     return s
 
 
-def issue_session_cookie(user_id: int) -> tuple[str, int]:
-    """Return (cookie_value, max_age_seconds). Format: <user_id>.<exp>.<hmac>."""
-    exp = int(time.time()) + SESSION_TTL_S
+def issue_session_cookie(user_id: int, *, after: int = 0) -> tuple[str, int]:
+    """Return (cookie_value, max_age_seconds). Format: <user_id>.<exp>.<hmac>.
+    The issue time is exp - SESSION_TTL_S; `after` is the logout cutoff it must exceed."""
+    exp = max(int(time.time()), after + 1) + SESSION_TTL_S
     payload = f"{user_id}.{exp}"
     sig = hmac.new(_session_secret().encode(), payload.encode(),
                     hashlib.sha256).hexdigest()
@@ -149,16 +156,18 @@ class OwnerSession:
     user_id: int
 
 
-def require_owner_session(request: Request) -> OwnerSession:
-    """Accept either valid session cookie OR X-Admin-Key (for curl/CI). A cookie
+async def require_owner_session(request: Request) -> OwnerSession:
+    """Accept either a live session cookie OR X-Admin-Key (for curl/CI). A cookie
     session may change state only from our own origin (require_same_origin)."""
     s = get_settings()
     # 1. Admin key fallback — for curl/ops without browser
     if _has_admin_key(request):
         return OwnerSession(user_id=0)  # 0 = admin-key actor
     # 2. Cookie session
-    uid = verify_session_cookie(request.cookies.get(COOKIE_NAME))
-    if uid is not None and uid == s.OWNER_TELEGRAM_ID:
+    cookie = request.cookies.get(COOKIE_NAME)
+    uid = verify_session_cookie(cookie)
+    if (uid is not None and uid == s.OWNER_TELEGRAM_ID
+            and int(cookie.split(".")[1]) - SESSION_TTL_S > await session_store.revoked_before()):
         require_same_origin(request)
         return OwnerSession(user_id=uid)
     raise HTTPException(status_code=401, detail="login required")

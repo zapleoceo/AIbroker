@@ -15,6 +15,7 @@ from fastapi import APIRouter, Depends, Form, HTTPException, Request
 from fastapi.responses import FileResponse, HTMLResponse, RedirectResponse, Response
 from sqlalchemy import select
 
+from aibroker import session_store
 from aibroker.agent.account_choices import ACCOUNT_ONLY, NO_ACCOUNTS, clean_account_choices
 from aibroker.agent.project_access import refresh_access
 from aibroker.auth import client_ip, generate_project_key, hash_project_key
@@ -67,18 +68,22 @@ async def tg_login_callback(request: Request) -> RedirectResponse:
     qp = dict(request.query_params)
     user_id = verify_telegram_widget(qp)
     if user_id is None:
-        return RedirectResponse("/login?error=Invalid+Telegram+signature", status_code=303)
+        return RedirectResponse("/login?error=Invalid+or+expired+Telegram+login",
+                                status_code=303)
     if user_id != s.OWNER_TELEGRAM_ID:
         return RedirectResponse(
             f"/login?error=Access+denied+for+user+{user_id}", status_code=303
         )
-    cookie, ttl = issue_session_cookie(user_id)
+    if not await session_store.claim_login(qp["hash"], actor=f"tg:{user_id}",
+                                           ip=client_ip(request)):
+        return RedirectResponse("/login?error=Login+link+already+used%2C+sign+in+again",
+                                status_code=303)
+    cookie, ttl = issue_session_cookie(user_id, after=await session_store.revoked_before())
     resp = RedirectResponse("/dashboard", status_code=303)
     resp.set_cookie(
         COOKIE_NAME, cookie,
         max_age=ttl, httponly=True, secure=True, samesite="lax", path="/",
     )
-    await audit(actor=f"tg:{user_id}", action="login.success", ip=client_ip(request))
     return resp
 
 
@@ -91,8 +96,18 @@ async def logout_get() -> RedirectResponse:
 
 
 @router.post("/logout", dependencies=[Depends(require_same_origin)])
-async def logout() -> RedirectResponse:
-    resp = RedirectResponse("/login", status_code=303)
+async def logout(request: Request) -> RedirectResponse:
+    """Ends every session issued so far, but only for a caller who holds a live one
+    (or the admin key): anyone else just gets the cookie cleared."""
+    target = "/login"
+    try:
+        owner = await require_owner_session(request)
+    except (HTTPException, RuntimeError):
+        owner = None
+    if owner and not await session_store.revoke_sessions(
+            actor=f"tg:{owner.user_id}" if owner.user_id else "admin", ip=client_ip(request)):
+        target = "/login?error=Signed+out+here+only%3A+other+sessions+could+not+be+revoked"
+    resp = RedirectResponse(target, status_code=303)
     resp.delete_cookie(COOKIE_NAME, path="/")
     return resp
 
