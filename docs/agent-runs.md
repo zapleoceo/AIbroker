@@ -249,8 +249,9 @@ row to `done` / `error`), `cancel_run`. Errors: `RunRejected` (400), `RunConflic
 | `GET` | `/v1/agent/runs/{id}` | - | `AgentRunResponse` |
 | `GET` | `/v1/agent/runs/{id}/events?after_seq=` | - | `AgentEventsResponse` (poll; pass `next_after_seq` back until `finished`) |
 | `POST` | `/v1/agent/runs/{id}/cancel` | - | `AgentRunResponse` |
+| `GET` | `/v1/agent/executor/capacity?capability=` | - | `ExecutorCapacity` (see [Profile agent-executor](#profile-agent-executor)) |
 
-Handlers: `agent_run_submit`, `agent_run_get`, `agent_run_events`, `agent_run_cancel`.
+Handlers: `agent_run_submit`, `agent_run_get`, `agent_run_events`, `agent_run_cancel`, `agent_executor_capacity`.
 `AgentRunRequest`: `capability`, `prompt`, `task_id`, `account_id` (required), optional
 `session_id` (resume), `idempotency_key`, `wall_timeout_s` (10-7200, default 1800),
 `idle_timeout_s` (5-1800, default 300), `allowed_tools` (<=32 printable entries).
@@ -280,6 +281,7 @@ reported - never dollars. Text is clipped to `MAX_TEXT_CHARS` on store.
 | type | model | fields |
 |---|---|---|
 | `run.started` | `RunStarted` | capability, account_id, resumed_session_id |
+| `workspace.ready` | `WorkspaceReady` | project_key, head_sha, branch, fresh_clone (agent-executor only, after `run.started`) |
 | `session.assigned` | `SessionAssigned` | session_id (first one wins) |
 | `message.delta` | `MessageDelta` | text |
 | `tool.call` / `tool.result` | `ToolCall` / `ToolResult` | call_id, name, input / ok, output |
@@ -1099,6 +1101,98 @@ the API hides them after the 1-hour file TTL. A failing export never fails the r
 receives as an actual image - not a description. Direct worker run `551063`
 met the PNG generation and export criterion. Delivery through the universal
 HTTP route and Orchestra remains to be checked by its client.
+
+## Profile agent-executor
+
+Purpose: a Vera Office executor drives a broker subscription worker (Claude Code or Codex CLI)
+on a real project repo. The run works in a persistent per-project directory with the repo
+synced to its branch, not in a throwaway `run-<id>` workspace. Opt-in: the default
+`profile: ephemeral` path is unchanged.
+
+**Request** (`POST /v1/agent/runs`, `AgentRunRequest`):
+- `profile`: `"ephemeral"` (default) or `"agent-executor"`.
+- `project_key`: a key of `AGENT_EXECUTOR_REPOS`, required with `agent-executor`; matches
+  `^[a-z0-9][a-z0-9_-]{0,62}$`. Sent with `ephemeral` it is a 422.
+
+**Submit rules** (agent-executor only, checked in this order; the ephemeral path has none of them):
+- 503: profile disabled (`AGENT_EXECUTOR_PROJECT_IDS` empty, `AGENT_EXECUTOR_REPOS` empty or
+  malformed, or `AGENT_EXECUTOR_SLOTS=0`).
+- 403: the broker project is not in `AGENT_EXECUTOR_PROJECT_IDS`.
+- 422: unknown `project_key`; non-empty `allowed_tools` (the profile's list is used instead);
+  `project_key` with the ephemeral profile.
+- 409 `project_workspace_busy`: an unfinished agent-executor run of any capability holds the
+  project. A retry with the same `idempotency_key` from the same project still dedupes to the
+  existing run instead of 409.
+
+**Tools.** The list is fixed by the server: `AGENT_EXECUTOR_ALLOWED_TOOLS`, default
+`Read(**),Glob(**),Grep(**),Edit(**),Write(**)` (scope `**`, no Bash). The caller cannot choose
+it. A refused entry (see `tool_problem`) disables the whole list: the run gets no tools, never a
+partial list. Codex gets no list; it stays sandboxed to the workspace as on the ephemeral path.
+
+**Workspace.** `AGENT_EXECUTOR_WORKSPACE_ROOT/<project_key>` (default
+`/var/lib/aibroker/executor-workspaces/<project_key>`): one directory per project, kept after the
+run, mode 0700. Each run starts from `origin/<branch>`. An empty directory is cloned; an existing
+clone is fetched, then `checkout -B`, `reset --hard` and `clean -fdx`, so leftovers of earlier
+runs are discarded. A workspace whose `origin` is a different URL is refused
+(`workspace_sync_failed`).
+
+**Credentials.** `AGENT_EXECUTOR_REPOS` is JSON:
+`{"<key>": {"url": "https://github.com/owner/repo.git", "credential": "<name>", "branch": "master"}}`.
+`branch` defaults to `master`; `credential` is optional. The token is read from the file
+`AGENT_EXECUTOR_CREDENTIALS_DIR/<name>` (default `/run/secrets/aibroker-executor`) and handed only
+to that one git process through `GIT_CONFIG_COUNT` / `GIT_CONFIG_KEY_0` / `GIT_CONFIG_VALUE_0`
+env, as an http `extraheader`. It is never written to `.git/config`, the URL, argv, logs or
+events, so the CLI working in the same directory cannot read it there. A URL with userinfo, a
+scheme other than `https://` (or `file:///` for local tests), or a bad key, branch or credential
+name turns the profile off at load (logged as an error). Git failures expose only the exit code.
+`AGENT_EXECUTOR_GIT_TIMEOUT_S` bounds each git call.
+
+**Events.** `workspace.ready` (`WorkspaceReady`: `project_key`, `head_sha`, `branch`,
+`fresh_clone`) is written after `run.started` and before `billing.attested`. It carries no URL,
+path or credential. Failures before the CLI starts end the run with `run.failed` and
+`error_class`:
+- `workspace_busy`: the in-process guard (`_BUSY`) already holds the project. It is the last
+  line if the submit check above is raced.
+- `workspace_unconfigured`: the key left `AGENT_EXECUTOR_REPOS` after submit.
+- `workspace_sync_failed`: git error or timeout, unreadable or malformed credential, or a
+  different remote.
+
+`AgentRunResponse` carries `profile` and `project_key` (`ephemeral` and `null` for older runs).
+
+**Capacity.** `GET /v1/agent/executor/capacity?capability=agent:claude|agent:codex` returns
+`ExecutorCapacity`: `{profile, capability, enabled, slots, in_flight, waiting_quota, free, projects}`.
+- `slots` = `AGENT_EXECUTOR_SLOTS` (default 1), the profile's own budget.
+- `in_flight`: unfinished executor runs of this capability. A run waiting on quota still holds
+  its slot and is counted in `waiting_quota` as well. `free` = `slots - in_flight` (0 when off).
+- `projects`: configured keys that no unfinished executor run of any capability holds.
+- Needs `llm:agent`, and the caller's project in `AGENT_EXECUTOR_PROJECT_IDS` (else 403).
+
+**Code map.** `agent/executor_profile.py`: `ExecutorProfileRefused`, `ExecutorRepo`,
+`ExecutorProfileConfig`, `executor_profile_config`, `parse_repos`, `parse_tools`,
+`check_executor_submit`, `project_workspace_path`. `agent/executor_repo.py`: `ExecutorRepoError`,
+`SyncedRepo`, `credential_env`, `sync_project_repo`. `agent/run_workspace.py`: `RunWorkspace`,
+`open_run_workspace`, `prepare_run_workspace`, `close_run_workspace`. `agent/executor_capacity.py`:
+`ExecutorCapacity`, `project_key_in_flight`, `executor_capacity`. `agent/events.py`:
+`WorkspaceReady`. `routes/agent.py`: `_executor_tools` (submit) and `agent_executor_capacity`
+(capacity route). `agent/executor.py` opens, prepares and closes the workspace around `run.started`.
+
+**Off by default.** The profile is off while `AGENT_EXECUTOR_PROJECT_IDS` is empty, while
+`AGENT_EXECUTOR_REPOS` is empty or malformed, or while `AGENT_EXECUTOR_SLOTS=0`. The ephemeral
+`run-<id>` path is unchanged.
+
+**Owner decisions before enabling.** Not done by this change:
+- (a) A dedicated broker project for Office, listed in `AGENT_EXECUTOR_PROJECT_IDS`.
+- (b) One fine-grained, repo-scoped GitHub token per repository (contents read; write only if
+  pushes are later allowed), placed as a 0400 file in a secrets mount. Never a shared key, never
+  committed, never in env.
+- (c) Network egress from the worker containers to `github.com:443` only. Today's compose does
+  not grant it, and this change does not alter it.
+- (d) A volume for `AGENT_EXECUTOR_WORKSPACE_ROOT` per worker container. The claude and codex
+  workers must not share one root.
+- (e) Whether Bash or `git push` should ever be in the profile. Not today.
+
+**Readiness.** Not verified against a real CLI or GitHub. Only tested on a local bare repo
+(`tests/test_agent_executor_profile.py`).
 
 ## Not done yet
 

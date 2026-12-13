@@ -1219,6 +1219,13 @@ Obsolete `SIGNUP_*` variables (settings of the removed public registration) may 
 | `AGENT_CLAUDE_EXCLUDED_ACCOUNTS` | api (comma-separated account ids, default empty): Claude accounts never picked for new `/v1/jobs` runs; when it leaves a project no candidate the submit gets 503. Owner decision, empty in prod (`excluded_accounts`, [account selection](agent-runs.md)) |
 | `AGENT_SUBSCRIPTION_TOOLS_ATTESTED_MODELS` | api (JSON list, default `["claude-sub/claude-sonnet-5-5"]`): canary routes with a recorded live client-tool round-trip; the catalog shows `supports_tools: true` for them to the canary projects. Add an id only with the job id of its live round-trip |
 | `AGENT_TOOL_REQUIRED_REMINDERS` | follow-up turns per run that tell the model to call the required client tool after it finished with plain text (default 1, range 0..3) |
+| `AGENT_EXECUTOR_PROJECT_IDS` | api (comma-separated broker project ids, default empty = profile off): projects allowed `profile: agent-executor`; see [Profile agent-executor](agent-runs.md#profile-agent-executor) |
+| `AGENT_EXECUTOR_REPOS` | api and agent workers (JSON `{"<project_key>": {"url", "credential", "branch"}}`, default `{}` = profile off): the one repo per project key; a malformed value turns the profile off |
+| `AGENT_EXECUTOR_WORKSPACE_ROOT` | agent workers (default `/var/lib/aibroker/executor-workspaces`): parent of one persistent directory per project key; one volume per worker container |
+| `AGENT_EXECUTOR_CREDENTIALS_DIR` | agent workers (default `/run/secrets/aibroker-executor`): directory of the named 0400 token files `<credential>`; a token is never an env value |
+| `AGENT_EXECUTOR_ALLOWED_TOOLS` | api, read at submit and stored in the run (default `Read(**),Glob(**),Grep(**),Edit(**),Write(**)`): the fixed tool list of every claude run in the profile; one refused entry empties it |
+| `AGENT_EXECUTOR_SLOTS` | api (default `1`, range 0-16, `0` = profile off): the profile's own concurrent-run budget, separate from ephemeral runs |
+| `AGENT_EXECUTOR_GIT_TIMEOUT_S` | agent workers (default 300, range 10-1800): timeout of each git call in the workspace sync |
 
 ### GitHub Actions secrets (`zapleoceo/AIbroker`)
 
