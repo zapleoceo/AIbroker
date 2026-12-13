@@ -149,6 +149,17 @@ async def synthesize(*, model: str, text: str, voice: str, style: str | None,
         model=model, text=text, voice=voice, style=style, api_key=api_key)
 
 
+async def stream_speech(*, model: str, text: str, voice: str, style: str | None,
+                       api_key: str, sink: Any) -> tuple[None, dict[str, Any]]:
+    """Text -> PCM parts pushed into `sink` while they are generated, through the
+    model's transport (only a transport with `stream_speech` streams)."""
+    transport = transport_for(model)
+    if not hasattr(transport, "stream_speech"):
+        raise ValueError(f"{model} does not stream speech")
+    return await transport.stream_speech(
+        model=model, text=text, voice=voice, style=style, api_key=api_key, sink=sink)
+
+
 async def generate_video(*, model: str, request: Any,
                          api_key: str, dispatch: Any = None) -> tuple[bytes, dict[str, Any]]:
     """Prompt (+ optional reference image) -> MP4 bytes through the model's transport;

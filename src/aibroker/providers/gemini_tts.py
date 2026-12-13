@@ -16,6 +16,7 @@ import base64
 import logging
 import re
 import time
+from collections.abc import Awaitable, Callable
 from typing import Any
 
 import httpx
@@ -75,6 +76,17 @@ def speech_prompt(text: str, style: str | None) -> str:
     return f"{style.strip()}: {text}" if style and style.strip() else text
 
 
+def tts_body(text: str, voice: str, style: str | None) -> dict[str, Any]:
+    """The generateContent body of one phrase (unary and streaming alike)."""
+    return {
+        "contents": [{"parts": [{"text": speech_prompt(text, style)}]}],
+        "generationConfig": {
+            "responseModalities": ["AUDIO"],
+            "speechConfig": {"voiceConfig": voice_config(voice)},
+        },
+    }
+
+
 async def _post_gemini_tts(url: str, api_key: str, body: dict[str, Any],
                            timeout: float) -> httpx.Response:  # pragma: no cover — thin network I/O, exercised via synthesize's mocked tests
     async with httpx.AsyncClient(timeout=timeout) as client:
@@ -108,13 +120,7 @@ async def synthesize_via_gemini(
     classify_provider_error (429/RESOURCE_EXHAUSTED → rate_limit, 401/403 →
     auth) works; a reply without audio raises so the key walk moves on."""
     name = model.split("/", 1)[1]
-    body = {
-        "contents": [{"parts": [{"text": speech_prompt(text, style)}]}],
-        "generationConfig": {
-            "responseModalities": ["AUDIO"],
-            "speechConfig": {"voiceConfig": voice_config(voice)},
-        },
-    }
+    body = tts_body(text, voice, style)
     timeout = get_settings().GEMINI_TTS_TIMEOUT_S
     t0 = time.time()
     try:
@@ -176,3 +182,12 @@ class GeminiTtsTransport:
     ) -> tuple[bytes, dict[str, Any]]:
         return await synthesize_via_gemini(
             model=model, text=text, voice=voice, style=style, api_key=api_key)
+
+    async def stream_speech(
+        self, *, model: str, text: str, voice: str, style: str | None, api_key: str,
+        sink: Callable[[bytes], Awaitable[None]],
+    ) -> tuple[None, dict[str, Any]]:
+        from aibroker.providers.gemini_tts_stream import stream_via_gemini
+
+        return await stream_via_gemini(
+            model=model, text=text, voice=voice, style=style, api_key=api_key, sink=sink)
