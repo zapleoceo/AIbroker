@@ -586,6 +586,7 @@ and marked **needs owner OK**. Smoke (no login): `claude --version` -> `2.1.322 
    `docker network connect --alias pgbouncer aibroker_agent_db aibroker-pgbouncer`
    (undo: `docker network disconnect aibroker_agent_db aibroker-pgbouncer`. The attachment does
    not survive a recreate of that container; repeat it then.) Postgres itself is never attached.
+   The worker's URL is `AGENT_DATABASE_URL` once the server step of [runbooks/db-roles.md](runbooks/db-roles.md#agent-worker-role-aibroker_agent) ran (the restricted `aibroker_agent` role). After a pgbouncer recreate, reattach it and run `bash infra/agent-db-role/apply.sh sync`: the role's entry lives in the container.
 
 ### First supervised run (required evidence)
 
@@ -815,6 +816,7 @@ What is guaranteed, and what is not.
   it is NOT recreated by a deploy, and postgres, api, redis, vision and monitor are never on it.
   The worker uses only the pgbouncer `DATABASE_URL` (transaction pooling): polling claims, no
   `LISTEN`, no direct Postgres connection (`DIRECT_DATABASE_URL` is not set for it).
+  Its database URL is `AGENT_DATABASE_URL` (role `aibroker_agent`, see [runbooks/db-roles.md](runbooks/db-roles.md#agent-worker-role-aibroker_agent)); it falls back to the owner URL while unset.
   Internet egress stays open because the CLI must reach Anthropic (**accepted risk**).
 - **Filesystem.** `read_only: true` with tmpfs `/tmp` and the workspace tmpfs; `HOME` is the auth
   volume.
