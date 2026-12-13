@@ -7,7 +7,8 @@ the caller or the logs.
 """
 from __future__ import annotations
 
-from typing import Literal
+import asyncio
+from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, status
 from pydantic import BaseModel, Field
@@ -25,6 +26,10 @@ from aibroker.services.voice_reply import (
 )
 
 router = APIRouter(tags=["proxy"])
+
+# The running replies: the loop keeps only weak references, and a reply whose caller hung
+# up must still finish its attempt (its cost is booked once, by the attempt itself).
+_running: set[asyncio.Task[Any]] = set()
 
 MAX_SYSTEM_CHARS = 60_000
 MAX_TURNS = 60
@@ -65,11 +70,16 @@ async def voice_reply_endpoint(
     _require_capability_scope(ctx, scope_for(CAPABILITY))
     _validate_pin(body.model, CAPABILITY, [PROVIDER])
     await admit_request(ctx.project)
+    task = asyncio.ensure_future(run_voice_reply(
+        project=ctx.project, system=body.system,
+        turns=[Turn(t.role, t.text) for t in body.turns], model=body.model,
+        max_tokens=body.max_tokens, workflow=body.workflow))
+    _running.add(task)
+    task.add_done_callback(_running.discard)
     try:
-        outcome = await run_voice_reply(
-            project=ctx.project, system=body.system,
-            turns=[Turn(t.role, t.text) for t in body.turns], model=body.model,
-            max_tokens=body.max_tokens, workflow=body.workflow)
+        # Shielded: a cancelled request (the caller hung up, a shutdown) does not cancel the
+        # attempt mid-call; it ends on its own deadline and books what Google answered.
+        outcome = await asyncio.shield(task)
     except VoiceReplyFailed as e:
         raise HTTPException(502, f"voice reply failed: {e.reason}") from None
     if outcome is None:

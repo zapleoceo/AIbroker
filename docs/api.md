@@ -904,8 +904,12 @@ POST /v1/voice/reply
   `text` without thought parts.
 - **Keys and money:** PAID gemini keys with scope `llm:chat` only, one attempt per key through
   `services/attempt.py` (reservation, caps, usage row, key penalties as on every lane), no other provider,
-  `VOICE_REPLY_TIMEOUT_S` = 4 s per attempt. Cost: `estimate_llm_cost` on Google's usage (thoughts counted
-  as output).
+  `VOICE_REPLY_TIMEOUT_S` = 4 s per attempt and `VOICE_REPLY_TOTAL_S` = 5 s for the whole walk (every
+  attempt gets the time left of it, none starts with less than `MIN_ATTEMPT_S` = 0.5 s). Cost:
+  `estimate_llm_cost` on Google's usage (thoughts counted as output).
+- **Hang-up.** The walk runs in its own task, awaited shielded: a request cancelled because the caller hung
+  up (or a shutdown) does not cancel the attempt mid-call — it ends on its own deadline and books what Google
+  answered once, through `services/attempt.py`.
 - **Errors** carry a fixed text only, never Google's: `403` without `llm:chat`; `422` invalid body; `400` a
   pin gemini does not serve; `503` no paid key for the model now; `502` `voice reply failed: <category>`
   (`rate_limited`, `budget`, `provider_error`; `VoiceReplyFailed.reason`). The caller (SIM) answers with

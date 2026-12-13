@@ -2,6 +2,7 @@
 services/voice_reply.py and POST /v1/voice/reply. No real provider is called."""
 from __future__ import annotations
 
+import asyncio
 import json
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
@@ -157,6 +158,22 @@ async def test_service_reports_only_the_category(monkeypatch):
     assert err.value.reason == svc.RATE_LIMITED
 
 
+async def test_the_whole_walk_has_one_deadline(monkeypatch):
+    """Dot #8942: the walk over the keys is bounded as a whole, not 4 s per key."""
+    now = [0.0]
+    timeouts = []
+
+    async def slow_failure(**kw):
+        timeouts.append(kw["timeout"])
+        now[0] += 3.0                                  # each attempt burns 3 s and fails
+        raise RuntimeError("gemini-voice error code 503: UNAVAILABLE")
+    _wire(monkeypatch, picks=[_paid_key(i) for i in range(1, 6)], call=slow_failure)
+    with pytest.raises(svc.VoiceReplyFailed):
+        await _run(monotonic=lambda: now[0])
+    # 5 s in all: a 4 s attempt, then one with the 2 s left, then no time for a third.
+    assert timeouts == [svc.VOICE_REPLY_TIMEOUT_S, 2.0]
+
+
 # ─── route ───────────────────────────────────────────────────────────────
 
 
@@ -220,3 +237,30 @@ async def test_route_answers_failures_with_fixed_texts(error, code, detail):
     assert r.status_code == code
     if detail:
         assert r.json()["detail"] == detail
+
+
+async def test_a_caller_who_hangs_up_does_not_cancel_the_attempt(monkeypatch):
+    """Dot #8942: the request is cancelled (he hung up), the attempt still ends on its own
+    and books what Google answered — once, by the attempt."""
+    import aibroker.routes.voice_reply as route
+
+    started, release, finished = asyncio.Event(), asyncio.Event(), []
+
+    async def reply(**kw):
+        started.set()
+        await release.wait()
+        finished.append(1)
+        return _outcome()
+    monkeypatch.setattr(route, "run_voice_reply", reply)
+    ctx = SimpleNamespace(has_scope=lambda scope: True,
+                          project=SimpleNamespace(id=1, total_request_cap=None))
+    body = route.VoiceReplyRequest(**BODY)
+    request = asyncio.ensure_future(route.voice_reply_endpoint(body, ctx))
+    await asyncio.wait_for(started.wait(), 2)
+    request.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await request
+    [attempt] = list(route._running)
+    release.set()
+    assert await asyncio.wait_for(attempt, 2) == _outcome()
+    assert finished == [1]

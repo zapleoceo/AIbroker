@@ -9,6 +9,8 @@ failure is reported fast and only by its category (`VoiceReplyFailed.reason`).
 """
 from __future__ import annotations
 
+import time
+from collections.abc import Callable
 from dataclasses import dataclass
 
 from aibroker.db.models import ProjectRow
@@ -23,7 +25,9 @@ from aibroker.services.speech_stream import BUDGET, FAILED, RATE_LIMITED, catego
 CAPABILITY = "chat:fast"
 PROVIDER = "gemini"
 DEFAULT_MODEL = "gemini/gemini-3.5-flash-lite"
-VOICE_REPLY_TIMEOUT_S = 4.0
+VOICE_REPLY_TIMEOUT_S = 4.0       # one attempt
+VOICE_REPLY_TOTAL_S = 5.0         # the whole walk over the keys: a later reply is worth nothing
+MIN_ATTEMPT_S = 0.5               # less time than this left: no new attempt
 CHARS_PER_TOKEN = 4
 
 __all__ = ["BUDGET", "FAILED", "RATE_LIMITED", "VoiceReplyFailed", "VoiceReplyOutcome",
@@ -48,11 +52,10 @@ class VoiceReplyOutcome:
     request_id: int
 
 
-def _call(model: str, system: str, turns: list[Turn], max_tokens: int):
+def _call(model: str, system: str, turns: list[Turn], max_tokens: int, timeout: float):
     async def call(plain: str):
         return await reply_via_gemini(model=model, system=system, turns=turns,
-                                      max_tokens=max_tokens, api_key=plain,
-                                      timeout=VOICE_REPLY_TIMEOUT_S)
+                                      max_tokens=max_tokens, api_key=plain, timeout=timeout)
     return call
 
 
@@ -66,14 +69,20 @@ def _failure(res: AttemptResult) -> str:
 
 
 async def run_voice_reply(*, project: ProjectRow, system: str, turns: list[Turn],
-                          model: str | None, max_tokens: int,
-                          workflow: str | None) -> VoiceReplyOutcome | None:
+                          model: str | None, max_tokens: int, workflow: str | None,
+                          monotonic: Callable[[], float] = time.monotonic,
+                          ) -> VoiceReplyOutcome | None:
     """None → no paid gemini key carries llm:chat for the model now (503);
-    VoiceReplyFailed → every key failed (502 with the category)."""
+    VoiceReplyFailed → every key failed, or `VOICE_REPLY_TOTAL_S` ran out (502 with the
+    category). Every attempt is bounded by the time left of the whole walk."""
     use_model = resolve_pin(model or DEFAULT_MODEL, CAPABILITY, [PROVIDER])[0].model
+    deadline = monotonic() + VOICE_REPLY_TOTAL_S
     any_key_seen = False
     last = FAILED
     for _ in range(_max_keys(PROVIDER)):
+        left = deadline - monotonic()
+        if left < MIN_ATTEMPT_S:
+            break
         key = await pick_and_reserve(PROVIDER, scope=scope_for(CAPABILITY), require_tier="paid",
                                       project_id=project.id, models=[use_model])
         if key is None:
@@ -83,7 +92,7 @@ async def run_voice_reply(*, project: ProjectRow, system: str, turns: list[Turn]
             key=key, project=project, provider=PROVIDER, model=use_model,
             capability=CAPABILITY, workflow=workflow,
             estimated_cost=_estimate(use_model, system, turns, max_tokens),
-            call=_call(use_model, system, turns, max_tokens),
+            call=_call(use_model, system, turns, max_tokens, min(VOICE_REPLY_TIMEOUT_S, left)),
             cap_flow=Flow.NEXT_KEY, pinned_model=model, note_affinity=False,
         ))
         if res.flow is Flow.SUCCESS:
