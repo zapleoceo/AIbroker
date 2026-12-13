@@ -755,6 +755,38 @@ async def test_a_running_run_without_a_lease_is_left_to_the_deadline_reaper(cfg)
     assert (await _row(rid))[1].status == "running"
 
 
+async def _past_deadline(rid: int) -> None:
+    async with get_session() as s:
+        job = await s.get(DeepJobRow, rid)
+        job.started_at -= timedelta(seconds=float(job.request.get("wall_timeout_s", 1800)) + 3600)
+
+
+async def test_the_deadline_reaper_never_ends_a_run_whose_lease_is_live(cfg):
+    """Past its deadline AND still renewing its lease: the executor owns the outcome. Once the
+    lease expires the same run is failed."""
+    rid = await _claimed("overran")
+    await _past_deadline(rid)
+    async with get_session() as s:
+        started = (await s.get(DeepJobRow, rid)).started_at
+    assert await acquire_lease("overran", owner_key(rid, started), rid, 60) is not None
+
+    assert await worker.fail_stale_agent_runs() == 0
+    assert (await _row(rid))[1].status == "running"
+
+    await _expire_owner_lease(rid)
+    assert await worker.fail_stale_agent_runs() == 1
+    assert (await _row(rid))[1].status == "error"
+    assert await _owner_leases(rid) == []
+
+
+async def test_the_deadline_reaper_still_ends_an_old_run_without_a_lease(cfg):
+    rid = await _claimed("old-run")
+    await _past_deadline(rid)
+    assert await worker.fail_stale_agent_runs() == 1
+    assert (await _row(rid))[1].status == "error"
+    assert await _owner_leases(rid) == []
+
+
 async def test_losing_the_ownership_lease_stops_the_cli_and_writes_nothing(cfg):
     rid = await _claimed("lost-owner")
     fake = _use(FakeAgentCLI([("hang",)]))

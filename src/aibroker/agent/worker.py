@@ -123,45 +123,52 @@ async def claim_for_lane(capability: str, free: int, concurrency: int) -> list[i
 
 async def fail_stale_agent_runs() -> int:
     """A `running` run whose worker died is FAILED (worker_lost), never re-run: a CLI run
-    has side effects. Either its ownership lease expired, or (no lease to tell by) its deadline
-    passed: started_at + its wall timeout + grace."""
+    has side effects. Either its ownership lease expired, or it is past its deadline
+    (started_at + its wall timeout + grace) and no executor holds a live lease on it."""
     abandoned = await fail_abandoned_runs()
     now = _now()
     async with get_session() as s:
         # Only the columns the deadline needs: never the whole row with its request JSON.
         rows = (await s.execute(
             select(DeepJobRow.id, DeepJobRow.started_at,
-                   DeepJobRow.request["wall_timeout_s"]).where(
-                DeepJobRow.status == "running", DeepJobRow.capability.like("agent:%"))
+                   DeepJobRow.request["wall_timeout_s"], AgentRunRow.account_id)
+            .outerjoin(AgentRunRow, AgentRunRow.run_id == DeepJobRow.id)
+            .where(DeepJobRow.status == "running", DeepJobRow.capability.like("agent:%"))
         )).all()
-        stale = [run_id for run_id, started_at, wall in rows if started_at is not None
-                 and now > started_at + timedelta(
-                     seconds=float(1800 if wall is None else wall) + STALE_GRACE_S)]
     failed = 0
-    for run_id in stale:
-        try:
-            await append_event(run_id, ev.RunFailed(
-                error_class="worker_lost", message="worker died or overran its deadline"))
-            failed += 1
-        except RunConflict:
-            pass
+    for run_id, started_at, wall, account in rows:
+        if started_at is None or now <= started_at + timedelta(
+                seconds=float(1800 if wall is None else wall) + STALE_GRACE_S):
+            continue
+        message = "worker died or overran its deadline"
+        if account is None:                 # no run row, so nothing could hold a lease
+            failed += await _fail_lost([run_id], message)
+        else:
+            failed += await _fail_unowned(account, owner_key(run_id, started_at), run_id, message)
     return abandoned + failed
 
 
 async def fail_abandoned_runs() -> int:
     """Fail the `running` runs whose executor is provably gone: its ownership lease expired (it
-    renews every heartbeat, and stops its CLI if it cannot). The expired lease is taken over
-    first, atomically, so a live executor is never touched, whatever its account."""
+    renews every heartbeat, and stops its CLI if it cannot)."""
     failed = 0
     for account, key, run_id in await expired_owner_leases():
-        owner = await acquire_lease(account, key, run_id)
-        if owner is None:
-            continue                    # renewed meanwhile
-        async with get_session() as s:
-            job = await s.get(DeepJobRow, run_id)
-        if job is not None and job.status == "running" and key == owner_key(run_id, job.started_at):
-            failed += await _fail_lost([run_id], "the process running it stopped")
-        await delete_lease(owner)
+        failed += await _fail_unowned(account, key, run_id, "the process running it stopped")
+    return failed
+
+
+async def _fail_unowned(account_id: str, key: str, run_id: int, message: str) -> int:
+    """The terminal write of a sweep, made only while holding the attempt's lease: taking it is
+    atomic and fails while an executor renews it, so a live run is never ended from outside."""
+    owner = await acquire_lease(account_id, key, run_id)
+    if owner is None:
+        return 0
+    async with get_session() as s:
+        job = await s.get(DeepJobRow, run_id)
+    failed = 0
+    if job is not None and job.status == "running" and key == owner_key(run_id, job.started_at):
+        failed = await _fail_lost([run_id], message)
+    await delete_lease(owner)
     return failed
 
 
