@@ -12,6 +12,7 @@ from datetime import datetime
 
 import litellm
 
+from aibroker.config import get_settings
 from aibroker.providers.peak_pricing import peak_multiplier
 from aibroker.providers.pricing import MIN_BILLED_AUDIO_S, audio_surcharge
 from aibroker.providers.prompt_cache import _CACHE_TTL, _CACHE_TTL_RATE_FIELD
@@ -142,6 +143,8 @@ def _extended_ttl_write_premium(model: str, cache_write_tokens: int) -> float:
 # Voice notes are opus/ogg at ~24-32 kbps; mp3 uploads run higher, which only
 # makes this OVER-estimate duration (safe direction for a cost reservation).
 _ASSUMED_AUDIO_BPS = 32_000
+# Reservation under CONSERVATIVE_RESERVATIONS: opus voice notes go down to ~16 kbps.
+_CONSERVATIVE_AUDIO_BPS = 16_000
 
 
 def _estimate_audio_seconds(n_bytes: int) -> float:
@@ -167,7 +170,8 @@ def estimate_transcription_cost(model: str, n_bytes: int) -> float:
     for the cost guard's reservation BEFORE the call (the real duration is
     only known afterwards). Whisper models price by minute; chat-based
     transcription (gemini) prices by token, ~32 audio tokens per second."""
-    audio_s = _estimate_audio_seconds(n_bytes)
+    audio_s = (n_bytes * 8 / _CONSERVATIVE_AUDIO_BPS
+               if get_settings().CONSERVATIVE_RESERVATIONS else _estimate_audio_seconds(n_bytes))
     spec = model_spec(model)
     if spec and spec.pricing == "per_minute":
         return whisper_cost(model, audio_s)

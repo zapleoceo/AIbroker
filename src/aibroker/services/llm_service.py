@@ -26,6 +26,7 @@ from aibroker.providers.context_limits import (
     MIN_LEARNABLE_CEILING,
     estimate_prompt_tokens,
     fits_context,
+    reservation_prompt_tokens,
 )
 from aibroker.providers.cost import (
     bills_on_free_key,
@@ -478,6 +479,9 @@ async def run_chat(
         steps = [_Step(p) for p in chain]
     if tools:
         est_tokens += len(json.dumps(tools, ensure_ascii=False)) // 3 + 1
+    # Sizes the money hold only; routing and size learning keep est_tokens.
+    hold_tokens = (reservation_prompt_tokens(messages, tools)
+                   if get_settings().CONSERVATIVE_RESERVATIONS else est_tokens)
 
     prefix = affinity.prefix_fingerprint(messages)
     steps = await _with_affinity(steps, project.id, workflow, capability, model,
@@ -562,7 +566,7 @@ async def run_chat(
                 # call; free-tier keys skip reservation except for paid
                 # OpenRouter routes that can debit their prepaid balance.
                 estimated_cost=(0.0 if key.tier == "free" and not bills_on_free_key(use_model)
-                                else estimate_llm_cost(use_model, est_tokens, max_tokens)),
+                                else estimate_llm_cost(use_model, hold_tokens, max_tokens)),
                 call=_chat_call(
                     provider=provider, key=key, model=use_model, messages=messages,
                     max_tokens=max_tokens, temperature=temperature,

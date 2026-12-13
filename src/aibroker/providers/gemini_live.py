@@ -22,10 +22,12 @@ from __future__ import annotations
 import base64
 import json
 import logging
+import math
 from collections.abc import AsyncIterator
 from dataclasses import dataclass, field, replace
 from typing import Any, Protocol
 
+from aibroker.providers.context_limits import reservation_prompt_tokens
 from aibroker.providers.registry import model_spec
 
 log = logging.getLogger(__name__)
@@ -39,6 +41,9 @@ INPUT_MIME = f"audio/pcm;rate={INPUT_RATE_HZ}"
 # in and 25 out (2026-11 pricing page); 32 in keeps the reservation on the high side.
 AUDIO_IN_TOKENS_PER_S = 32
 AUDIO_OUT_TOKENS_PER_S = 25
+# Every model turn re-reads (and re-bills) the instructions and tool declarations;
+# the reservation assumes one turn per this many seconds of the call.
+_RESERVE_TURN_S = 10
 _BYTES_PER_SAMPLE = 2   # mono 16-bit PCM, both directions
 
 
@@ -106,11 +111,16 @@ def live_cost(model: str, usage: LiveUsage) -> float:
             + usage.text_out * spec.output_usd_per_mtok + usage.audio_out * audio_out) / 1e6
 
 
-def estimate_live_cost(model: str, max_seconds: float) -> float:
+def estimate_live_cost(model: str, max_seconds: float, *, system: str = "",
+                       tools: list[dict[str, Any]] | None = None) -> float:
     """Reservation for a whole session: the caller speaks and the model answers for
-    the full allowed time (an over-estimate: in a real call they take turns)."""
+    the full allowed time (an over-estimate: in a real call they take turns), and
+    each turn reads `system` and `tools` again as text input."""
     seconds = max(max_seconds, 1.0)
-    return live_cost(model, LiveUsage(audio_in=int(seconds * AUDIO_IN_TOKENS_PER_S),
+    prompt = reservation_prompt_tokens(
+        [{"role": "system", "content": system}], tools)
+    return live_cost(model, LiveUsage(text_in=prompt * math.ceil(seconds / _RESERVE_TURN_S),
+                                      audio_in=int(seconds * AUDIO_IN_TOKENS_PER_S),
                                       audio_out=int(seconds * AUDIO_OUT_TOKENS_PER_S)))
 
 
