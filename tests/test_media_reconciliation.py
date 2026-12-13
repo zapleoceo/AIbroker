@@ -196,6 +196,20 @@ async def test_stale_media_boundary_and_restart_waiting(media_job, monkeypatch, 
         assert (await session.get(BudgetReservationRow, receipt.reservation_id)).state == "held"
 
 
+async def test_stale_media_parks_at_the_video_cap(media_job, monkeypatch):
+    """A dead worker must park a known receipt at the video cap, the same one the
+    reclaim UPDATE excludes it by - otherwise the row stays `running` forever."""
+    mock_transport(monkeypatch, "known_id_poll_failure")
+    with pytest.raises(MediaUnknown):
+        await run_media(media_job)
+    async with get_session() as session:
+        (await session.get(DeepJobRow, 1)).retry_count = VIDEO_MAX_RETRIES
+    await job_queue._reconcile_stale_media()
+    async with get_session() as session:
+        job = await session.get(DeepJobRow, 1)
+        assert job.status == "error" and job.error_message == RECONCILIATION_REQUIRED
+
+
 @pytest.mark.skipif(not os.environ.get("TEST_DATABASE_URL", "").startswith("postgres"),
                     reason="NOT RUN: authorized isolated PostgreSQL unavailable")
 async def test_real_stale_death_cap_parks_known_receipt(media_job, monkeypatch):
