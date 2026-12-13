@@ -222,7 +222,7 @@ client-visible request id `job-<id>` are reused - plus:
 
 | Table | Model | Holds |
 |---|---|---|
-| `agent_runs` | `AgentRunRow` | `task_id`, `account_id`, `session_id` (set from the first `session.assigned`), `resume_session_id`, `idempotency_key`, `workspace`, `cancel_requested`, `last_event_at`, `last_seq`, `outcome` |
+| `agent_runs` | `AgentRunRow` | `task_id`, `account_id`, `session_id` (set from the first `session.assigned`), `resume_session_id`, `idempotency_key`, `executor_project_key` (agent-executor only), `workspace`, `cancel_requested`, `last_event_at`, `last_seq`, `outcome` |
 | `agent_run_events` | `AgentRunEventRow` | `(run_id, seq)`, `ts`, `type`, `payload` (JSONB); cascade-deleted with the job |
 | `deep_job_files` | `DeepJobFileRow` | `(job_id, idx)`, `sha256`, `mime`, `size`, `expires_at`, `data` (raw bytes, STORAGE EXTERNAL); cascade-deleted with the job; written only when `AGENT_FILES_IN_TABLE` is on (migration 025) |
 | `agent_session_leases` | `AgentSessionLeaseRow` | PK `(account_id, session_id)`; `run_id` (current holder), `lease_until`, `heartbeat_at`, `fence` (fencing token, +1 per acquisition; expired in place on release, never deleted) |
@@ -234,6 +234,7 @@ files the API already reports as expired, so poll responses do not change; it is
 
 Migration `infra/sql/migrations/017_agent_runs.sql`, mirrored in `infra/sql/init.sql`.
 Migration `infra/sql/migrations/018_agent_session_leases.sql` adds `agent_session_leases`.
+Migration `infra/sql/migrations/035_agent_runs_executor_project.sql` adds `agent_runs.executor_project_key` and the partial unique index `ux_agent_runs_executor_project` (see [Profile agent-executor](#profile-agent-executor)).
 The LLM dispatcher (`services/job_queue.py`) never claims or stale-requeues `agent:%` rows;
 they belong to the dedicated worker lane (C2).
 
@@ -1121,7 +1122,11 @@ synced to its branch, not in a throwaway `run-<id>` workspace. Opt-in: the defau
 - 422: unknown `project_key`; non-empty `allowed_tools` (the profile's list is used instead);
   `project_key` with the ephemeral profile.
 - 409 `project_workspace_busy`: an unfinished agent-executor run of any capability holds the
-  project. A retry with the same `idempotency_key` from the same project still dedupes to the
+  project. The database enforces this: `ux_agent_runs_executor_project` (migration 035) is a unique
+  index on `agent_runs.executor_project_key` WHERE `outcome IS NULL`, and a violation in
+  `create_run` raises `ExecutorProjectBusy` (a `RunConflict`). The pre-check in the submit route
+  (`project_key_in_flight`) is only a fast path; the index is what closes the race of two concurrent
+  submits. A retry with the same `idempotency_key` from the same project still dedupes to the
   existing run instead of 409.
 
 **Tools.** The list is fixed by the server: `AGENT_EXECUTOR_ALLOWED_TOOLS`, default
@@ -1151,8 +1156,8 @@ name turns the profile off at load (logged as an error). Git failures expose onl
 `fresh_clone`) is written after `run.started` and before `billing.attested`. It carries no URL,
 path or credential. Failures before the CLI starts end the run with `run.failed` and
 `error_class`:
-- `workspace_busy`: the in-process guard (`_BUSY`) already holds the project. It is the last
-  line if the submit check above is raced.
+- `workspace_busy`: the in-process guard (`_BUSY`) already holds the project. It stays in the
+  worker as defense in depth behind the database index and the submit pre-check.
 - `workspace_unconfigured`: the key left `AGENT_EXECUTOR_REPOS` after submit.
 - `workspace_sync_failed`: git error or timeout, unreadable or malformed credential, or a
   different remote.
@@ -1172,7 +1177,8 @@ path or credential. Failures before the CLI starts end the run with `run.failed`
 `check_executor_submit`, `project_workspace_path`. `agent/executor_repo.py`: `ExecutorRepoError`,
 `SyncedRepo`, `credential_env`, `sync_project_repo`. `agent/run_workspace.py`: `RunWorkspace`,
 `open_run_workspace`, `prepare_run_workspace`, `close_run_workspace`. `agent/executor_capacity.py`:
-`ExecutorCapacity`, `project_key_in_flight`, `executor_capacity`. `agent/events.py`:
+`ExecutorCapacity`, `project_key_in_flight`, `executor_capacity`. `agent/runs.py`:
+`ExecutorProjectBusy` (raised by `create_run` on the migration 035 index violation). `agent/events.py`:
 `WorkspaceReady`. `routes/agent.py`: `_executor_tools` (submit) and `agent_executor_capacity`
 (capacity route). `agent/executor.py` opens, prepares and closes the workspace around `run.started`.
 
@@ -1189,7 +1195,9 @@ path or credential. Failures before the CLI starts end the run with `run.failed`
   not grant it, and this change does not alter it.
 - (d) A volume for `AGENT_EXECUTOR_WORKSPACE_ROOT` per worker container. The claude and codex
   workers must not share one root.
-- (e) Whether Bash or `git push` should ever be in the profile. Not today.
+- (e) Apply migration 035 (`infra/sql/migrations/035_agent_runs_executor_project.sql`) before
+  deploying this code. See [deploy-ops.md](deploy-ops.md#schema-migrations).
+- (f) Whether Bash or `git push` should ever be in the profile. Not today.
 
 **Readiness.** Not verified against a real CLI or GitHub. Only tested on a local bare repo
 (`tests/test_agent_executor_profile.py`).
