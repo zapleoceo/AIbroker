@@ -107,9 +107,12 @@ _AUTH_WORD_RE = re.compile(
     r"|forbidden|permissiondeniederror|permission_denied)\b"
 )
 # Bad-credential phrasings that arrive as HTTP 400 (gemini: 400 "API key not
-# valid") — unconditional, they never describe anything but a bad key.
+# valid" / "API key expired") — unconditional, they never describe anything but a
+# bad key. Google's ErrorInfo code counts only next to `reason`: a 400 about a
+# caller's schema field named "api_key_invalid" says nothing about our key.
 _BAD_KEY_RE = re.compile(
-    r"\b(?:api key not valid|invalid[ _-]?api[ _-]?key|incorrect api key)\b"
+    r"\b(?:api key not valid|api key expired|invalid[ _-]?api[ _-]?key|incorrect api key)\b"
+    r"|\breason\W{1,8}api_key_invalid\b"
 )
 _AUTH_EXC_NAMES = frozenset({"AuthenticationError", "PermissionDeniedError"})
 _RATE_EXC_NAMES = frozenset({"RateLimitError"})
@@ -147,6 +150,12 @@ def http_status_of(exc: BaseException) -> int | None:
     return next((int(c) for c in found if 100 <= int(c) <= 599), None)
 
 
+def is_bad_key(text: str) -> bool:
+    """True when an error body says the credential itself is bad or expired. For raw
+    transports, which must tell this from a refused request on the same HTTP 400."""
+    return bool(_BAD_KEY_RE.search(text.lower()))
+
+
 def classify_provider_error(exc: Exception, provider: str | None = None) -> str:
     """Map a provider exception to one of: 'rate_limit', 'auth', 'error'.
 
@@ -174,6 +183,10 @@ def classify_provider_error(exc: Exception, provider: str | None = None) -> str:
     # currently too slow is transient overload, not a dead credential.
     if isinstance(exc, TimeoutError):
         return "rate_limit"
+    # The transport already decided the request was refused. Its text may quote the
+    # model's own words, which must never be read as a verdict on the key.
+    if getattr(exc, "request_refused", False):
+        return "error"
     emsg = str(exc).lower()
     # Billing exhaustion first — a "credits depleted" 429 is an out-of-money
     # (auth) state, NOT a throttle; it must not fall through to rate_limit below.

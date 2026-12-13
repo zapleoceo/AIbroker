@@ -111,3 +111,27 @@ def test_bad_request_naming_an_invalid_key_is_still_auth():
     exc = _named("BadRequestError",
                  "Error code: 400 - API key not valid. Please pass a valid API key.", 400)
     assert classify_provider_error(exc, "gemini") == "auth"
+
+
+_EXPIRED_400 = (
+    '{\n  "error": {\n    "code": 400,\n    "message": "API key expired. Please renew the API key.",'
+    '\n    "status": "INVALID_ARGUMENT",\n    "details": [\n      {\n        "@type": '
+    '"type.googleapis.com/google.rpc.ErrorInfo",\n        "reason": "API_KEY_INVALID"\n      }\n'
+    '    ]\n  }\n}')
+
+
+@pytest.mark.parametrize("exc", [
+    _named("BadRequestError", "litellm.BadRequestError: GeminiException - " + _EXPIRED_400, 400),
+    RuntimeError("gemini-tts 400: " + _EXPIRED_400[:200]),      # reason cut off by the adapter
+    RuntimeError('gemini-asr 400: {"error": {"details": [{"reason": "API_KEY_INVALID"}]}}'),
+], ids=["litellm", "truncated", "reason-only"])
+def test_gemini_400_expired_or_invalid_key_is_auth(exc):
+    assert classify_provider_error(exc, "gemini") == "auth"
+
+
+@pytest.mark.parametrize("field", ["api_key_invalid", "api_key_expired"])
+def test_a_400_naming_a_caller_field_like_a_key_error_is_not_auth(field):
+    exc = _named("BadRequestError",
+                 f"Error code: 400 - Unknown name '{field}' at 'response_schema': reason unclear",
+                 400)
+    assert classify_provider_error(exc, "gemini") == "error"
