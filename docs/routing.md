@@ -2017,7 +2017,8 @@ the reserved estimate so the per-key cost cap saw the upstream spend (the
 cap, a few ANSWERLESS timeouts booked at the estimate exhausted the whole day's
 ADMISSION budget on zero answers. Every failed attempt now books `cost_usd=0`:
 zero-cost booking atomically unwinds the reservation, so an answerless timeout leaves
-`daily_cost_used_usd` untouched. Real timeout spend is reconciled off the
+`daily_cost_used_usd` untouched. The one exception is a Gemini image or speech call answered
+with `usageMetadata` but no usable result: that row books the tokens Google counted. Real timeout spend is reconciled off the
 provider invoice, out-of-band — not via the counter that gates whether the NEXT
 answer runs. (Provider timeouts are NEVER shortened — an aborted call = wasted
 tokens.)

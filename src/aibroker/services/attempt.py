@@ -30,6 +30,7 @@ from aibroker.providers.context_limits import is_too_large_error
 from aibroker.providers.cost import bills_on_free_key
 from aibroker.providers.observations import record_too_large
 from aibroker.providers.provider_errors import (
+    billed_usage_of,
     classify_provider_error,
     http_status_of,
     is_model_unavailable,
@@ -244,10 +245,11 @@ async def _record_error(
     capability: str, workflow: str | None, exc: Exception,
     reservation_id: str | None = None,
 ) -> None:
-    """Book a failed attempt in usage_log. A failed attempt always books $0
-    (the reservation is fully released): answerless calls must not consume
-    admission budget reserved for ANSWERS; real upstream timeout spend is
-    reconciled against the provider invoice out-of-band (2026-07-12 / 07-16).
+    """Book a failed attempt in usage_log. An answerless attempt books $0
+    (the reservation is fully released): it must not consume admission budget
+    reserved for ANSWERS; real upstream timeout spend is reconciled against the
+    provider invoice out-of-band (2026-07-12 / 07-16). An attempt the provider
+    answered with usage but no usable result (`billed_usage_of`) books that usage.
 
     `http_status` is the status the provider REALLY returned (None when the
     exception carries none: timeouts, network errors). It used to be fabricated
@@ -256,10 +258,14 @@ async def _record_error(
     now rides `status` (ok|rate_limit|auth_fail|error): cooldown counts
     `status = 'rate_limit'` rows (plus legacy http_status=429 rows)."""
     kind = classify_provider_error(exc, provider)
+    billed = billed_usage_of(exc)
     await record_usage(
         api_key_id=key.id, project_id=project.id, lease_id=None,
         provider=provider, model=model, capability=capability,
-        workflow=workflow, tokens_in=0, tokens_out=0, cost_usd=0.0,
+        workflow=workflow,
+        tokens_in=billed["tokens_in"] if billed else 0,
+        tokens_out=billed["tokens_out"] if billed else 0,
+        cost_usd=_billed_cost(key, billed, model=model) if billed else 0.0,
         latency_ms=None, status=_STATUS_BY_KIND.get(kind, "error"),
         error_kind=type(exc).__name__, http_status=http_status_of(exc),
         request_id=current_request_id(),
@@ -268,14 +274,15 @@ async def _record_error(
 
 
 async def _book_failed_attempt(a: Attempt, exc: Exception) -> None:
-    """The $0 row that settles a failed attempt's hold. If the row cannot be written the hold
-    is released instead: a held reservation counts against the caps with no expiry."""
+    """The row that settles a failed attempt's hold. If an unbilled row cannot be written the
+    hold is released instead: a held reservation counts against the caps with no expiry. A
+    billed one keeps the hold, like any answered call."""
     try:
         await _record_error(key=a.key, project=a.project, provider=a.provider, model=a.model,
                             capability=a.capability, workflow=a.workflow, exc=exc,
                             reservation_id=a.reservation_id)
     except Exception:
-        if a.reservation_id is not None:
+        if a.reservation_id is not None and billed_usage_of(exc) is None:
             await _release_reservation(a.key, a.estimated_cost, a.reservation_id)
         raise
 
