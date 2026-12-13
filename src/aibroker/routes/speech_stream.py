@@ -19,7 +19,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Awaitable
 from dataclasses import dataclass
 from typing import Any
 
@@ -80,7 +80,8 @@ class Relay:
         self.ended.set()
 
     async def next(self) -> bytes | _End:
-        """The next part, or the end once every part was taken."""
+        """The next part, or the end once every part was taken. Cancelled while waiting,
+        it cancels and awaits both of its own waits: no task is left behind."""
         while True:
             if not self.queue.empty():
                 return self.queue.get_nowait()
@@ -88,13 +89,12 @@ class Relay:
                 return self.result
             part = asyncio.ensure_future(self.queue.get())
             ended = asyncio.ensure_future(self.ended.wait())
-            await asyncio.wait({part, ended}, return_when=asyncio.FIRST_COMPLETED)
-            ended.cancel()
-            if part.done():
-                return part.result()
-            part.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await part
+            try:
+                await asyncio.wait({part, ended}, return_when=asyncio.FIRST_COMPLETED)
+                if part.done() and not part.cancelled():
+                    return part.result()
+            finally:
+                await _drop(part, ended)
 
     def leave(self) -> None:
         """The caller is gone: free a synthesis waiting for room; its next part stops it."""
@@ -111,6 +111,36 @@ async def _produce(relay: Relay, **kwargs: Any) -> None:
         relay.finish(_End(error=exc))
         return
     relay.finish(_End(outcome=outcome))
+
+
+async def _drop(*tasks: asyncio.Future[Any]) -> None:
+    """Cancel and await: a cancelled wait never outlives the one who waited."""
+    for task in tasks:
+        task.cancel()
+    for task in tasks:
+        with contextlib.suppress(asyncio.CancelledError, Exception):
+            await task                # its outcome was read (or does not matter) already
+
+
+async def first_part(relay: Relay, hang_up: Awaitable[None]) -> bytes | _End | None:
+    """The first part (or the end) — or None when the client left. A hang-up wins every
+    race, also one that ended at the same moment as the first part: the synthesis is
+    stopped (`leave`) and nothing is sent."""
+    first = asyncio.ensure_future(relay.next())
+    gone = asyncio.ensure_future(hang_up)
+    try:
+        await asyncio.wait({first, gone}, return_when=asyncio.FIRST_COMPLETED)
+    except asyncio.CancelledError:
+        relay.leave()
+        raise
+    finally:
+        left = gone.done() and not gone.cancelled() and gone.exception() is None
+        item = first.result() if first.done() and not first.cancelled() else None
+        await _drop(first, gone)
+    if left or item is None:
+        relay.leave()
+        return None
+    return item
 
 
 async def _hang_up(request: Request) -> None:
@@ -160,21 +190,9 @@ async def speech_stream_endpoint(
         model=body.model, workflow=body.workflow))
     _running.add(task)
     task.add_done_callback(_running.discard)
-    first = asyncio.ensure_future(relay.next())
-    gone = asyncio.ensure_future(_hang_up(request))
-    try:
-        await asyncio.wait({first, gone}, return_when=asyncio.FIRST_COMPLETED)
-    except asyncio.CancelledError:
-        relay.leave()
-        first.cancel()
-        raise
-    finally:
-        gone.cancel()
-    if not first.done():              # hung up before the first chunk: stop the synthesis
-        first.cancel()
-        relay.leave()
+    item = await first_part(relay, _hang_up(request))
+    if item is None:                  # hung up before the first chunk: the synthesis stopped
         return Response(status_code=CLIENT_GONE)
-    item = first.result()
     if isinstance(item, _End):
         raise _first_error(item)
     return StreamingResponse(_pcm(item, relay), media_type=PCM_MIME,

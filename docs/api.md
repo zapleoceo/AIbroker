@@ -798,7 +798,8 @@ POST /v1/speech/stream
   Rotation to another key happens only before the first audio chunk reached the caller; after that the
   phrase is not started again on another key, and the failed attempt is booked like any other.
 - **Hang-up (barge-in), before the first chunk or after it.** Before the first chunk the route itself waits
-  for the ASGI `http.disconnect` next to the synthesis and answers `499` (`CLIENT_GONE`, nobody reads it);
+  for the ASGI `http.disconnect` next to the synthesis and answers `499` (`CLIENT_GONE`, nobody reads it;
+  `first_part`: a hang-up wins even a race it ties with the first part, and no wait is left behind);
   after it the streaming response's disconnect closes the reader. Either way the synthesis stops: the next part raises
   `StopStream` (`providers/gemini_tts_stream.py`) out of the caller's sink, which closes Google's stream, and
   the one attempt is booked ONCE with what Google already produced (usage from `usageMetadata`, or by the

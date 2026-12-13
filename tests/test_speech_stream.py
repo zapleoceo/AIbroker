@@ -314,6 +314,44 @@ async def test_a_slow_reader_gets_every_part_and_then_the_end():
     assert got == parts
 
 
+async def test_cancelling_a_waiting_reader_leaves_no_task_behind():
+    relay = route.Relay(size=2)
+    before = asyncio.all_tasks()
+    reader = asyncio.ensure_future(relay.next())
+    await asyncio.sleep(0.01)                         # it waits on a part and on the end
+    reader.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await reader
+    await asyncio.sleep(0)
+    assert asyncio.all_tasks() - before == set()
+
+
+async def test_a_hang_up_at_the_same_moment_as_the_first_part_stops_the_synthesis():
+    """Both are already done when the race is looked at: the hang-up wins."""
+    relay = route.Relay(size=4)
+    await relay.sink(b"first part")
+
+    async def already_gone() -> None:
+        return None
+    gone = asyncio.ensure_future(already_gone())
+    await gone
+    before = asyncio.all_tasks()
+    assert await route.first_part(relay, gone) is None
+    assert relay.gone
+    with pytest.raises(stream.StopStream):
+        await relay.sink(b"next part")               # the synthesis stops here
+    await asyncio.sleep(0)
+    assert asyncio.all_tasks() - before == set()
+
+
+async def test_the_first_part_without_a_hang_up_is_handed_on():
+    relay = route.Relay(size=4)
+    await relay.sink(b"first part")
+    never = asyncio.get_running_loop().create_future()
+    assert await route.first_part(relay, never) == b"first part"
+    assert not relay.gone and never.cancelled()
+
+
 async def test_the_handler_notices_a_hang_up_before_the_first_chunk():
     """At the ASGI level: the client disconnects while the synthesis has no audio yet.
     The handler itself sees `http.disconnect`, answers nothing to read and stops the
