@@ -10,6 +10,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 
+from aibroker.providers.provider_errors import with_billed_usage
 from aibroker.routing.cost_guard import CostGuardError
 from aibroker.services import attempt as att
 from aibroker.services.attempt import Attempt, Flow, Rejection, run_attempt
@@ -312,3 +313,39 @@ async def test_hold_is_released_when_the_failure_row_cannot_be_written(rig):
         await run_attempt(rig.attempt(_upstream_429, key=_key("paid"), estimated_cost=0.5))
     rig.release.assert_awaited_once()
     assert rig.release.await_args.kwargs["reservation_id"] == "fixture-reservation"
+
+
+# --- answered, billed, unusable: the transport attached the reported usage ------
+
+
+def _unusable() -> Exception:
+    return with_billed_usage(RuntimeError("returned no audio"),
+                             {"model": "groq/m", "tokens_in": 10, "tokens_out": 5,
+                              "cost_usd": 0.25})
+
+
+async def test_reported_usage_of_a_failed_call_is_booked_without_changing_the_walk(rig):
+    res = await run_attempt(rig.attempt(key=_key("paid"), estimated_cost=0.5,
+                                        call=AsyncMock(side_effect=_unusable())))
+    assert res.flow is Flow.NEXT_KEY
+    rig.penalize.assert_awaited_once()
+    rig.release.assert_not_awaited()
+    rig.note.assert_not_awaited()
+    kw = rig.record.await_args.kwargs
+    assert (kw["status"], kw["error_kind"], kw["http_status"]) == ("error", "RuntimeError", None)
+    assert (kw["tokens_in"], kw["tokens_out"], kw["cost_usd"]) == (10, 5, 0.25)
+    assert kw["reservation_id"] == "fixture-reservation"
+
+
+async def test_reported_usage_follows_the_free_tier_rule(rig):
+    await run_attempt(rig.attempt(call=AsyncMock(side_effect=_unusable())))
+    assert rig.record.await_args.kwargs["cost_usd"] == 0.0
+
+
+async def test_hold_is_kept_when_a_billed_failure_row_cannot_be_written(rig):
+    """The provider charged: releasing the hold would drop the spend from the caps."""
+    rig.record.side_effect = ConnectionError("db gone")
+    with pytest.raises(ConnectionError):
+        await run_attempt(rig.attempt(key=_key("paid"), estimated_cost=0.5,
+                                      call=AsyncMock(side_effect=_unusable())))
+    rig.release.assert_not_awaited()

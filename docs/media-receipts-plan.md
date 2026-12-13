@@ -25,7 +25,7 @@ API or a claim of provider-side exactly-once execution. Vivix remains disabled.
 - `video_service.run_video` and `speech_service.run_speech` rotate paid keys after
   failed attempts. Video also has dispatcher retries; job_queue stale recovery
   requeues non-agent jobs. Broker request dedup alone does not prevent these calls.
-- Ordinary Attempt errors book zero/refund and cancellation refunds. A durable
+- Ordinary Attempt errors book zero/refund (except answered Gemini image/speech replies with reported usage, which book that usage) and cancellation refunds. A durable
   media submission with an uncertain upstream outcome needs a distinct policy
   retaining its reservation. Do not silently change all existing providers.
 
