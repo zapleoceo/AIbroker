@@ -1558,11 +1558,16 @@ class JobsWaitRequest(BaseModel):
 class JobsWaitResponse(BaseModel):
     done: list[DeepJobResponse] = Field(
         description="terminal jobs (done | error | cancelled), each exactly as GET /v1/jobs/{id}")
-    pending: list[int] = Field(description="the caller's jobs that are not terminal yet")
+    pending: list[int] = Field(
+        description="the caller's jobs not delivered in `done`: not terminal yet, or `deferred`")
     unknown: list[str] = Field(
         default_factory=list,
         description="ids that are not this project's pollable jobs (foreign, pruned, typed "
                     "speech / keyed transcription, malformed); never retried by the broker")
+    deferred: list[int] = Field(
+        default_factory=list,
+        description="finished jobs (also listed in `pending`) whose results did not fit this "
+                    "response: wait for them again or GET /v1/jobs/{id}")
 
 
 def _job_id_of(raw: int | str) -> int | None:
@@ -1577,7 +1582,8 @@ def _job_id_of(raw: int | str) -> int | None:
 async def jobs_wait(body: JobsWaitRequest, ctx: ProjectCtx = Depends(require_project)
                     ) -> JobsWaitResponse:
     """Batch long poll: returns as soon as ANY listed job of the caller's project is
-    terminal (all terminal ones are returned), or after `wait` s with done=[]."""
+    terminal (all terminal ones are returned, up to the response size budget; the rest are
+    `deferred`), or after `wait` s with done=[]."""
     ids: list[int] = []
     unknown: list[str] = []
     for raw in body.ids:
@@ -1586,7 +1592,7 @@ async def jobs_wait(body: JobsWaitRequest, ctx: ProjectCtx = Depends(require_pro
             unknown.append(str(raw))
         elif job_id not in ids:
             ids.append(job_id)
-    rows = await get_jobs(ids, ctx.project.id, generic=True)
+    rows = await get_jobs(ids, ctx.project.id, generic=True, results=False)
     visible: dict[int, Any] = {}
     for job_id in ids:
         row = rows.get(job_id)
@@ -1602,13 +1608,14 @@ async def jobs_wait(body: JobsWaitRequest, ctx: ProjectCtx = Depends(require_pro
     pending = [i for i, r in visible.items() if r.status not in job_wait.TERMINAL_STATUSES]
     if body.wait > 0 and pending and len(pending) == len(visible):
         await _long_wait(ctx, pending, body.wait)
-        visible.update(await get_jobs(pending, ctx.project.id, generic=True))
-    done = [_job_response(r, await _row_files(r)) for r in visible.values()
-            if r.status in job_wait.TERMINAL_STATUSES]
+        visible.update(await get_jobs(pending, ctx.project.id, generic=True, results=False))
+    finished = [i for i, r in visible.items() if r.status in job_wait.TERMINAL_STATUSES]
+    deferred = await job_wait.over_budget(finished)
+    full = await get_jobs([i for i in finished if i not in deferred], ctx.project.id, generic=True)
+    done = [_job_response(full[i], await _row_files(full[i])) for i in finished if i in full]
     return JobsWaitResponse(
-        done=done, pending=[i for i, r in visible.items()
-                            if r.status not in job_wait.TERMINAL_STATUSES],
-        unknown=unknown)
+        done=done, pending=[i for i in visible if i not in full], unknown=unknown,
+        deferred=[i for i in finished if i in deferred])
 
 
 # ─── Model catalog ──────────────────────────────────────────────────────────
