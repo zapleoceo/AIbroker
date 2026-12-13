@@ -332,6 +332,20 @@ recorded from the first request. The index line should be run separately with
 `CREATE INDEX CONCURRENTLY` on the live table. Also new, no action needed: setting
 `AFFINITY_TTL_S` (default 7200) and Redis keys `aib:raff:*` (route affinity; fail-open).
 
+### Worker-death counter: migration 035
+
+Migration 035 (`035_deep_jobs_worker_deaths.sql`) adds `deep_jobs.worker_deaths INTEGER NOT NULL DEFAULT 0`: the number
+of dead-worker reclaims (and media parkings by the stale reclaim) a job has survived. The stale reclaim compares it, not
+`retry_count`, with the per-capability cap. It is additive and idempotent. Apply it BEFORE deploying the code: the ORM
+model names the column (`DeepJobRow.worker_deaths`), so job claiming and job reads fail without it.
+
+```
+docker exec -i aibroker-postgres psql -v ON_ERROR_STOP=1 -U aibroker aibroker \
+  < /var/www/aibroker/infra/sql/migrations/035_deep_jobs_worker_deaths.sql
+```
+
+`infra/sql/init.sql` mirrors the DDL.
+
 ### Removing the compare page (migration 034)
 
 Migration 034 (`034_drop_compare_tables.sql`) drops `compare_requests` and `compare_results`, the
@@ -1211,6 +1225,7 @@ Obsolete `SIGNUP_*` variables (settings of the removed public registration) may 
 | `AGENT_CODEX_REFRESH_PROOF_MAX_AGE_S` | codex worker (default 561600 = 6.5 days, max 7 days): a proof never covers a `last_refresh` this old, so start-ups near Codex's own ~8-day refresh (UNVERIFIED) are gated again. Keep it + `AGENT_CODEX_REFRESH_PROOF_S` below that interval |
 | `AGENT_IMAGES_TOTAL_BYTES` | bytes of all images of one run together, generated plus written to `out/` (agent workers, default 25165824 = 24 MiB; compose passes it to `agent-worker`, `agent-worker-claude2` and `agent-worker-codex`): an image that would pass it is listed in `files` with `skipped: "total_budget"` and no content |
 | `AGENT_INTERACTIVE_RESERVE` | agent workers (default `1`, range 0-8; passed to the codex worker and both Claude workers in `docker-compose.yml`): slots kept for `priority: interactive` runs. When free slots <= this, the worker claims only interactive runs; the effective value is `min(this, concurrency - 1)`, so a one-slot lane reserves nothing and still runs batch work (`effective_interactive_reserve`). `0` turns the reservation off |
+| `AGENT_DRAIN_S` | agent workers (default `180`, compose passes it to the three worker services; the stop grace is `stop_grace_period: 200s`): seconds a worker waits on SIGTERM for runs in flight before cancelling them. Nothing terminal is written then: their ownership leases expire and `fail_abandoned_runs` fails them later (about 2-3 minutes after the deploy). Keep it below `stop_grace_period`. See [agent-runs](agent-runs.md) |
 | `AGENT_TOOL_ARG_RETRIES` | schema-breaking client tool calls per Codex subscription run that are answered to the model as a rejected tool result instead of failing the run (default 2, range 0..5); see [subscription tool loop](subscription-tool-loop.md) |
 | `AGENT_SUBSCRIPTION_CLAUDE_TOOLS_ENABLED` | api + Claude workers (default false): Claude subscription client tools over the stream-json control channel; see [subscription tool loop](subscription-tool-loop.md#claude-transport) |
 | `AGENT_SUBSCRIPTION_CLAUDE_TOOLS_VERIFIED_MODELS` | JSON list of exact `claude-sub/<id>` routes advertised with `supports_tools: true` after a live round-trip (default `[]`) |
