@@ -60,7 +60,9 @@ from aibroker.services.llm_service import (
     CANCELLED,
     CONTENT_FAILED,
     RequestRejected,
+    TranscribeBudgetExhausted,
     _BudgetExhausted,
+    _exhausted_for,
     cap_message,
     run_chat,
     run_transcribe,
@@ -427,7 +429,7 @@ async def release_claimed_jobs() -> int:
     return released
 
 
-async def _run_transcription_job(project: ProjectRow, req: dict[str, Any]):  # pragma: no cover — exercised via the Postgres drain_once tests
+async def _run_transcription_job(project: ProjectRow, req: dict[str, Any], *, last_attempt: bool):
     """Async transcription: decode the queued audio and walk the normal
     transcription chain.
 
@@ -438,14 +440,21 @@ async def _run_transcription_job(project: ProjectRow, req: dict[str, Any]):  # p
     path (groq, ~750ms) is unaffected and still available synchronously.
 
     TranscribeFailed propagates to _execute's handler → requeue/fail like any
-    other job error, so a voice is retried rather than dropped."""
+    other job error, so a voice is retried rather than dropped. A spent budget
+    ends the job like the other lanes, unless a free key may still serve it on a
+    later attempt."""
     audio = base64.b64decode(req[AUDIO_FIELD])
-    return await run_transcribe(
-        project=project, audio=audio,
-        filename=req.get("filename") or "audio.ogg",
-        workflow=req.get("workflow"),
-        key_tier=normalize_key_tier(req.get("key_tier")),
-    )
+    try:
+        return await run_transcribe(
+            project=project, audio=audio,
+            filename=req.get("filename") or "audio.ogg",
+            workflow=req.get("workflow"),
+            key_tier=normalize_key_tier(req.get("key_tier")),
+        )
+    except TranscribeBudgetExhausted as e:
+        if e.retryable and not last_attempt:
+            raise
+        return _exhausted_for(e)
 
 
 async def _run_video_job(project: ProjectRow, req: dict[str, Any], dispatch: MediaDispatch):  # pragma: no cover - exercised via the Postgres drain_once tests
@@ -544,7 +553,8 @@ async def _execute(row: DeepJobRow) -> None:  # pragma: no cover
         # whole fallback + retry trail groups under the id the client was given.
         with request_scope(job_request_id(row.id)):
             if row.capability == "transcription":
-                outcome = await _run_transcription_job(project, req)
+                outcome = await _run_transcription_job(
+                    project, req, last_attempt=row.retry_count >= _MAX_RETRIES)
             elif row.capability == "video":
                 outcome = await _run_video_job(project, req, dispatch)
             elif row.capability == "image":

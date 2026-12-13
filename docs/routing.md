@@ -1473,7 +1473,10 @@ A project can read the spend these caps are checked against, split by capability
 daily). `llm_service.cap_message(window)` turns it into the client text: daily is
 `daily budget cap reached — retry after 00:00 UTC`, monthly is `monthly budget cap
 reached — retry after the 1st of next month, 00:00 UTC`. `run_chat` returns
-`BUDGET_EXHAUSTED` or `BUDGET_EXHAUSTED_MONTHLY` accordingly.
+`BUDGET_EXHAUSTED` or `BUDGET_EXHAUSTED_MONTHLY` accordingly. `run_transcribe`
+raises `TranscribeBudgetExhausted` (a `TranscribeFailed` subclass) with the same
+text and a `retryable` flag, set when `selector.has_free_key` finds a free key
+with `llm:audio` that may serve a later attempt.
 
 **Durable reservation pattern (2026-11-16, local implementation).**
 `reserve_cost` returns a UUID and admits under the shared budget lock before
@@ -2010,6 +2013,15 @@ reached` beside a healthy free pool. The honest hard-fail (`BUDGET_EXHAUSTED` �
 24h-throttled `budget:{project_id}` alert) is reserved for the `paid_only`
 final retry, which by definition has no free fallback. `job_queue._execute`
 still finalizes that path unchanged.
+
+**Transcription follows the same rule (2026-12-13).** `run_transcribe` moves the
+rest of its walk to free keys on a cap-block, as chat does. If no free key then
+serves, it raises `TranscribeBudgetExhausted`. The sync `POST /v1/transcribe`
+still answers `502` with the cap text. `key_tier=paid` never falls back to free.
+An async transcription job ends at once with `error` and the cap message, plus
+the throttled `budget:{project_id}` alert, unless a live free key with `llm:audio`
+exists. If it exists but is only cooling or out of daily quota, the job is
+retried as usual; on its last retry it ends with the same message and alert.
 
 **A timeout is not billed to the admission cap.** A paid TIMEOUT used to book
 the reserved estimate so the per-key cost cap saw the upstream spend (the

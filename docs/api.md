@@ -184,6 +184,8 @@ Whisper ceiling is enforced before queueing; transport limits are under
 
 A transcription job runs under a finish-by budget: it stops starting new attempts once 18 minutes of its wall budget is spent (the same gate as chat, below the 25-minute stale-job window) and fails with `502 TranscribeFailed`. A stale reclaim therefore cannot re-run the paid call and book it twice. If the worker itself dies mid-job (or a graceful shutdown interrupts a paid call), the reclaim or the shutdown release re-queues it only while `worker_deaths` is below 2 (`_TRANSCRIPTION_MAX_WORKER_DEATHS`); failed attempts keep the usual limit.
 
+A spent project/global cap moves the job to free-tier keys. When none can serve at all (or `key_tier=paid`, which never falls back to free), the job ends at once with `error`, the budget cap message and the throttled `budget:{project_id}` owner alert. While a free key exists but is cooling or out of quota, the job is retried; its last retry ends the same way.
+
 #### Recover a keyed asynchronous transcription
 
 Use `transcribe_keyed_submit` (`POST /v1/transcribe/keyed-jobs`) with multipart
