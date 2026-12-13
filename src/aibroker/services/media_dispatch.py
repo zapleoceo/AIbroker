@@ -301,6 +301,16 @@ class MediaDispatch:
             if row and row.phase == "submitting" and row.reservation_id == self.reservation_id:
                 row.phase = "unknown"
 
+    async def reopen(self) -> None:
+        """Lift the fence after a create the provider documents as refused and unbilled:
+        nothing was generated, so another key or a job retry may POST."""
+        async with get_session() as session:
+            await self.fence(session, authorize_http=False)
+            row = await session.get(MediaDispatchRow, self.job_id)
+            if (row and row.phase == "submitting" and row.claim == self.claim
+                    and row.reservation_id == self.reservation_id):
+                row.phase = "prepared"
+
     async def finalize(self, session: AsyncSession, usage_id: int) -> None:
         await self.fence(session, authorize_http=False)
         row = await session.get(MediaDispatchRow, self.job_id)

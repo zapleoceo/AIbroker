@@ -226,7 +226,7 @@ routing name in the tooltip.
 
 **Live-verified 2026-11-21** with a paid gemini key (job 627633: a 5 s 9:16 720p clip, 38 s, $0.349). Scope `llm:video` must be on the paid gemini key and on the consuming project; without it video jobs cannot find a key.
 
-Errors: every upstream HTTP error is raised as `gemini-video HTTP <status> (...)`, the form `classify_provider_error` reads (a status that follows a keyword such as `HTTP`): a 429 cools the key (rate_limit), a 401/403 marks it dead (auth), and a 400 becomes `VideoRejected` (`gemini-video HTTP 400: ...`).
+Errors: every upstream HTTP error is raised as `gemini-video HTTP <status> (...)`, the form `classify_provider_error` reads (a status that follows a keyword such as `HTTP`): a 429 cools the key (rate_limit), a 401/403 marks it dead (auth), and a 400 becomes `VideoRejected` (`gemini-video HTTP 400: ...`). A create (POST `/v1beta/interactions`) answered directly with 400, 401, 402, 403, 404, 413, 422 or 429 is documented by Google as not billed ([billing docs](https://aistudio.google.com/docs/billing), "Am I charged for failed, blocked, or canceled requests?"); the job then books $0. Every other create failure, including 5xx, 408, 409, 499, a redirect, a timeout or a broken connection, has an unknown outcome and keeps its hold. Errors on a poll or download after an accepted create keep the hold as well. See the `/v1/video/jobs` section of [api.md](api.md) for the retry rules.
 
 ## Gemini pinned text models (chat:*, structured, 2026-11-21)
 

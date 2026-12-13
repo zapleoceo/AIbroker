@@ -50,6 +50,13 @@ A failed attempt's $0 settlement row is written even if penalizing the key raise
 call is cancelled. If that row cannot be written, the hold is released instead. Only a
 full database outage can still leave such a hold, with no automatic expiry.
 
+Video (queued `/v1/video/jobs`): a Gemini create answered directly with HTTP 400, 401, 402,
+403, 404, 413, 422 or 429 is documented as unbilled and books $0. Any other create failure
+(5xx, 408, 409, 499, timeout, broken connection) keeps the hold. Any error after an accepted
+create keeps the hold, and the job is reconciled by GET only. HeyGen keeps the hold after
+every error following its create, since no status is documented as unbilled. Vivix
+ambiguous submissions are unchanged. See [api.md](api.md) and [heygen-video.md](heygen-video.md).
+
 Operational limits and review gates:
 
 - Migration 030 is prepared only. Drain old workers/in-flight requests before
