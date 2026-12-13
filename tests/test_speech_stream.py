@@ -63,18 +63,19 @@ async def _collect(**kw) -> tuple[list[bytes], dict]:
 
 async def test_parts_reach_the_sink_in_order_and_usage_is_booked(monkeypatch):
     seen: dict = {}
-    body = _event(b"\x01\x00" * 10) + _event(b"\x02\x00" * 20, usage={
+    first, second = b"\x01\x00" * 12_000, b"\x02\x00" * 24_000      # 0.5 s + 1 s of PCM
+    body = _event(first) + _event(second, usage={
         "promptTokenCount": 7, "candidatesTokenCount": 40})
     _google(monkeypatch, 200, body, seen)
     got, meta = await _collect()
-    assert got == [b"\x01\x00" * 10, b"\x02\x00" * 20]
+    assert got == [first, second]
     assert seen["url"].endswith("gemini-3.8-flash-lite-tts:streamGenerateContent?alt=sse")
     assert seen["key"] == "k"
     assert seen["body"] == tts_body("Привет", CLONE, None)
     assert seen["body"]["generationConfig"]["speechConfig"]["voiceConfig"] == {"voice": CLONE}
     assert (meta["tokens_in"], meta["tokens_out"]) == (7, 40)
     assert meta["mime_type"] == stream.PCM_MIME and meta["cost_usd"] > 0
-    assert meta["first_audio_ms"] is not None and meta["audio_s"] == pytest.approx(60 / 48000)
+    assert meta["first_audio_ms"] is not None and meta["audio_s"] == 1.5
 
 
 async def test_a_stream_without_usage_is_billed_by_its_audio(monkeypatch):
