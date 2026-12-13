@@ -12,6 +12,7 @@ The run owns its workspace, so the copy never follows a link it may have left th
 from __future__ import annotations
 
 import base64
+import contextlib
 import errno
 import hashlib
 import io
@@ -30,6 +31,7 @@ log = logging.getLogger(__name__)
 
 GENERATED_DIR = "generated_images"      # fixed, relative to CODEX_HOME
 OUT_DIR = "out"
+_DIR_FD_OPS = frozenset({os.open, os.mkdir, os.stat, os.unlink})   # must all accept `dir_fd`
 _MAGIC = {"PNG": b"\x89PNG\r\n\x1a\n", "JPEG": b"\xff\xd8\xff", "WEBP": b"RIFF"}
 _EXT_FORMAT = {".png": "PNG", ".jpg": "JPEG", ".jpeg": "JPEG", ".webp": "WEBP"}
 _MAX_OUT_FILES = 200                    # image-extension files looked at under out/
@@ -101,40 +103,49 @@ def _too_large(path: Path, root: Path, size: int, reason: str = "too_large") -> 
                    image_provenance="artifact_filename" if call_id else None)
 
 
+def _can_pin() -> bool:
+    """Whether this platform can open a directory without following a link and work relative to
+    that descriptor."""
+    return (hasattr(os, "O_DIRECTORY") and hasattr(os, "O_NOFOLLOW")
+            and os.supports_dir_fd >= _DIR_FD_OPS)
+
+
 def _write_out_file(workspace: Path, name: str, data: bytes) -> bool:
     """Create <workspace>/out/<name> as a new file, never through a link the run left behind.
+    The workspace is opened once without following a link; out/ is made and opened relative to it,
+    and the file relative to out/, so a later swap of either directory cannot redirect the write.
     False (nothing written) when the workspace, out/ or the target is a symlink, out/ is not a
-    directory or the target is not a regular file. An existing regular file is unlinked first, so a
-    hardlinked one is replaced, not written into. Other OS errors are raised."""
-    out_dir = workspace / OUT_DIR
-    if workspace.is_symlink() or out_dir.is_symlink():
+    directory, the target is not a regular file, or the platform cannot work this way (there is no
+    path-based fallback). An existing regular file is unlinked first, so a hardlinked one is
+    replaced, not written into. Other OS errors are raised."""
+    if not _can_pin():
         return False
-    dir_fd = None
+    pin = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    pinned: list[int] = []
     try:
-        out_dir.mkdir(mode=0o700, exist_ok=True)
-        target: str | Path = out_dir / name
-        if os.open in os.supports_dir_fd:       # pin out/: a later swap for a link changes nothing
-            dir_fd = os.open(out_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-            target = name
+        pinned.append(os.open(workspace, pin))
+        with contextlib.suppress(FileExistsError):
+            os.mkdir(OUT_DIR, 0o700, dir_fd=pinned[0])
+        pinned.append(os.open(OUT_DIR, pin, dir_fd=pinned[0]))
+        out = pinned[1]
         try:
-            st = os.stat(target, dir_fd=dir_fd, follow_symlinks=False)
+            st = os.stat(name, dir_fd=out, follow_symlinks=False)
         except FileNotFoundError:
             pass
         else:
             if not stat.S_ISREG(st.st_mode):
                 return False
-            os.unlink(target, dir_fd=dir_fd)
-        flags = (os.O_WRONLY | os.O_CREAT | os.O_EXCL
-                 | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0))
-        with os.fdopen(os.open(target, flags, 0o666, dir_fd=dir_fd), "wb") as fh:
+            os.unlink(name, dir_fd=out)
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+        with os.fdopen(os.open(name, flags, 0o666, dir_fd=out), "wb") as fh:
             fh.write(data)
     except OSError as exc:
         if exc.errno not in (errno.EEXIST, errno.ELOOP, errno.ENOTDIR):
             raise
         return False
     finally:
-        if dir_fd is not None:
-            os.close(dir_fd)
+        for fd in pinned:
+            os.close(fd)
     return True
 
 
@@ -149,7 +160,8 @@ def export_generated_pngs(codex_home: str | None, workspace: str, since: float, 
     `max_bytes` is reported as a FileRef with `skipped="too_large"` and its size (no content),
     so the caller sees why the picture is missing instead of an empty `files`. `total_bytes` is the
     budget for all exported images together: one that would pass it is `skipped="total_budget"`.
-    One whose copy would go through a symlink (or onto a non-file) is `skipped="unsafe_path"`."""
+    One whose copy would go through a symlink (or onto a non-file) is `skipped="unsafe_path"`, as is
+    every image on a platform without `dir_fd` / `O_NOFOLLOW` / `O_DIRECTORY`."""
     if not codex_home or not session_id or not _SESSION_ID.fullmatch(session_id):
         return []
     root = Path(codex_home) / GENERATED_DIR

@@ -13,11 +13,14 @@ from types import SimpleNamespace
 import pytest
 from PIL import Image
 
+from aibroker.agent import images as images_mod
 from aibroker.agent.executor import _collect_out_images
 from aibroker.agent.images import collect_out_images, export_generated_pngs
 from aibroker.agent.workspace import collect_files
 
 _CAPS = {"max_bytes": 1_000_000, "max_count": 4, "ttl_s": 60}
+needs_dir_fd = pytest.mark.skipif(not images_mod._can_pin(),
+                                  reason="the export needs dir_fd, O_NOFOLLOW and O_DIRECTORY")
 
 
 def _img(fmt: str, size=(3, 2), color=(200, 10, 10)) -> bytes:
@@ -77,6 +80,7 @@ def test_a_symlink_is_listed_unsafe_and_never_read(tmp_path):
     assert [(r.path, r.skipped, r.content_b64) for r in refs] == [("out/link.png", "unsafe_path", None)]
 
 
+@needs_dir_fd
 def test_a_generated_png_already_exported_is_not_listed_twice(tmp_path):
     png = _img("PNG", (4, 4))
     home = tmp_path / "home"
@@ -246,7 +250,12 @@ def test_the_total_budget_covers_both_the_export_and_the_out_collector(tmp_path)
     assert [(r.path, r.skipped) for r in _collect_out_images(
         str(tmp_path), [], [spent], _cfg(image_total_bytes=len(one)))] == [
         ("out/a.png", "total_budget"), ("out/b.png", "total_budget")]
-    # the generated export itself stops at the budget and writes nothing for the refused image
+
+
+@needs_dir_fd
+def test_the_generated_export_stops_at_the_total_budget(tmp_path):
+    one, two = _img("PNG", (4, 4)), _img("PNG", (5, 5), (1, 2, 3))
+    # nothing is written for the refused image
     home, sid = tmp_path / "home", "11111111-2222-3333-4444-555555555555"
     gen = home / "generated_images" / sid
     gen.mkdir(parents=True)
@@ -314,6 +323,7 @@ def _assert_refused(refs):
         ("out/call_1.png", "unsafe_path", None, None)]
 
 
+@needs_dir_fd
 @pytest.mark.parametrize("exists", [True, False])
 def test_the_export_never_writes_through_a_symlinked_out_dir(tmp_path, exists):
     home, ws, _ = _generated(tmp_path)
@@ -325,6 +335,7 @@ def test_the_export_never_writes_through_a_symlinked_out_dir(tmp_path, exists):
     assert (list(outside.iterdir()) == []) if exists else not outside.exists()
 
 
+@needs_dir_fd
 @pytest.mark.parametrize("exists", [True, False])
 def test_the_export_never_writes_through_a_symlinked_target(tmp_path, exists):
     home, ws, name = _generated(tmp_path)
@@ -337,6 +348,7 @@ def test_the_export_never_writes_through_a_symlinked_target(tmp_path, exists):
     assert outside.read_text() == "keep" if exists else not outside.exists()
 
 
+@needs_dir_fd
 def test_the_export_replaces_a_hardlinked_target_instead_of_writing_into_it(tmp_path):
     home, ws, name = _generated(tmp_path)
     outside = tmp_path / "victim"
@@ -352,6 +364,7 @@ def test_the_export_replaces_a_hardlinked_target_instead_of_writing_into_it(tmp_
     assert (ws / "out" / name).read_bytes() == _img("PNG", (4, 4))
 
 
+@needs_dir_fd
 @pytest.mark.parametrize("blocker", ["out_is_a_file", "target_is_a_dir"])
 def test_the_export_lists_a_blocked_target_instead_of_failing(tmp_path, blocker):
     home, ws, name = _generated(tmp_path)
@@ -362,6 +375,7 @@ def test_the_export_lists_a_blocked_target_instead_of_failing(tmp_path, blocker)
     _assert_refused(_exported(home, ws))
 
 
+@needs_dir_fd
 def test_an_unrelated_write_error_is_not_reported_as_an_unsafe_path(tmp_path, monkeypatch):
     home, ws, _ = _generated(tmp_path)
 
@@ -379,3 +393,67 @@ def _fail_on_write(real_fdopen, fail):
         os.close(fd)
         return fail()
     return fdopen
+
+
+@pytest.mark.parametrize("missing", ["supports_dir_fd", "O_NOFOLLOW", "O_DIRECTORY"])
+def test_a_platform_that_cannot_pin_directories_refuses_and_writes_nothing(
+        tmp_path, monkeypatch, missing):
+    home, ws, name = _generated(tmp_path)
+    if missing == "supports_dir_fd":
+        monkeypatch.setattr(os, missing, set())
+    else:
+        monkeypatch.delattr(os, missing, raising=False)
+    _assert_refused(_exported(home, ws))
+    assert list(ws.iterdir()) == []                          # not even out/
+    (ws / "out").mkdir()
+    (ws / "out" / name).write_text("keep")
+    _assert_refused(_exported(home, ws))
+    assert (ws / "out" / name).read_text() == "keep"
+
+
+def _swap_for_link(path: Path, outside: Path) -> Path:
+    """Move `path` aside and put a link to `outside` in its place; returns where it went."""
+    moved = path.with_name(path.name + "-moved")
+    path.rename(moved)
+    _link(outside, path, directory=True)
+    return moved
+
+
+@needs_dir_fd
+def test_a_root_swapped_for_a_link_after_the_checks_is_refused(tmp_path, monkeypatch):
+    home, ws, _ = _generated(tmp_path)
+    outside = tmp_path / "outside"
+    (outside / "out").mkdir(parents=True)
+    real_decode = images_mod._decode_image
+
+    def decode_then_swap(*a, **k):
+        dims = real_decode(*a, **k)                          # the image passed; the write is next
+        _swap_for_link(ws, outside)
+        return dims
+    monkeypatch.setattr(images_mod, "_decode_image", decode_then_swap)
+    _assert_refused(_exported(home, ws))
+    assert list((outside / "out").iterdir()) == []
+
+
+@needs_dir_fd
+@pytest.mark.parametrize("after", ["root_opened", "out_opened"])
+def test_a_swap_after_a_directory_is_pinned_cannot_redirect_the_write(tmp_path, monkeypatch, after):
+    home, ws, name = _generated(tmp_path)
+    outside = tmp_path / "outside"
+    (outside / "out").mkdir(parents=True)
+    (ws / "out").mkdir()
+    # root_opened: the next step is mkdir(out); out_opened: the next step is stat(target)
+    op, victim = ("mkdir", ws) if after == "root_opened" else ("stat", ws / "out")
+    real_op, trigger, moved = getattr(os, op), "out" if op == "mkdir" else name, []
+
+    def swap_then_call(path, *a, **k):
+        if path == trigger and not moved:
+            moved.append(_swap_for_link(victim, outside if victim == ws else outside / "out"))
+        return real_op(path, *a, **k)
+    monkeypatch.setattr(os, op, swap_then_call)
+    refs = _exported(home, ws)
+    monkeypatch.undo()
+    assert [r.skipped for r in refs] == [None] and moved
+    assert list((outside / "out").iterdir()) == []
+    pinned = moved[0] / "out" if after == "root_opened" else moved[0]
+    assert (pinned / name).read_bytes() == _img("PNG", (4, 4))

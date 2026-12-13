@@ -19,6 +19,7 @@ from httpx import ASGITransport, AsyncClient
 from sqlalchemy import insert
 
 from aibroker.agent import events as ev
+from aibroker.agent import images as images_mod
 from aibroker.agent.adapter import AgentRunSpec, AuthAttestation
 from aibroker.agent.codex_cli import CodexCLI, build_codex_prompt
 from aibroker.agent.constants import AGENT_SCOPE
@@ -41,6 +42,8 @@ COMPOSE = (ROOT / "docker-compose.yml").read_text(encoding="utf-8").replace("\r\
 DOCS = (ROOT / "docs" / "agent-runs.md").read_text(encoding="utf-8")
 THREAD = "123e4567-e89b-12d3-a456-426614174000"
 OTHER_THREAD = "123e4567-e89b-12d3-a456-426614174001"
+needs_dir_fd = pytest.mark.skipif(not images_mod._can_pin(),
+                                  reason="the export needs dir_fd, O_NOFOLLOW and O_DIRECTORY")
 
 
 def _service(name: str) -> str:
@@ -230,6 +233,7 @@ def _export(home, ws, since=None, **kw):
     return export_generated_pngs(str(home), str(ws), time.time() - 5 if since is None else since, **args)
 
 
+@needs_dir_fd
 def test_a_new_png_is_copied_to_out_with_dimensions_and_sha256(tmp_path):
     home, ws = _setup(tmp_path)
     data = _png(7, 5)
@@ -242,6 +246,7 @@ def test_a_new_png_is_copied_to_out_with_dimensions_and_sha256(tmp_path):
     assert (ws / ref.path).read_bytes() == data                   # copied into the run's out/
 
 
+@needs_dir_fd
 def test_nested_session_dirs_are_found_but_not_too_deep(tmp_path):
     home, ws = _setup(tmp_path)
     nest = home / GENERATED_DIR / THREAD / "nested"
@@ -253,6 +258,7 @@ def test_nested_session_dirs_are_found_but_not_too_deep(tmp_path):
     assert [(r.width, r.height) for r in _export(home, ws)] == [(2, 2)]
 
 
+@needs_dir_fd
 def test_only_files_created_during_this_run_are_taken(tmp_path):
     home, ws = _setup(tmp_path)
     old = home / GENERATED_DIR / THREAD / "old.png"
@@ -283,6 +289,7 @@ def test_symlinks_traversal_and_special_files_are_rejected(tmp_path):
         assert _export(home, ws) == []
 
 
+@needs_dir_fd
 def test_undecodable_oversized_and_excess_files_are_skipped(tmp_path):
     home, ws = _setup(tmp_path)
     gen = home / GENERATED_DIR / THREAD
@@ -303,6 +310,7 @@ def test_undecodable_oversized_and_excess_files_are_skipped(tmp_path):
     assert not (ws / "out" / "huge.png").exists()
 
 
+@needs_dir_fd
 def test_count_cap_and_duplicate_content(tmp_path):
     home, ws = _setup(tmp_path)
     gen = home / GENERATED_DIR / THREAD
@@ -319,6 +327,7 @@ def test_no_directory_or_no_home_is_just_empty(tmp_path):
                                  ttl_s=1) == []
 
 
+@needs_dir_fd
 def test_codex_cli_exports_from_its_fixed_codex_home_only(tmp_path):
     home, ws = _setup(tmp_path)
     cli = CodexCLI(env={"CODEX_HOME": str(home)})
@@ -333,6 +342,7 @@ def test_codex_cli_exports_from_its_fixed_codex_home_only(tmp_path):
     assert [(r.width, r.height) for r in refs] == [(6, 6)]
 
 
+@needs_dir_fd
 def test_a_touched_preexisting_png_cannot_be_attributed_to_the_next_run(tmp_path):
     home, ws = _setup(tmp_path)
     old = home / GENERATED_DIR / THREAD / "previous.png"
@@ -348,6 +358,7 @@ def test_a_touched_preexisting_png_cannot_be_attributed_to_the_next_run(tmp_path
     assert refs[0].sha256 == hashlib.sha256(fresh.read_bytes()).hexdigest()
 
 
+@needs_dir_fd
 def test_concurrent_other_thread_and_lease_takeover_cannot_export_its_png(tmp_path):
     home, ws = _setup(tmp_path)
     other = home / GENERATED_DIR / OTHER_THREAD
@@ -487,6 +498,7 @@ class _ThreadCodex(CodexCLI):
         return None
 
 
+@needs_dir_fd
 async def test_codex_image_export_isolated_per_thread(tmp_path, monkeypatch, serialized_db):
     _, first = await _project(9312)
     _, second = await _project(9313)
@@ -566,6 +578,7 @@ async def _resume_codex_run(pid, session_id, prompt):
     return rid
 
 
+@needs_dir_fd
 async def test_a_run_returns_the_generated_png_with_sha256_and_dimensions(tmp_path):
     key, rid = await _project()
     home = tmp_path / "codex-home"
