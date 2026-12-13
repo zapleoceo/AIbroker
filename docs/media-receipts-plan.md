@@ -68,6 +68,11 @@ hold a DB transaction across network IO. Recovered `submitting` means `unknown`,
 even if the process may have died before sending: availability is sacrificed
 when a second charge cannot be ruled out. No automatic reset to prepared.
 
+Note (2026-12-13): one exception. A Gemini video create answered directly with HTTP 400,
+401, 402, 403, 404, 413, 422 or 429 is documented as unbilled. After a $0 booking the fence
+is lifted (`MediaDispatch.reopen`, phase back to `prepared`). Every other failure after the
+fence keeps the hold as described above.
+
 For video, split transport submission from polling/download. Save the returned
 provider interaction ID before continuing; `submitted` recovery performs GET
 only using the original account binding. If the ID is missing after an ambiguous

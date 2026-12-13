@@ -61,6 +61,13 @@ refusal of the generate call (400, 401, 402, 403, 404, 413, 422 or 429) books $0
 the hold, because Google bills no tokens for a 4xx. Every other failure after the send fence
 keeps its hold. See [api.md](api.md).
 
+Video (queued `/v1/video/jobs`): a Gemini create answered directly with HTTP 400, 401, 402,
+403, 404, 413, 422 or 429 is documented as unbilled and books $0. Any other create failure
+(5xx, 408, 409, 499, timeout, broken connection) keeps the hold. Any error after an accepted
+create keeps the hold, and the job is reconciled by GET only. HeyGen keeps the hold after
+every error following its create, since no status is documented as unbilled. Vivix
+ambiguous submissions are unchanged. See [api.md](api.md) and [heygen-video.md](heygen-video.md).
+
 Operational limits and review gates:
 
 - Migration 030 is prepared only. Drain old workers/in-flight requests before

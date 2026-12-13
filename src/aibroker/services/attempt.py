@@ -429,7 +429,10 @@ async def run_attempt(a: Attempt) -> AttemptResult:
         payload, meta = await a.call(plain)
         meta["cost_usd"] = _billed_cost(a.key, meta, model=a.model)
     except BaseException as e:  # noqa: BLE001 — classify, cool the key, try next
-        if a.media_dispatch is not None and await a.media_dispatch.started():
+        fenced = a.media_dispatch is not None and await a.media_dispatch.started()
+        # A create the provider refused and documents as unbilled is an ordinary failure.
+        refused = fenced and getattr(e, "unbilled_rejection", False)
+        if fenced and not refused:
             from aibroker.services.media_dispatch import MediaUnknown
             await a.media_dispatch.uncertain()
             if not isinstance(e, Exception):
@@ -445,7 +448,11 @@ async def run_attempt(a: Attempt) -> AttemptResult:
             if a.reservation_id is not None:
                 await _release_reservation(a.key, a.estimated_cost, a.reservation_id)
             raise
-        return AttemptResult(await _handle_call_error(a, e), error=e)
+        flow = await _handle_call_error(a, e)
+        if refused:
+            # After the $0 booking, so that a crash in between leaves the job fenced.
+            await a.media_dispatch.reopen()
+        return AttemptResult(flow, error=e)
     # Keep the hold through the quality gate and booking. record_usage swaps it
     # for real spend atomically; a failure leaves a conservative durable hold.
 
