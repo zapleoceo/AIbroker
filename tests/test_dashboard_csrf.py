@@ -38,6 +38,12 @@ FOREIGN = [
     {"Origin": "https://evil.zapleo.com"},
     {"Origin": f"https://{HOST}.evil.example"},
     {"Origin": "null"},
+    {"Origin": "null", "Sec-Fetch-Site": "same-origin"},
+    {"Origin": "null", "Referer": f"{OWN}/dashboard"},
+    {"Origin": "", "Sec-Fetch-Site": "same-origin"},
+    {"Origin": f"http://{HOST}"},
+    {"Origin": f"http://{HOST}", "Sec-Fetch-Site": "same-origin"},
+    {"Referer": f"http://{HOST}/dashboard"},
     {"Origin": "https://evil.example", "Sec-Fetch-Site": "same-origin"},
     {"Referer": f"https://{HOST}.evil.example/dashboard"},
     {"Referer": f"https://evil.example/?u={OWN}/dashboard"},
@@ -50,7 +56,6 @@ FOREIGN = [
 OWN_SITE = [
     {"Origin": OWN},
     {"Origin": OWN.upper()},
-    {"Origin": "null", "Sec-Fetch-Site": "same-origin"},
     {"Sec-Fetch-Site": "same-origin"},
     {"Referer": f"{OWN}/dashboard/providers?tab=keys"},
 ]

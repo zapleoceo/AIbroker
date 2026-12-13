@@ -114,20 +114,21 @@ def _is_own_url(url: str) -> bool:
         parts = urlsplit(url)
     except ValueError:
         return False
-    return (parts.scheme in ("http", "https")
-            and parts.netloc.lower() == get_settings().PUBLIC_HOST.lower())
+    own = f"https://{get_settings().PUBLIC_HOST}"       # the one canonical origin
+    return f"{parts.scheme}://{parts.netloc}".lower() == own.lower()
 
 
 def require_same_origin(request: Request) -> None:
-    """403 for an unsafe request a browser did not send from PUBLIC_HOST. The
-    cookie's SameSite=Lax alone lets sibling subdomains post with it. Origin
-    decides; without one (or "null") Sec-Fetch-Site, then Referer. None of them
-    -> refused. X-Admin-Key is never attached by a browser on its own: exempt."""
+    """403 for an unsafe request a browser did not send from https://PUBLIC_HOST.
+    The cookie's SameSite=Lax alone lets sibling subdomains post with it. A
+    present Origin decides alone, an opaque "null" included; only without the
+    header: Sec-Fetch-Site, then Referer. None of them -> refused. X-Admin-Key is
+    never attached by a browser on its own: exempt."""
     if request.method in _SAFE_METHODS or _has_admin_key(request):
         return
     origin = request.headers.get("origin")
     fetch_site = request.headers.get("sec-fetch-site")
-    if origin and origin != "null":
+    if origin is not None:
         ok = _is_own_url(origin)
     elif fetch_site:
         ok = fetch_site == "same-origin"

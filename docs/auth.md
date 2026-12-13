@@ -34,7 +34,8 @@ Three independent layers of access. None overlap.
 - CSRF: `samesite=lax` alone lets sibling subdomains post with the cookie, so
   a cookie session may change state only from our own origin. `require_same_origin`
   (`auth_session.py`) answers 403 `cross-origin request refused` to any non-GET/HEAD/OPTIONS
-  request whose `Origin` (else `Sec-Fetch-Site`, else `Referer`) is not `PUBLIC_HOST`.
+  request whose `Origin` is not exactly `https://PUBLIC_HOST` (an opaque `null` is refused); only when the header
+  is absent, `Sec-Fetch-Site`, then `Referer`, decide.
   `require_owner_session` applies it to cookie sessions; an `X-Admin-Key` is exempt.
   Consequence: `PUBLIC_HOST` must equal the host the dashboard is opened on. Scripts that
   post with only a cookie must send an `Origin` header.
