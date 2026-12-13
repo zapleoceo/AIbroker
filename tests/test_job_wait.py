@@ -9,10 +9,10 @@ from fastapi.testclient import TestClient
 from sqlalchemy import update
 
 from aibroker.db import get_session
-from aibroker.db.models import DeepJobRow
+from aibroker.db.models import DeepJobFileRow, DeepJobRow
 from aibroker.main import app
 from aibroker.services import job_wait
-from aibroker.services.deep_jobs import _finish
+from aibroker.services.deep_jobs import _finish, get_jobs
 from tests.test_routes_proxy import _make_project
 
 client = TestClient(app)
@@ -141,7 +141,7 @@ async def test_batch_wait_times_out_with_everything_pending():
     t0 = time.monotonic()
     r = client.post("/v1/jobs/wait", headers={"X-Project-Key": plain},
                     json={"ids": ids, "wait": 0.3})
-    assert r.json() == {"done": [], "pending": ids, "unknown": []}
+    assert r.json() == {"done": [], "pending": ids, "unknown": [], "deferred": []}
     assert time.monotonic() - t0 >= 0.25
 
 
@@ -165,6 +165,113 @@ async def test_too_many_waiters_is_a_429_with_retry_after(monkeypatch):
     r = client.post("/v1/jobs/wait", headers={"X-Project-Key": plain},
                     json={"ids": [job], "wait": 1})
     assert r.status_code == 429
+
+
+async def test_new_waiters_do_not_restart_the_shared_sweep():
+    plain, pid = await _make_project(["llm:chat"])
+    [job] = _submit(plain)
+    waiters = [asyncio.create_task(job_wait.wait_any(pid, [job], 10))]
+    await asyncio.sleep(0.02)
+    sweeps = [t for t in job_wait._tasks if t.get_name() == "job-wait-sweep"]
+    waiters.append(asyncio.create_task(job_wait.wait_any(pid, [job], 10)))
+    await asyncio.sleep(0.02)
+    assert [t for t in job_wait._tasks if t.get_name() == "job-wait-sweep"] == sweeps
+    assert not sweeps[0].done() and not sweeps[0].cancelling()
+    await _finish(job, status="done", result_text="{}")
+    await asyncio.wait_for(asyncio.gather(*waiters), 2)
+    await _stop_job_wait()
+
+
+async def test_sweep_fires_while_new_waiters_keep_arriving(monkeypatch):
+    monkeypatch.setattr(job_wait, "SWEEP_S", 0.2)
+    plain, pid = await _make_project(["llm:chat"])
+    job, busy = _submit(plain, 2)
+    first = asyncio.create_task(job_wait.wait_any(pid, [job], 10))
+    await asyncio.sleep(0.05)
+    async with get_session() as s:      # no publish: only the sweep can see it
+        await s.execute(update(DeepJobRow).where(DeepJobRow.id == job).values(status="error"))
+    others = []
+    for _ in range(30):                 # one new waiter every 50 ms, faster than SWEEP_S
+        if first.done():
+            break
+        others.append(asyncio.create_task(job_wait.wait_any(pid, [busy], 10)))
+        await asyncio.sleep(0.05)
+    assert first.done()
+    await _finish(busy, status="done", result_text="{}")
+    await asyncio.wait_for(asyncio.gather(*others), 2)
+    await _stop_job_wait()
+
+
+async def _done(plain: str, *sizes: int) -> list[int]:
+    ids = _submit(plain, len(sizes))
+    for job, size in zip(ids, sizes, strict=True):
+        await _finish(job, status="done", result_text="x" * size)
+    return ids
+
+
+def _wait(plain: str, ids: list[int]) -> dict:
+    r = client.post("/v1/jobs/wait", headers={"X-Project-Key": plain},
+                    json={"ids": ids, "wait": 0})
+    assert r.status_code == 200, r.text
+    return r.json()
+
+
+async def test_batch_wait_defers_results_over_the_response_budget(monkeypatch):
+    monkeypatch.setattr(job_wait, "MAX_RESPONSE_BYTES", 2500)
+    plain, _ = await _make_project(["llm:chat"])
+    a, b, c = await _done(plain, 1000, 1000, 1000)
+    [waiting] = _submit(plain)
+    body = _wait(plain, [a, b, c, waiting])
+    assert [d["job_id"] for d in body["done"]] == [a, b]
+    assert body["deferred"] == [c] and body["pending"] == [c, waiting]
+    assert body["unknown"] == []
+    body = _wait(plain, body["pending"])              # the documented client loop gets it next
+    assert [d["job_id"] for d in body["done"]] == [c] and body["done"][0]["text"] == "x" * 1000
+    assert body["deferred"] == [] and body["pending"] == [waiting]
+
+
+async def test_batch_wait_always_delivers_one_result_even_over_budget(monkeypatch):
+    monkeypatch.setattr(job_wait, "MAX_RESPONSE_BYTES", 100)
+    plain, _ = await _make_project(["llm:chat"])
+    a, b = await _done(plain, 5000, 5000)
+    body = _wait(plain, [a, b])
+    assert [d["job_id"] for d in body["done"]] == [a] and body["done"][0]["text"] == "x" * 5000
+    assert body["deferred"] == [b]
+    one = client.get(f"/v1/jobs/{b}", headers={"X-Project-Key": plain}).json()
+    assert one["status"] == "done" and one["text"] == "x" * 5000
+
+
+async def test_batch_wait_gives_the_budget_to_the_oldest_finished_job(monkeypatch):
+    """Newer completions listed first must not starve an older big result."""
+    monkeypatch.setattr(job_wait, "MAX_RESPONSE_BYTES", 1500)
+    plain, _ = await _make_project(["llm:chat"])
+    older, newer = await _done(plain, 1000, 1000)
+    body = _wait(plain, [newer, older])
+    assert [d["job_id"] for d in body["done"]] == [older] and body["deferred"] == [newer]
+
+
+@pytest.mark.parametrize("where", ["meta", "table"])
+async def test_batch_wait_budget_counts_file_bytes(monkeypatch, where):
+    monkeypatch.setattr(job_wait, "MAX_RESPONSE_BYTES", 3000)
+    plain, _ = await _make_project(["llm:chat"])
+    a, b = _submit(plain, 2)
+    for job in (a, b):
+        files = [{"path": "f.png", "content_b64": "A" * 4000 if where == "meta" else None}]
+        await _finish(job, status="done", result_text="ok", result_meta={"files": files})
+        if where == "table":
+            async with get_session() as s:
+                s.add(DeepJobFileRow(job_id=job, idx=0, sha256="0" * 64, mime="image/png",
+                                     size=3000, data=b"x" * 3000))
+    body = _wait(plain, [a, b])
+    assert [d["job_id"] for d in body["done"]] == [a] and body["deferred"] == [b]
+
+
+async def test_get_jobs_can_leave_the_stored_result_unloaded():
+    plain, pid = await _make_project(["llm:chat"])
+    [job] = await _done(plain, 100)
+    row = (await get_jobs([job], pid, results=False))[job]
+    assert (row.status, row.result_text, row.result_meta) == ("done", None, None)
+    assert (await get_jobs([job], pid))[job].result_text == "x" * 100
 
 
 async def test_the_status_query_stays_under_the_drivers_parameter_limit(monkeypatch):
@@ -196,4 +303,3 @@ async def test_the_status_query_stays_under_the_drivers_parameter_limit(monkeypa
     found = await job_wait.terminal_ids(ids)
     assert len(seen) > 1 and max(seen) <= 32767
     assert {1, 45_000} <= found
-

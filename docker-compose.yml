@@ -246,8 +246,10 @@ services:
       OWNER_TELEGRAM_ID: ${OWNER_TELEGRAM_ID:-0}
       SESSION_SECRET: ${SESSION_SECRET:-}
       GLOBAL_DAILY_CAP_USD: ${GLOBAL_DAILY_CAP_USD:-20.0}
+      REFUSE_UNPRICED_PAID_CALLS: ${REFUSE_UNPRICED_PAID_CALLS:-true}
       PUBLIC_HOST: ${PUBLIC_HOST:-aib.zapleo.com}
       LOG_LEVEL: ${LOG_LEVEL:-INFO}
+      CONSERVATIVE_RESERVATIONS: ${CONSERVATIVE_RESERVATIONS:-true}
       # Empty/unreachable degrades safely to gemini/openrouter/openai.
       VISION_LOCAL_URL: ${VISION_LOCAL_URL:-http://aibroker-vision-local:8080}
       # Agent-run allowlist (fail-closed when empty); the agent-worker needs the same value.

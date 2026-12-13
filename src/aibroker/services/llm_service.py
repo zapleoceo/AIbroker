@@ -26,6 +26,7 @@ from aibroker.providers.context_limits import (
     MIN_LEARNABLE_CEILING,
     estimate_prompt_tokens,
     fits_context,
+    reservation_prompt_tokens,
 )
 from aibroker.providers.cost import (
     bills_on_free_key,
@@ -67,7 +68,14 @@ from aibroker.routing import (
 from aibroker.routing.chains import free_first_walk
 from aibroker.routing.model_cooldown import cooled_models
 from aibroker.services import response_cache
-from aibroker.services.attempt import Attempt, AttemptResult, Flow, Rejection, run_attempt
+from aibroker.services.attempt import (
+    Attempt,
+    AttemptResult,
+    Flow,
+    Rejection,
+    UnpricedModelError,
+    run_attempt,
+)
 from aibroker.services.tool_contract import TOOL_PROVIDERS, tool_model_provider, validate_result
 
 __all__ = [
@@ -237,9 +245,9 @@ CONTENT_FAILED = _ContentFailed()
 
 class RequestRejected:
     """run_chat result when every provider that was tried refused the REQUEST itself
-    (HTTP 400 / INVALID_ARGUMENT - e.g. a json_schema Gemini cannot serve) and nothing
-    else went wrong. Retrying cannot help: the job fails at once with `message`, the
-    provider's own error text."""
+    (HTTP 400 / INVALID_ARGUMENT - e.g. a json_schema Gemini cannot serve), or the
+    broker refused it as an unpriced paid call, and nothing else went wrong. Retrying
+    cannot help: the job fails at once with `message`."""
     __slots__ = ("message", "provider")
 
     def __init__(self, provider: str, message: str) -> None:
@@ -478,6 +486,9 @@ async def run_chat(
         steps = [_Step(p) for p in chain]
     if tools:
         est_tokens += len(json.dumps(tools, ensure_ascii=False)) // 3 + 1
+    # Sizes the money hold only; routing and size learning keep est_tokens.
+    hold_tokens = (reservation_prompt_tokens(messages, tools)
+                   if get_settings().CONSERVATIVE_RESERVATIONS else est_tokens)
 
     prefix = affinity.prefix_fingerprint(messages)
     steps = await _with_affinity(steps, project.id, workflow, capability, model,
@@ -562,7 +573,7 @@ async def run_chat(
                 # call; free-tier keys skip reservation except for paid
                 # OpenRouter routes that can debit their prepaid balance.
                 estimated_cost=(0.0 if key.tier == "free" and not bills_on_free_key(use_model)
-                                else estimate_llm_cost(use_model, est_tokens, max_tokens)),
+                                else estimate_llm_cost(use_model, hold_tokens, max_tokens)),
                 call=_chat_call(
                     provider=provider, key=key, model=use_model, messages=messages,
                     max_tokens=max_tokens, temperature=temperature,
@@ -575,6 +586,12 @@ async def run_chat(
                 pinned_model=model, prefix=prefix,
             ))
             flow = res.flow
+            if flow is Flow.NEXT_KEY and isinstance(res.error, UnpricedModelError):
+                rejected = rejected or RequestRejected(provider, str(res.error))
+                if require_tier == "paid":
+                    break
+                require_tier = "free"    # only a key that costs nothing may still serve it
+                continue
             if flow is Flow.REQUEST_REJECTED:
                 if rejected is None and res.error is not None:
                     rejected = RequestRejected(provider, rejection_message(res.error))
@@ -731,8 +748,10 @@ async def run_embed(
         use_model = model_for(provider, "embedding") or "voyage/voyage-4"
     any_key_seen = False
     last_error: str | None = None
+    require_tier: str | None = None
     for _ in range(_max_keys(provider)):
         key = await pick_and_reserve(provider, scope=scope_for("embedding"),
+                                      require_tier=require_tier,
                                       project_id=project.id, models=[use_model])
         if key is None:
             break  # no (more) available key for this provider
@@ -756,6 +775,8 @@ async def run_embed(
                 request_id=res.usage_id or 0,
             )
         last_error = _failure_text(res)
+        if isinstance(res.error, UnpricedModelError):
+            require_tier = "free"
         if res.flow is Flow.BUDGET_EXHAUSTED:
             raise EmbedFailed(_failure_text(res))
         if res.flow is Flow.NEXT_PROVIDER:
@@ -932,6 +953,7 @@ async def run_transcribe(
     for provider in chain_for("transcription"):
         # Rotate KEYS within the provider before moving on — one transient 429/
         # timeout must not skip the provider while healthy sibling keys sit idle.
+        require_tier = None if key_tier == "auto" else key_tier
         for _ in range(_max_keys(provider)):
             use_model = model_for(provider, "transcription")
             if _now() + _transcribe_call_timeout() > finish_by:
@@ -942,7 +964,7 @@ async def run_transcribe(
                 raise TranscribeFailed(last_error or "transcription deadline reached")
             key = await pick_and_reserve(provider, scope=scope, project_id=project.id,
                                           models=[use_model] if use_model else None,
-                                          require_tier=None if key_tier == "auto" else key_tier)
+                                          require_tier=require_tier)
             if key is None:
                 break  # no (more) available key for this provider → next provider
             any_key_seen = True
@@ -967,6 +989,10 @@ async def run_transcribe(
                 )
             if res.error is not None:
                 last_error = _failure_text(res)
+            if isinstance(res.error, UnpricedModelError):
+                if require_tier == "paid":
+                    break
+                require_tier = "free"
             if res.flow is Flow.BUDGET_EXHAUSTED:
                 raise TranscribeFailed(cap_message(getattr(res.error, "window", "daily")))
             if res.flow is Flow.NEXT_PROVIDER:

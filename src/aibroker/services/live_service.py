@@ -210,8 +210,13 @@ async def run_live(*, project: ProjectRow, req: LiveRequest,
              else model_for(provider, CAPABILITY))
     if not model:
         return None
-    ceiling = get_settings().LIVE_MAX_SESSION_S
+    settings = get_settings()
+    ceiling = settings.LIVE_MAX_SESSION_S
     max_seconds = min(req.max_seconds or ceiling, ceiling)
+    conservative = settings.CONSERVATIVE_RESERVATIONS
+    hold_usd = estimate_live_cost(model, max_seconds,
+                                  system=req.system if conservative else "",
+                                  tools=req.tools if conservative else None)
     any_key_seen = False
     last_error: str | None = None
     for _ in range(_max_keys(provider)):
@@ -224,7 +229,7 @@ async def run_live(*, project: ProjectRow, req: LiveRequest,
         res = await run_attempt(Attempt(
             key=key, project=project, provider=provider, model=model,
             capability=CAPABILITY, workflow=req.workflow,
-            estimated_cost=estimate_live_cost(model, max_seconds),
+            estimated_cost=hold_usd,
             call=_session_call(req, model, client, max_seconds),
             cap_flow=Flow.NEXT_KEY, pinned_model=req.model, note_affinity=False,
         ))

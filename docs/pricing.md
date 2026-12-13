@@ -23,6 +23,34 @@ numbers here are what a PAID key would be charged. Code: `providers/pricing.py`
 
 The usage write after a successful paid call runs as its own tracked task behind `asyncio.shield` (`services/attempt.py`). The provider has already billed, so the ledger row lands even if the client disconnects: the cancel is raised at once and does not wait for the write, which completes in the background. A failed background write is logged with `log.error` (key, project, model).
 
+## Unpriced models on paid keys (`REFUSE_UNPRICED_PAID_CALLS`)
+
+A call on a `paid` key whose model has no price would reserve and book $0, so no cost cap
+would ever apply to it. With `REFUSE_UNPRICED_PAID_CALLS=true` (the default) it is refused
+before any provider request: `UnpricedModelError` (`services/attempt.py`) names the model.
+The refusal writes a `usage_log` row with `status=error`, `error_kind=UnpricedModel`,
+`http_status` NULL and $0; no hold is taken and the key is not penalised. `free` and `trial`
+keys are not affected, and recovery of an already submitted media job (`reserve=False`) is
+not refused. Set the variable to `false` to restore the old behaviour.
+
+"Has a price" is `has_known_price(model)` (`providers/cost.py`):
+
+* registry pricing `free` / `local` is a declared $0 and counts as a price;
+* `override` and `per_minute` need a non-zero registry rate;
+* `litellm` needs a non-zero LiteLLM token rate. A 0/0 LiteLLM answer is not a price:
+  LiteLLM answers 0/0 for an unknown model of a known provider instead of failing, so
+  `is_priced` cannot detect this case.
+
+Operational note: every model in a walk (chain) has a price. The pin-only models below have
+no price in the LiteLLM map bundled with the pinned `litellm==1.103.2`, so they are priced
+only from LiteLLM's remote price map, fetched at start-up. If that fetch fails, paid calls
+pinned to them are refused:
+
+* anthropic/claude-fable-5-2, anthropic/claude-haiku-5-5, anthropic/claude-opus-5-5,
+  anthropic/claude-sonnet-5-5
+* openai/gpt-6-luna, openai/gpt-6.1-terra, openai/gpt-6.2-astra, openai/gpt-6.2-sol
+* cloudflare/@cf/thinkingmachines/inkling-2-small
+
 ## Cached tokens
 
 `_cache_tokens(usage)` returns (read, write) as the SUBSET of `prompt_tokens`:
@@ -45,7 +73,9 @@ The usage write after a successful paid call runs as its own tracked task behind
   `prompt_tokens_details.audio_tokens` (all prompt tokens if absent) are billed at
   `input_cost_per_audio_token` from LiteLLM's map, else `AUDIO_INPUT_USD_PER_M`:
   2.5-flash $1.00/M, 2.5-flash-lite $0.30/M, 3.1-flash-lite $0.50/M. The pre-call
-  reservation (`estimate_transcription_cost`) assumes 32 audio tokens/s.
+  reservation (`estimate_transcription_cost`) assumes 32 audio tokens/s. The audio
+  seconds it is sized from assume 16 kbps when `CONSERVATIVE_RESERVATIONS` is on (the
+  default), so the hold doubles; see [budget-reservations.md](budget-reservations.md).
 
 * Gemini TTS (`gemini/gemini-3.8-flash-tts`, `speech`, raw `generateContent` with `responseModalities: ["AUDIO"]`, 2026-11-11): $0.50/M text tokens in + $9.00/M audio tokens out. Audio is 25 tokens per second, about $0.0135 per minute of speech. Google list price through 2026-12-31; it doubles from 2027-01-01 to $1.00 in / $18.00 out per M. `gemini/gemini-3.8-flash-lite-tts` is $0.50 / $6.00 per M (about $0.009 per minute). The pre-call reservation (`estimate_speech_cost`) is estimated from the text length; the booked cost comes from the reported token counts. A reply with no audio that reports usage books that usage the same way; with no usage reported it books `$0`.
 
@@ -123,6 +153,7 @@ price. Free models are marked `pricing="free"` in `providers/provider_specs/` (r
 - `audio_input_rate(model)` — USD per audio input token (LiteLLM map, else `AUDIO_INPUT_USD_PER_M`).
 - `audio_surcharge(model, audio_tokens)` — extra cost of audio tokens over the text rate.
 - `is_priced(model)` — whether LiteLLM's map (incl. our `register_model` entries) knows the model; used by the pricing regression test.
+- `has_known_price(model)` (in `providers/cost.py`) — whether a call on `model` has a real price; used to refuse unpriced paid calls (see "Unpriced models on paid keys" above).
 
 ## 2026-10-10 — OpenRouter decision / free models re-confirmed
 

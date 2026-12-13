@@ -449,9 +449,10 @@ _POLL_REQUEST_KEYS = ("model", "account_id", "client_job")
 
 
 async def get_jobs(job_ids: list[int], project_id: int, *,
-                   generic: bool = False) -> dict[int, JobView]:
+                   generic: bool = False, results: bool = True) -> dict[int, JobView]:
     """get_job for many ids in one query (POST /v1/jobs/wait): only the caller's own
-    project's rows; ids of other projects or of pruned jobs are simply absent."""
+    project's rows; ids of other projects or of pruned jobs are simply absent.
+    `results=False` leaves result_text / result_meta in the database (both None)."""
     if not job_ids:
         return {}
     filters = [DeepJobRow.id.in_(job_ids), DeepJobRow.project_id == project_id]
@@ -461,7 +462,9 @@ async def get_jobs(job_ids: list[int], project_id: int, *,
         rows = (await s.execute(
             select(
                 DeepJobRow.id, DeepJobRow.project_id, DeepJobRow.capability,
-                DeepJobRow.status, DeepJobRow.result_text, DeepJobRow.result_meta,
+                DeepJobRow.status,
+                DeepJobRow.result_text if results else null().label("no_text"),
+                DeepJobRow.result_meta if results else null().label("no_meta"),
                 DeepJobRow.error_message, DeepJobRow.created_at, DeepJobRow.trace_id,
                 DeepJobRow.labels, DeepJobRow.cancel_requested,
                 DeepJobRow.started_at, DeepJobRow.completed_at, DeepJobRow.run_after,

@@ -12,6 +12,9 @@ asyncio.Event for its job ids in this process and sleeps on it. Two things set i
   does not publish (agent runs, stale-run reaper, media reconciliation) or a Redis outage still
   wakes the waiter within about a second. DB load is bounded per process, not per waiter.
 
+One batch response carries at most MAX_RESPONSE_BYTES of stored results (see over_budget),
+so 100 finished media jobs are never loaded and serialised at once.
+
 Lost-wakeup race: a waiter registers first, then reads the DB once; a transition that
 lands between the caller's read and the registration is caught by that read.
 """
@@ -24,10 +27,10 @@ import os
 from collections import Counter
 from typing import Any
 
-from sqlalchemy import select
+from sqlalchemy import LargeBinary, Text, cast, func, select
 
 from aibroker.db.engine import get_session
-from aibroker.db.models import DeepJobRow
+from aibroker.db.models import DeepJobFileRow, DeepJobRow
 
 log = logging.getLogger(__name__)
 
@@ -35,6 +38,7 @@ CHANNEL = "aib:jobs:terminal"
 TERMINAL_STATUSES = ("done", "error", "cancelled")
 MAX_WAIT_S = 25          # well below nginx (120 s proxy_read_timeout) and Cloudflare (100 s)
 MAX_IDS = 100
+MAX_RESPONSE_BYTES = 16 * 1024 * 1024   # stored results in one POST /v1/jobs/wait response
 _ID_BATCH = 10_000       # ids per status query
 MAX_WAITERS_PER_PROJECT = 200
 RETRY_AFTER_S = 2
@@ -125,6 +129,38 @@ async def terminal_ids(ids: list[int]) -> set[int]:
     return found
 
 
+async def over_budget(ids: list[int]) -> set[int]:
+    """Which of these terminal jobs do not fit one POST /v1/jobs/wait response. Sizes are
+    computed in the database, so nothing heavy is loaded to decide. The budget goes to the
+    longest-finished job first (newer ones cannot starve a large result), and that one is
+    delivered however big it is, so every call makes progress."""
+    if len(ids) < 2:
+        return set()
+    row = DeepJobRow
+    async with get_session() as s:
+        sqlite = s.get_bind().dialect.name == "sqlite"
+
+        def octets(col: Any) -> Any:
+            size = func.length(cast(col, LargeBinary)) if sqlite else func.octet_length(col)
+            return func.coalesce(size, 0)
+
+        files = select(func.sum(DeepJobFileRow.size)).where(
+            DeepJobFileRow.job_id == row.id).scalar_subquery()
+        sizes = (await s.execute(
+            select(row.id, octets(row.result_text) + octets(cast(row.result_meta, Text)),
+                   func.coalesce(files, 0))
+            .where(row.id.in_(ids))
+            .order_by(row.completed_at.asc().nulls_first(), row.id))).all()
+    used, deferred = 0, set()
+    for job_id, inline, raw_files in sizes:
+        size = inline + raw_files * 4 // 3          # raw file bytes are served as base64
+        if used and used + size > MAX_RESPONSE_BYTES:
+            deferred.add(job_id)
+        else:
+            used += size
+    return deferred
+
+
 async def _sweep_while_waiting() -> None:
     """One status query per SWEEP_S for every id being waited on; exits as soon as
     this process has no waiters (restarted by the next one)."""
@@ -142,18 +178,20 @@ async def _sweep_while_waiting() -> None:
 
 
 def _ensure_started() -> None:
-    """(Re)start the sweep and the subscriber in this loop unless they already run.
+    """Start whichever of the sweep and the subscriber is not running in this loop; a running
+    one is shared by every waiter and never restarted (a restart would postpone the sweep).
     Called after the waiter registered, so the tasks see a non-empty registry."""
     global _tasks_loop
     loop = asyncio.get_running_loop()
-    if _tasks and _tasks_loop is loop and not any(t.done() for t in _tasks):
-        return
-    for t in _tasks:
-        if not t.done() and _tasks_loop is loop:
-            t.cancel()
-    _tasks_loop = loop
-    _tasks[:] = [asyncio.create_task(_sweep_while_waiting(), name="job-wait-sweep"),
-                 asyncio.create_task(_subscribe_while_waiting(), name="job-wait-redis")]
+    if _tasks_loop is not loop:
+        _tasks.clear()
+        _tasks_loop = loop
+    _tasks[:] = [t for t in _tasks if not t.done()]
+    running = {t.get_name() for t in _tasks}
+    if "job-wait-sweep" not in running:
+        _tasks.append(asyncio.create_task(_sweep_while_waiting(), name="job-wait-sweep"))
+    if _redis_url() and "job-wait-redis" not in running:
+        _tasks.append(asyncio.create_task(_subscribe_while_waiting(), name="job-wait-redis"))
 
 
 async def stop() -> None:
