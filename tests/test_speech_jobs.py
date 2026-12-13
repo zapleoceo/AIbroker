@@ -1,6 +1,7 @@
 """Queue speech fences with isolated database and fake transport; no provider calls."""
 import base64
 import io
+import json
 import wave
 from datetime import UTC, datetime, timedelta
 from unittest.mock import AsyncMock
@@ -462,3 +463,30 @@ async def test_cancel_during_a_refused_speech_call_ends_cancelled(speech_job, mo
     await job_queue._execute(row)
     job, _, hold, _, _ = await _state()
     assert job.status == "cancelled" and hold.state == "settled"
+
+
+@pytest.mark.parametrize("code", [429, 307])
+async def test_only_a_direct_refusal_releases_the_hold_even_with_usage_in_the_body(
+        speech_job, monkeypatch, code):
+    """A redirect whose body claims usage is not an answer: the outcome stays unknown."""
+    row, _picker = speech_job
+    calls = []
+
+    def handler(request):
+        calls.append(request.url.path)
+        data = {"usageMetadata": {"promptTokenCount": 12, "candidatesTokenCount": 17}}
+        headers = {"location": "https://elsewhere.invalid"} if code == 307 else {}
+        return httpx.Response(code, headers=headers,
+                              stream=httpx.ByteStream(json.dumps(data).encode("ascii")))
+
+    client = httpx.AsyncClient
+    monkeypatch.setattr(gemini_tts.httpx, "AsyncClient",
+                        lambda **kw: client(transport=httpx.MockTransport(handler), **kw))
+    await job_queue._execute(row)
+    _job, receipt, hold, usage, _ = await _state()
+    assert len(calls) == 1
+    if code == 429:
+        assert hold.state == "settled" and [r.cost_usd for r in usage] == [0]
+    else:
+        assert hold.state == "held" and receipt.phase == "unknown" and not usage
+

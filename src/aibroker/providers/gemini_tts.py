@@ -152,7 +152,8 @@ async def synthesize_via_gemini(
     if resp.status_code == 400 and is_bad_key(resp.text):
         # The reason sits past the cut below: say it up front for the classifier.
         raise _http_error(f"gemini-tts 400 invalid api key: {resp.text[:200]}", 400)
-    if resp.status_code >= 400:
+    # Only a 2xx is an answer to read: a redirect may carry usage it never served.
+    if not 200 <= resp.status_code < 300:
         raise _http_error(f"gemini-tts {resp.status_code}: {resp.text[:200]}", resp.status_code)
     data = resp.json()
     parts = ((data.get("candidates") or [{}])[0].get("content") or {}).get("parts") or []
