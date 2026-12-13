@@ -31,7 +31,15 @@ Three independent layers of access. None overlap.
 - On success → `aib_session` cookie with payload `<user_id>.<exp>.<hmac>`
   where `hmac = HMAC-SHA256(SESSION_SECRET, "<user_id>.<exp>")`.
 - TTL: 30 days. `httponly`, `secure`, `samesite=lax`, `path=/`.
-- `POST /logout` deletes the cookie and redirects to `/login`. `GET /logout`
+- CSRF: `samesite=lax` alone lets sibling subdomains post with the cookie, so
+  a cookie session may change state only from our own origin. `require_same_origin`
+  (`auth_session.py`) answers 403 `cross-origin request refused` to any non-GET/HEAD/OPTIONS
+  request whose `Origin` (else `Sec-Fetch-Site`, else `Referer`) is not `PUBLIC_HOST`.
+  `require_owner_session` applies it to cookie sessions; an `X-Admin-Key` is exempt.
+  Consequence: `PUBLIC_HOST` must equal the host the dashboard is opened on. Scripts that
+  post with only a cookie must send an `Origin` header.
+- `POST /logout` deletes the cookie and redirects to `/login`; it is covered by the
+  same-origin check. `GET /logout`
   does not log out (2026-10-02) — it just redirects to `/dashboard`.
 
 ## Scopes

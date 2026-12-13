@@ -23,6 +23,7 @@ from aibroker.auth_session import (
     OwnerSession,
     issue_session_cookie,
     require_owner_session,
+    require_same_origin,
     verify_telegram_widget,
 )
 from aibroker.config import get_settings
@@ -89,7 +90,7 @@ async def logout_get() -> RedirectResponse:
     return RedirectResponse("/dashboard", status_code=303)
 
 
-@router.post("/logout")
+@router.post("/logout", dependencies=[Depends(require_same_origin)])
 async def logout() -> RedirectResponse:
     resp = RedirectResponse("/login", status_code=303)
     resp.delete_cookie(COOKIE_NAME, path="/")

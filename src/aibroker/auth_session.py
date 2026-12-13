@@ -14,6 +14,7 @@ import hmac
 import logging
 import time
 from dataclasses import dataclass
+from urllib.parse import urlsplit
 
 from fastapi import HTTPException, Request
 
@@ -98,6 +99,45 @@ def verify_session_cookie(value: str | None) -> int | None:
     return user_id
 
 
+# ─── CSRF: unsafe methods must come from our own pages ──────────────────────
+
+_SAFE_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
+
+
+def _has_admin_key(request: Request) -> bool:
+    admin_hdr = request.headers.get("x-admin-key")
+    return bool(admin_hdr) and hmac.compare_digest(admin_hdr, get_settings().ADMIN_KEY)
+
+
+def _is_own_url(url: str) -> bool:
+    try:
+        parts = urlsplit(url)
+    except ValueError:
+        return False
+    return (parts.scheme in ("http", "https")
+            and parts.netloc.lower() == get_settings().PUBLIC_HOST.lower())
+
+
+def require_same_origin(request: Request) -> None:
+    """403 for an unsafe request a browser did not send from PUBLIC_HOST. The
+    cookie's SameSite=Lax alone lets sibling subdomains post with it. Origin
+    decides; without one (or "null") Sec-Fetch-Site, then Referer. None of them
+    -> refused. X-Admin-Key is never attached by a browser on its own: exempt."""
+    if request.method in _SAFE_METHODS or _has_admin_key(request):
+        return
+    origin = request.headers.get("origin")
+    fetch_site = request.headers.get("sec-fetch-site")
+    if origin and origin != "null":
+        ok = _is_own_url(origin)
+    elif fetch_site:
+        ok = fetch_site == "same-origin"
+    else:
+        ok = _is_own_url(request.headers.get("referer", ""))
+    if not ok:
+        log.warning("cross-origin %s refused on %s", request.method, request.url.path)
+        raise HTTPException(status_code=403, detail="cross-origin request refused")
+
+
 # ─── FastAPI dependency ─────────────────────────────────────────────────────
 
 
@@ -107,14 +147,15 @@ class OwnerSession:
 
 
 def require_owner_session(request: Request) -> OwnerSession:
-    """Accept either valid session cookie OR X-Admin-Key (for curl/CI)."""
+    """Accept either valid session cookie OR X-Admin-Key (for curl/CI). A cookie
+    session may change state only from our own origin (require_same_origin)."""
     s = get_settings()
     # 1. Admin key fallback — for curl/ops without browser
-    admin_hdr = request.headers.get("x-admin-key")
-    if admin_hdr and hmac.compare_digest(admin_hdr, s.ADMIN_KEY):
+    if _has_admin_key(request):
         return OwnerSession(user_id=0)  # 0 = admin-key actor
     # 2. Cookie session
     uid = verify_session_cookie(request.cookies.get(COOKIE_NAME))
     if uid is not None and uid == s.OWNER_TELEGRAM_ID:
+        require_same_origin(request)
         return OwnerSession(user_id=uid)
     raise HTTPException(status_code=401, detail="login required")
