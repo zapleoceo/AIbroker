@@ -302,15 +302,21 @@ broker finishes its fallback chain). See `docs/api.md`.
 - **Resilience (why a queue, not fire-and-forget).**
   - *Survives a deploy.* On a graceful SIGTERM the dispatcher waits `JOB_SHUTDOWN_GRACE_S`
     (default 5 s, max 8 s) for in-flight calls, then returns the jobs it still holds to
-    `pending` via `release_claimed_jobs()` (`running` → `pending`; see deploy-ops.md). A
+    `pending` via `release_claimed_jobs()` (`running` → `pending`; see deploy-ops.md; a paid call it interrupts counts toward the
+    worker-death cap below). A
     `running` row whose worker was hard-killed (SIGKILL, crash) is detected
     (`started_at` past `_STALE_RUNNING_S`) and re-queued by the next tick —
     a few minutes of broker downtime delays answers, never drops them.
   - *Worker-death retry limit.* The stale reclaim caps dead-worker losses per capability
     (`job_queue._max_worker_deaths`, counted in `deep_jobs.worker_deaths`): video and image use
     `VIDEO_MAX_RETRIES` and `IMAGE_MAX_RETRIES` (2), transcription `_TRANSCRIPTION_MAX_WORKER_DEATHS`
-    (2), and everything else `JOB_MAX_RETRIES` (8). Capacity waits, failed attempts and graceful
-    shutdown do not count. A stale reclaim still bumps `retry_count`, so the failed-attempt caps
+    (2), and everything else `JOB_MAX_RETRIES` (8). Capacity waits and failed attempts do not
+    count. A graceful shutdown counts only when it interrupts a paid provider call (paid-tier key,
+    or a free key on a paid OpenRouter model) that was still in flight, or had answered without its
+    result being stored: past the cap the job ends in `error` ("gave up after repeated interruptions
+    of a paid call"), and a job with `cancel_requested` is not ended this way. Free-key calls, jobs
+    that never reached a provider and paid calls that had already failed with an error are not
+    counted; video calls under the media_dispatch fence follow the receipt rules. The flag is `PaidCall.sent` (dataclass in `services/attempt.py`): `run_attempt` sets it when a paid call goes out and resets it if the call ends in an error; `release_claimed_jobs()` reads it at shutdown. A stale reclaim still bumps `retry_count`, so the failed-attempt caps
     and the final paid-tier retry are unchanged. A video job with a known provider receipt past
     the video cap is parked for manual reconciliation, not reclaimed.
   - *Maintenance sweeps are isolated.* Stale requeue, job retention, speech audio purge and log

@@ -182,7 +182,7 @@ so voice notes never accumulate in the database or the nightly backup. The 25 MB
 Whisper ceiling is enforced before queueing; transport limits are under
 "Request body limits" below.
 
-A transcription job runs under a finish-by budget: it stops starting new attempts once 18 minutes of its wall budget is spent (the same gate as chat, below the 25-minute stale-job window) and fails with `502 TranscribeFailed`. A stale reclaim therefore cannot re-run the paid call and book it twice. If the worker itself dies mid-job, the reclaim re-queues it only while `worker_deaths` is below 2 (`_TRANSCRIPTION_MAX_WORKER_DEATHS`); failed attempts keep the usual limit.
+A transcription job runs under a finish-by budget: it stops starting new attempts once 18 minutes of its wall budget is spent (the same gate as chat, below the 25-minute stale-job window) and fails with `502 TranscribeFailed`. A stale reclaim therefore cannot re-run the paid call and book it twice. If the worker itself dies mid-job (or a graceful shutdown interrupts a paid call), the reclaim or the shutdown release re-queues it only while `worker_deaths` is below 2 (`_TRANSCRIPTION_MAX_WORKER_DEATHS`); failed attempts keep the usual limit.
 
 #### Recover a keyed asynchronous transcription
 
@@ -541,8 +541,8 @@ after that (`next_poll_after_s`). A job belongs to exactly one project — polli
 a job whose worker died mid-run sits in `running` past the stale window and is
 re-queued by the next tick (so a deploy delays answers, never drops them), and
 a job with no capacity is re-queued with backoff until it succeeds or gives up
-after the retry cap. A dead-worker reclaim uses a per-capability cap (`worker_deaths`): 2 for
-video, image and transcription, 8 for the rest (see architecture.md, Resilience).
+after the retry cap. A dead-worker reclaim, or a graceful shutdown that interrupts a paid call, uses a per-capability
+cap (`worker_deaths`): 2 for video, image and transcription, 8 for the rest (see architecture.md, Resilience).
 The job's **final retry escalates to paid-tier keys only**
 (`paid_only`, 2026-07-16) — the last attempt may be billed even when free
 capacity would eventually recover, so a job never dies while a paid key has
