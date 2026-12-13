@@ -36,7 +36,7 @@ from tests import dash_seed as ds
 
 # asyncio is patched module-wide, so every fake must wrap the ORIGINAL launcher.
 _REAL_EXEC = asyncio.create_subprocess_exec
-client = TestClient(app)
+client = TestClient(app, headers=ds.same_origin())
 EMAIL = "zaporozec_d@itstep.org"
 
 

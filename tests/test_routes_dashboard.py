@@ -9,8 +9,9 @@ from fastapi.testclient import TestClient
 from aibroker.auth_session import COOKIE_NAME, issue_session_cookie
 from aibroker.config import get_settings
 from aibroker.main import app
+from tests import dash_seed as ds
 
-client = TestClient(app)
+client = TestClient(app, headers=ds.same_origin())
 ON_SQLITE = "sqlite" in os.environ.get("DATABASE_URL", "")
 
 

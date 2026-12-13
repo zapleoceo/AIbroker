@@ -34,6 +34,11 @@ def cookies() -> dict[str, str]:
     return {COOKIE_NAME: cookie}
 
 
+def same_origin() -> dict[str, str]:
+    """What a browser sends with a form post from our own page (CSRF check)."""
+    return {"Origin": f"https://{get_settings().PUBLIC_HOST}"}
+
+
 def run(coro: Any) -> Any:
     return asyncio.get_event_loop().run_until_complete(coro)
 

@@ -25,7 +25,7 @@ from aibroker.db.models import DeepJobRow, ProjectRow
 from aibroker.main import app
 from tests import dash_seed as ds
 
-client = TestClient(app)
+client = TestClient(app, headers=ds.same_origin())
 
 
 @pytest.fixture(autouse=True)

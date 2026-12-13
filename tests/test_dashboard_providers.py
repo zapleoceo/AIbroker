@@ -11,7 +11,7 @@ from aibroker.routes import dashboard_queries as q
 from aibroker.routes import dashboard_views as v
 from tests import dash_seed as ds
 
-client = TestClient(app)
+client = TestClient(app, headers=ds.same_origin())
 
 
 def _get(path: str, **kw):

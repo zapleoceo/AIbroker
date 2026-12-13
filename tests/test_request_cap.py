@@ -21,8 +21,9 @@ from aibroker.db.models import ApiKeyRow, ProjectRow
 from aibroker.main import app
 from aibroker.routing import CostGuardError, reserve_cost
 from aibroker.services.request_cap import RequestCapExhausted, admit_request
+from tests import dash_seed as ds
 
-client = TestClient(app)
+client = TestClient(app, headers=ds.same_origin())
 _DB = os.environ.get("DATABASE_URL", "")
 ON_POSTGRES = "postgres" in _DB or "asyncpg" in _DB
 

@@ -509,7 +509,8 @@ the ok/err split already on the Calls KPI card — via a second query, no less.
 Removed 2026-07-01 rather than kept as a redundant tile.
 
 All form posts go through `require_owner_session`; an unauth POST returns
-401. Every mutation writes an `audit_log` row through
+401. A cookie session's unsafe request must also pass `require_same_origin`
+(Origin must be `https://PUBLIC_HOST`, else 403); an `X-Admin-Key` request is exempt. Every mutation writes an `audit_log` row through
 `telemetry.audit()`.
 
 **Static shell vs data (2026-07-05).** The ~17KB of CSS + JS behind the
