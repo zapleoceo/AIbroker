@@ -22,7 +22,7 @@ from aibroker.agent.events import (
     RunWaitingQuota,
 )
 from aibroker.agent.job_files import store_files
-from aibroker.agent.lock import Lease, check_fence
+from aibroker.agent.lock import Lease, check_fence, reap_attempt_session
 from aibroker.agent.redact import redact, redact_final_text, redact_obj
 from aibroker.agent.subscription_job import output_problem
 from aibroker.config import get_settings
@@ -249,14 +249,21 @@ def served_model_meta(observations: Any, truncated: bool = False) -> dict[str, A
 
 
 async def append_event(run_id: int, event: AnyEvent, lease: Lease | None = None,
-                       *, only_if_pending: bool = False) -> int:
+                       *, only_if_pending: bool = False,
+                       only_if_unowned: tuple[str, str] | None = None) -> int:
     """Store the next event of a run (single writer per run) -> its seq. Terminal
     events also close the run: outcome set, queue row moved to done/error. With a `lease`
     the write is FENCED: StaleLease if the session was taken over by a newer holder.
     `only_if_pending` makes the write atomic with "nobody claimed it": the queue row is locked
-    (FOR UPDATE SKIP LOCKED, like the claim) and must still be `pending`, else RunConflict."""
+    (FOR UPDATE SKIP LOCKED, like the claim) and must still be `pending`, else RunConflict.
+    The reaper supplies (account_id, attempt key) in `only_if_unowned`. A changed
+    attempt or a live owner skips the event and returns 0."""
     now = _now()
-    async with get_session() as s:
+    transaction = (reap_attempt_session(run_id, *only_if_unowned)
+                   if only_if_unowned is not None else get_session())
+    async with transaction as s:
+        if s is None:
+            return 0
         await check_fence(s, lease)
         if only_if_pending:
             locked = (await s.execute(

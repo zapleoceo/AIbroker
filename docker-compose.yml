@@ -379,6 +379,7 @@ services:
       # Claims only runs of this subscription login (agent_runs.account_id); see docs/agent-runs.md.
       AGENT_ACCOUNT_ID: owner
       AGENT_INTERACTIVE_RESERVE: ${AGENT_INTERACTIVE_RESERVE:-1}
+      AGENT_DRAIN_S: ${AGENT_DRAIN_S:-180}
       # Stays false until the owner has checked the Claude account settings (docs/agent-runs.md).
       AGENT_PAID_CONTINUATION_VERIFIED_OFF: ${AGENT_PAID_CONTINUATION_VERIFIED_OFF:-false}
       AGENT_ALLOWED_PROJECT_IDS: ${AGENT_ALLOWED_PROJECT_IDS:-}
@@ -410,6 +411,8 @@ services:
     cpus: 1
     mem_limit: 1g
     pids_limit: 256
+    # SIGTERM -> the worker stops claiming and drains its runs (AGENT_DRAIN_S) before the kill
+    stop_grace_period: 200s
     restart: unless-stopped   # survives a reboot; an owner `stop` (the rollback) still keeps it stopped
     logging: {driver: json-file, options: {max-size: 10m, max-file: 3}}
 
@@ -448,6 +451,7 @@ services:
       # Claims only runs of this subscription login (agent_runs.account_id); see docs/agent-runs.md.
       AGENT_ACCOUNT_ID: claude-2
       AGENT_INTERACTIVE_RESERVE: ${AGENT_INTERACTIVE_RESERVE:-1}
+      AGENT_DRAIN_S: ${AGENT_DRAIN_S:-180}
       # Its OWN confirmation: the owner's check of the first account never covers this Team seat.
       # The container still sees the standard setting name; only the .env source differs.
       AGENT_PAID_CONTINUATION_VERIFIED_OFF: ${AGENT_CLAUDE2_PAID_CONTINUATION_VERIFIED_OFF:-false}
@@ -479,6 +483,8 @@ services:
     cpus: 1
     mem_limit: 1g
     pids_limit: 256
+    # SIGTERM -> the worker stops claiming and drains its runs (AGENT_DRAIN_S) before the kill
+    stop_grace_period: 200s
     restart: unless-stopped   # survives a reboot; an owner `stop` (the rollback) still keeps it stopped
     logging: {driver: json-file, options: {max-size: 10m, max-file: 3}}
 
@@ -522,6 +528,7 @@ services:
       AGENT_CONCURRENCY_CODEX: ${AGENT_CONCURRENCY_CODEX:-1}
       # Slots kept for interactive (priority 0) runs, capped at concurrency - 1.
       AGENT_INTERACTIVE_RESERVE: ${AGENT_INTERACTIVE_RESERVE:-1}
+      AGENT_DRAIN_S: ${AGENT_DRAIN_S:-180}
       # A caller that never answers a tool call frees the slot after this many seconds.
       AGENT_TOOL_WAIT_S: ${AGENT_TOOL_WAIT_S:-90}
       AGENT_CODEX_REFRESH_PROOF_S: ${AGENT_CODEX_REFRESH_PROOF_S:-1800}
@@ -561,6 +568,8 @@ services:
     cpus: 3
     mem_limit: 3g
     pids_limit: 768
+    # SIGTERM -> the worker stops claiming and drains its runs (AGENT_DRAIN_S) before the kill
+    stop_grace_period: 200s
     restart: unless-stopped   # survives a reboot; an owner `stop` (the rollback) still keeps it stopped
     logging: {driver: json-file, options: {max-size: 10m, max-file: 3}}
 
