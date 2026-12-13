@@ -218,7 +218,9 @@ class GeminiLiveSession:
         self.model = model
         self.usage = LiveUsage()                   # as reported by usageMetadata
         self._carried = PcmBytes()                 # the whole session
-        self._unreported = PcmBytes()              # since the last usageMetadata
+        self._unreported = PcmBytes()              # audio no usageMetadata covers
+        self._answer_covered = False               # this turn's output is reported
+        self._turn_over = False                    # ended, and no audio since
         self.model_served: str | None = None
         self._pending_tools: dict[str, str] = {}   # open tool call id -> function name
 
@@ -263,12 +265,7 @@ class GeminiLiveSession:
                     return
                 raise
             parsed = parse_server_message(_decode(raw))
-            spoken = sum(len(event.audio) for event in parsed.events)
-            self._carried.spoken += spoken
-            self._unreported.spoken += spoken
-            if parsed.usage:       # after the count: it covers this frame's audio too
-                self.usage.add(parsed.usage)
-                self._unreported = PcmBytes()
+            self._account(parsed)
             for event in parsed.events:
                 if event.kind == "tool_call":
                     self._pending_tools[event.tool_id] = event.name
@@ -276,9 +273,32 @@ class GeminiLiveSession:
                     self._pending_tools.pop(event.tool_id, None)
                 yield event
 
+    def _account(self, parsed: ParsedMessage) -> None:
+        """Fold one frame into the reported and the local counts. Each direction is
+        cleared only by its own audio tokens; once a turn's output is reported, the
+        rest of that turn's audio is covered too. A frame that trails the end of
+        its turn covers nothing of the next one."""
+        spoken = sum(len(event.audio) for event in parsed.events)
+        if spoken:
+            self._turn_over = False
+            self._carried.spoken += spoken
+            if not self._answer_covered:
+                self._unreported.spoken += spoken
+        if parsed.usage:       # after the count: it covers this frame's audio too
+            heard_before, spoken_before = self.usage.audio_in, self.usage.audio_out
+            self.usage.add(parsed.usage)
+            if self.usage.audio_in > heard_before:
+                self._unreported.heard = 0
+            if self.usage.audio_out > spoken_before:
+                self._unreported.spoken = 0
+                self._answer_covered = not self._turn_over
+        if any(event.kind in ("turn_complete", "interrupted") for event in parsed.events):
+            self._answer_covered = False
+            self._turn_over = True
+
     def billed_usage(self) -> LiveUsage:
-        """What to book. Audio is the larger of the reported tokens plus the audio no
-        frame has covered yet, and the whole session's audio counted locally."""
+        """What to book, per audio direction: the larger of the reported tokens plus
+        the audio no frame covers, and the whole session's audio counted locally."""
         tail, total = self._unreported.usage(), self._carried.usage()
         return replace(self.usage,
                        audio_in=max(self.usage.audio_in + tail.audio_in, total.audio_in),
