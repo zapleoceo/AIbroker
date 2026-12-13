@@ -104,6 +104,7 @@ async def create_run(
     job_idempotency_key: str | None = None, job_payload_hash: str | None = None,
     trace_id: str | None = None, labels: dict[str, str] | None = None,
     priority: int = PRIORITY_BATCH, charge_request: bool = False,
+    executor_project_key: str | None = None,
 ) -> tuple[int, bool]:
     """Enqueue a run -> (run_id, created). created=False: an existing run was returned
     (same idempotency_key, or identical payload still in flight).
@@ -120,6 +121,8 @@ async def create_run(
         "run_mode": run_mode, "accept_paid_continuation_risk": accept_paid_continuation_risk,
         "client_job": client_job,
     }
+    if executor_project_key is not None:   # absent on the ephemeral path: its payload hash is unchanged
+        request |= {"profile": "agent-executor", "project_key": executor_project_key}
     phash = job_payload_hash or payload_hash(project.id, capability, request)
     if idempotency_key:
         hit = await _find_by_idempotency(project.id, idempotency_key)

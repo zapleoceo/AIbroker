@@ -1,0 +1,81 @@
+"""Which workspace a run gets: ephemeral run-<id> (default, removed after) or, for the
+agent-executor profile, the project's persistent directory with its repo synced (kept after)."""
+from __future__ import annotations
+
+import logging
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+from aibroker.agent import events as ev
+from aibroker.agent.executor_profile import (
+    PROFILE_EXECUTOR,
+    ExecutorProfileConfig,
+    executor_profile_config,
+    project_workspace_path,
+)
+from aibroker.agent.executor_repo import ExecutorRepoError, sync_project_repo
+from aibroker.agent.workspace import cleanup_workspace, create_workspace
+
+log = logging.getLogger(__name__)
+
+# One run per project directory in this worker process; submit already refuses a second
+# in-flight run for the same project key, this is the last line if that check is raced.
+_BUSY: set[str] = set()
+
+
+@dataclass
+class RunWorkspace:
+    path: str
+    project_key: str | None = None
+    held: bool = False
+
+    @property
+    def ephemeral(self) -> bool:
+        return self.project_key is None
+
+
+def open_run_workspace(root: str, run_id: int, request: dict[str, Any],
+                       cfg: ExecutorProfileConfig | None = None) -> RunWorkspace:
+    """Never raises for a busy project: `prepare_run_workspace` turns that into run.failed."""
+    if request.get("profile") != PROFILE_EXECUTOR:
+        return RunWorkspace(path=create_workspace(root, run_id))
+    cfg = cfg or executor_profile_config()
+    key = str(request.get("project_key") or "")
+    path = str(project_workspace_path(cfg.workspace_root, key))
+    if key in _BUSY:
+        return RunWorkspace(path=path, project_key=key)
+    _BUSY.add(key)
+    return RunWorkspace(path=path, project_key=key, held=True)
+
+
+async def prepare_run_workspace(ws: RunWorkspace, cfg: ExecutorProfileConfig | None = None,
+                                ) -> ev.WorkspaceReady | ev.RunFailed | None:
+    """None for an ephemeral run; else the repo sync outcome as an event to record."""
+    if ws.ephemeral:
+        return None
+    if not ws.held:
+        return ev.RunFailed(error_class="workspace_busy",
+                            message="another run holds this project's workspace")
+    cfg = cfg or executor_profile_config()
+    repo = cfg.repos.get(ws.project_key or "")
+    if repo is None:
+        return ev.RunFailed(error_class="workspace_unconfigured",
+                            message="project_key is no longer a configured executor project")
+    try:
+        synced = await sync_project_repo(Path(ws.path), repo, cfg.credentials_dir,
+                                         cfg.git_timeout_s)
+    except ExecutorRepoError as exc:
+        log.warning("executor workspace sync failed for %s: %s", ws.project_key, exc)
+        return ev.RunFailed(error_class="workspace_sync_failed", message=str(exc)[:300])
+    return ev.WorkspaceReady(project_key=repo.project_key, head_sha=synced.head_sha,
+                             branch=synced.branch, fresh_clone=synced.fresh_clone)
+
+
+def close_run_workspace(ws: RunWorkspace) -> None:
+    """Ephemeral: removed. Executor: kept for the next run of the project, lock released."""
+    if ws.ephemeral:
+        cleanup_workspace(ws.path)
+    elif ws.held:
+        _BUSY.discard(ws.project_key or "")
+        ws.held = False

@@ -242,6 +242,16 @@ class Settings(BaseSettings):
     # deep_job_files instead of base64 in result_meta. OFF = write inline as before; readers
     # understand both formats either way (docs/agent-runs.md, migration 025).
     AGENT_FILES_IN_TABLE: bool = False
+    # Profile "agent-executor" (docs/agent-runs.md#profile-agent-executor): off unless the owner
+    # names the broker projects allowed to use it AND the repos it may clone. A credential is a
+    # NAME; its token is the file AGENT_EXECUTOR_CREDENTIALS_DIR/<name>, never an env value.
+    AGENT_EXECUTOR_PROJECT_IDS: str = ""
+    AGENT_EXECUTOR_WORKSPACE_ROOT: str = "/var/lib/aibroker/executor-workspaces"
+    AGENT_EXECUTOR_REPOS: str = "{}"
+    AGENT_EXECUTOR_CREDENTIALS_DIR: str = "/run/secrets/aibroker-executor"
+    AGENT_EXECUTOR_ALLOWED_TOOLS: str = "Read(**),Glob(**),Grep(**),Edit(**),Write(**)"
+    AGENT_EXECUTOR_SLOTS: int = Field(1, ge=0, le=16)
+    AGENT_EXECUTOR_GIT_TIMEOUT_S: float = Field(300.0, ge=10, le=1800)
 
     # Host
     PUBLIC_HOST: str = "aib.zapleo.com"
