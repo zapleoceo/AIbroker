@@ -797,12 +797,15 @@ POST /v1/speech/stream
 - **Failure after audio started** cuts the stream short (the connection ends without the rest of the phrase).
   Rotation to another key happens only before the first audio chunk reached the caller; after that the
   phrase is not started again on another key, and the failed attempt is booked like any other.
-- **Hang-up (barge-in), before the first chunk or after it.** The synthesis stops: the next part raises
+- **Hang-up (barge-in), before the first chunk or after it.** Before the first chunk the route itself waits
+  for the ASGI `http.disconnect` next to the synthesis and answers `499` (`CLIENT_GONE`, nobody reads it);
+  after it the streaming response's disconnect closes the reader. Either way the synthesis stops: the next part raises
   `StopStream` (`providers/gemini_tts_stream.py`) out of the caller's sink, which closes Google's stream, and
   the one attempt is booked ONCE with what Google already produced (usage from `usageMetadata`, or by the
   produced audio at 25 audio tokens per second). The parts wait for the caller in a bounded `Relay`
   (`routes/speech_stream.py`, `QUEUE_PARTS` = 256, ~18 s of audio): a slow reader slows the synthesis down,
-  memory never grows without limit.
+  memory never grows without limit. The end of the synthesis is a flag of its own (`Relay.finish`), not a
+  queue item, so a full buffer never swallows it: a slow reader gets every part and then the end.
 - **Latency (measured live 2026-12-13, paid key, replicated voice included):** first audio 0.37–0.45 s on
   `gemini-3.8-flash-lite-tts`, 0.54–0.62 s on `gemini-3.8-flash-tts`. `/v1/speech` returns the whole phrase
   in about 2–3 s.

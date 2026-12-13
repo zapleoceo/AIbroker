@@ -52,7 +52,7 @@ src/aibroker/
     health.py          / + /healthz + /v1/health
     proxy.py           /v1/jobs + /v1/embed + /v1/speech + /v1/video/jobs
     images.py          POST /v1/images/jobs (async image lane) — images_submit, ImageJobRequest, ImageReference, decode_references
-    speech_stream.py   POST /v1/speech/stream (streamed raw PCM) — speech_stream_endpoint, Relay (bounded parts queue; leave() on hang-up)
+    speech_stream.py   POST /v1/speech/stream (streamed raw PCM) — speech_stream_endpoint, Relay (bounded parts queue; finish() = the end as a flag, not a queue item; leave() on hang-up), CLIENT_GONE = 499 when the client left before the first chunk
     live.py            /v1/live (WebSocket) — live_endpoint
     jobs_control.py    GET /v1/jobs?label.k=v + /v1/jobs/{id}/cancel + /v1/jobs/cancel
     admin.py           /admin/* (X-Admin-Key)

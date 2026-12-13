@@ -293,6 +293,70 @@ async def test_the_relay_is_bounded_and_leaving_frees_a_waiting_synthesis():
         await relay.sink(b"4")
 
 
+async def test_a_slow_reader_gets_every_part_and_then_the_end():
+    """The end is not an item of the bounded queue: a full buffer cannot swallow it."""
+    relay = route.Relay(size=2)
+    parts = [b"1", b"2", b"3", b"4", b"5"]
+
+    async def synthesis():
+        for part in parts:
+            await relay.sink(part)
+        relay.finish(route._End(outcome=None))
+    producer = asyncio.ensure_future(synthesis())
+    got = []
+    while True:
+        item = await asyncio.wait_for(relay.next(), 2)
+        if isinstance(item, route._End):
+            break
+        got.append(item)
+        await asyncio.sleep(0.01)                     # a slow, well-behaved reader
+    await producer
+    assert got == parts
+
+
+async def test_the_handler_notices_a_hang_up_before_the_first_chunk():
+    """At the ASGI level: the client disconnects while the synthesis has no audio yet.
+    The handler itself sees `http.disconnect`, answers nothing to read and stops the
+    synthesis (its next part raises StopStream) — not only a cancelled coroutine."""
+    plain, _ = await _make_project(["llm:speech"])
+    stopped = asyncio.Event()
+
+    async def slow_synthesis(*, sink, **kw):
+        await asyncio.sleep(0.3)                      # no audio yet when he hangs up
+        try:
+            await sink(b"\x00\x00")
+        except stream.StopStream:
+            stopped.set()
+            raise
+        return _outcome()
+
+    body = json.dumps({"text": "Привет", "voice": CLONE}).encode()
+    messages = [{"type": "http.request", "body": body, "more_body": False}]
+
+    async def receive():
+        if messages:
+            return messages.pop(0)
+        await asyncio.sleep(0.05)
+        return {"type": "http.disconnect"}
+    sent = []
+
+    async def send(message):
+        sent.append(message)
+    scope = {"type": "http", "asgi": {"version": "3.0"}, "http_version": "1.1",
+             "method": "POST", "scheme": "http", "path": "/v1/speech/stream",
+             "raw_path": b"/v1/speech/stream", "query_string": b"", "root_path": "",
+             "headers": [(b"x-project-key", plain.encode()),
+                         (b"content-type", b"application/json"),
+                         (b"content-length", str(len(body)).encode())],
+             "client": ("127.0.0.1", 1234), "server": ("test", 80)}
+    with patch("aibroker.routes.speech_stream.run_speech_stream", slow_synthesis):
+        await asyncio.wait_for(app(scope, receive, send), 5)
+        await asyncio.wait_for(stopped.wait(), 5)
+    start = next(m for m in sent if m["type"] == "http.response.start")
+    assert start["status"] == route.CLIENT_GONE
+    assert not any(m.get("body") for m in sent if m["type"] == "http.response.body")
+
+
 # ─── route ───────────────────────────────────────────────────────────────
 
 
