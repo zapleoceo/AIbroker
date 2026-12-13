@@ -235,12 +235,13 @@ async def submit_job(  # pragma: no cover
     response_format: dict[str, Any] | None,
     workflow: str | None,
     extra: dict[str, Any] | None = None,
+    charge_request: bool = False,
 ) -> int:
     """`submit_job_ex` for callers that only need the id (no Idempotency-Key)."""
     return (await submit_job_ex(
         project=project, capability=capability, messages=messages, model=model,
         max_tokens=max_tokens, temperature=temperature, response_format=response_format,
-        workflow=workflow, extra=extra,
+        workflow=workflow, extra=extra, charge_request=charge_request,
     )).job_id
 
 
@@ -260,12 +261,17 @@ async def submit_job_ex(
     idempotency_key: str | None = None,
     priority: int = PRIORITY_BATCH,
     keyed_admission: bool = False,
+    charge_request: bool = False,
 ) -> SubmitOutcome:
     """ENQUEUE a job for any chat `capability` and return its id immediately.
 
     `idempotency_key` (unique per project): the same key + payload returns the existing job
     (replayed=True), a different payload raises IdempotencyConflict, and the legacy in-flight
     payload dedup is OFF for that request. `trace_id`/`labels` are stored on the row only.
+
+    `charge_request` (implied by `keyed_admission`) spends one unit of the project's
+    lifetime request cap in the INSERT's transaction: a replay or deduplicated submit is
+    free, and RequestCapExhausted leaves no job behind.
 
     `extra` merges non-chat payload into the stored request — async
     transcription uses it for the base64 audio + filename (see AUDIO_FIELD),
@@ -289,6 +295,7 @@ async def submit_job_ex(
         ).hexdigest()[:32]
         if keyed_admission else payload_hash(project.id, capability, request)
     )
+    charge = keyed_admission or (charge_request and project.total_request_cap is not None)
     if idempotency_key:
         existing = await replayed_job_id(project.id, idempotency_key, phash)
         if existing is not None:
@@ -311,7 +318,7 @@ async def submit_job_ex(
                 s.add(row)
                 await s.flush()
                 job_id = row.id
-                if keyed_admission:
+                if charge:      # after the flush: the loser of a key race never gets here
                     await admit_keyed_request(s, project.id)
                 await _notify_dispatcher(s)      # delivered at this transaction's commit
         except IntegrityError:
@@ -336,6 +343,8 @@ async def submit_job_ex(
                 "VALUES (:p, :c, 'pending', :r, 0) RETURNING id"
             ), {"p": project.id, "c": capability,
                 "r": _json.dumps(request)})).scalar_one()
+            if charge:
+                await admit_keyed_request(s, project.id)
             await _notify_dispatcher(s)
     # The wake-up NOTIFY (instant claim for an interactive call) was queued inside the
     # INSERT transaction above and is delivered when it commits; best-effort, the
@@ -353,13 +362,14 @@ async def submit_deep_job(  # pragma: no cover
     max_tokens: int,
     temperature: float,
     workflow: str | None,
+    charge_request: bool = False,
 ) -> int:
     """Backward-compatible chat:deep wrapper (POST /v1/deep). nemotron isn't
     JSON-reliable, so response_format is always None here — see chains.py."""
     return await submit_job(
         project=project, capability="chat:deep", messages=messages, model=model,
         max_tokens=max_tokens, temperature=temperature, response_format=None,
-        workflow=workflow,
+        workflow=workflow, charge_request=charge_request,
     )
 
 

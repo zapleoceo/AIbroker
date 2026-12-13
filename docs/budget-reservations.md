@@ -42,12 +42,15 @@ after acquiring the budget and key locks. Booking samples `budget_now` after
 the budget lock and binds the same UTC timestamp/date/month to usage and counters.
 It does not use PostgreSQL transaction-start `CURRENT_DATE`/`now()` for money
 windows, because a lock wait can cross midnight or the start of a month.
-Ordinary answered failures still book zero, as before; ordinary cancellation
-refunds. This preserves existing invoice-reconciliation policy for answerless
+Ordinary answered failures still book zero, as before, except a Gemini image or speech
+reply answered with `usageMetadata` but no usable result, which books the tokens Google
+counted (see [api.md](api.md)); ordinary cancellation refunds. This preserves existing invoice-reconciliation policy for answerless
 timeouts. Vivix ambiguous submissions instead retain their hold until verified
 reconciliation, and never retry POST automatically.
-A failed attempt's $0 settlement row is written even if penalizing the key raises or the
-call is cancelled. If that row cannot be written, the hold is released instead. Only a
+A failed attempt's settlement row (`$0`, or the billed usage of an answered Gemini image or speech
+reply with no result) is written even if penalizing the key raises or the
+call is cancelled. If that row cannot be written, the hold is released instead, unless the row
+carries billed usage: then the hold is kept. The Gemini image and speech transports attach the reported usage to the error with `with_billed_usage`, and `services/attempt.py` reads it with `billed_usage_of` (both in `providers/provider_errors.py`). Only a
 full database outage can still leave such a hold, with no automatic expiry.
 
 Video (queued `/v1/video/jobs`): a Gemini create answered directly with HTTP 400, 401, 402,

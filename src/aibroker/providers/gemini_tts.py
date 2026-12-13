@@ -24,7 +24,7 @@ import httpx
 from aibroker.config import get_settings
 from aibroker.providers.litellm_client import _bounded
 from aibroker.providers.model_identity import served_model
-from aibroker.providers.provider_errors import is_bad_key
+from aibroker.providers.provider_errors import is_bad_key, with_billed_usage
 from aibroker.providers.registry import model_spec
 
 log = logging.getLogger(__name__)
@@ -144,6 +144,7 @@ async def synthesize_via_gemini(
     data = resp.json()
     parts = ((data.get("candidates") or [{}])[0].get("content") or {}).get("parts") or []
     inline = next((p.get("inlineData") for p in parts if p.get("inlineData")), None) or {}
+    usage = data.get("usageMetadata") or {}
     if retain_unusable_audio:
         # Typed queue can book a known billed response even if the bytes are unusable.
         try:
@@ -153,8 +154,12 @@ async def synthesize_via_gemini(
     else:
         audio = base64.b64decode(inline.get("data") or "")
         if not audio:
-            raise RuntimeError("gemini-tts returned no audio")
-    usage = data.get("usageMetadata") or {}
+            # Answered and billed with no audio: the error carries what Google counted.
+            tokens_in = int(usage.get("promptTokenCount") or 0)
+            tokens_out = int(usage.get("candidatesTokenCount") or 0)
+            raise with_billed_usage(RuntimeError("gemini-tts returned no audio"), {
+                "model": model, "tokens_in": tokens_in, "tokens_out": tokens_out,
+                "cost_usd": tts_cost(model, tokens_in, tokens_out)})
     if retain_unusable_audio:
         tokens_in = usage.get("promptTokenCount")
         tokens_out = usage.get("candidatesTokenCount")

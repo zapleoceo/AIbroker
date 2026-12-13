@@ -19,7 +19,7 @@ There is no public registration. The owner creates every project key, in the das
 The owner sets the limits on each key:
 
 - **Cost caps.** `daily_cost_cap_usd = 0` means *free providers only*: a paid-tier key is refused unless the model is registry-known free (an unpriced model counts as paid). Free-tier and `trial` keys are unaffected. `0` is not "unlimited"; `NULL` is.
-- **Lifetime request cap.** `total_request_cap` is a lifetime count of **client requests**: one per `POST` to `/v1/jobs`, `/v1/deep`, `/v1/embed`, `/v1/decisions`, `/v1/speech`, `/v1/transcribe`, `/v1/video/jobs`, `/v1/images/jobs` and `/v1/transcribe/jobs`, however many providers the broker tries behind it. Polling (`GET /v1/jobs/{id}`), `/v1/models` and requests rejected for scope or body errors are free. A request counts once admitted, even if the provider then fails. `NULL` = unlimited. Once the cap is spent, later counted calls get `429` with the body `{"error": "request_cap_exhausted", "limit": 100, "used": 100, "message": "..."}`. A raised cap takes effect on the next request.
+- **Lifetime request cap.** `total_request_cap` is a lifetime count of **client requests**, however many providers the broker tries behind each one. Synchronous calls (`/v1/embed`, `/v1/decisions`, `/v1/speech`, `/v1/transcribe`, and the speech stream and live routes) count once admitted, even if the provider then fails. Queued submits (`/v1/jobs`, including subscription model pins, `/v1/deep`, `/v1/transcribe/jobs`, `/v1/speech/jobs`, `/v1/video/jobs` including Vivix, and `/v1/images/jobs`) count only when the submit creates a new job, charged in the same transaction as the job insert. A refused submit (400, 403, 409 including `idempotency_key_conflict`, 429) creates nothing and returns its error. `Idempotency-Key` replays and deduplicated resubmits of an identical in-flight job are free and return the existing job even when the cap is spent. Polling (`GET /v1/jobs/{id}`), `/v1/models` and requests rejected for scope or body errors are free. `NULL` = unlimited. Once the cap is spent, later counted calls get `429` with the body `{"error": "request_cap_exhausted", "limit": 100, "used": 100, "message": "..."}`. A raised cap takes effect on the next request.
 
 Projects created through the former public registration keep working with their stored caps and are otherwise ordinary projects.
 
@@ -36,8 +36,8 @@ Projects created through the former public registration keep working with their 
 | `GET` | `/healthz` | `{ok: true, service, ts}` — liveness probe |
 | `GET` | `/v1/health` | alive/cooldown/dead/total counts — one aggregate row for anonymous callers, per-provider rows with `X-Admin-Key` or the owner session; content-negotiated (see below) |
 | `GET` | `/login` | Telegram Login Widget for `/dashboard` |
-| `GET` | `/api/tg_login` | TG widget callback — sets HMAC cookie, redirects to `/dashboard` |
-| `POST` | `/logout` | Clears session cookie, redirects to `/login`. Cross-origin requests get 403 (`require_same_origin`) |
+| `GET` | `/api/tg_login` | TG widget callback — accepts a payload only if `auth_date` is at most 5 minutes old and not yet used; sets HMAC cookie, redirects to `/dashboard`. A refused payload redirects to `/login` with an error. If the database errors or takes more than 3 s: `503` plain text, no session issued, payload not consumed |
+| `POST` | `/logout` | Clears session cookie, redirects to `/login`. A caller with a live session (or `X-Admin-Key`) also ends all sessions issued so far. If that revocation cannot be stored (database errors or takes more than 3 s): `503` plain text saying other sessions were NOT revoked; the local cookie is still cleared. Cross-origin requests get 403 (`require_same_origin`) |
 | `GET` | `/logout` | Does NOT log out (2026-10-02, so a stray `<img src=/logout>` cannot sign the owner out) — redirects to `/dashboard` |
 | `GET` | `/dashboard/assets.css`, `/dashboard/assets.js` | Dashboard CSS/JS, public, versioned by content hash (`?v=`), cached for a year |
 ### `/v1/health` — content negotiation (2026-07-11)
@@ -182,7 +182,7 @@ so voice notes never accumulate in the database or the nightly backup. The 25 MB
 Whisper ceiling is enforced before queueing; transport limits are under
 "Request body limits" below.
 
-A transcription job runs under a finish-by budget: it stops starting new attempts once 18 minutes of its wall budget is spent (the same gate as chat, below the 25-minute stale-job window) and fails with `502 TranscribeFailed`. A stale reclaim therefore cannot re-run the paid call and book it twice. If the worker itself dies mid-job, the reclaim re-queues it only while `worker_deaths` is below 2 (`_TRANSCRIPTION_MAX_WORKER_DEATHS`); failed attempts keep the usual limit.
+A transcription job runs under a finish-by budget: it stops starting new attempts once 18 minutes of its wall budget is spent (the same gate as chat, below the 25-minute stale-job window) and fails with `502 TranscribeFailed`. A stale reclaim therefore cannot re-run the paid call and book it twice. If the worker itself dies mid-job (or a graceful shutdown interrupts a paid call), the reclaim or the shutdown release re-queues it only while `worker_deaths` is below 2 (`_TRANSCRIPTION_MAX_WORKER_DEATHS`); failed attempts keep the usual limit.
 
 #### Recover a keyed asynchronous transcription
 
@@ -198,7 +198,8 @@ is shared with other queued routes in that project.
 
 For a keyed submission, `admit_keyed_request` records the request allowance
 in the same transaction as the winning job insertion. A competing duplicate
-does not spend a second allowance. Replays return the original result or
+does not spend a second allowance. A submit refused by the cap leaves no job
+behind. Replays return the original result or
 status, not a new provider run.
 
 Keyed 202 returns `job_id` and a typed `poll_url`. Read the same ID with
@@ -540,8 +541,8 @@ after that (`next_poll_after_s`). A job belongs to exactly one project — polli
 a job whose worker died mid-run sits in `running` past the stale window and is
 re-queued by the next tick (so a deploy delays answers, never drops them), and
 a job with no capacity is re-queued with backoff until it succeeds or gives up
-after the retry cap. A dead-worker reclaim uses a per-capability cap (`worker_deaths`): 2 for
-video, image and transcription, 8 for the rest (see architecture.md, Resilience).
+after the retry cap. A dead-worker reclaim, or a graceful shutdown that interrupts a paid call, uses a per-capability
+cap (`worker_deaths`): 2 for video, image and transcription, 8 for the rest (see architecture.md, Resilience).
 The job's **final retry escalates to paid-tier keys only**
 (`paid_only`, 2026-07-16) — the last attempt may be billed even when free
 capacity would eventually recover, so a job never dies while a paid key has
@@ -769,6 +770,7 @@ live 2026-11-11); `audio_s` is the duration in seconds.
 - **Paid keys only.** The lane rotates gemini keys with `tier='paid'` and scope `llm:speech` (`run_speech`). A free key is never picked.
 - **Caps apply.** The reservation goes through `run_attempt` like the other lanes. A spent project or global daily cap returns `502` with the cap message (not `503`).
 - **Price.** `gemini-3.8-flash-tts`: $0.50 per million text tokens in, $9.00 per million audio tokens out (25 audio tokens per second, about $0.0135 per minute of speech). Google list price through 2026-12-31; it doubles from 2027-01-01. The lite model is $0.50 / $6.00 per million (about $0.009 per minute). See [pricing.md](pricing.md).
+- **No audio.** A `200` reply with no audio (blocked or empty) is a failed attempt. If Google reported `usageMetadata`, that attempt books the reported tokens and their cost (the same price as a successful call); without it, `$0`.
 - **Timeout.** `GEMINI_TTS_TIMEOUT_S` (default 60 s).
 - **Bad key.** Only a 400 whose JSON body has `error.details[].reason` `API_KEY_INVALID` marks the key as bad (expired keys too); the walk then tries the next paid key. Other HTTP 400 responses are not read as a bad key.
 - **Errors.** `403` without `llm:speech`; `422` invalid body or unknown voice; `400` pinned model that does not serve speech; `503` no paid key carries `llm:speech`; `502` every key failed, or a spent cap.
@@ -806,7 +808,8 @@ POST /v1/speech/stream
   after it the streaming response's disconnect closes the reader. Either way the synthesis stops: the next part raises
   `StopStream` (`providers/gemini_tts_stream.py`) out of the caller's sink, which closes Google's stream, and
   the one attempt is booked ONCE with what Google already produced (usage from `usageMetadata`, or by the
-  produced audio at 25 audio tokens per second). The parts wait for the caller in a bounded `Relay`
+  produced audio at 25 audio tokens per second). A stream that ends with no audio at all books the usage
+  Google reported, if any, like `/v1/speech`; a stream cut after audio is unchanged. The parts wait for the caller in a bounded `Relay`
   (`routes/speech_stream.py`, `QUEUE_PARTS` = 256, ~18 s of audio): a slow reader slows the synthesis down,
   memory never grows without limit. The end of the synthesis is a flag of its own (`Relay.finish`), not a
   queue item, so a full buffer never swallows it: a slow reader gets every part and then the end.
@@ -957,7 +960,7 @@ Poll `GET /v1/jobs/{id}`. A finished image job has `text: null` and carries `ima
 
 - **Paid keys only.** `run_image` rotates gemini keys with `tier='paid'` that hold scope `llm:image`. The key and the project both need the scope. A free key is never picked. With no such key the job is requeued like any job with no capacity.
 - **Caps apply.** The spend goes through the usual reservation (`estimate_image_cost`) and is booked with `image_cost` after the call. A spent project or global cap ends the job with the normal budget message. On Nano Banana 3, the broker reserves estimated spend including headroom for extra output; the Google endpoint does not accept a caller-set `maxOutputTokens` for this model. If candidate usage is missing but an image was returned, the broker counts the preset's output tokens (1,120 at 1K; 1,680 at 2K) plus any reported thinking tokens.
-- **Refusals and retries.** `ImageRejected` (HTTP 400, a prompt blocked through `promptFeedback.blockReason`, or a reply with no image) ends the job in `error` at once, with no other key and no retry. A bad or expired key is also HTTP 400 at Google. It is an auth failure only when the JSON body's `error.details[].reason` is `API_KEY_INVALID` (Google sends it for expired keys too); then a plain error is raised, the key is marked dead (`auth`) and the job tries the next paid key. Any other 400, including a non-JSON body or free text such as "API key expired", stays `ImageRejected`. Other failures are retried at most `IMAGE_MAX_RETRIES` (2) times (`job_queue._max_retries_for`, the same cap as video), because every finished image is billed. `ImageFailed` is the outcome when every key failed.
+- **Refusals and retries.** `ImageRejected` (HTTP 400, a prompt blocked through `promptFeedback.blockReason`, or a reply with no image) ends the job in `error` at once, with no other key and no retry. A `200` reply with no image that reports `usageMetadata` books the tokens Google counted (same prices as a returned image); the size-table fallback is not used for it, and without reported tokens it books `$0`. A bad or expired key is also HTTP 400 at Google. It is an auth failure only when the JSON body's `error.details[].reason` is `API_KEY_INVALID` (Google sends it for expired keys too); then a plain error is raised, the key is marked dead (`auth`) and the job tries the next paid key. Any other 400, including a non-JSON body or free text such as "API key expired", stays `ImageRejected`. Other failures are retried at most `IMAGE_MAX_RETRIES` (2) times (`job_queue._max_retries_for`, the same cap as video), because every finished image is billed. `ImageFailed` is the outcome when every key failed.
 - **No media fence.** The generation is one synchronous Google call with no remote job id to resume. A worker that dies after Google has answered runs the call again and pays for one more image; the worker-death cap (2) bounds that.
 - **Timeout.** `GEMINI_IMAGE_TIMEOUT_S` (default 180 s). Running out of time raises a plain `RuntimeError`, not `TimeoutError`, so the paid key is not cooled.
 - **Errors.** `403` without `llm:image`; `422` invalid body (blank prompt, unknown `aspect_ratio` or `image_size`, more than 8 references); `400` bad reference or a pinned model that does not serve `image`. Generation failures show on the job, not at submit.

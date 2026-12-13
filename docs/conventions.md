@@ -8,6 +8,7 @@ src/aibroker/
   config.py            Pydantic settings (env-driven, lru_cached)
   auth.py              X-Project-Key + X-Admin-Key + scope guards
   auth_session.py      Telegram login + HMAC cookie
+  session_store.py     used-login-payload and logout-cutoff state (audit_log rows, fail-closed on store outage)
   crypto.py            Fernet at-rest
   db/
     engine.py          Async engine + sessionmaker + Base
