@@ -41,7 +41,7 @@ def verify_telegram_widget(data: dict[str, str]) -> int | None:
     data_check_string = "\n".join(f"{k}={v}" for k, v in pairs)
     secret_key = hashlib.sha256(s.TELEGRAM_BOT_TOKEN.encode()).digest()
     expected = hmac.new(secret_key, data_check_string.encode(), hashlib.sha256).hexdigest()
-    if not hmac.compare_digest(expected, incoming_hash):
+    if not hmac.compare_digest(expected.encode(), incoming_hash.encode()):
         log.warning("TG widget signature mismatch")
         return None
     try:
@@ -93,7 +93,7 @@ def verify_session_cookie(value: str | None) -> int | None:
     expected = hmac.new(_session_secret().encode(),
                         f"{user_id}.{exp}".encode(),
                         hashlib.sha256).hexdigest()
-    if not hmac.compare_digest(expected, sig):
+    if not hmac.compare_digest(expected.encode(), sig.encode()):
         return None
     return user_id
 
@@ -111,7 +111,7 @@ def require_owner_session(request: Request) -> OwnerSession:
     s = get_settings()
     # 1. Admin key fallback — for curl/ops without browser
     admin_hdr = request.headers.get("x-admin-key")
-    if admin_hdr and hmac.compare_digest(admin_hdr, s.ADMIN_KEY):
+    if admin_hdr and hmac.compare_digest(admin_hdr.encode(), s.ADMIN_KEY.encode()):
         return OwnerSession(user_id=0)  # 0 = admin-key actor
     # 2. Cookie session
     uid = verify_session_cookie(request.cookies.get(COOKIE_NAME))
