@@ -1099,6 +1099,15 @@ de-duplicated by content. Each is returned by the API as a normal run file under
 `width`, `height` and the content, subject to the usual TTL. `run.completed` events contain only file
 metadata; PNG bytes remain in `deep_jobs.result_meta` until the normal 7-day job purge, even though
 the API hides them after the 1-hour file TTL. A failing export never fails the run.
+The copy into `out/` goes through `_write_out_file`, which never writes through a link the run left in its
+workspace. The workspace is opened once without following links; `out/` is created and opened relative to that
+descriptor, and the file relative to the `out/` descriptor, so swapping either directory for a link after the
+check cannot redirect the write. If the workspace, `out/` or the target is a symlink, `out/` is not a directory,
+or the target is not a regular file, nothing is written: the image is listed with `skipped: "unsafe_path"` and
+no content (path `out/<call id>.png`). An existing regular file at the target is unlinked and recreated, so a
+hardlink to an outside file is replaced, not written into. New files are created with `O_EXCL` and `O_NOFOLLOW`.
+A platform without `dir_fd`, `O_NOFOLLOW` or `O_DIRECTORY` (for example Windows) refuses: every generated image
+is skipped as `unsafe_path`, with no path-based fallback. Other OS errors behave as before.
 **Readiness criterion:** a real decodable PNG (dimensions + sha256 in the run result) that the critic
 receives as an actual image - not a description. Direct worker run `551063`
 met the PNG generation and export criterion. Delivery through the universal
