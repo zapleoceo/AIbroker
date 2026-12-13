@@ -1,0 +1,81 @@
+"""POST /v1/voice/reply — the text of one spoken reply in a live call, synchronously.
+
+The narrow sync exception to the async chat lane (services/voice_reply.py): paid gemini
+keys with `llm:chat`, a hard timeout, fixed error texts (`502 voice reply failed:
+<category>`, `503` no paid key for the model now). The provider's own text never reaches
+the caller or the logs.
+"""
+from __future__ import annotations
+
+from typing import Literal
+
+from fastapi import APIRouter, Depends, HTTPException, status
+from pydantic import BaseModel, Field
+
+from aibroker.auth import ProjectCtx, require_project
+from aibroker.providers.gemini_voice_reply import Turn
+from aibroker.routes.proxy import _require_capability_scope, _validate_pin
+from aibroker.routing import scope_for
+from aibroker.services.request_cap import admit_request
+from aibroker.services.voice_reply import (
+    CAPABILITY,
+    PROVIDER,
+    VoiceReplyFailed,
+    run_voice_reply,
+)
+
+router = APIRouter(tags=["proxy"])
+
+MAX_SYSTEM_CHARS = 60_000
+MAX_TURNS = 60
+MAX_TURN_CHARS = 2_000
+MAX_REPLY_TOKENS = 400
+
+
+class VoiceTurn(BaseModel):
+    role: Literal["user", "model"]
+    text: str = Field(min_length=1, max_length=MAX_TURN_CHARS)
+
+
+class VoiceReplyRequest(BaseModel):
+    system: str = Field(min_length=1, max_length=MAX_SYSTEM_CHARS)
+    turns: list[VoiceTurn] = Field(min_length=1, max_length=MAX_TURNS)
+    model: str | None = Field(None, description="a gemini chat model (gemini-3.5-flash-lite "
+                                                "by default)")
+    max_tokens: int = Field(200, ge=16, le=MAX_REPLY_TOKENS)
+    workflow: str | None = None
+
+
+class VoiceReplyResponse(BaseModel):
+    text: str
+    model: str
+    tokens_in: int
+    tokens_out: int
+    cost_usd: float
+    latency_ms: int
+    request_id: int
+
+
+@router.post("/voice/reply", response_model=VoiceReplyResponse)
+async def voice_reply_endpoint(
+    body: VoiceReplyRequest,
+    ctx: ProjectCtx = Depends(require_project),
+) -> VoiceReplyResponse:
+    """One short reply text for a live call, or a fast, fixed failure."""
+    _require_capability_scope(ctx, scope_for(CAPABILITY))
+    _validate_pin(body.model, CAPABILITY, [PROVIDER])
+    await admit_request(ctx.project)
+    try:
+        outcome = await run_voice_reply(
+            project=ctx.project, system=body.system,
+            turns=[Turn(t.role, t.text) for t in body.turns], model=body.model,
+            max_tokens=body.max_tokens, workflow=body.workflow)
+    except VoiceReplyFailed as e:
+        raise HTTPException(502, f"voice reply failed: {e.reason}") from None
+    if outcome is None:
+        raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE,
+                            "no paid gemini key carries llm:chat for this model now")
+    return VoiceReplyResponse(
+        text=outcome.text, model=outcome.model, tokens_in=outcome.tokens_in,
+        tokens_out=outcome.tokens_out, cost_usd=outcome.cost_usd,
+        latency_ms=outcome.latency_ms, request_id=outcome.request_id)

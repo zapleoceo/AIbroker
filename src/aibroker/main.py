@@ -33,6 +33,7 @@ from aibroker.routes import (
     proxy,
     speech_stream,
     video_mcp,
+    voice_reply,
 )
 from aibroker.services import job_wait
 from aibroker.services.job_queue import dispatcher_loop
@@ -222,6 +223,7 @@ app.include_router(landing.router)
 app.include_router(health.router)
 app.include_router(proxy.router, prefix="/v1")
 app.include_router(speech_stream.router, prefix="/v1")
+app.include_router(voice_reply.router, prefix="/v1")
 app.include_router(images.router, prefix="/v1")
 app.include_router(jobs_control.router, prefix="/v1")
 app.include_router(agent.router, prefix="/v1")
