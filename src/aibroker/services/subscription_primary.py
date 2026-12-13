@@ -16,6 +16,10 @@ Flow for a matching job (same job id throughout, the client's poll never changes
    project's NORMAL API walk for that lane, unchanged (free keys first, then the paid tail
    as configured). A cancelled run stays cancelled.
 
+The account must also be able to serve right now (`_account_block`): the billing gate passes, the
+login is not reported logged out and no quota / account-down pause is running. Otherwise, or when
+that cannot be read, the job stays on the API walk at once.
+
 Handoff only happens when the client could have chosen the subscription itself: codex route
 enabled, model VERIFIED, project allowed for agent runs (AGENT_ALLOWED_PROJECT_IDS or the
 dashboard) AND scope llm:agent, policy allows the model, no client tools, expressible request.
@@ -33,14 +37,17 @@ from typing import Any
 
 from sqlalchemy import select, text, update
 
+from aibroker.agent.accounts import quota_resets
+from aibroker.agent.billing import paid_continuation_refusal
 from aibroker.agent.constants import AGENT_SCOPE, project_allowed
+from aibroker.agent.login_status import LOGGED_OUT, verdict
 from aibroker.agent.policy import policy_violation
 from aibroker.agent.rpc import wake_worker
 from aibroker.agent.subscription_input import subscription_messages
 from aibroker.agent.subscription_job import prompt_for_messages, response_format_problem
 from aibroker.config import get_settings
 from aibroker.db.engine import get_session
-from aibroker.db.models import AgentRunRow, DeepJobRow, ProjectRow
+from aibroker.db.models import AgentLoginStatusRow, AgentRunRow, DeepJobRow, ProjectRow
 from aibroker.providers.job_contract import SUBSCRIPTION_ROLES, subscription_prompt_problem
 from aibroker.providers.subscriptions import (
     PROVIDERS,
@@ -59,6 +66,7 @@ PRIMARY_DEADLINE_S = 300
 DEFAULT_MAX_CONCURRENT = 2
 DEFAULT_QUEUE_TIMEOUT_S = 20
 _LOCK_NAMESPACE = 0x5B5C   # two-int advisory lock: (namespace, project id)
+_ACCOUNT = "owner"         # Codex has a single login
 
 # Lanes a subscription may serve first (chat:deep stays on its long-context lane).
 PRIMARY_CAPABILITIES = frozenset({"chat:fast", "chat:smart", "chat:sales", "chat:code",
@@ -163,6 +171,27 @@ def _refusal(project: ProjectRow, req: dict[str, Any], model_id: str) -> str | N
     return response_format_problem(req.get("response_format"))
 
 
+async def _account_block(provider: str, capability: str) -> str | None:
+    """Why the subscription account cannot serve a run now (None: it can). Read-only; a check
+    that cannot be answered counts as a block, so job submission never depends on it."""
+    # A handed-off run is autonomous and accepts no paid-continuation risk (see `request` below).
+    if paid_continuation_refusal("autonomous", False,
+                                 get_settings().AGENT_CODEX_PAID_CONTINUATION_VERIFIED_OFF):
+        return "billing gate: codex paid continuation not verified off"
+    now = datetime.now(UTC).replace(tzinfo=None)
+    try:
+        async with get_session() as s:
+            login = await s.get(AgentLoginStatusRow, (provider, _ACCOUNT))
+        # Only a current logout report. A BROKEN login is covered by the account-down pause
+        # below, which ends so that one run can probe it again.
+        if verdict(login, None, None, now)[0] == LOGGED_OUT:
+            return "subscription account is logged out"
+        until = (await quota_resets([_ACCOUNT], capability, now)).get(_ACCOUNT)
+    except Exception as exc:  # noqa: BLE001 - the API walk still serves the job
+        return f"account state unavailable: {type(exc).__name__}"
+    return f"subscription account paused until {until.isoformat()}Z" if until else None
+
+
 async def hand_off(row: DeepJobRow, project: ProjectRow, req: dict[str, Any]) -> bool:
     """Turn the claimed chat job into a subscription run in place. True when handed off;
     False leaves the job to the normal API walk (a warning says why)."""
@@ -186,11 +215,14 @@ async def hand_off(row: DeepJobRow, project: ProjectRow, req: dict[str, Any]) ->
         log.warning("job %d: subscription-first skipped (%s)", row.id, problem)
         return False
     capability = PROVIDERS[spec.provider]
+    if problem := await _account_block(spec.provider, capability):
+        log.warning("job %d: subscription-first skipped (%s)", row.id, problem)
+        return False
     cli_model = model_id.split("/", 1)[1]
     request = {
         # Short limits: a slow or queued subscription must fall back to the API walk quickly
         # (deadline counts from job creation, so a worker backlog also ends in the fallback).
-        "prompt": prompt, "task_id": "jobs", "account_id": "owner", "session_id": None,
+        "prompt": prompt, "task_id": "jobs", "account_id": _ACCOUNT, "session_id": None,
         "wall_timeout_s": PRIMARY_WALL_S, "idle_timeout_s": PRIMARY_IDLE_S, "allowed_tools": [],
         "model": cli_model, "deadline_s": PRIMARY_DEADLINE_S, "attachments": attachments,
         "run_mode": "autonomous",
@@ -224,7 +256,7 @@ async def hand_off(row: DeepJobRow, project: ProjectRow, req: dict[str, Any]) ->
         if not moved.rowcount:
             return False          # re-claimed, finished or cancelled: the API path handles it
         s.add(AgentRunRow(run_id=row.id, project_id=project.id, capability=capability,
-                          task_id="jobs", account_id="owner", model=cli_model))
+                          task_id="jobs", account_id=_ACCOUNT, model=cli_model))
     log.info("job %d (%s) sent to %s first", row.id, row.capability, model_id)
     await audit(actor=f"project:{project.name}", action="subscription_first",
                 target=f"job:{row.id}", metadata={"lane": row.capability, "model": model_id})

@@ -893,7 +893,7 @@ the device-code flow, then check with
 (expect a ChatGPT login; `Not logged in` before the login). Whether paid "extra usage" can continue a
 ChatGPT-plan run requires a separate owner check. Codex uses
 `AGENT_CODEX_PAID_CONTINUATION_VERIFIED_OFF` (default false), never Claude's
-`AGENT_PAID_CONTINUATION_VERIFIED_OFF`.
+`AGENT_PAID_CONTINUATION_VERIFIED_OFF`. The `api` service reads the Codex variable too, for the subscription-first handoff (see [routing.md](routing.md#subscription-first-chat-lanes-2026-11-26)).
 
 **Codex catalog health (`agent/auth_health.py`).** `GET /v1/models` marks every `codex-sub/*` row
 `available: false` while the owner's Codex login is known to be broken. `codex_auth_available()`

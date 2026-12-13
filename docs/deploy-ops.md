@@ -671,7 +671,9 @@ runs are fully parallel. A two-run live canary is still worth doing as a smoke t
 
 - `AGENT_SUBSCRIPTION_CODEX_ENABLED=true`;
 - the model in `AGENT_SUBSCRIPTION_VERIFIED_MODELS`;
-- the project in `AGENT_ALLOWED_PROJECT_IDS` (or allowed on the dashboard), with scope `llm:agent` granted to it.
+- the project in `AGENT_ALLOWED_PROJECT_IDS` (or allowed on the dashboard), with scope `llm:agent` granted to it;
+- `AGENT_CODEX_PAID_CONTINUATION_VERIFIED_OFF=true` (the billing gate; the `api` service reads it for the handoff too);
+- the codex login is not reported logged out in `agent_login_status`, and the account has no active quota or account-down pause (both checked per job, see [routing.md](routing.md#subscription-first-chat-lanes-2026-11-26)).
 
 Capacity: the codex lane is shared, with concurrency `AGENT_CONCURRENCY_CODEX` (10 on prod). A run takes about 13 to 29 s (p50).
 
@@ -688,7 +690,8 @@ Activation for vera (project 2) on prod, all chat lanes (owner decision 2026-11-
 1. Confirm `codex-sub/gpt-6.1-sol` is in `AGENT_SUBSCRIPTION_VERIFIED_MODELS` and `AGENT_SUBSCRIPTION_CODEX_ENABLED=true`.
 2. Add `2` to `AGENT_ALLOWED_PROJECT_IDS`.
 3. Grant scope `llm:agent` to project 2.
-4. Set `SUBSCRIPTION_PRIMARY={"2":{"model":"codex-sub/gpt-6.1-sol","capabilities":["chat:fast","chat:smart","chat:sales","chat:code","chat:edit","structured","prefilter","translate"],"max_concurrent":2,"queue_timeout_s":20}}` in the server `.env`, then recreate the services that read it, as for any `.env` change.
+4. Set `AGENT_CODEX_PAID_CONTINUATION_VERIFIED_OFF=true` in the server `.env` (the same value the codex worker uses). `docker-compose.yml` passes it to the `api` service as well as `agent-worker-codex`; the `api` container must be recreated on deploy so it reads the value.
+5. Set `SUBSCRIPTION_PRIMARY={"2":{"model":"codex-sub/gpt-6.1-sol","capabilities":["chat:fast","chat:smart","chat:sales","chat:code","chat:edit","structured","prefilter","translate"],"max_concurrent":2,"queue_timeout_s":20}}` in the server `.env`, then recreate the services that read it, as for any `.env` change.
 
 Rollback: set `SUBSCRIPTION_PRIMARY={}` and recreate the same services. Jobs already handed off finish on their subscription run or fall back to the API walk, because the fallback is recorded on each job.
 
