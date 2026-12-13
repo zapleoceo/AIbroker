@@ -9,6 +9,7 @@ failure is reported fast and only by its category (`VoiceReplyFailed.reason`).
 """
 from __future__ import annotations
 
+import asyncio
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -71,17 +72,22 @@ def _failure(res: AttemptResult) -> str:
 async def run_voice_reply(*, project: ProjectRow, system: str, turns: list[Turn],
                           model: str | None, max_tokens: int, workflow: str | None,
                           monotonic: Callable[[], float] = time.monotonic,
+                          gone: asyncio.Event | None = None,
                           ) -> VoiceReplyOutcome | None:
     """None → no paid gemini key carries llm:chat for the model now (503);
     VoiceReplyFailed → every key failed, or `VOICE_REPLY_TOTAL_S` ran out (502 with the
-    category). Every attempt is bounded by the time left of the whole walk."""
+    category). Every attempt is bounded by the time left of the whole walk.
+
+    `gone` is set when the caller left (the route's request was cancelled): the attempt in
+    flight still ends and is booked by `run_attempt`, but no other key is tried — nobody
+    waits for its answer (Astra #9259)."""
     use_model = resolve_pin(model or DEFAULT_MODEL, CAPABILITY, [PROVIDER])[0].model
     deadline = monotonic() + VOICE_REPLY_TOTAL_S
     any_key_seen = False
     last = FAILED
     for _ in range(_max_keys(PROVIDER)):
         left = deadline - monotonic()
-        if left < MIN_ATTEMPT_S:
+        if left < MIN_ATTEMPT_S or (gone is not None and gone.is_set()):
             break
         key = await pick_and_reserve(PROVIDER, scope=scope_for(CAPABILITY), require_tier="paid",
                                       project_id=project.id, models=[use_model])

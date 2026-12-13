@@ -909,7 +909,8 @@ POST /v1/voice/reply
   `estimate_llm_cost` on Google's usage (thoughts counted as output).
 - **Hang-up.** The walk runs in its own task, awaited shielded: a request cancelled because the caller hung
   up (or a shutdown) does not cancel the attempt mid-call — it ends on its own deadline and books what Google
-  answered once, through `services/attempt.py`.
+  answered once, through `services/attempt.py`. Once the request is cancelled no other key is tried (the walk's `gone`
+  event): a failure of the attempt in flight is booked and the walk stops there.
 - **Errors** carry a fixed text only, never Google's: `403` without `llm:chat`; `422` invalid body; `400` a
   pin gemini does not serve; `503` no paid key for the model now; `502` `voice reply failed: <category>`
   (`rate_limited`, `budget`, `provider_error`; `VoiceReplyFailed.reason`). The caller (SIM) answers with

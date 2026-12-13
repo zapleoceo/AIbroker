@@ -264,3 +264,38 @@ async def test_a_caller_who_hangs_up_does_not_cancel_the_attempt(monkeypatch):
     release.set()
     assert await asyncio.wait_for(attempt, 2) == _outcome()
     assert finished == [1]
+
+
+async def test_after_he_hangs_up_a_failed_attempt_is_booked_and_no_other_key_is_tried(
+        monkeypatch):
+    """Astra #9259: the request is cancelled, the first attempt fails LATER; that failure is
+    booked by the attempt itself, and the walk does not go on to a second key."""
+    import aibroker.routes.voice_reply as route
+
+    started, release = asyncio.Event(), asyncio.Event()
+    calls = []
+
+    async def failing_later(**kw):
+        calls.append(kw["api_key"])
+        started.set()
+        await release.wait()
+        raise RuntimeError("gemini-voice error code 503: UNAVAILABLE")
+    seen = _wire(monkeypatch, picks=[_paid_key(1), _paid_key(2), _paid_key(3)],
+                 call=failing_later)
+    booked = AsyncMock(return_value=None)
+    monkeypatch.setattr("aibroker.services.attempt._record_error", booked)
+    monkeypatch.setattr(route, "run_voice_reply", svc.run_voice_reply)
+    ctx = SimpleNamespace(has_scope=lambda scope: True,
+                          project=SimpleNamespace(id=1, total_request_cap=None))
+    request = asyncio.ensure_future(
+        route.voice_reply_endpoint(route.VoiceReplyRequest(**BODY), ctx))
+    await asyncio.wait_for(started.wait(), 2)
+    request.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await request
+    [walk] = list(route._running)
+    release.set()
+    with pytest.raises(svc.VoiceReplyFailed):
+        await asyncio.wait_for(walk, 2)
+    assert len(calls) == 1 and len(seen) == 1         # one key picked, one attempt, no second
+    booked.assert_awaited_once()                      # the failed attempt is booked once

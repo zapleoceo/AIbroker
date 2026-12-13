@@ -70,16 +70,20 @@ async def voice_reply_endpoint(
     _require_capability_scope(ctx, scope_for(CAPABILITY))
     _validate_pin(body.model, CAPABILITY, [PROVIDER])
     await admit_request(ctx.project)
+    gone = asyncio.Event()
     task = asyncio.ensure_future(run_voice_reply(
         project=ctx.project, system=body.system,
         turns=[Turn(t.role, t.text) for t in body.turns], model=body.model,
-        max_tokens=body.max_tokens, workflow=body.workflow))
+        max_tokens=body.max_tokens, workflow=body.workflow, gone=gone))
     _running.add(task)
     task.add_done_callback(_running.discard)
     try:
         # Shielded: a cancelled request (the caller hung up, a shutdown) does not cancel the
         # attempt mid-call; it ends on its own deadline and books what Google answered.
         outcome = await asyncio.shield(task)
+    except asyncio.CancelledError:
+        gone.set()                    # the attempt in flight ends; no other key is tried
+        raise
     except VoiceReplyFailed as e:
         raise HTTPException(502, f"voice reply failed: {e.reason}") from None
     if outcome is None:
