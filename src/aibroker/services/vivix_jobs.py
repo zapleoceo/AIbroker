@@ -21,7 +21,6 @@ from aibroker.services.deep_jobs import (
     replayed_job_id,
     submit_job_ex,
 )
-from aibroker.services.request_cap import admit_request
 from aibroker.services.vivix_billing import BrokerVivixStore
 from aibroker.services.vivix_service import VivixService
 from aibroker.services.vivix_store import Snapshot
@@ -49,11 +48,11 @@ async def submit(project: ProjectRow, request: VivixJobRequest, idempotency_key:
     validate_media(request.model, request.inputs, auth.media)
     admit(model=request.model, inputs=request.inputs, account_id=auth.account_id,
           allowed_models=auth.allowed_models, quote=auth.quote, now=datetime.now(UTC).timestamp())
-    await admit_request(project)
     outcome = await submit_job_ex(project=project, capability="video", messages=[],
                                   model=request.model, max_tokens=0, temperature=0,
                                   response_format=None, workflow=request.workflow,
-                                  extra={VIVIX_FIELD: request.inputs}, idempotency_key=idempotency_key)
+                                  extra={VIVIX_FIELD: request.inputs}, idempotency_key=idempotency_key,
+                                  charge_request=True)
     return outcome.job_id
 
 

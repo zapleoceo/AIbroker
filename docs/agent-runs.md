@@ -261,7 +261,9 @@ Rules enforced at submit:
 - **Dedupe**: same `idempotency_key` -> same run (`deduplicated: true`); the same key with a
   different payload -> 409. An identical payload still pending/running -> same run.
 - **Request cap**: the submit charges the project's `total_request_cap` in the same transaction that creates
-  the run; over the cap -> 429 `request_cap_exhausted` and no run is created. Deduplicated repeats are free.
+  the run; over the cap -> 429 `request_cap_exhausted` and no run is created. Deduplicated repeats and
+  `Idempotency-Key` replays are free and return the existing run even when the cap is spent. A refused
+  submit (400, 403, 409, 429) creates nothing and returns its error.
 - **Resume** only with an **exact** `session_id` produced by a previous run of the same
   project, capability and `account_id`; otherwise 400. A session still used by an unfinished
   run -> 409. There is no "last" / "continue" anywhere.

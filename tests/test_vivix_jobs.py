@@ -2,6 +2,7 @@
 from dataclasses import replace
 from datetime import UTC, datetime
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 from fastapi.testclient import TestClient
@@ -11,7 +12,7 @@ from aibroker.db.engine import get_session
 from aibroker.db.models import DeepJobRow, ProjectRow, UsageLogRow
 from aibroker.main import app
 from aibroker.providers.vivix_admission import request_digest
-from aibroker.services import job_queue, vivix_runtime
+from aibroker.services import job_queue, vivix_jobs, vivix_runtime
 from aibroker.services.job_control import cancel_job
 from aibroker.services.vivix_runtime import Authorization, Receipt
 from tests.test_routes_proxy import _make_project
@@ -164,6 +165,22 @@ async def test_idempotency_replay_does_not_spend_request_cap_twice(runtime):
     headers = {"X-Project-Key": key, "Idempotency-Key": "fixture-1"}
     first = client.post("/v1/video/jobs", json=BODY, headers=headers)
     assert first.status_code == 202
+    assert client.post("/v1/video/jobs", json=BODY, headers=headers).json() == first.json()
+    async with get_session() as session:
+        project = await session.get(ProjectRow, pid)
+        assert project.total_requests_used == 1
+
+
+async def test_replay_that_misses_the_bridge_lookup_is_not_charged(runtime, monkeypatch):
+    key, pid = await _make_project(["llm:video"])
+    async with get_session() as session:
+        project = await session.get(ProjectRow, pid)
+        project.total_request_cap = 5
+    headers = {"X-Project-Key": key, "Idempotency-Key": "fixture-1"}
+    first = client.post("/v1/video/jobs", json=BODY, headers=headers)
+    assert first.status_code == 202
+    # a concurrent duplicate: its early lookup ran before the winner committed
+    monkeypatch.setattr(vivix_jobs, "replayed_job_id", AsyncMock(return_value=None))
     assert client.post("/v1/video/jobs", json=BODY, headers=headers).json() == first.json()
     async with get_session() as session:
         project = await session.get(ProjectRow, pid)

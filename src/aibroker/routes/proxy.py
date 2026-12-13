@@ -107,7 +107,7 @@ from aibroker.services.llm_service import (
     run_transcribe,
 )
 from aibroker.services.project_usage import Bucket, default_range, project_usage
-from aibroker.services.request_cap import admit_request
+from aibroker.services.request_cap import RequestCapExhausted, admit_request
 from aibroker.services.speech_service import SpeechFailed, run_speech
 from aibroker.services.tool_contract import ToolDefinition, tool_model_provider, validate_choice
 from aibroker.services.video_service import VIDEO_FIELD, video_job_payload
@@ -753,7 +753,6 @@ async def deep_submit(
     messages = [m.model_dump() for m in body.messages]
     _require_image_access(ctx, messages, capability="chat:deep")
     _validate_pin(body.model, "chat:deep")
-    await admit_request(ctx.project)
     # submit_deep_job needs a real autoincrementing BIGSERIAL id — SQLite
     # doesn't do that for BigInteger, so this whole path is exercised only by
     # the Postgres-only test_deep_submit_creates_job_and_runs_in_background.
@@ -761,7 +760,7 @@ async def deep_submit(
         project=ctx.project,
         messages=messages,
         model=body.model, max_tokens=body.max_tokens, temperature=body.temperature,
-        workflow=body.workflow,
+        workflow=body.workflow, charge_request=True,
     )
     response.headers[REQUEST_ID_HEADER] = job_request_id(job_id)  # pragma: no cover
     return DeepSubmitResponse(  # pragma: no cover
@@ -1168,7 +1167,6 @@ async def jobs_submit(
         prompt = prompt_for_messages(messages, body.response_format)
         if problem := subscription_prompt_problem(prompt):
             raise HTTPException(400, problem)
-        await admit_request(ctx.project)
         try:
             job_id, created = await create_run(
                 project=ctx.project, capability=PROVIDERS[subscription.provider], prompt=prompt,
@@ -1183,8 +1181,13 @@ async def jobs_submit(
                             "terminal_tools": body.terminal_tools or [],
                             **({"no_shell": True} if body.no_shell else {})},
                 job_idempotency_key=idempotency_key, job_payload_hash=client_hash,
-                trace_id=trace_id, labels=body.labels, priority=priority,
+                trace_id=trace_id, labels=body.labels, priority=priority, charge_request=True,
             )
+        except RequestCapExhausted:
+            # a concurrent submit of this key may have taken the last unit: its run is the answer
+            if (known := await known_job_id(ctx.project.id, idempotency_key, client_hash)) is None:
+                raise
+            return await _replay(ctx, known)
         except RunRejected as exc:
             raise HTTPException(400, str(exc)) from exc
         except IdempotencyConflict as exc:   # lost the key race to a different payload
@@ -1203,7 +1206,6 @@ async def jobs_submit(
         raise HTTPException(400, problem)
     messages = [m.model_dump(exclude_unset=True) for m in body.messages]
     _validate_media_pin(body.model, capability, messages)
-    await admit_request(ctx.project)
     try:
         outcome = await submit_job_ex(
             project=ctx.project, capability=capability,
@@ -1215,7 +1217,7 @@ async def jobs_submit(
                    # only when not "auto": the payload hash of existing clients is unchanged
                    | ({"key_tier": body.key_tier} if body.key_tier != "auto" else {})) or None,
             trace_id=trace_id, labels=body.labels, idempotency_key=idempotency_key,
-            priority=priority,
+            priority=priority, charge_request=True,
         )
     except IdempotencyConflict as exc:   # lost the key race to a different payload
         raise idempotency_conflict(exc) from exc
@@ -1349,11 +1351,10 @@ async def _submit_transcription(
     extra = {AUDIO_FIELD: base64.b64encode(audio).decode(), "filename": file.filename or "audio.ogg",
              **({"key_tier": key_tier} if key_tier != "auto" else {})}
     if key is None:  # preserve existing unkeyed admission, deduplication, and generic poll URL
-        await admit_request(ctx.project)
         job_id = await submit_job(
             project=ctx.project, capability="transcription",
             messages=[], model=None, max_tokens=0, temperature=0.0,
-            response_format=None, workflow=workflow, extra=extra,
+            response_format=None, workflow=workflow, extra=extra, charge_request=True,
         )
         poll_url = f"/v1/jobs/{job_id}"
     else:
@@ -1506,12 +1507,11 @@ async def submit_video_clip(body: VideoJobRequest, ctx: ProjectCtx, idempotency_
         if outcome.replayed and response is not None:
             response.headers["Idempotent-Replay"] = "true"
         return outcome.job_id
-    await admit_request(ctx.project)
     return await submit_job(
         project=ctx.project, capability="video",
         messages=[], model=body.model, max_tokens=0, temperature=0.0,
         response_format=None, workflow=body.workflow,
-        extra={VIDEO_FIELD: video_job_payload(request)},
+        extra={VIDEO_FIELD: video_job_payload(request)}, charge_request=True,
     )
 
 
