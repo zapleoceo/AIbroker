@@ -2,16 +2,19 @@
 from __future__ import annotations
 
 import json
-from datetime import datetime
+import re
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
 import pytest
+from sqlalchemy.exc import SQLAlchemyError
 
 from aibroker.agent.events import RunCompleted, RunFailed, RunTimedOut
 from aibroker.agent.runs import append_event
 from aibroker.config import get_settings
 from aibroker.db import get_session
-from aibroker.db.models import AgentRunRow, DeepJobRow, ProjectRow
+from aibroker.db.models import AgentLoginStatusRow, AgentRunRow, DeepJobRow, ProjectRow
 from aibroker.services import job_queue, subscription_primary
 
 MODEL = "codex-sub/gpt-6.1-sol"
@@ -28,6 +31,7 @@ def primary_on(monkeypatch):
     monkeypatch.setattr(s, "SUBSCRIPTION_PRIMARY", json.dumps(
         {str(PID): {"model": MODEL, "capabilities": ["chat:smart"]}}))
     monkeypatch.setattr(s, "AGENT_SUBSCRIPTION_CODEX_ENABLED", True)
+    monkeypatch.setattr(s, "AGENT_CODEX_PAID_CONTINUATION_VERIFIED_OFF", True)
     monkeypatch.setattr(subscription_primary, "subscription_model_verified", lambda m: True)
     monkeypatch.setattr(subscription_primary, "project_allowed", lambda pid: True)
     monkeypatch.setattr(subscription_primary, "policy_violation", lambda *a: None)
@@ -278,3 +282,104 @@ async def test_the_sweep_is_free_when_nothing_is_configured():
     assert get_settings().SUBSCRIPTION_PRIMARY == "{}"
     assert not subscription_primary.enabled()
     assert await subscription_primary.expire_overdue() == 0
+
+
+# --- preflight: a subscription that cannot serve is never handed a job -------------------------------
+
+
+def _utcnow() -> datetime:
+    return datetime.now(UTC).replace(tzinfo=None)
+
+
+async def _login(logged_in: bool, age: timedelta = timedelta(0)) -> None:
+    at = _utcnow() - age
+    async with get_session() as s:
+        await s.merge(AgentLoginStatusRow(provider="codex-sub", account_id="owner",
+                                          logged_in=logged_in, checked_at=at, changed_at=at))
+
+
+async def _capability_of(job_id: int) -> str:
+    async with get_session() as s:
+        return (await s.get(DeepJobRow, job_id)).capability
+
+
+async def test_no_hand_off_while_the_billing_gate_would_refuse_the_run(primary_on, monkeypatch):
+    monkeypatch.setattr(get_settings(), "AGENT_CODEX_PAID_CONTINUATION_VERIFIED_OFF", False)
+    project = await _project(["llm:chat", "llm:agent"])
+    row = await _running_job(990921)
+    assert not await subscription_primary.hand_off(row, project, dict(_REQ))
+    assert await _capability_of(990921) == "chat:smart"
+    subscription_primary.wake_worker.assert_not_awaited()
+
+
+async def test_no_hand_off_while_the_account_is_logged_out(primary_on):
+    await _login(False)
+    project = await _project(["llm:chat", "llm:agent"])
+    row = await _running_job(990922)
+    assert not await subscription_primary.hand_off(row, project, dict(_REQ))
+    assert await _capability_of(990922) == "chat:smart"
+
+
+@pytest.mark.parametrize(("logged_in", "age"), [
+    (True, timedelta(0)),
+    (False, timedelta(hours=2)),     # a silent worker is not a known logout; the queue timeout covers it
+])
+async def test_hand_off_when_no_logout_is_known(primary_on, logged_in, age):
+    await _login(logged_in, age)
+    project = await _project(["llm:chat", "llm:agent"])
+    row = await _running_job(990923)
+    assert await subscription_primary.hand_off(row, project, dict(_REQ))
+
+
+@pytest.mark.parametrize(("reset_in", "expect_handoff"), [
+    (timedelta(hours=3), False),
+    (timedelta(hours=-1), True),      # the pause is over
+])
+async def test_no_hand_off_while_the_account_is_paused_on_quota(primary_on, reset_in,
+                                                               expect_handoff):
+    project = await _project(["llm:chat", "llm:agent"])
+    first = await _running_job(990924)
+    assert await subscription_primary.hand_off(first, project, dict(_REQ))
+    await append_event(990924, RunFailed(error_class="quota_exhausted", message="limit reached",
+                                         reset_at=(_utcnow() + reset_in).isoformat()))
+    second = await _running_job(990925)
+    assert await subscription_primary.hand_off(second, project, dict(_REQ)) is expect_handoff
+    assert (await _capability_of(990925) == "agent:codex") is expect_handoff
+
+
+@pytest.mark.parametrize("broken", ["quota_resets", "get_session"])
+async def test_an_unanswerable_preflight_check_leaves_the_job_on_the_api_walk(primary_on,
+                                                                             monkeypatch, broken):
+    def boom(*a, **k):
+        raise SQLAlchemyError("store down")
+
+    monkeypatch.setattr(subscription_primary, broken, boom)
+    project = await _project(["llm:chat", "llm:agent"])
+    row = await _running_job(990926)
+    assert not await subscription_primary.hand_off(row, project, dict(_REQ))
+    assert await _capability_of(990926) == "chat:smart"
+
+
+async def test_a_blocked_account_means_the_api_walk_at_once(primary_on):
+    await _login(False)
+    await _project(["llm:chat", "llm:agent"])
+    row = DeepJobRow(id=2, project_id=PID, capability="chat:smart", status="running",
+                     retry_count=0, request=dict(_REQ))
+    walked = []
+
+    async def fake_run_chat(**kw):
+        walked.append(kw["capability"])
+
+    with patch.object(job_queue, "run_chat", fake_run_chat), \
+         patch.object(job_queue, "_requeue_or_fail", AsyncMock()):
+        await job_queue._execute(row)
+    assert walked == ["chat:smart"]
+
+
+def test_compose_gives_the_dispatcher_the_codex_billing_gate():
+    """The handoff runs in the api process: without the variable there, every handoff is refused."""
+    text = (Path(__file__).resolve().parent.parent / "docker-compose.yml").read_text("utf-8")
+    api = re.search(r"^  api:\n(.*?)(?=^  monitor:\n)", text.replace("\r\n", "\n"), re.S | re.M)
+    assert api
+    assert ("\n      AGENT_CODEX_PAID_CONTINUATION_VERIFIED_OFF: "
+            "${AGENT_CODEX_PAID_CONTINUATION_VERIFIED_OFF:-false}\n") in api.group(1)
