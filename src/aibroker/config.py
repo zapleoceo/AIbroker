@@ -229,6 +229,9 @@ class Settings(BaseSettings):
     AGENT_SESSION_LEASE_HEARTBEAT_S: float = 30.0
     AGENT_CANCEL_POLL_S: float = 1.0
     AGENT_CANCEL_GRACE_S: float = 15.0     # how long adapter.cancel() may take
+    # On SIGTERM an agent worker waits this long for runs in flight, then stops them. Keep it
+    # below the workers' stop_grace_period in docker-compose.yml.
+    AGENT_DRAIN_S: float = 180.0
     AGENT_FILE_MAX_BYTES: int = 256 * 1024     # per returned file
     AGENT_FILES_TOTAL_BYTES: int = 1024 * 1024
     AGENT_FILES_MAX_COUNT: int = 20
@@ -243,9 +246,10 @@ class Settings(BaseSettings):
     # understand both formats either way (docs/agent-runs.md, migration 025).
     AGENT_FILES_IN_TABLE: bool = False
     # Profile "agent-executor" (docs/agent-runs.md#profile-agent-executor): off unless the owner
-    # binds each repo it may clone to the broker projects allowed to run it (project_ids). A credential is a
-    # NAME: the repo's own write deploy key is the file AGENT_EXECUTOR_CREDENTIALS_DIR/<name>
-    # (0400/0600, worker-owned), next to a pinned known_hosts; never an env value, never a PAT.
+    # binds each repo it may clone to the broker projects allowed to run it (project_ids).
+    # A credential is a NAME: the repo's own write deploy key is the file
+    # AGENT_EXECUTOR_CREDENTIALS_DIR/<name> (0400/0600, worker-owned), next to a pinned
+    # known_hosts; never an env value, never a PAT.
     AGENT_EXECUTOR_WORKSPACE_ROOT: str = "/var/lib/aibroker/executor-workspaces"
     AGENT_EXECUTOR_REPOS: str = "{}"
     AGENT_EXECUTOR_CREDENTIALS_DIR: str = "/run/secrets/aibroker-executor"
