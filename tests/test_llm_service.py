@@ -15,6 +15,13 @@ from aibroker.services.llm_service import classify_provider_error
 OFF_PEAK_AT = datetime(2026, 7, 20, 12, 0, tzinfo=UTC)
 
 
+@pytest.fixture(autouse=True)
+def _fake_models_are_priced(monkeypatch):
+    """These walks use fake ids like "deepseek/model" on paid keys; the refusal of
+    unpriced models has its own tests (test_unpriced_refusal.py)."""
+    monkeypatch.setattr("aibroker.services.attempt.has_known_price", lambda m: True)
+
+
 def test_classify_rate_limit():
     assert classify_provider_error(RuntimeError("429 Too Many Requests")) == "rate_limit"
     assert classify_provider_error(Exception("provider rate_limit exceeded")) == "rate_limit"

@@ -24,11 +24,12 @@ from datetime import UTC, datetime, timedelta
 from enum import Enum, auto
 from typing import Any
 
+from aibroker.config import get_settings
 from aibroker.crypto import decrypt
 from aibroker.db.engine import get_session
 from aibroker.db.models import ApiKeyRow, ProjectRow
 from aibroker.providers.context_limits import is_too_large_error
-from aibroker.providers.cost import bills_on_free_key
+from aibroker.providers.cost import bills_on_free_key, has_known_price
 from aibroker.providers.observations import record_too_large
 from aibroker.providers.provider_errors import (
     billed_usage_of,
@@ -202,6 +203,15 @@ async def _penalize(key: ApiKeyRow, exc: Exception, *, capability: str | None = 
     return kind
 
 
+class UnpricedModelError(RuntimeError):
+    """A paid-tier call refused because nothing prices its model."""
+
+    def __init__(self, model: str) -> None:
+        self.model = model
+        super().__init__(f"model {model!r} has no price, so no cost cap could apply to it: "
+                         "paid call refused (REFUSE_UNPRICED_PAID_CALLS)")
+
+
 @dataclass(frozen=True)
 class Rejection:
     """A billed-but-unusable answer found by a quality gate (`Attempt.check`)."""
@@ -355,6 +365,21 @@ async def _block_on_cap(a: Attempt, e: CostGuardError) -> Flow:
     return a.cap_flow
 
 
+async def _refuse_unpriced(a: Attempt) -> AttemptResult:
+    """Book the refusal like a cap block ($0, visible in the usage view). No provider
+    request, no hold, no key penalty; NEXT_KEY because a free sibling may serve it."""
+    error = UnpricedModelError(a.model)
+    log.warning("provider %s key %s: %s", a.provider, a.key.label, error)
+    await record_usage(
+        api_key_id=a.key.id, project_id=a.project.id, lease_id=None,
+        provider=a.provider, model=a.model, capability=a.capability,
+        workflow=a.workflow, tokens_in=0, tokens_out=0, cost_usd=0.0,
+        latency_ms=None, status="error", error_kind="UnpricedModel",
+        http_status=None, request_id=current_request_id(),
+    )
+    return AttemptResult(Flow.NEXT_KEY, error=error)
+
+
 async def _record_rejection(a: Attempt, rej: Rejection, meta: dict[str, Any]) -> None:
     billed = rej.bill
     await _shield_booking(record_usage(
@@ -381,6 +406,9 @@ async def run_attempt(a: Attempt) -> AttemptResult:
     """Run one key attempt to a verdict (see module docstring)."""
     a.reservation_id = a.recovered_reservation
     if a.reserve:
+        if (a.key.tier == "paid" and get_settings().REFUSE_UNPRICED_PAID_CALLS
+                and not has_known_price(a.model)):
+            return await _refuse_unpriced(a)
         try:
             spec = model_spec(a.model)
             a.reservation_id = await reserve_cost(api_key=a.key, project=a.project,

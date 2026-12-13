@@ -78,6 +78,8 @@ def ledger(monkeypatch):
     monkeypatch.setattr("aibroker.services.attempt.release_cost", fake_release)
     monkeypatch.setattr("aibroker.services.attempt.record_usage", noop)
     monkeypatch.setattr("aibroker.services.attempt._penalize", fake_penalize)
+    # "mistral/model" is a fake id; the unpriced refusal is in test_unpriced_refusal.py.
+    monkeypatch.setattr("aibroker.services.attempt.has_known_price", lambda m: True)
     monkeypatch.setattr(svc, "chain_for", lambda cap: ["mistral"])
     monkeypatch.setattr(svc, "model_for", lambda p, c: f"{p}/model")
     monkeypatch.setattr(svc, "estimate_llm_cost", lambda *a, **k: 0.5)
