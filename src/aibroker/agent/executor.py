@@ -1,7 +1,9 @@
 """Drive one claimed agent run to exactly one terminal event.
 
-Order: session lock (resume only) -> workspace -> run.started -> adapter stream with
-wall/idle timeouts and a polled cancel flag -> terminal event -> workspace removed.
+Order: session lock (resume only) -> workspace -> run.started -> (agent-executor: repo sync,
+workspace.ready) -> adapter stream with
+wall/idle timeouts and a polled cancel flag -> terminal event -> workspace removed
+(agent-executor: kept).
 A failed run is NEVER retried or moved to another account/billing route; a quota
 error from the adapter stays `quota_exhausted`.
 """
@@ -28,11 +30,17 @@ from aibroker.agent.codex_cli import CODEX_REFRESH_DUE_AFTER_S, CodexCLI, refres
 from aibroker.agent.codex_refresh_proof import PROOF as REFRESH_PROOF
 from aibroker.agent.codex_refresh_proof import RefreshProof
 from aibroker.agent.constants import project_allowed
+from aibroker.agent.executor_profile import profile_tools
 from aibroker.agent.images import collect_out_images
 from aibroker.agent.lock import Lease, StaleLease, check_fence, run_ownership, session_lock
 from aibroker.agent.policy import policy_violation
 from aibroker.agent.project_access import refresh_access
 from aibroker.agent.registry import make_adapter
+from aibroker.agent.run_workspace import (
+    close_run_workspace,
+    open_run_workspace,
+    prepare_run_workspace,
+)
 from aibroker.agent.runs import (
     RunConflict,
     append_event,
@@ -40,7 +48,7 @@ from aibroker.agent.runs import (
     record_usage,
     requeue_run,
 )
-from aibroker.agent.workspace import cleanup_workspace, collect_files, create_workspace
+from aibroker.agent.workspace import collect_files
 from aibroker.config import get_settings
 from aibroker.db import get_session
 from aibroker.db.models import AgentRunRow, DeepJobRow, ProjectRow
@@ -371,7 +379,8 @@ async def _drive_held_gate(run: AgentRunRow, job: DeepJobRow, adapter: AgentCLI,
                            lease: Lease | None, req: dict[str, Any], totals: dict[str, int | None],
                            gate: _AuthGate | None) -> str:
     run_id = run.run_id
-    workspace = create_workspace(cfg.workspace_root, run_id)
+    ws = open_run_workspace(cfg.workspace_root, run_id, req)
+    workspace = ws.path
     try:
         async with get_session() as s:
             await check_fence(s, lease)          # a stale holder writes nothing, not even this
@@ -384,6 +393,11 @@ async def _drive_held_gate(run: AgentRunRow, job: DeepJobRow, adapter: AgentCLI,
         if run.resume_session_id and not adapter.supports_resume:
             return await _finish(run_id, ev.RunFailed(error_class="resume_unsupported"), totals,
                                  "unverified", lease)
+        prepared = await prepare_run_workspace(ws, project_id=job.project_id)
+        if isinstance(prepared, ev.RunFailed):
+            return await _finish(run_id, prepared, totals, "unverified", lease)
+        if prepared is not None:
+            await append_event(run_id, prepared, lease)
         verified_off = (cfg.codex_paid_continuation_verified_off
                         if run.capability == "agent:codex"
                         else cfg.paid_continuation_verified_off)
@@ -418,7 +432,8 @@ async def _drive_held_gate(run: AgentRunRow, job: DeepJobRow, adapter: AgentCLI,
         spec = AgentRunSpec(
             run_id=run_id, capability=run.capability, prompt=req["prompt"],
             workspace=workspace, account_id=run.account_id, session_id=run.resume_session_id,
-            allowed_tools=list(req.get("allowed_tools") or []), model=run.model,
+            allowed_tools=(list(req.get("allowed_tools") or []) if ws.ephemeral
+                           else profile_tools(run.capability)), model=run.model,
             attachments=attached,
             client_tools=list((req.get("client_job") or {}).get("tools") or []),
             tool_choice=(req.get("client_job") or {}).get("tool_choice"),
@@ -456,7 +471,7 @@ async def _drive_held_gate(run: AgentRunRow, job: DeepJobRow, adapter: AgentCLI,
                                        files=[*files, *images, *out_images])
         return await _finish(run_id, terminal, totals, mode, lease)
     finally:
-        cleanup_workspace(workspace)
+        close_run_workspace(ws)
 
 
 def _export_images(adapter: AgentCLI, spec: AgentRunSpec, since: float,

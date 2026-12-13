@@ -223,7 +223,7 @@ client-visible request id `job-<id>` are reused - plus:
 
 | Table | Model | Holds |
 |---|---|---|
-| `agent_runs` | `AgentRunRow` | `task_id`, `account_id`, `session_id` (set from the first `session.assigned`), `resume_session_id`, `idempotency_key`, `workspace`, `cancel_requested`, `last_event_at`, `last_seq`, `outcome` |
+| `agent_runs` | `AgentRunRow` | `task_id`, `account_id`, `session_id` (set from the first `session.assigned`), `resume_session_id`, `idempotency_key`, `executor_project_key` (agent-executor only), `workspace`, `cancel_requested`, `last_event_at`, `last_seq`, `outcome` |
 | `agent_run_events` | `AgentRunEventRow` | `(run_id, seq)`, `ts`, `type`, `payload` (JSONB); cascade-deleted with the job |
 | `deep_job_files` | `DeepJobFileRow` | `(job_id, idx)`, `sha256`, `mime`, `size`, `expires_at`, `data` (raw bytes, STORAGE EXTERNAL); cascade-deleted with the job; written only when `AGENT_FILES_IN_TABLE` is on (migration 025) |
 | `agent_session_leases` | `AgentSessionLeaseRow` | PK `(account_id, session_id)`; `run_id` (current holder), `lease_until`, `heartbeat_at`, `fence` (fencing token, +1 per acquisition; expired in place on release, never deleted) |
@@ -235,6 +235,7 @@ files the API already reports as expired, so poll responses do not change; it is
 
 Migration `infra/sql/migrations/017_agent_runs.sql`, mirrored in `infra/sql/init.sql`.
 Migration `infra/sql/migrations/018_agent_session_leases.sql` adds `agent_session_leases`.
+Migration `infra/sql/migrations/036_agent_runs_executor_project.sql` adds `agent_runs.executor_project_key` and the partial unique index `ux_agent_runs_executor_project` (see [Profile agent-executor](#profile-agent-executor)).
 The LLM dispatcher (`services/job_queue.py`) never claims or stale-requeues `agent:%` rows;
 they belong to the dedicated worker lane (C2).
 
@@ -250,8 +251,9 @@ row to `done` / `error`), `cancel_run`. Errors: `RunRejected` (400), `RunConflic
 | `GET` | `/v1/agent/runs/{id}` | - | `AgentRunResponse` |
 | `GET` | `/v1/agent/runs/{id}/events?after_seq=` | - | `AgentEventsResponse` (poll; pass `next_after_seq` back until `finished`) |
 | `POST` | `/v1/agent/runs/{id}/cancel` | - | `AgentRunResponse` |
+| `GET` | `/v1/agent/executor/capacity?capability=` | - | `ExecutorCapacity` (see [Profile agent-executor](#profile-agent-executor)) |
 
-Handlers: `agent_run_submit`, `agent_run_get`, `agent_run_events`, `agent_run_cancel`.
+Handlers: `agent_run_submit`, `agent_run_get`, `agent_run_events`, `agent_run_cancel`, `agent_executor_capacity`.
 `AgentRunRequest`: `capability`, `prompt`, `task_id`, `account_id` (required), optional
 `session_id` (resume), `idempotency_key`, `wall_timeout_s` (10-7200, default 1800),
 `idle_timeout_s` (5-1800, default 300), `allowed_tools` (<=32 printable entries).
@@ -283,6 +285,7 @@ reported - never dollars. Text is clipped to `MAX_TEXT_CHARS` on store.
 | type | model | fields |
 |---|---|---|
 | `run.started` | `RunStarted` | capability, account_id, resumed_session_id |
+| `workspace.ready` | `WorkspaceReady` | project_key, head_sha, branch, fresh_clone (agent-executor only, after `run.started`) |
 | `session.assigned` | `SessionAssigned` | session_id (first one wins) |
 | `message.delta` | `MessageDelta` | text |
 | `tool.call` / `tool.result` | `ToolCall` / `ToolResult` | call_id, name, input / ok, output |
@@ -1126,6 +1129,118 @@ is skipped as `unsafe_path`, with no path-based fallback. Other OS errors behave
 receives as an actual image - not a description. Direct worker run `551063`
 met the PNG generation and export criterion. Delivery through the universal
 HTTP route and Orchestra remains to be checked by its client.
+
+## Profile agent-executor
+
+Purpose: a Vera Office executor drives a broker subscription worker (Claude Code or Codex CLI)
+on a real project repo. The run works in a persistent per-project directory with the repo
+synced to its branch, not in a throwaway `run-<id>` workspace. Opt-in: the default
+`profile: ephemeral` path is unchanged.
+
+**Request** (`POST /v1/agent/runs`, `AgentRunRequest`):
+- `profile`: `"ephemeral"` (default) or `"agent-executor"`.
+- `project_key`: a key of `AGENT_EXECUTOR_REPOS`, required with `agent-executor`; matches
+  `^[a-z0-9][a-z0-9_-]{0,62}$`. Sent with `ephemeral` it is a 422.
+
+**Submit rules** (agent-executor only, checked in this order; the ephemeral path has none of them):
+- 503: profile disabled (`AGENT_EXECUTOR_REPOS` empty or malformed, including a repo without a
+  `project_ids` or with a non-positive or non-integer id, or no repo bound to any broker project, i.e. all `project_ids` empty, or `AGENT_EXECUTOR_SLOTS=0`).
+- 403: the broker project is in no repo's `project_ids`, or the `project_key`'s repo does not list it
+  (`this project is not bound to that project_key`).
+- 422: unknown `project_key`; non-empty `allowed_tools` (the profile's list is used instead);
+  `project_key` with the ephemeral profile.
+- 409 `project_workspace_busy`: an unfinished agent-executor run of any capability holds the
+  project. The database enforces this: `ux_agent_runs_executor_project` (migration 036) is a unique
+  index on `agent_runs.executor_project_key` WHERE `outcome IS NULL`, and a violation in
+  `create_run` raises `ExecutorProjectBusy` (a `RunConflict`). The pre-check in the submit route
+  (`project_key_in_flight`) is only a fast path; the index is what closes the race of two concurrent
+  submits. A retry with the same `idempotency_key` from the same project still dedupes to the
+  existing run instead of 409.
+
+**Tools.** The list is fixed by the server: `AGENT_EXECUTOR_ALLOWED_TOOLS`, default
+`Read(**),Glob(**),Grep(**),Edit(**),Write(**)` (scope `**`, no Bash). The caller cannot choose
+it. A refused entry (see `tool_problem`) disables the whole list: the run gets no tools, never a
+partial list. Codex gets no list; it stays sandboxed to the workspace as on the ephemeral path.
+The executor applies this list again at run start (`profile_tools` in `agent/executor_profile.py`):
+a non-ephemeral run gets it for `agent:claude` and none for `agent:codex`, whatever the stored
+request says. Only the ephemeral path still uses the request's `allowed_tools`.
+
+**Workspace.** `AGENT_EXECUTOR_WORKSPACE_ROOT/<project_key>` (default
+`/var/lib/aibroker/executor-workspaces/<project_key>`): one directory per project, kept after the
+run, mode 0700. Each run starts from `origin/<branch>`. An empty directory is cloned; an existing
+clone is fetched, then `checkout -B`, `reset --hard` and `clean -fdx`, so leftovers of earlier
+runs are discarded. A workspace whose `origin` is a different URL is refused
+(`workspace_sync_failed`).
+
+**Credentials.** `AGENT_EXECUTOR_REPOS` is JSON:
+`{"<key>": {"url": "git@github.com:owner/repo.git", "credential": "<name>", "branch": "master", "project_ids": [<broker project id>, ...]}}`.
+`branch` defaults to `master`. `project_ids` is required and may be empty: the broker projects that may submit this key. `[]` means nobody (every submit gets 403). Revoke a binding by removing its project id or emptying the list. No HTTPS and no PAT: `url` is an SSH remote of github.com in that
+form (or `file:///...`, accepted only with `AGENT_EXECUTOR_ALLOW_FILE_REMOTES=true`, which is for tests; production keeps it `false`), and an SSH remote must name a `credential`. The credential
+is the repo's own write deploy key: the private key file `AGENT_EXECUTOR_CREDENTIALS_DIR/<name>`
+(default `/run/secrets/aibroker-executor`), a regular file (not a symlink), mode 0400 or 0600,
+owned by the worker user; otherwise the sync fails (`workspace_sync_failed`). Host keys are pinned
+in `AGENT_EXECUTOR_CREDENTIALS_DIR/known_hosts`, which must exist; `known_hosts` is reserved and
+cannot be a credential name. The key reaches only that one git process, through `GIT_SSH_COMMAND`
+(`ssh -F /dev/null -i <key> -o IdentitiesOnly=yes -o IdentityAgent=none -o BatchMode=yes
+-o StrictHostKeyChecking=yes -o UserKnownHostsFile=<known_hosts>`). It is never written to
+`.git/config`, the URL, the argv of the agent CLI, logs or events. Deploy keys are created per
+repository by the owner or coordinator: one key per repo, never shared between repos, and the
+private part lives only in that worker's own volume (one volume per worker x project). A URL
+outside the two forms above, or a bad key, branch or credential name, turns the profile off at
+load (logged as an error). Git failures expose only the exit code.
+`AGENT_EXECUTOR_GIT_TIMEOUT_S` bounds each git call.
+
+**Events.** `workspace.ready` (`WorkspaceReady`: `project_key`, `head_sha`, `branch`,
+`fresh_clone`) is written after `run.started` and before `billing.attested`. It carries no URL,
+path or credential. Failures before the CLI starts end the run with `run.failed` and
+`error_class`:
+- `workspace_busy`: the in-process guard (`_BUSY`) already holds the project. It stays in the
+  worker as defense in depth behind the database index and the submit pre-check.
+- `workspace_not_allowed`: the broker project was removed from the key's repo `project_ids` after submit. The
+  worker checks the pair again (`ExecutorProfileConfig.repo_for`), so the run fails before the CLI starts.
+- `workspace_unconfigured`: the key left `AGENT_EXECUTOR_REPOS` after submit.
+- `workspace_sync_failed`: git error or timeout, unreadable or malformed credential, or a
+  different remote.
+
+`AgentRunResponse` carries `profile` and `project_key` (`ephemeral` and `null` for older runs).
+
+**Capacity.** `GET /v1/agent/executor/capacity?capability=agent:claude|agent:codex` returns
+`ExecutorCapacity`: `{profile, capability, enabled, slots, in_flight, waiting_quota, free, projects}`.
+- `slots` = `AGENT_EXECUTOR_SLOTS` (default 1), the profile's own budget.
+- `in_flight`: unfinished executor runs of this capability. A run waiting on quota still holds
+  its slot and is counted in `waiting_quota` as well. `free` = `slots - in_flight` (0 when off).
+- `projects`: the caller project's keys (`keys_of`) that no unfinished executor run of any capability holds.
+- Needs `llm:agent`, and the caller's project in some repo's `project_ids` (else 403).
+
+**Code map.** `agent/executor_profile.py`: `ExecutorProfileRefused`, `ExecutorRepo`,
+`ExecutorProfileConfig` (`repo_for`, `keys_of`), `executor_profile_config`, `parse_repos`, `parse_tools`,
+`check_executor_submit`, `profile_tools`, `project_workspace_path`. `agent/executor_repo.py`:
+`ExecutorRepoError`, `SyncedRepo`, `ssh_env`, `sync_project_repo`. `agent/run_workspace.py`: `RunWorkspace`,
+`open_run_workspace`, `prepare_run_workspace`, `close_run_workspace`. `agent/executor_capacity.py`:
+`ExecutorCapacity`, `project_key_in_flight`, `executor_capacity`. `agent/runs.py`:
+`ExecutorProjectBusy` (raised by `create_run` on the migration 036 index violation). `agent/events.py`:
+`WorkspaceReady`. `routes/agent.py`: `_executor_tools` (submit) and `agent_executor_capacity`
+(capacity route). `agent/executor.py` opens, prepares and closes the workspace around `run.started`.
+
+**Off by default.** The profile is off while `AGENT_EXECUTOR_REPOS` is empty or malformed (a repo without a
+`project_ids` or with a non-positive or non-integer id makes all of it malformed), or while no repo is bound to any broker project, i.e. all `project_ids` empty, or while `AGENT_EXECUTOR_SLOTS=0`. The ephemeral
+`run-<id>` path is unchanged.
+
+**Owner decisions before enabling.** Not done by this change:
+- (a) A dedicated broker project for Office, listed in `project_ids` of its repo in `AGENT_EXECUTOR_REPOS`.
+- (b) One write deploy key per repository, placed as a 0400 file `<name>` in the credentials
+  directory next to a pinned `known_hosts`. Never a shared key, never a token, never committed,
+  never in env.
+- (c) Network egress from the worker containers to `github.com:22` (SSH) only. Today's compose does
+  not grant it, and this change does not alter it.
+- (d) A volume for `AGENT_EXECUTOR_WORKSPACE_ROOT` per worker container. The claude and codex
+  workers must not share one root.
+- (e) Apply migration 036 (`infra/sql/migrations/036_agent_runs_executor_project.sql`) before
+  deploying this code. See [deploy-ops.md](deploy-ops.md#schema-migrations).
+- (f) Whether Bash or `git push` should ever be in the profile. Not today.
+
+**Readiness.** Not verified against a real CLI or GitHub. Only tested on a local bare repo
+(`tests/test_agent_executor_profile.py`).
 
 ## Not done yet
 

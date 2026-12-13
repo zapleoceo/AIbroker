@@ -9,6 +9,15 @@ from pydantic import BaseModel, Field
 from aibroker.agent.attachments import MAX_FILES, NAME_PATTERN, validate_attachments
 from aibroker.agent.codex_cli import UUID_RE
 from aibroker.agent.constants import AGENT_SCOPE, AgentProjectNotAllowed, project_allowed
+from aibroker.agent.executor_capacity import executor_capacity, project_key_in_flight
+from aibroker.agent.executor_profile import (
+    PROFILE_EPHEMERAL,
+    PROFILE_EXECUTOR,
+    PROJECT_KEY_PATTERN,
+    ExecutorProfileRefused,
+    check_executor_submit,
+    executor_profile_config,
+)
 from aibroker.agent.job_files import live_files
 from aibroker.agent.policy import AgentPolicyViolation, policy_violation
 from aibroker.agent.rpc import wake_worker
@@ -60,6 +69,11 @@ class AgentRunRequest(BaseModel):
     model: str | None = Field(None, min_length=1, max_length=128,
                               pattern=r"^[A-Za-z0-9][A-Za-z0-9_.:/@-]*$",
                               description="exact model id; passed through, never substituted")
+    profile: Literal["ephemeral", "agent-executor"] = Field(
+        PROFILE_EPHEMERAL, description="agent-executor: the project's persistent workspace with "
+                                       "its repo synced; needs project_key")
+    project_key: str | None = Field(None, pattern=PROJECT_KEY_PATTERN,
+                                    description="agent-executor only: a configured project")
 
 
 class AgentRunSubmitResponse(BaseModel):
@@ -98,6 +112,8 @@ class AgentRunResponse(BaseModel):
     project_daily_cap_usd: float | None = Field(None, description="the project's cap at run start")
     cost_usd: float | None = Field(
         None, description="NULL unless a cost is confirmed; subscription usage is not priced")
+    profile: str = PROFILE_EPHEMERAL
+    project_key: str | None = None
 
 
 class AgentEventOut(BaseModel):
@@ -147,6 +163,8 @@ def _shape(run: Any, job: Any, attested: dict[str, Any] | None = None,
         not_before=job.run_after.isoformat() if state == "waiting_quota" and job.run_after else None,
         billing_mode=run.billing_mode, usage=usage, usage_source=run.usage_source,
         cost_usd=run.cost_usd,
+        profile=(job.request or {}).get("profile", PROFILE_EPHEMERAL),
+        project_key=(job.request or {}).get("project_key"),
         **{k: (attested or {}).get(k) for k in (
             "auth_method", "api_provider", "paid_continuation_verified_off", "fallback",
             "project_daily_cap_usd")},
@@ -170,6 +188,7 @@ async def agent_run_submit(
             raise HTTPException(422, "agent:codex is sandboxed to the workspace; allowed_tools must be empty")
         if body.session_id and not UUID_RE.match(body.session_id):
             raise HTTPException(422, "agent:codex resumes only an exact thread id (UUID)")
+    allowed_tools = await _executor_tools(body, ctx.project.id)
     for tool in body.allowed_tools if body.capability == "agent:claude" else ():
         problem = tool_problem(tool)
         if problem:
@@ -183,10 +202,12 @@ async def agent_run_submit(
             project=ctx.project, capability=body.capability, prompt=body.prompt,
             task_id=body.task_id, account_id=body.account_id, session_id=body.session_id,
             idempotency_key=body.idempotency_key, wall_timeout_s=body.wall_timeout_s,
-            idle_timeout_s=body.idle_timeout_s, allowed_tools=body.allowed_tools,
+            idle_timeout_s=body.idle_timeout_s,
+            allowed_tools=body.allowed_tools if allowed_tools is None else allowed_tools,
             model=body.model, deadline_s=body.deadline_s, run_mode=body.run_mode,
             accept_paid_continuation_risk=body.accept_paid_continuation_risk,
             attachments=[a.model_dump() for a in body.attachments], charge_request=True,
+            executor_project_key=body.project_key if allowed_tools is not None else None,
         )
     except RunRejected as e:
         raise HTTPException(400, str(e)) from e
@@ -196,6 +217,37 @@ async def agent_run_submit(
     response.headers[REQUEST_ID_HEADER] = job_request_id(run_id)
     return AgentRunSubmitResponse(run_id=run_id, status="pending", deduplicated=not created,
                                   poll_url=f"/v1/agent/runs/{run_id}")
+
+
+async def _executor_tools(body: AgentRunRequest, project_id: int) -> list[str] | None:
+    """None on the ephemeral path; the profile's fixed tool list for agent-executor."""
+    if body.profile != PROFILE_EXECUTOR:
+        if body.project_key is not None:
+            raise HTTPException(422, "project_key is only for profile agent-executor")
+        return None
+    try:
+        tools = check_executor_submit(executor_profile_config(), project_id, body.capability,
+                                      body.project_key, body.allowed_tools)
+    except ExecutorProfileRefused as e:
+        raise HTTPException(e.status, str(e)) from e
+    if await project_key_in_flight(body.project_key or "", project_id=project_id,
+                                   idempotency_key=body.idempotency_key):
+        raise HTTPException(409, "project_workspace_busy: an unfinished agent-executor run "
+                                 "holds this project")
+    return tools
+
+
+@router.get("/executor/capacity")
+async def agent_executor_capacity(
+    capability: Literal["agent:codex", "agent:claude"] = Query(...),
+    ctx: ProjectCtx = Depends(require_project),
+) -> dict[str, Any]:
+    """Free agent-executor slots of one capability, for the caller's accept/decline decision."""
+    _require_agent_scope(ctx)
+    cfg = executor_profile_config()
+    if ctx.project.id not in cfg.project_ids:
+        raise HTTPException(403, "project is not allowed to use the agent-executor profile")
+    return (await executor_capacity(cfg, capability, ctx.project.id)).as_dict()
 
 
 async def _owned_run(run_id: int, ctx: ProjectCtx) -> Any:

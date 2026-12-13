@@ -45,6 +45,14 @@ class RunConflict(Exception):
     """The request clashes with existing state (HTTP 409)."""
 
 
+class ExecutorProjectBusy(RunConflict):
+    """An unfinished agent-executor run already holds the project key (HTTP 409)."""
+
+    def __init__(self, project_key: str) -> None:
+        super().__init__(f"project_workspace_busy: an unfinished agent-executor run holds "
+                         f"project {project_key!r}")
+
+
 class RunRejected(Exception):
     """The request is not allowed as stated (HTTP 400)."""
 
@@ -104,6 +112,7 @@ async def create_run(
     job_idempotency_key: str | None = None, job_payload_hash: str | None = None,
     trace_id: str | None = None, labels: dict[str, str] | None = None,
     priority: int = PRIORITY_BATCH, charge_request: bool = False,
+    executor_project_key: str | None = None,
 ) -> tuple[int, bool]:
     """Enqueue a run -> (run_id, created). created=False: an existing run was returned
     (same idempotency_key, or identical payload still in flight).
@@ -120,6 +129,8 @@ async def create_run(
         "run_mode": run_mode, "accept_paid_continuation_risk": accept_paid_continuation_risk,
         "client_job": client_job,
     }
+    if executor_project_key is not None:   # absent on the ephemeral path: its payload hash is unchanged
+        request |= {"profile": "agent-executor", "project_key": executor_project_key}
     phash = job_payload_hash or payload_hash(project.id, capability, request)
     if idempotency_key:
         hit = await _find_by_idempotency(project.id, idempotency_key)
@@ -152,6 +163,7 @@ async def create_run(
                 run_id=job.id, project_id=project.id, capability=capability,
                 task_id=task_id, account_id=account_id, resume_session_id=session_id,
                 idempotency_key=idempotency_key, model=model,
+                executor_project_key=executor_project_key,
             ))
             run_id = job.id
     except IntegrityError:   # lost the idempotency_key race: the winner's run is the answer
@@ -161,9 +173,11 @@ async def create_run(
                 raise
             return winner, False
         hit = await _find_by_idempotency(project.id, idempotency_key) if idempotency_key else None
-        if hit is None:
-            raise
-        return hit[0].run_id, False
+        if hit is not None:
+            return hit[0].run_id, False
+        if executor_project_key is not None:   # ux_agent_runs_executor_project (migration 036)
+            raise ExecutorProjectBusy(executor_project_key) from None
+        raise
     return run_id, True
 
 

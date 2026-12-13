@@ -42,6 +42,15 @@ class RunStarted(_Event):
     resumed_session_id: str | None = None
 
 
+class WorkspaceReady(_Event):
+    """agent-executor profile only: the project repo is synced; no URL, path or credential."""
+    type: Literal["workspace.ready"] = "workspace.ready"
+    project_key: str = Field(min_length=1, max_length=63)
+    head_sha: str = Field(min_length=7, max_length=64)
+    branch: str = Field(min_length=1, max_length=100)
+    fresh_clone: bool
+
+
 class SessionAssigned(_Event):
     type: Literal["session.assigned"] = "session.assigned"
     session_id: str = Field(min_length=1, max_length=128)
@@ -145,7 +154,7 @@ class RunTimedOut(_Event):
     limit: Literal["wall", "idle", "deadline"] = "wall"
 
 
-AnyEvent = (RunStarted | SessionAssigned | ModelRerouted | ModelObserved | MessageDelta | ToolCall | ToolResult
+AnyEvent = (RunStarted | WorkspaceReady | SessionAssigned | ModelRerouted | ModelObserved | MessageDelta | ToolCall | ToolResult
             | FileChanged | Usage | RunCompleted | RunFailed | RunCancelled | RunTimedOut | RunWaitingQuota
             | BillingAttested)
 AgentEvent = Annotated[AnyEvent, Field(discriminator="type")]
