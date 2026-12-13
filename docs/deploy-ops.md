@@ -41,10 +41,17 @@ gates (`docs`, `test`, `integration`, `quality`) before merge; the `deploy` job 
 5. **`deploy` job** — `needs: [docs, test, integration, quality]`. SSH to
    `aib.zapleo.com`; key on the server is wired to
    `command="/usr/local/bin/aibroker-deploy"` in `authorized_keys`.
-   The wrapper (`infra/aibroker-deploy.sh`) does `git fetch` +
-   `reset --hard origin/master` → `docker compose build` → `--profile agent build`
+   The job sends `GITHUB_SHA` (the commit whose gates just passed) as the ssh command.
+   The wrapper (`infra/aibroker-deploy.sh`) receives it in `SSH_ORIGINAL_COMMAND`, checks
+   it is a full 40-hex id on `origin/master` and not older than the server checkout, then
+   `git reset --hard` to that exact commit → `docker compose build` → `--profile agent build`
    of the three agent workers → `up -d --remove-orphans` → recreate of the workers that
-   were running → drift gate (exit 12) → health gate, up to 180s (exit 11). See "Deploy entrypoint" below.
+   were running → drift gate (exit 12) → health gate, up to 180s (exit 11). It prints
+   `deployed-sha: <HEAD>` after the health gate, and the job fails unless that equals `GITHUB_SHA`.
+   See "Deploy entrypoint" below.
+
+   A commit merged while another one was in its gates is never shipped untested: the server
+   gets the commit that was tested, not whatever `origin/master` points to at deploy time.
 
 ### Dependency parity
 
@@ -91,8 +98,9 @@ Public part appended to `/root/.ssh/authorized_keys` on the server:
 command="/usr/local/bin/aibroker-deploy",no-port-forwarding,no-X11-forwarding,no-agent-forwarding,no-pty ssh-ed25519 AAAA…
 ```
 
-If this key leaks, the worst an attacker can do is re-run our deploy
-script. No shell, no scp, no port-forward.
+If this key leaks, the worst an attacker can do is ask the deploy script to
+deploy a commit that is on `origin/master` and not older than the server's
+checkout. No shell, no scp, no port-forward, and no way to roll the server back.
 
 ## Job retention (2026-07-26)
 
@@ -720,6 +728,56 @@ the entrypoint currently executing it. CI does not install it either. The server
 runs the INSTALLED copy, so a change to `infra/aibroker-deploy.sh` takes effect
 only after an operator runs `infra/install-deploy.sh` on the server.
 
+### Deployed commit is the gated commit (since 2026-12-13)
+
+The `deploy` job sends `GITHUB_SHA` as the ssh command. The forced command gets it
+in `SSH_ORIGINAL_COMMAND`; the script never evaluates it and accepts only a full
+40-character lowercase hex id. The script then:
+
+- takes the lock `.git/aibroker-deploy.lock` (flock), waiting up to 300 s;
+- refuses a commit that is not on `origin/master`;
+- refuses a commit that does not contain the server checkout's HEAD (no moving backwards);
+- resets to that commit, deploys, and prints `deployed-sha: <HEAD>` after the health gate.
+  The workflow fails unless that line names `GITHUB_SHA`.
+
+Exit codes (existing 11 and 12 are unchanged):
+
+| Exit | Meaning |
+|---|---|
+| 2 | no commit id, or not a full 40-hex id |
+| 11 | health gate failed |
+| 12 | drift gate failed |
+| 13 | commit is not on `origin/master` |
+| 14 | server HEAD is not contained in the requested commit (refuses to go backwards) |
+| 15 | another deploy still holds the lock after 300 s |
+
+Out-of-order deploys, and manual re-runs of an old workflow run, cannot roll the
+server back: they fail red and the `notify-failure` alert fires. Re-deploying the
+same commit is allowed. A re-run of a run created before this change sends no commit
+id and is refused (exit 2).
+
+**One-time rollout.** The server runs the INSTALLED copy at
+`/usr/local/bin/aibroker-deploy`, and nothing installs it automatically. Until an
+operator runs `bash /var/www/aibroker/infra/install-deploy.sh`, the old entrypoint
+ignores the commit id and still deploys `origin/master`, so the first deploy after
+the merge can ship ungated code just as before. The workflow job then fails with
+"did not confirm". After the merge:
+
+1. run `bash /var/www/aibroker/infra/install-deploy.sh` on the server;
+2. re-run the failed job (if newer commits merged meanwhile, re-run the newest run instead).
+
+**Manual run on the server** (same checks, same lock):
+
+```
+SSH_ORIGINAL_COMMAND=<full 40-hex sha> /usr/local/bin/aibroker-deploy
+```
+
+**Intentional rollback.** The normal way is a revert commit on `master`, which moves
+forward. Moving the server backwards is a deliberate manual action on the server only;
+the automated deploy never does it. If someone runs `git pull` or commits by hand in
+the server checkout, deploys of older or diverged commits are refused (exit 14) until
+the deployed commit contains that HEAD. Do not leave hand-made commits in the checkout.
+
 ### Agent workers in every deploy (since 2026-10-13)
 
 Services under the compose profile `agent` are invisible to a plain
@@ -1192,13 +1250,17 @@ connections (hence `DIRECT_DATABASE_URL`), `pool_pre_ping` stays on.
 
 ## Manual deploy fallback
 
+Prefer the entrypoint, which runs the same checks and the same lock as CI:
+
 ```
 ssh hetzner-root
-cd /var/www/aibroker
-git pull
-docker compose build
-docker compose up -d
+SSH_ORIGINAL_COMMAND=<full 40-hex sha of the gated commit> /usr/local/bin/aibroker-deploy
 ```
+
+Only if the entrypoint itself is broken, and only for a commit already on `origin/master`:
+`cd /var/www/aibroker && git fetch origin master && git reset --hard <sha>`, then
+`docker compose build` and `docker compose up -d`. Do not use a bare `git pull`: it moves
+the checkout to the tip of `master` without the gates for that commit.
 
 ## Secrets
 

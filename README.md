@@ -67,9 +67,10 @@ docker exec -it aibroker-api python -m aibroker.scripts.bootstrap \
 
 `git push origin master` → GitHub Actions (`docs`, `test`, `integration`,
 `quality` gates) → SSH forced-command `aibroker-deploy`
-(`infra/aibroker-deploy.sh`): `git fetch` + `reset --hard`, `docker compose
-build` / `up -d`, a drift gate (exit 12) and an all-services health gate of up
-to 180 s (exit 11). No rsync. Details in [docs/deploy-ops.md](docs/deploy-ops.md).
+(`infra/aibroker-deploy.sh`), which puts the server on exactly the commit whose
+gates passed (`GITHUB_SHA`), refuses commits not on `origin/master` or older than
+the server's checkout, then runs `docker compose build` / `up -d`, a drift gate
+(exit 12) and an all-services health gate of up to 180 s (exit 11). No rsync. Details in [docs/deploy-ops.md](docs/deploy-ops.md).
 
 Client endpoints: `/v1/jobs` (+ `GET /v1/jobs/{id}`), `/v1/deep`, `/v1/embed`,
 `/v1/transcribe`, `/v1/transcribe/jobs`, `/v1/decisions`, `/v1/usage`. Sync `/v1/chat`

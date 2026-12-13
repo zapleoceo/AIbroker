@@ -278,7 +278,16 @@ jobs:
           mkdir -p ~/.ssh
           ssh-keyscan -p "$PORT" -H "$HOST" >> ~/.ssh/known_hosts
       - name: Trigger restricted deploy
-        run: ssh -p "$PORT" -o BatchMode=yes -o ConnectTimeout=15 root@"$HOST"
+        shell: bash
+        run: |
+          set -euo pipefail
+          # GITHUB_SHA is the commit the gates above checked out. The server's forced command
+          # receives it in SSH_ORIGINAL_COMMAND and deploys exactly it, or refuses.
+          ssh -p "$PORT" -o BatchMode=yes -o ConnectTimeout=15 root@"$HOST" "$GITHUB_SHA" | tee deploy.log
+          if ! grep -qx "deployed-sha: $GITHUB_SHA" deploy.log; then
+            echo "::error::The server did not confirm $GITHUB_SHA. An outdated entrypoint deploys origin/master instead: run infra/install-deploy.sh on the server, then re-run this job."
+            exit 1
+          fi
       - name: Probe via Cloudflare
         run: |
           curl -sf -o /dev/null https://aib.zapleo.com/healthz \
