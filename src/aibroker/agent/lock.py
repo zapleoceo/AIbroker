@@ -36,7 +36,7 @@ from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from aibroker.db import get_session
-from aibroker.db.models import AgentSessionLeaseRow
+from aibroker.db.models import AgentRunRow, AgentSessionLeaseRow, DeepJobRow
 
 log = logging.getLogger(__name__)
 
@@ -88,17 +88,22 @@ async def acquire_lease(account_id: str, session_id: str, run_id: int,
     fence token), else None. One statement, atomic under concurrency (the loser's WHERE sees
     the winner's row); "expired" is judged by the database clock."""
     async with get_session() as s:
-        now, until, _past, params = _clock(s, ttl_s)
-        row = (await s.execute(text(
-            "INSERT INTO agent_session_leases "
-            "(account_id, session_id, run_id, lease_until, heartbeat_at, fence) "
-            f"VALUES (:a, :s, :r, {until}, {now}, 1) "
-            "ON CONFLICT (account_id, session_id) DO UPDATE SET "
-            f"run_id = :r, lease_until = {until}, heartbeat_at = {now}, "
-            "fence = agent_session_leases.fence + 1 "
-            f"WHERE agent_session_leases.lease_until < {now} "
-            "RETURNING run_id, fence"),
-            {"a": account_id, "s": session_id, "r": run_id, **params})).first()
+        return await _acquire_lease(s, account_id, session_id, run_id, ttl_s)
+
+
+async def _acquire_lease(s: AsyncSession, account_id: str, session_id: str, run_id: int,
+                         ttl_s: float) -> Lease | None:
+    now, until, _past, params = _clock(s, ttl_s)
+    row = (await s.execute(text(
+        "INSERT INTO agent_session_leases "
+        "(account_id, session_id, run_id, lease_until, heartbeat_at, fence) "
+        f"VALUES (:a, :s, :r, {until}, {now}, 1) "
+        "ON CONFLICT (account_id, session_id) DO UPDATE SET "
+        f"run_id = :r, lease_until = {until}, heartbeat_at = {now}, "
+        "fence = agent_session_leases.fence + 1 "
+        f"WHERE agent_session_leases.lease_until < {now} "
+        "RETURNING run_id, fence"),
+        {"a": account_id, "s": session_id, "r": run_id, **params})).first()
     if row is None or row[0] != run_id:
         return None
     return Lease(account_id, session_id, run_id, int(row[1]))
@@ -187,10 +192,36 @@ def owner_key(run_id: int, started_at: datetime | None) -> str:
 async def delete_lease(lease: Lease) -> None:
     """Remove the row of this exact lease (ownership rows do not need their fence afterwards)."""
     async with get_session() as s:
-        await s.execute(text(
-            "DELETE FROM agent_session_leases "
-            "WHERE account_id = :a AND session_id = :s AND run_id = :r AND fence = :f"),
-            {"a": lease.account_id, "s": lease.session_id, "r": lease.run_id, "f": lease.fence})
+        await _delete_lease(s, lease)
+
+
+async def _delete_lease(s: AsyncSession, lease: Lease) -> None:
+    await s.execute(text(
+        "DELETE FROM agent_session_leases "
+        "WHERE account_id = :a AND session_id = :s AND run_id = :r AND fence = :f"),
+        {"a": lease.account_id, "s": lease.session_id, "r": lease.run_id, "f": lease.fence})
+
+
+@contextlib.asynccontextmanager
+async def reap_attempt_session(run_id: int, account_id: str,
+                               key: str) -> AsyncIterator[AsyncSession | None]:
+    """Hold the lease generation and the current attempt until the terminal event commits."""
+    async with get_session() as s:
+        owner = await _acquire_lease(s, account_id, key, run_id, DEFAULT_TTL_S)
+        if owner is None:  # a live executor already owns this attempt
+            yield None
+            return
+        row = (await s.execute(
+            select(DeepJobRow.started_at)
+            .join(AgentRunRow, AgentRunRow.run_id == DeepJobRow.id)
+            .where(DeepJobRow.id == run_id, DeepJobRow.status == "running",
+                   AgentRunRow.account_id == account_id, AgentRunRow.outcome.is_(None))
+            .with_for_update())).one_or_none()
+        same_attempt = row is not None and owner.session_id == owner_key(run_id, row.started_at)
+        yield s if same_attempt else None
+        # If the run moved on, only the obsolete lease is removed. A write error rolls
+        # back the takeover, so the next sweep can still find the expired lease.
+        await _delete_lease(s, owner)
 
 
 async def expired_owner_leases() -> list[tuple[str, str, int]]:

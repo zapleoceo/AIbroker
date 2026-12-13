@@ -501,12 +501,15 @@ async def test_stale_scan_reads_only_the_deadline_columns_and_defaults_the_timeo
     from aibroker.db import engine as engine_mod
     pid = await _project()
     started = _now() - timedelta(seconds=1800 + worker.STALE_GRACE_S + 5)
+    default, long_wall, fresh = [await _run(pid, task=task) for task in ("default", "long", "fresh")]
     async with get_session() as s:
-        for jid, req, at in ((987001, {}, started),                         # default 1800 -> stale
-                             (987002, {"wall_timeout_s": 7200}, started),   # long timeout -> alive
-                             (987003, {}, _now())):                         # fresh -> alive
-            s.add(DeepJobRow(id=jid, project_id=pid, capability="agent:codex", status="running",
-                             request=req, started_at=at))
+        for jid, req, at in ((default, {}, started), (long_wall, {"wall_timeout_s": 7200}, started),
+                             (fresh, {}, _now())):
+            job = await s.get(DeepJobRow, jid)
+            job.request, job.started_at = req, at
+        # A queue row without an agent run has no attempt to close.
+        s.add(DeepJobRow(id=987004, project_id=pid, capability="agent:codex", status="running",
+                         request={}, started_at=started))
     seen: list[str] = []
 
     def record(conn, cursor, statement, *a):
@@ -515,11 +518,11 @@ async def test_stale_scan_reads_only_the_deadline_columns_and_defaults_the_timeo
     sync_engine = engine_mod._engine.sync_engine
     sa_event.listen(sync_engine, "before_cursor_execute", record)
     try:
-        with patch.object(worker, "append_event", AsyncMock()) as append:
+        with patch.object(worker, "append_event", AsyncMock(return_value=1)) as append:
             assert await worker.fail_stale_agent_runs() == 1
     finally:
         sa_event.remove(sync_engine, "before_cursor_execute", record)
-    assert [c.args[0] for c in append.await_args_list] == [987001]
+    assert [c.args[0] for c in append.await_args_list] == [default]
     scan = [q for q in seen if "FROM deep_jobs" in q]
     import re
     # the request column may appear only as a JSON path (JSON_EXTRACT(request, ?) / request -> $n)
@@ -784,6 +787,79 @@ async def test_the_deadline_reaper_still_ends_an_old_run_without_a_lease(cfg):
     await _past_deadline(rid)
     assert await worker.fail_stale_agent_runs() == 1
     assert (await _row(rid))[1].status == "error"
+    assert await _owner_leases(rid) == []
+
+
+@pytest.mark.parametrize("sweep", ["deadline", "expired_owner"])
+@pytest.mark.parametrize("replacement", ["new_attempt", "new_holder"])
+async def test_sweep_preserves_the_executor_that_won_before_the_terminal_write(
+        monkeypatch, sweep, replacement):
+    account = "reaper-race"
+    rid = await _claimed(account)
+    if sweep == "deadline":
+        await _past_deadline(rid)
+    started_at = (await _row(rid))[1].started_at
+    old_key = owner_key(rid, started_at)
+    if sweep == "expired_owner":
+        assert await acquire_lease(account, old_key, rid) is not None
+        await _expire_owner_lease(rid)
+
+    next_start = started_at + timedelta(seconds=1) if replacement == "new_attempt" else started_at
+    live = None
+
+    async def replace_before_append(run_id, event, *args, **kwargs):
+        nonlocal live
+        assert run_id == rid and live is None
+        if replacement == "new_attempt":
+            async with get_session() as s:
+                (await s.get(DeepJobRow, rid)).started_at = next_start
+        else:
+            await _expire_owner_lease(rid)
+        live = await acquire_lease(account, owner_key(rid, next_start), rid)
+        assert live is not None
+        return await append_event(run_id, event, *args, **kwargs)
+
+    monkeypatch.setattr(worker, "append_event", replace_before_append)
+    reap = worker.fail_stale_agent_runs if sweep == "deadline" else worker.fail_abandoned_runs
+    assert await reap() == 0
+    run, job = await _row(rid)
+    assert (run.outcome, job.status, job.started_at) == (None, "running", next_start)
+    assert await _types(rid) == []
+    assert live is not None
+    assert [(row.session_id, row.fence) for row in await _owner_leases(rid)] == [
+        (live.session_id, live.fence)]
+
+
+async def test_failed_terminal_insert_leaves_the_expired_lease_available_for_retry():
+    from sqlalchemy import event as sa_event
+
+    from aibroker.db import engine as engine_mod
+
+    rid = await _claimed("retry-sweep")
+    key = owner_key(rid, (await _row(rid))[1].started_at)
+    original = await acquire_lease("retry-sweep", key, rid)
+    assert original is not None
+    await _expire_owner_lease(rid)
+
+    def interrupt_insert(conn, cursor, statement, *args):
+        if statement.startswith("INSERT INTO agent_run_events"):
+            raise RuntimeError("synthetic event write failure")
+
+    engine = engine_mod._engine.sync_engine
+    sa_event.listen(engine, "before_cursor_execute", interrupt_insert)
+    try:
+        with pytest.raises(RuntimeError, match="synthetic event write failure"):
+            await worker.fail_abandoned_runs()
+    finally:
+        sa_event.remove(engine, "before_cursor_execute", interrupt_insert)
+
+    run, job = await _row(rid)
+    assert (run.outcome, job.status) == (None, "running")
+    assert await _types(rid) == []
+    assert [row.fence for row in await _owner_leases(rid)] == [original.fence]
+    assert await worker.fail_abandoned_runs() == 1
+    assert await worker.fail_abandoned_runs() == 0
+    assert await _types(rid) == ["run.failed"]
     assert await _owner_leases(rid) == []
 
 
