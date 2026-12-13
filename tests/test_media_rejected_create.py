@@ -2,6 +2,7 @@
 
 Real SQLite ledger and queue, mock HTTP. Google bills nothing for an HTTP 4xx answer
 (https://aistudio.google.com/docs/billing); HeyGen documents no such rule, so its hold stays."""
+import base64
 from unittest.mock import AsyncMock
 
 import httpx
@@ -19,6 +20,7 @@ from aibroker.services.media_dispatch import MediaUnknown
 from tests.test_media_dispatch import media_job as _media_job_fixture
 from tests.test_media_dispatch import new_claim, run_media
 from tests.test_media_resubmit_risk import mock_transport
+from tests.test_video_service import MP4
 
 media_job = _media_job_fixture
 
@@ -180,3 +182,32 @@ async def test_heygen_refused_create_stays_held(media_job, monkeypatch, status):
     row, holds, usage, key = await state()
     assert row.phase == "unknown" and [h.state for h in holds] == ["held"] and usage == []
     assert key.is_alive and key.cooldown_until is None
+
+
+@pytest.mark.parametrize("mode", ["id_only", "id_and_fake_result", "location"])
+async def test_a_redirected_create_is_neither_a_receipt_nor_followed(media_job, monkeypatch, mode):
+    """A 307 to the create POST is not an answer: no provider id, no usage, one POST, hold kept."""
+    calls: list[str] = []
+
+    def transport(request):
+        calls.append(request.method)
+        if len(calls) > 1:
+            raise httpx.ReadError("follow-up refused by the fake transport", request=request)
+        payload = {"id": "synthetic-307", "status": "completed"}
+        if mode == "id_and_fake_result":
+            payload["outputs"] = [{"type": "video", "mime_type": "video/mp4",
+                                   "data": base64.b64encode(MP4).decode("ascii")}]
+        return httpx.Response(307, json=payload,
+                              headers={"location": "/synthetic"} if mode == "location" else {})
+
+    client = httpx.AsyncClient
+    monkeypatch.setattr(gemini_video.httpx, "AsyncClient",
+                        lambda **kw: client(transport=httpx.MockTransport(transport), **kw))
+    one_key_then_none(media_job, monkeypatch)
+    with pytest.raises(MediaUnknown):
+        await run_media(media_job)
+    row, holds, usage, _ = await state()
+    assert calls == ["POST"]
+    assert row.provider_id is None and row.phase == "unknown"
+    assert [h.state for h in holds] == ["held"] and usage == []
+

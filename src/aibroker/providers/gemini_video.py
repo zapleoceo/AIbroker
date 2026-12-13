@@ -123,7 +123,9 @@ def _video_part(data: dict[str, Any]) -> dict[str, Any] | None:
 
 async def _send(method: str, url: str, api_key: str, body: dict[str, Any] | None,
                 timeout: float) -> httpx.Response:  # pragma: no cover — thin network I/O, exercised via the mocked transport tests
-    async with httpx.AsyncClient(timeout=timeout, follow_redirects=True) as client:
+    # A download may redirect; the create POST never does: following it would send a second,
+    # billable create, or take another server's answer for the receipt.
+    async with httpx.AsyncClient(timeout=timeout, follow_redirects=method == "GET") as client:
         return await client.request(method, url, json=body,
                                     headers={"x-goog-api-key": api_key})
 
@@ -159,7 +161,7 @@ async def _call(method: str, url: str, api_key: str, body: dict[str, Any] | None
         raise RuntimeError(f"gemini-video gave up on {what} after {budget.total_s:g}s") from e
     except httpx.HTTPError as e:
         raise RuntimeError(f"gemini-video unreachable ({what}): {e}") from e
-    if resp.status_code < 400:
+    if 200 <= resp.status_code < 300:
         return resp
     error = (VideoRejected(f"gemini-video HTTP 400: {resp.text[:300]}")
              if resp.status_code == 400 else
