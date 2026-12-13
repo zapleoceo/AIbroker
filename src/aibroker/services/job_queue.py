@@ -106,7 +106,7 @@ _MAX_RETRIES = int(os.environ.get("JOB_MAX_RETRIES", "8"))
 _MAX_CONTENT_RETRIES = int(os.environ.get("JOB_MAX_CONTENT_RETRIES", "1"))
 # Worker deaths a transcription job survives: a re-run may be billed again. Only the
 # stale reclaim uses it; a failed attempt keeps the general budget.
-_TRANSCRIPTION_RECLAIM_MAX_RETRIES = 2
+_TRANSCRIPTION_MAX_WORKER_DEATHS = 2
 # A `running` row whose worker died mid-call is re-queued after this long. Must
 # sit safely ABOVE the longest a live worker can hold a job: run_chat's own hard
 # backstop is _DEEP_CALL_TIMEOUT_S (19 min via asyncio.wait_for), so a live
@@ -207,9 +207,10 @@ def _backoff_s(retry_count: int) -> int:
 
 async def _requeue_stale_running() -> None:  # pragma: no cover
     """A `running` row past the stale window means its worker died mid-call
-    (a deploy/crash). Re-queue it (or error it if it's out of retries) so the
-    request isn't stuck forever. Idempotent; safe to run every tick. The retry
-    limit is per capability (_reclaim_max_retries).
+    (a deploy/crash). Re-queue it (or error it after too many dead workers) so
+    the request isn't stuck forever. Idempotent; safe to run every tick. The
+    limit is per capability (_max_worker_deaths) and compares `worker_deaths`
+    only; `retry_count` is still bumped, as for any run that must be repeated.
 
     Postgres-only (make_interval) — covered for real by the SKIP-LOCKED
     Postgres run: test_job_queue.py::test_requeue_stale_running_reclaims_dead_
@@ -226,20 +227,21 @@ async def _requeue_stale_running() -> None:  # pragma: no cover
         await s.execute(
             text(
                 "UPDATE deep_jobs SET "
-                f"  status = CASE WHEN retry_count + 1 > {cap} THEN 'error' ELSE 'pending' END, "
-                f"  error_message = CASE WHEN retry_count + 1 > {cap} "
+                f"  status = CASE WHEN worker_deaths + 1 > {cap} THEN 'error' ELSE 'pending' END, "
+                f"  error_message = CASE WHEN worker_deaths + 1 > {cap} "
                 "    THEN 'gave up after repeated worker deaths mid-run' ELSE error_message END, "
-                f"  completed_at = CASE WHEN retry_count + 1 > {cap} THEN now() ELSE completed_at END, "
+                f"  completed_at = CASE WHEN worker_deaths + 1 > {cap} THEN now() ELSE completed_at END, "
                 "  started_at = NULL, "
-                "  retry_count = retry_count + 1 "
+                "  retry_count = retry_count + 1, "
+                "  worker_deaths = worker_deaths + 1 "
                 "WHERE status = 'running' AND capability NOT LIKE 'agent:%' "
                 "  AND capability <> 'speech' "
                 "  AND NOT EXISTS (SELECT 1 FROM media_dispatch m WHERE m.job_id=deep_jobs.id "
                 "    AND m.provider_id IS NOT NULL AND m.phase IN ('submitted','settled') "
-                f"    AND (retry_count + 1 > {cap} OR error_message='reconciliation_manual_running')) "
+                f"    AND (worker_deaths + 1 > {cap} OR error_message='reconciliation_manual_running')) "
                 "  AND started_at < now() - make_interval(secs => :stale)"
             ),
-            {**{c: _reclaim_max_retries(c) for c in ("video", "image", "transcription")},
+            {**{c: _max_worker_deaths(c) for c in ("video", "image", "transcription")},
              "max": _MAX_RETRIES, "stale": _STALE_RUNNING_S},
         )
 
@@ -273,10 +275,10 @@ async def _reconcile_stale_media() -> None:
             - timedelta(seconds=_STALE_RUNNING_S)))).all()
     for job in stale:
         if VIVIX_FIELD not in job.request:
-            await media_quarantine(job.id, job.started_at)
+            await media_quarantine(job.id, job.started_at, worker_died=True)
             # Same cap as the reclaim UPDATE, which skips a known receipt past it.
-            await media_wait(job.id, job.started_at,
-                             force=job.retry_count + 1 > _reclaim_max_retries("video"))
+            await media_wait(job.id, job.started_at, worker_died=True,
+                             force=job.worker_deaths + 1 > _max_worker_deaths("video"))
 
 
 @retry_stale_statement
@@ -450,10 +452,10 @@ def _max_retries_for(capability: str) -> int | None:
     return {"video": VIDEO_MAX_RETRIES, "image": IMAGE_MAX_RETRIES}.get(capability)
 
 
-def _reclaim_max_retries(capability: str) -> int:
-    """The retry limit for a job whose worker died mid-run."""
+def _max_worker_deaths(capability: str) -> int:
+    """How many dead workers a job survives before the stale reclaim gives up."""
     if capability == "transcription":
-        return _TRANSCRIPTION_RECLAIM_MAX_RETRIES
+        return _TRANSCRIPTION_MAX_WORKER_DEATHS
     cap = _max_retries_for(capability)
     return _MAX_RETRIES if cap is None else cap
 

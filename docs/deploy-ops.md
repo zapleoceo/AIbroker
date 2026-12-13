@@ -332,6 +332,20 @@ recorded from the first request. The index line should be run separately with
 `CREATE INDEX CONCURRENTLY` on the live table. Also new, no action needed: setting
 `AFFINITY_TTL_S` (default 7200) and Redis keys `aib:raff:*` (route affinity; fail-open).
 
+### Worker-death counter: migration 035
+
+Migration 035 (`035_deep_jobs_worker_deaths.sql`) adds `deep_jobs.worker_deaths INTEGER NOT NULL DEFAULT 0`: the number
+of dead-worker reclaims (and media parkings by the stale reclaim) a job has survived. The stale reclaim compares it, not
+`retry_count`, with the per-capability cap. It is additive and idempotent. Apply it BEFORE deploying the code: the ORM
+model names the column (`DeepJobRow.worker_deaths`), so job claiming and job reads fail without it.
+
+```
+docker exec -i aibroker-postgres psql -v ON_ERROR_STOP=1 -U aibroker aibroker \
+  < /var/www/aibroker/infra/sql/migrations/035_deep_jobs_worker_deaths.sql
+```
+
+`infra/sql/init.sql` mirrors the DDL.
+
 ### Removing the compare page (migration 034)
 
 Migration 034 (`034_drop_compare_tables.sql`) drops `compare_requests` and `compare_results`, the

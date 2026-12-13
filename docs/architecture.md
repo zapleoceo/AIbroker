@@ -306,12 +306,13 @@ broker finishes its fallback chain). See `docs/api.md`.
     `running` row whose worker was hard-killed (SIGKILL, crash) is detected
     (`started_at` past `_STALE_RUNNING_S`) and re-queued by the next tick —
     a few minutes of broker downtime delays answers, never drops them.
-  - *Worker-death retry limit.* The stale reclaim caps retries per capability
-    (`job_queue._reclaim_max_retries`): video and image use `VIDEO_MAX_RETRIES` and
-    `IMAGE_MAX_RETRIES` (2), transcription `_TRANSCRIPTION_RECLAIM_MAX_RETRIES` (2), and
-    everything else `JOB_MAX_RETRIES` (8). `retry_count` is shared with failed attempts, so a
-    job that already used up its cap errors at its next worker death. A video job with a known
-    provider receipt past the video cap is parked for manual reconciliation, not reclaimed.
+  - *Worker-death retry limit.* The stale reclaim caps dead-worker losses per capability
+    (`job_queue._max_worker_deaths`, counted in `deep_jobs.worker_deaths`): video and image use
+    `VIDEO_MAX_RETRIES` and `IMAGE_MAX_RETRIES` (2), transcription `_TRANSCRIPTION_MAX_WORKER_DEATHS`
+    (2), and everything else `JOB_MAX_RETRIES` (8). Capacity waits, failed attempts and graceful
+    shutdown do not count. A stale reclaim still bumps `retry_count`, so the failed-attempt caps
+    and the final paid-tier retry are unchanged. A video job with a known provider receipt past
+    the video cap is parked for manual reconciliation, not reclaimed.
   - *Maintenance sweeps are isolated.* Stale requeue, job retention, speech audio purge and log
     retention each run through `_run_sweep`. A failure is logged and never stops claiming or
     another sweep. A failed stale requeue is retried after an exponential backoff (1 s, up to

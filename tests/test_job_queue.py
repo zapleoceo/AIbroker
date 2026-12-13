@@ -803,44 +803,81 @@ async def test_stale_running_requeue_runs_at_startup_then_at_most_every_60s():
     assert requeue.await_count == 1
 
 
-# ─── stale reclaim: per-capability caps ──────────────────────────────────────
+# ─── stale reclaim: per-capability worker-death caps ─────────────────────────
 
 
-def test_reclaim_cap_is_lower_for_paid_media_and_transcription():
+def test_worker_death_cap_is_lower_for_paid_media_and_transcription():
     from aibroker.services.image_service import IMAGE_MAX_RETRIES
     from aibroker.services.video_service import VIDEO_MAX_RETRIES
 
-    assert job_queue._reclaim_max_retries("image") == IMAGE_MAX_RETRIES
-    assert job_queue._reclaim_max_retries("video") == VIDEO_MAX_RETRIES
-    assert job_queue._reclaim_max_retries("transcription") == 2
-    assert job_queue._reclaim_max_retries("chat:fast") == job_queue._MAX_RETRIES
+    assert job_queue._max_worker_deaths("image") == IMAGE_MAX_RETRIES
+    assert job_queue._max_worker_deaths("video") == VIDEO_MAX_RETRIES
+    assert job_queue._max_worker_deaths("transcription") == 2
+    assert job_queue._max_worker_deaths("chat:fast") == job_queue._MAX_RETRIES
     # A failed transcription attempt (not a dead worker) keeps the general budget.
     assert job_queue._max_retries_for("transcription") is None
 
 
+async def test_new_job_has_no_worker_deaths():
+    pid = await _make_project(["llm:chat"])
+    await _running_job(970010, pid, datetime(2026, 10, 13, 9, 0, 0))
+    assert (await _row(970010)).worker_deaths == 0
+
+
 @pytest.mark.skipif(ON_SQLITE, reason="make_interval - Postgres only")
-@pytest.mark.parametrize(("capability", "retry_count", "expected"), [
-    ("image", 1, "pending"), ("image", 2, "error"),
-    ("video", 1, "pending"), ("video", 2, "error"),
-    ("transcription", 1, "pending"), ("transcription", 2, "error"),
-    ("chat:fast", 2, "pending"), ("chat:fast", job_queue._MAX_RETRIES, "error"),
+@pytest.mark.parametrize(("capability", "deaths", "retry_count", "expected"), [
+    ("image", 1, 0, "pending"), ("image", 2, 0, "error"),
+    ("video", 1, 0, "pending"), ("video", 2, 0, "error"),
+    ("transcription", 1, 0, "pending"), ("transcription", 2, 0, "error"),
+    ("chat:fast", job_queue._MAX_RETRIES - 1, 0, "pending"),
+    ("chat:fast", job_queue._MAX_RETRIES, 0, "error"),
+    # Capacity waits and failed attempts do not eat the worker-death cap.
+    ("image", 0, 7, "pending"), ("transcription", 0, 7, "pending"),
+    ("chat:fast", 0, job_queue._MAX_RETRIES, "pending"),
 ])
-async def test_requeue_stale_running_applies_the_capability_cap(capability, retry_count, expected):
+async def test_requeue_stale_running_counts_worker_deaths(capability, deaths, retry_count, expected):
     from sqlalchemy import text
 
     pid = await _make_project(["llm:chat"])
     jid = await _enqueue(pid, capability)
     async with get_session() as s:
         await s.execute(
-            text("UPDATE deep_jobs SET status='running', retry_count=:rc, "
+            text("UPDATE deep_jobs SET status='running', retry_count=:rc, worker_deaths=:wd, "
                  "started_at = now() - make_interval(secs => :old) WHERE id = :id"),
-            {"rc": retry_count, "old": job_queue._STALE_RUNNING_S + 60, "id": jid},
+            {"rc": retry_count, "wd": deaths, "old": job_queue._STALE_RUNNING_S + 60, "id": jid},
         )
     await job_queue._requeue_stale_running()
     row = await _row(jid)
     assert row.status == expected
-    assert row.retry_count == retry_count + 1
+    assert (row.worker_deaths, row.retry_count) == (deaths + 1, retry_count + 1)
     assert (row.completed_at is not None) == (expected == "error")
+
+
+@pytest.mark.skipif(ON_SQLITE, reason="applies the real SQL migration: Postgres only (CI integration job)")
+async def test_migration_035_adds_worker_deaths_to_existing_rows():
+    from pathlib import Path
+
+    from sqlalchemy import text
+
+    sql = (Path(__file__).resolve().parents[1]
+           / "infra/sql/migrations/035_deep_jobs_worker_deaths.sql").read_text(encoding="utf-8")
+    source = "\n".join(line for line in sql.splitlines() if not line.lstrip().startswith("--"))
+    schema = "deaths_upgrade_" + os.urandom(4).hex()
+    async with get_session() as s:
+        assert (await s.scalar(text("SELECT current_database()"))).endswith("_test")
+        try:
+            await s.execute(text(f'CREATE SCHEMA "{schema}"'))
+            await s.execute(text(f'SET LOCAL search_path TO "{schema}"'))
+            await s.execute(text("CREATE TABLE deep_jobs (id BIGINT PRIMARY KEY, retry_count INTEGER)"))
+            await s.execute(text("INSERT INTO deep_jobs VALUES (1, 5)"))
+            for _ in range(2):                      # idempotent
+                for statement in source.split(";"):
+                    if statement.strip():
+                        await s.execute(text(statement))
+            row = (await s.execute(text("SELECT retry_count, worker_deaths FROM deep_jobs"))).one()
+            assert tuple(row) == (5, 0)
+        finally:
+            await s.rollback()
 
 
 # ─── maintenance sweeps never stop claiming ──────────────────────────────────

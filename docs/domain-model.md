@@ -135,7 +135,8 @@ continuity). Submit only enqueues (`pending`); a per-worker dispatcher
 | `payload_hash` | md5 of `project:capability:canonical request JSON` (migration 010). Lets submit return an EXISTING in-flight job for an identical resubmit inside a 30-min window instead of enqueueing a duplicate — only `pending`/`running` jobs dedup; `done`/`error` never do (the client may legitimately retry after a failure). Nullable — rows predating the migration have none |
 | `result_text` / `result_meta` | Set on `done` |
 | `error_message` | Set on `error` |
-| `retry_count` | Queue state (migration 009): bumped each requeue, errors past the retry cap (`JOB_MAX_RETRIES`, or the per-capability cap for a dead-worker reclaim, see architecture.md) |
+| `retry_count` | Queue state (migration 009): bumped each requeue (including a stale reclaim), errors past `JOB_MAX_RETRIES` |
+| `worker_deaths` | Migration 035: dead-worker losses (stale reclaims and media parkings by the reclaim). Errors past the per-capability cap (video, image, transcription 2; others `JOB_MAX_RETRIES`, see architecture.md). Capacity waits, failed attempts and graceful shutdown do not count |
 | `run_after` | Earliest eligible time (exponential backoff); NULL = eligible now |
 | `started_at` | When a dispatcher claimed the row (→ `running`); a row stuck past the stale window is re-queued by the next tick |
 | `created_at` / `completed_at` | Lifecycle timestamps |
