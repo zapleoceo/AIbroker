@@ -215,6 +215,19 @@ async def test_route_rejects_bad_bodies(body):
     run.assert_not_awaited()
 
 
+@pytest.mark.parametrize("chars, code", [(2000, 200), (2001, 422)])
+async def test_a_turn_up_to_the_limit_is_taken_and_one_more_character_is_refused(chars, code):
+    """Dot #9419, the contract SIM keeps (it cuts each turn to its newest 2000 characters):
+    exactly the limit is accepted, one more is a 422."""
+    plain, _ = await _make_project(["llm:chat"])
+    body = {"system": "s", "turns": [{"role": "user", "text": "а" * chars}]}
+    with patch("aibroker.routes.voice_reply.run_voice_reply",
+               AsyncMock(return_value=_outcome())) as run:
+        r = client.post("/v1/voice/reply", headers={"X-Project-Key": plain}, json=body)
+    assert r.status_code == code
+    assert run.await_count == (1 if code == 200 else 0)
+
+
 async def test_route_rejects_a_model_gemini_does_not_serve():
     plain, _ = await _make_project(["llm:chat"])
     with patch("aibroker.routes.voice_reply.run_voice_reply", AsyncMock()) as run:
