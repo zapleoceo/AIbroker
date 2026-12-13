@@ -32,7 +32,7 @@ def test_schema_400_is_a_request_rejection_with_the_provider_text():
 @pytest.mark.parametrize(("text", "status"), [
     ('{"error": {"code": 400, "message": "API key not valid. Please pass a valid API key."}}',
      400),                                                        # a bad KEY, not the request
-    ('{"error": {"code": 400, "message": "API key expired. Please renew the API key."}}',
+    ('{"error": {"code": 400, "details": [{"reason": "API_KEY_INVALID"}]}}',
      400),                                                        # an expired KEY
     ("Error code: 429 - quota exceeded", 429),                    # throttle
     ("Internal error", 500),                                      # transient

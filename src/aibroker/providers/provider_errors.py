@@ -10,6 +10,7 @@ consumed by routing/cooldown.py.
 """
 from __future__ import annotations
 
+import json
 import re
 
 from aibroker.providers.registry import spec_or_default
@@ -107,12 +108,12 @@ _AUTH_WORD_RE = re.compile(
     r"|forbidden|permissiondeniederror|permission_denied)\b"
 )
 # Bad-credential phrasings that arrive as HTTP 400 (gemini: 400 "API key not
-# valid" / "API key expired") — unconditional, they never describe anything but a
-# bad key. Google's ErrorInfo code counts only next to `reason`: a 400 about a
-# caller's schema field named "api_key_invalid" says nothing about our key.
+# valid") — unconditional, they never describe anything but a bad key. Google's
+# ErrorInfo code counts only as the JSON pair: inside a message string its quotes
+# are escaped, so text echoed from a request cannot form it.
 _BAD_KEY_RE = re.compile(
-    r"\b(?:api key not valid|api key expired|invalid[ _-]?api[ _-]?key|incorrect api key)\b"
-    r"|\breason\W{1,8}api_key_invalid\b"
+    r"\b(?:api key not valid|invalid[ _-]?api[ _-]?key|incorrect api key)\b"
+    r'|"reason"\s*:\s*"api_key_invalid"'
 )
 _AUTH_EXC_NAMES = frozenset({"AuthenticationError", "PermissionDeniedError"})
 _RATE_EXC_NAMES = frozenset({"RateLimitError"})
@@ -150,10 +151,15 @@ def http_status_of(exc: BaseException) -> int | None:
     return next((int(c) for c in found if 100 <= int(c) <= 599), None)
 
 
-def is_bad_key(text: str) -> bool:
-    """True when an error body says the credential itself is bad or expired. For raw
-    transports, which must tell this from a refused request on the same HTTP 400."""
-    return bool(_BAD_KEY_RE.search(text.lower()))
+def is_bad_key(body: str) -> bool:
+    """True when a Google error body refuses the credential itself (an expired one too):
+    `error.details[].reason` is API_KEY_INVALID. For raw transports, which must tell this
+    from a refused request on the same HTTP 400; free text never counts."""
+    try:
+        details = json.loads(body)["error"]["details"]
+        return any(d.get("reason") == "API_KEY_INVALID" for d in details)
+    except (ValueError, KeyError, TypeError, AttributeError):
+        return False
 
 
 def classify_provider_error(exc: Exception, provider: str | None = None) -> str:

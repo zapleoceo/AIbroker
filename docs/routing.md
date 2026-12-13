@@ -2251,13 +2251,18 @@ Classification (`providers/provider_errors.py`):
 - `is_request_rejected(exc, provider)` is true when the provider refused the **request itself**:
   HTTP 400 or 422, or no status code and an `INVALID_ARGUMENT` body. It is false for anything
   `classify_provider_error` files as `rate_limit` or `auth` (a bad key, such as Gemini's 400
-  "API key not valid" or "API key expired", or a 400 whose ErrorInfo `reason` is `API_KEY_INVALID`,
+  "API key not valid", or a 400 whose body carries the JSON pair `"reason": "API_KEY_INVALID"`,
   stays an auth failure), for billing states, for a gone model
   (`is_model_unavailable`) and for an over-size prompt (`is_too_large_error`).
-- `is_bad_key(text)` runs the same bad-key test on a raw error body, for transports that raise no
-  provider exception (`gemini_image.py` uses it on the HTTP 400 body). The `API_KEY_INVALID` code
-  counts only next to the word `reason`, so a 400 that names a caller's field `api_key_invalid` is
-  still a request rejection.
+- Only a structured credential refusal marks a key. Free error text never does: the phrase
+  "API key expired" is not a bad-key sign, and `api_key_invalid` inside a message
+  string (quotes escaped) is not matched. The older phrases "API key not valid", "invalid api key"
+  and "incorrect api key" behave as before.
+- `is_bad_key(body)` runs a stricter test on a raw Google error body, for transports that raise no
+  provider exception. It parses the body as JSON and is true only when `error.details[].reason` is
+  `API_KEY_INVALID`; a non-JSON body is false. The raw Gemini image and unary TTS transports
+  (`gemini_image.py`, `gemini_tts.py`) use it on the HTTP 400 body. A 400 that is not a bad key stays
+  a refused request (`ImageRejected` on the image lane).
 - An exception with a truthy `request_refused` attribute (`ImageRejected`) classifies as `error`
   before the phrase tables are read. Model reply text therefore never penalises a key.
 - `rejection_message(exc)` returns the provider's own text: the JSON `message` when the body

@@ -148,7 +148,7 @@ async def generate_via_gemini(
     except httpx.HTTPError as e:
         raise RuntimeError(f"gemini-image unreachable: {e}") from e
     if resp.status_code == 400 and is_bad_key(resp.text):
-        # Another key may work. The marker survives the cut of a long body.
+        # Another key may work. "invalid api key" survives the cut of a long body.
         raise RuntimeError(f"gemini-image HTTP 400 invalid api key: {resp.text[:200]}")
     if resp.status_code == 400:
         raise ImageRejected(f"gemini-image HTTP 400: {resp.text[:300]}")

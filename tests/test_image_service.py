@@ -302,6 +302,27 @@ async def test_a_bad_key_400_is_not_a_refusal_of_the_request(monkeypatch, messag
     assert classify_provider_error(e.value, "gemini") == "auth"
 
 
+@pytest.mark.parametrize("body", [
+    "API key expired, reason API_KEY_INVALID",                              # not JSON
+    {"error": {"code": 400, "message": "API key expired. Please renew the API key."}},
+    {"error": {"code": 400, "message": '"reason": "API_KEY_INVALID"'}},
+    {"error": {"code": 400, "details": [{"reason": "OTHER", "note": "API_KEY_INVALID"}]}},
+    {"error": {"code": 400, "details": "API_KEY_INVALID"}},
+    {"error": "API_KEY_INVALID"},
+    ["API_KEY_INVALID"],
+], ids=["text", "message", "quoted-reason", "other-reason", "odd-details", "odd-error", "list"])
+async def test_only_a_structured_reason_makes_a_400_a_bad_key(monkeypatch, body):
+    async def fake(url, api_key, payload, timeout):
+        req = httpx.Request("POST", url)
+        if isinstance(body, str):
+            return httpx.Response(400, text=body, request=req)
+        return httpx.Response(400, json=body, request=req)
+    monkeypatch.setattr(gi, "_post_gemini_image", fake)
+    with pytest.raises(gi.ImageRejected) as e:
+        await gi.generate_via_gemini(model=MODEL, request=REQ, api_key="k")
+    assert classify_provider_error(e.value, "gemini") == "error"
+
+
 def _by_key(monkeypatch, replies):
     """Real transport; `replies` are (status, json) per call."""
     seen = []
@@ -330,9 +351,11 @@ async def test_image_lane_takes_the_next_key_after_a_bad_key_400(monkeypatch):
 @pytest.mark.parametrize("reply", [
     (400, {"error": {"code": 400, "message": "Unsupported prompt", "status": "INVALID_ARGUMENT"}}),
     (200, {"promptFeedback": {"blockReason": "SAFETY"}}),
-    # The model's own words must never be read as a verdict on the key.
+    # Neither Google's refusal text nor the model's own words are a verdict on the key.
+    (400, {"error": {"code": 400, "message": "Cannot draw 'API key not valid' / API_KEY_INVALID",
+                     "status": "INVALID_ARGUMENT"}}),
     (200, _reply(parts=[{"text": "I can't draw 'API key expired' (error 403)"}])),
-], ids=["http-400", "blocked", "model-text"])
+], ids=["http-400", "blocked", "400-quoting-key-words", "model-text"])
 async def test_a_refused_prompt_ends_at_once_without_touching_the_key(monkeypatch, reply):
     seen = _by_key(monkeypatch, [reply, (200, _reply())])
     _wire(monkeypatch, picks=[_paid_key(1), _paid_key(2)],
