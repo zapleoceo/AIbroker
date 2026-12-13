@@ -18,7 +18,7 @@ from aibroker.db.media_models import MediaDispatchRow
 from aibroker.db.models import ApiKeyRow, DeepJobFileRow, DeepJobRow, ProjectRow, UsageLogRow
 from aibroker.main import app
 from aibroker.providers import gemini_tts
-from aibroker.services import job_queue, speech_jobs
+from aibroker.services import attempt, job_queue, speech_jobs
 from aibroker.services.media_dispatch import MediaUnknown
 from tests.test_routes_proxy import _make_project
 
@@ -350,3 +350,115 @@ async def test_valid_wav_needs_positive_output_usage_before_settlement(
             assert job.error_message == "speech_outcome_unknown" and audio is None
             assert receipt.usage_id is None
             assert await s.scalar(select(func.count()).select_from(UsageLogRow)) == 0
+
+
+# A refused generate call. Google bills no tokens for an HTTP 4xx answer
+# (https://aistudio.google.com/docs/billing), and the TTS models are token-billed.
+
+
+def _answer(monkeypatch, status, body=None):
+    post = AsyncMock(return_value=httpx.Response(
+        status, json=body or {"error": {"code": status, "message": "refused"}}))
+    monkeypatch.setattr(gemini_tts, "_post_bounded_tts", post)
+    return post
+
+
+async def _state():
+    async with get_session() as s:
+        receipt = await s.get(MediaDispatchRow, 1)
+        return (await s.get(DeepJobRow, 1), receipt,
+                await s.get(BudgetReservationRow, receipt.reservation_id),
+                (await s.scalars(select(UsageLogRow))).all(), await s.get(ApiKeyRow, 1))
+
+
+@pytest.mark.parametrize(("status", "logged"), [
+    (400, "error"), (401, "auth_fail"), (402, "error"), (403, "auth_fail"), (404, "error"),
+    (413, "error"), (422, "error"), (429, "rate_limit"),
+])
+async def test_refused_speech_call_books_zero_and_penalises_the_key(
+    speech_job, monkeypatch, status, logged,
+):
+    row, picker = speech_job
+    post = _answer(monkeypatch, status)
+    await job_queue._execute(row)
+    await job_queue._execute(row)  # one-shot: no rotation, no second POST
+    post.assert_awaited_once()
+    picker.assert_awaited_once()
+    job, receipt, hold, usage, key = await _state()
+    assert (job.status, job.error_message, job.request) == ("error", "speech_request_refused", {})
+    assert (receipt.phase, hold.state) == ("settled", "settled")
+    assert [(u.id, u.cost_usd, u.status, u.http_status) for u in usage] == [
+        (receipt.usage_id, 0.0, logged, status)]
+    assert key.daily_cost_used_usd == pytest.approx(0)
+    assert key.monthly_cost_used_usd == pytest.approx(0)
+    assert key.is_alive is (status not in (401, 403))
+    assert (key.cooldown_until is not None) is (status == 429)
+
+
+async def test_speech_call_with_a_bad_key_marks_it_dead_and_releases(speech_job, monkeypatch):
+    row, _ = speech_job
+    _answer(monkeypatch, 400, {"error": {"code": 400, "message": "API key expired",
+                                         "details": [{"reason": "API_KEY_INVALID"}]}})
+    await job_queue._execute(row)
+    job, _, hold, _, key = await _state()
+    assert job.error_message == "speech_request_refused" and hold.state == "settled"
+    assert not key.is_alive
+
+
+@pytest.mark.parametrize("status", [405, 408, 409, 499, 500, 502, 503, 504])
+async def test_speech_answer_that_may_be_billed_stays_held(speech_job, monkeypatch, status):
+    row, _ = speech_job
+    post = _answer(monkeypatch, status)
+    await job_queue._execute(row)
+    post.assert_awaited_once()
+    job, receipt, hold, usage, key = await _state()
+    assert job.error_message == "speech_outcome_unknown" and receipt.phase == "unknown"
+    assert hold.state == "held" and usage == []
+    assert key.is_alive and key.cooldown_until is None
+
+
+@pytest.mark.parametrize("failure", ["redirect", "broken"])
+async def test_speech_redirect_or_broken_connection_stays_held(speech_job, monkeypatch, failure):
+    row, _ = speech_job
+    calls = []
+
+    def handler(request):
+        calls.append(str(request.url))
+        if failure == "broken":
+            raise httpx.ReadError("connection reset", request=request)
+        if len(calls) == 1:
+            return httpx.Response(307, headers={"location": "https://elsewhere.invalid/x"})
+        return httpx.Response(404, json={})
+
+    client = httpx.AsyncClient
+    monkeypatch.setattr(gemini_tts.httpx, "AsyncClient",
+                        lambda **kw: client(transport=httpx.MockTransport(handler), **kw))
+    await job_queue._execute(row)
+    assert len(calls) == 1
+    job, receipt, hold, usage, _ = await _state()
+    assert job.error_message == "speech_outcome_unknown" and receipt.phase == "unknown"
+    assert hold.state == "held" and usage == []
+
+
+async def test_refused_speech_call_is_booked_even_when_the_penalty_fails(speech_job, monkeypatch):
+    row, _ = speech_job
+    _answer(monkeypatch, 401)
+    monkeypatch.setattr(attempt, "mark_dead", AsyncMock(side_effect=RuntimeError("db blip")))
+    await job_queue._execute(row)
+    job, receipt, hold, _, _ = await _state()
+    assert job.error_message == "speech_request_refused"
+    assert (receipt.phase, hold.state) == ("settled", "settled")
+
+
+async def test_cancel_during_a_refused_speech_call_ends_cancelled(speech_job, monkeypatch):
+    row, _ = speech_job
+
+    async def refuse(*_):
+        async with get_session() as s:
+            (await s.get(DeepJobRow, 1)).cancel_requested = True
+        return httpx.Response(403, json={})
+
+    monkeypatch.setattr(gemini_tts, "_post_bounded_tts", refuse)
+    await job_queue._execute(row)
+    job, _, hold, _, _ = await _state()
+    assert job.status == "cancelled" and hold.state == "settled"

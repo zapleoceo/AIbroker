@@ -863,7 +863,8 @@ raw upstream response body to 12 MiB. After the send fence, timeout/uncertain
 outcomes become `unknown`:
 never rotate, auto-resend, or fall back to synchronous speech. No upstream
 receipt is available to fetch a possibly billed reply; conservatively retain
-its hold for accounting. Cancellation after dispatch may still be billed.
+its hold for accounting, unless Google refused it with an HTTP 4xx (see the refusal
+paragraph below). Cancellation after dispatch may still be billed.
 Settlement requires both usage counters and positive audio output tokens,
 even when the returned WAV passes structural checks. Missing or zero output
 usage leaves the outcome unknown and retains the hold.
@@ -872,6 +873,16 @@ actual cost as an unsuccessful attempt and returns terminal
 `speech_result_unsupported`, with no result and no automatic retry.
 Successful bytes and accounting commit together; input is stripped on
 terminalization. Existing synchronous, video and live routes are unchanged.
+
+A Google HTTP refusal of the generate call with status 400, 401, 402, 403, 404, 413, 422
+or 429 is not billed: Google's billing FAQ documents an HTTP 4xx answer as not billed for
+tokens (https://aistudio.google.com/docs/billing), and the TTS models are token-billed. Such an attempt books $0 with that
+`http_status`, settles the hold and gets the ordinary key penalty: 429 cools the key;
+401, 403 and a bad-key 400 mark it dead; a plain 400 or 404 is not penalised. The job
+ends `error` with `speech_request_refused`. There is no retry and no other key. Any
+other status (5xx, 408, 409, 499), redirect, timeout or broken connection keeps the
+hold and ends `unknown`. Jobs already stuck `unknown` are not released by this change;
+the admin resolve endpoint still accepts video only.
 
 Speech admission is disabled by default (`ASYNC_SPEECH_ADMISSION_ENABLED`).
 Enable only after all production queue workers on the same release have the

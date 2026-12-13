@@ -15,12 +15,14 @@ from aibroker.db.media_models import MediaDispatchRow
 from aibroker.db.models import ApiKeyRow, DeepJobFileRow, DeepJobRow, ProjectRow, UsageLogRow
 from aibroker.providers.catalog import resolve_pin
 from aibroker.providers.gemini_tts import estimate_speech_cost, synthesize_via_gemini
+from aibroker.providers.provider_errors import classify_provider_error, http_status_of
 from aibroker.providers.registry import model_for
 from aibroker.routing import pick_and_reserve, scope_for
 from aibroker.routing.budget_admission import _admit_ordinary_locked
 from aibroker.routing.budget_ledger import lock_budget, refund_debit
 from aibroker.routing.cost_guard import CostGuardError
 from aibroker.routing.selector import record_usage
+from aibroker.services.attempt import _STATUS_BY_KIND, Attempt, _failure_verdict, _shield_booking
 from aibroker.services.media_dispatch import MediaUnknown, media_fingerprint
 from aibroker.services.speech_wav import _WAV_MIME, _canonical_wav
 from aibroker.telemetry.request_context import current_request_id
@@ -108,6 +110,7 @@ class _SpeechDispatch:
         self.reservation_id: str | None = None
         self.fingerprint = media_fingerprint(row.project_id, row.request)
         self.audio: bytes | None = None
+        self.failure = "speech_result_unsupported"  # job error when there is no audio
 
     async def fence(self, s: AsyncSession, *, authorize_http: bool = True) -> DeepJobRow:
         job = await _lock_job(s, self.job_id, self.claim)
@@ -190,7 +193,7 @@ class _SpeechDispatch:
             _finish_row(job, "cancelled")
         elif self.audio is None:
             # Known completed provider attempt: book the cost even if the output was unusable.
-            _finish_row(job, "error", "speech_result_unsupported")
+            _finish_row(job, "error", self.failure)
         else:
             expires = _now() + _AUDIO_TTL
             s.add(DeepJobFileRow(
@@ -206,6 +209,27 @@ def _queued_speech_model(model: str | None) -> str | None:
     use_model = (resolve_pin(model, _CAP, ["gemini"])[0].model if model
                  else model_for("gemini", _CAP))
     return use_model if use_model in _QUEUED_MODELS else None
+
+
+async def _book_refusal(dispatch: _SpeechDispatch, project: ProjectRow, workflow: str | None,
+                        exc: Exception) -> None:
+    """Google refused the generate call and bills nothing for it: apply the ordinary key
+    penalty, then book $0, settle the hold and end the job in one transaction."""
+    attempt = Attempt(key=dispatch.key, project=project, provider="gemini", model=dispatch.model,
+                      capability=_CAP, workflow=workflow, call=None)
+    dispatch.failure = "speech_request_refused"
+    try:
+        await _failure_verdict(attempt, exc)
+    finally:
+        kind = classify_provider_error(exc, "gemini")
+        await _shield_booking(record_usage(
+            api_key_id=dispatch.key.id, project_id=project.id, lease_id=None, provider="gemini",
+            model=dispatch.model, capability=_CAP, workflow=workflow, tokens_in=0, tokens_out=0,
+            cost_usd=0.0, latency_ms=None, status=_STATUS_BY_KIND.get(kind, "error"),
+            error_kind=type(exc).__name__, http_status=http_status_of(exc),
+            request_id=current_request_id(), reservation_id=dispatch.reservation_id,
+            media_dispatch=dispatch,
+        ), attempt)
 
 
 async def _execute_queued_speech(row: DeepJobRow) -> None:
@@ -245,10 +269,16 @@ async def _execute_queued_speech(row: DeepJobRow) -> None:
     # A failure before begin is resolved only by the prepared-state refund path.
     plain = decrypt(key.token_encrypted)
     await dispatch.begin()  # commit before the single bounded POST
-    audio, meta = await synthesize_via_gemini(
-        model=use_model, text=text, voice=voice, style=style, api_key=plain,
-        max_response_bytes=_RESPONSE_LIMIT, retain_unusable_audio=True,
-    )
+    try:
+        audio, meta = await synthesize_via_gemini(
+            model=use_model, text=text, voice=voice, style=style, api_key=plain,
+            max_response_bytes=_RESPONSE_LIMIT, retain_unusable_audio=True,
+        )
+    except RuntimeError as e:
+        if not getattr(e, "unbilled_rejection", False):
+            raise  # possibly billed: the caller marks the outcome unknown, the hold stays
+        await _book_refusal(dispatch, project, req.get("workflow"), e)
+        return
     served = meta.get("model_served")
     if served is None or (isinstance(served, str) and served in _QUEUED_MODEL_NAMES):
         dispatch.audio = _canonical_wav(audio, meta.get("mime_type"), max_bytes=_OUTPUT_LIMIT)
