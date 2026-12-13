@@ -9,7 +9,7 @@ from typing import Any
 
 import structlog
 from fastapi import FastAPI, Request
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, PlainTextResponse
 from starlette.types import ASGIApp, Receive, Scope, Send
 
 from aibroker import __version__
@@ -17,6 +17,7 @@ from aibroker.agent.constants import AgentProjectNotAllowed
 from aibroker.agent.policy import AgentPolicyViolation
 from aibroker.agent.project_access import access_refresh_loop, refresh_access
 from aibroker.agent.worker import agent_worker_loop
+from aibroker.auth_session import StoreUnavailable
 from aibroker.config import get_settings
 from aibroker.db import close_engine, init_engine
 from aibroker.logging_setup import configure_logging
@@ -210,6 +211,11 @@ async def _request_cap_exhausted(_: Request, exc: RequestCapExhausted) -> JSONRe
                     "Ask the owner to raise total_request_cap."},
         status_code=429,
     )
+
+
+@app.exception_handler(StoreUnavailable)
+async def _session_store_unavailable(_: Request, exc: StoreUnavailable) -> PlainTextResponse:
+    return PlainTextResponse(exc.detail, status_code=exc.status_code)
 
 
 app.include_router(landing.router)

@@ -110,8 +110,8 @@ Admin trail; rows are never updated, only deleted by retention (14 days for `cap
 | Column | Notes |
 |---|---|
 | `actor` | `admin` / `project:<name>` / `tg:<user_id>` / `dashboard` |
-| `action` | `project.create`, `key.create`, `cap_block`, `login.success`, ... (`vend` rows are historical — vending removed 2026-07-12) |
-| `target` | Free-form identifier |
+| `action` | `project.create`, `key.create`, `cap_block`, `login.success`, `session.revoke`, ... (`vend` rows are historical — vending removed 2026-07-12) |
+| `target` | Free-form identifier. For `login.success`: SHA-256 digest of the Telegram widget payload hash (marks the payload as used). For `session.revoke`: the logout cutoff as a Unix second; sessions issued at or before it are rejected |
 | `metadata` | JSONB |
 | `ip` | best-effort, from `X-Forwarded-For` or `client.host` |
 
@@ -136,7 +136,7 @@ continuity). Submit only enqueues (`pending`); a per-worker dispatcher
 | `result_text` / `result_meta` | Set on `done` |
 | `error_message` | Set on `error` |
 | `retry_count` | Queue state (migration 009): bumped each requeue (including a stale reclaim), errors past `JOB_MAX_RETRIES` |
-| `worker_deaths` | Migration 035: dead-worker losses (stale reclaims and media parkings by the reclaim). Errors past the per-capability cap (video, image, transcription 2; others `JOB_MAX_RETRIES`, see architecture.md). Capacity waits, failed attempts and graceful shutdown do not count |
+| `worker_deaths` | Migration 035: dead-worker losses (stale reclaims and media parkings by the reclaim; a graceful shutdown that interrupts a paid call). Errors past the per-capability cap (video, image, transcription 2; others `JOB_MAX_RETRIES`, see architecture.md). Capacity waits and failed attempts do not count; a graceful shutdown counts only for an interrupted paid call |
 | `run_after` | Earliest eligible time (exponential backoff); NULL = eligible now |
 | `started_at` | When a dispatcher claimed the row (→ `running`); a row stuck past the stale window is re-queued by the next tick |
 | `created_at` / `completed_at` | Lifecycle timestamps |

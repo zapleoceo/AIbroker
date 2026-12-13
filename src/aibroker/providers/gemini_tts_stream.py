@@ -14,7 +14,7 @@ Google stops generating, and what it already produced is still returned for book
 Cost is the same per-token list price (`tts_cost`) from the last event's
 `usageMetadata`; a stream that never reports audio tokens (or was stopped before its
 last event) is billed by the audio it produced (25 audio tokens per second), never as
-free. Errors carry only Google's status, reason, quota id, limit and retry delay —
+free. A stream that ends without any audio books the usage Google reported, if any. Errors carry only Google's status, reason, quota id, limit and retry delay —
 never the provider's own message text (`error_text`).
 """
 from __future__ import annotations
@@ -31,6 +31,7 @@ from aibroker.config import get_settings
 from aibroker.providers.gemini_tts import GEMINI_AUDIO_OUT_TOKENS_PER_S, tts_body, tts_cost
 from aibroker.providers.litellm_client import _bounded
 from aibroker.providers.model_identity import served_model
+from aibroker.providers.provider_errors import with_billed_usage
 
 STREAM_URL = ("https://generativelanguage.googleapis.com/v1beta/models/"
               "{name}:streamGenerateContent?alt=sse")
@@ -155,8 +156,10 @@ async def stream_via_gemini(*, model: str, text: str, voice: str, style: str | N
         raise TimeoutError(f"gemini-tts timeout ({type(e).__name__})") from e
     except httpx.HTTPError as e:
         raise RuntimeError(f"gemini-tts unreachable ({type(e).__name__})") from e
-    if progress.total == 0:
-        raise RuntimeError("gemini-tts stream returned no audio")
     latency_ms = int((time.monotonic() - progress.t0) * 1000)
-    return None, stream_meta(model, progress.usage, progress.served, progress.total,
-                             latency_ms, progress.first_ms)
+    meta = stream_meta(model, progress.usage, progress.served, progress.total,
+                       latency_ms, progress.first_ms)
+    if progress.total == 0:
+        # With no audio the meta holds only what Google counted.
+        raise with_billed_usage(RuntimeError("gemini-tts stream returned no audio"), meta)
+    return None, meta

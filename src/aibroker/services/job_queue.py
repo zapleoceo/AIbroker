@@ -46,6 +46,7 @@ from aibroker.providers.catalog import UnknownModel
 from aibroker.routing.chains import has_paid_tail
 from aibroker.routing.key_tier import normalize as normalize_key_tier
 from aibroker.services import speech_jobs, subscription_primary
+from aibroker.services.attempt import PaidCall, paid_call
 from aibroker.services.deep_jobs import AUDIO_FIELD, JOBS_CHANNEL, _finish
 from aibroker.services.image_service import (
     IMAGE_FIELD,
@@ -132,6 +133,8 @@ _SHUTDOWN_GRACE_S = min(float(os.environ.get("JOB_SHUTDOWN_GRACE_S", "5")), 8.0)
 # claimed with. Only _execute_guarded writes it; an entry survives only when the
 # task was cancelled (shutdown), which is exactly the set to hand back.
 _CLAIMED: dict[int, datetime | None] = {}
+# Same lifetime: did the job send a paid call whose answer may be lost with the task.
+_PAID_CALLS: dict[int, PaidCall] = {}
 
 # How long a FINISHED job (done/error/cancelled) is kept before it is deleted. Nothing
 # reads them: the dashboard and monitor never touch deep_jobs, and a caller
@@ -362,13 +365,16 @@ async def _requeue_or_fail(job_id: int, retry_count: int, reason: str,
         )
 
 
-async def _release_claim(job_id: int, started_at: datetime | None) -> bool:
+async def _release_claim(job_id: int, started_at: datetime | None,
+                         paid_sent: bool = False) -> bool:
     """Hand a job this process claimed back to the queue, eligible immediately.
     Guarded on status='running' AND the exact started_at we claimed with (the
     same claim guard as _requeue_or_fail/_finish): a job that finished, or was
     stale-reclaimed and re-claimed by another process, is left alone. retry_count
     is deliberately NOT bumped — an operator restart is not a failed attempt and
-    must not eat the retry budget. Returns True when the row was released."""
+    must not eat the retry budget. `paid_sent` (a paid call was interrupted or its
+    answer not stored) counts in worker_deaths, under the stale reclaim's cap: a
+    re-run may be billed again. Returns True when the claim was resolved."""
     if started_at is None:
         return False
     async with get_session() as s:
@@ -379,13 +385,28 @@ async def _release_claim(job_id: int, started_at: datetime | None) -> bool:
         return True
     if await media_wait(job_id, started_at):
         return True
+    claim = (DeepJobRow.id == job_id, DeepJobRow.status == "running",
+             DeepJobRow.started_at == started_at)
+    counted = {"worker_deaths": DeepJobRow.worker_deaths + 1} if paid_sent else {}
+    if paid_sent:
+        async with get_session() as s:
+            spent = await s.execute(
+                update(DeepJobRow)
+                .where(*claim, DeepJobRow.worker_deaths >= _max_worker_deaths(capability),
+                       DeepJobRow.cancel_requested.is_(False))
+                .values(**counted))
+        if spent.rowcount:
+            await _finish(job_id, status="error",
+                          error_message="gave up after repeated interruptions of a paid call",
+                          expect_started_at=started_at)
+            return True
     async with get_session() as s:
         res = await s.execute(
             update(DeepJobRow)
-            .where(DeepJobRow.id == job_id, DeepJobRow.status == "running",
-                   DeepJobRow.started_at == started_at)
+            .where(*claim)
             .values(status="pending", started_at=None,
-                    run_after=func.now())   # DB clock, like the claim's now()
+                    run_after=func.now(),   # DB clock, like the claim's now()
+                    **counted)
         )
         return bool(res.rowcount)
 
@@ -396,8 +417,9 @@ async def release_claimed_jobs() -> int:
     released = 0
     for job_id, started_at in list(_CLAIMED.items()):
         _CLAIMED.pop(job_id, None)
+        mark = _PAID_CALLS.pop(job_id, None)
         try:
-            if await _release_claim(job_id, started_at):
+            if await _release_claim(job_id, started_at, bool(mark and mark.sent)):
                 released += 1
                 log.info("shutdown: job %d claim resolved", job_id)
         except Exception:  # noqa: BLE001 — stale reclaim still covers it
@@ -642,17 +664,20 @@ async def _execute_guarded(row: DeepJobRow) -> None:  # pragma: no cover
     exception. The row stays `running` and _requeue_stale_running reclaims it -
     the same recovery as a dead worker, so nothing is lost."""
     _CLAIMED[row.id] = row.started_at
+    _PAID_CALLS[row.id] = mark = PaidCall()
+    paid_call.set(mark)    # this task's context only: one task per claimed job
     try:
         await _execute(row)
     except asyncio.CancelledError:
-        # Keep the _CLAIMED entry: shutdown returns this job to the queue.
-        # Residual risk: a paid call that already succeeded but whose _finish did
-        # not commit is re-run (the outcome lives only in this cancelled task).
+        # Keep the _CLAIMED entry: shutdown returns this job to the queue. A paid
+        # call that succeeded but whose _finish did not commit is re-run (the outcome
+        # lives only in this cancelled task); _PAID_CALLS bounds how often.
         raise
     except Exception:  # noqa: BLE001
         log.exception("job %d: could not record its outcome - left for stale-running "
                       "reclaim", row.id)
     _CLAIMED.pop(row.id, None)
+    _PAID_CALLS.pop(row.id, None)
 
 
 async def purge_finished_jobs() -> int:  # pragma: no cover — Postgres-only DELETE, covered by test_job_queue.py's Postgres test

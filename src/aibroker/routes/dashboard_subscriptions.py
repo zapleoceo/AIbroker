@@ -58,7 +58,7 @@ def _back(flash: str, anchor: str = "") -> RedirectResponse:
 
 @router.get(PAGE)
 async def subscriptions_page(request: Request) -> Response:
-    if (r := _guard(request)):
+    if (r := await _guard(request)):
         return r
     now = datetime.now(UTC).replace(tzinfo=None)
     accounts = []
@@ -73,7 +73,7 @@ async def subscriptions_page(request: Request) -> Response:
 @router.get(PAGE + "/{provider}/{account_id}/login")
 async def subscription_login_panel(provider: str, account_id: str,
                                    request: Request) -> Response:
-    if (r := _guard(request)):
+    if (r := await _guard(request)):
         return r
     if not _known(provider, account_id):
         return Response(status_code=404)

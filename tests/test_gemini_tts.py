@@ -9,7 +9,7 @@ import pytest
 
 import aibroker.providers.gemini_tts as tts
 from aibroker.providers import transport as t
-from aibroker.providers.provider_errors import classify_provider_error
+from aibroker.providers.provider_errors import billed_usage_of, classify_provider_error
 from aibroker.providers.registry import model_for, model_spec
 
 MODEL = "gemini/gemini-3.8-flash-tts"
@@ -102,6 +102,24 @@ async def test_reply_without_audio_is_a_failure_not_an_empty_success():
         await tts.synthesize_via_gemini(model=MODEL, text="x", voice="Kore",
                                         style=None, api_key="k")
 
+
+async def test_a_reply_without_audio_carries_the_reported_usage():
+    body = {"candidates": [{"finishReason": "SAFETY"}],
+            "usageMetadata": {"promptTokenCount": 14, "candidatesTokenCount": 132}}
+    with patch.object(tts, "_post_gemini_tts", _post_returning(200, body)), \
+            pytest.raises(RuntimeError, match="no audio") as e:
+        await tts.synthesize_via_gemini(model=MODEL, text="x", voice="Kore",
+                                        style=None, api_key="k")
+    billed = billed_usage_of(e.value)
+    assert (billed["tokens_in"], billed["tokens_out"]) == (14, 132)
+    assert billed["cost_usd"] == pytest.approx(tts.tts_cost(MODEL, 14, 132))
+
+    body.pop("usageMetadata")
+    with patch.object(tts, "_post_gemini_tts", _post_returning(200, body)), \
+            pytest.raises(RuntimeError, match="no audio") as e:
+        await tts.synthesize_via_gemini(model=MODEL, text="x", voice="Kore",
+                                        style=None, api_key="k")
+    assert billed_usage_of(e.value) is None
 
 async def test_network_error_is_wrapped():
     async def boom(*a, **kw):

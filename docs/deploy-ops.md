@@ -197,7 +197,16 @@ process claimed and has not finished is returned to the queue by
 `run_after = now`, `retry_count` unchanged (an operator restart is not a failed
 attempt). The release is guarded by the claimed `started_at`, so a job that
 finished, or was re-claimed elsewhere, is left alone. Released jobs are picked up
-within seconds; each one logs an INFO line `shutdown: job N returned to pending`.
+within seconds; each one logs an INFO line `shutdown: job N claim resolved`.
+
+The one exception is a paid call. If the job had sent a paid provider call (paid-tier key, or a free
+key on a paid OpenRouter model) that was still in flight, or had answered without the result being
+stored, the release also increments `worker_deaths` (the counter of the stale reclaim, see migration
+035). Past the per-capability cap (video, image and transcription 2, others `JOB_MAX_RETRIES`) the job
+ends in `error` with "gave up after repeated interruptions of a paid call" instead of being released;
+a job with `cancel_requested` is not ended this way. A job that never reached a provider, a free-key
+call and a paid call that had already failed with an error are not counted. Video calls under the
+media_dispatch fence follow the receipt rules unchanged.
 
 Shutdown budget (SIGKILL arrives `stop_grace_period` after SIGTERM, so the whole
 sequence must fit in it): uvicorn first drains open HTTP requests, capped by
@@ -215,7 +224,7 @@ The 25-minute stale reclaim now covers only hard crashes (SIGKILL, OOM, host los
 
 Residual risk: a paid provider call that completed but whose finish had not
 committed within the grace is re-run, so double billing is possible in that
-narrow window. Agent jobs are untouched; they are executed by agent workers, not
+narrow window (the `worker_deaths` cap bounds how often one job can repeat it). Agent jobs are untouched; they are executed by agent workers, not
 by this dispatcher.
 
 ## Schema migrations
@@ -343,7 +352,8 @@ recorded from the first request. The index line should be run separately with
 ### Worker-death counter: migration 035
 
 Migration 035 (`035_deep_jobs_worker_deaths.sql`) adds `deep_jobs.worker_deaths INTEGER NOT NULL DEFAULT 0`: the number
-of dead-worker reclaims (and media parkings by the stale reclaim) a job has survived. The stale reclaim compares it, not
+of dead-worker reclaims (media parkings by the stale reclaim included, and shutdown releases of an interrupted paid call)
+a job has survived. The stale reclaim and the shutdown release compare it, not
 `retry_count`, with the per-capability cap. It is additive and idempotent. Apply it BEFORE deploying the code: the ORM
 model names the column (`DeepJobRow.worker_deaths`), so job claiming and job reads fail without it.
 

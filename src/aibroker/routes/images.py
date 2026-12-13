@@ -35,7 +35,6 @@ from aibroker.routing.key_tier import KeyTier, paid_lane
 from aibroker.services.deep_jobs import IdempotencyConflict, resolve_priority, submit_job_ex
 from aibroker.services.image_service import IMAGE_FIELD, image_job_payload
 from aibroker.services.job_meta import check_labels, check_token, resolve_trace_id
-from aibroker.services.request_cap import admit_request
 from aibroker.telemetry.request_context import REQUEST_ID_HEADER, job_request_id
 
 router = APIRouter(tags=["images"])
@@ -161,7 +160,6 @@ async def images_submit(
         references = decode_references(body.references)
     except ValueError as e:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, str(e)) from e
-    await admit_request(ctx.project)
     request = ImageRequest(prompt=body.prompt, references=references,
                            aspect_ratio=body.aspect_ratio, image_size=body.image_size)
     try:
@@ -171,7 +169,7 @@ async def images_submit(
             response_format=None, workflow=body.workflow,
             extra={IMAGE_FIELD: image_job_payload(request)},
             trace_id=trace_id, labels=body.labels, idempotency_key=idempotency_key,
-            priority=resolve_priority(body.priority, body.labels),
+            priority=resolve_priority(body.priority, body.labels), charge_request=True,
         )
     except IdempotencyConflict as exc:
         raise idempotency_conflict(exc) from exc
