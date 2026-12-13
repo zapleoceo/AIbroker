@@ -56,6 +56,11 @@ call is cancelled. If that row cannot be written, the hold is released instead, 
 carries billed usage: then the hold is kept. The Gemini image and speech transports attach the reported usage to the error with `with_billed_usage`, and `services/attempt.py` reads it with `billed_usage_of` (both in `providers/provider_errors.py`). Only a
 full database outage can still leave such a hold, with no automatic expiry.
 
+Queued speech (`/v1/speech/jobs`): after the send fence, a direct Google HTTP
+refusal of the generate call (400, 401, 402, 403, 404, 413, 422 or 429) books $0 and settles
+the hold, because Google bills no tokens for a 4xx. Every other failure after the send fence
+keeps its hold. See [api.md](api.md).
+
 Operational limits and review gates:
 
 - Migration 030 is prepared only. Drain old workers/in-flight requests before

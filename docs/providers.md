@@ -210,6 +210,11 @@ routing name in the tooltip.
 
 `gemini` is the only provider in the `speech` chain. Default model `gemini/gemini-3.8-flash-tts`, the newest non-preview TTS model in the `ListModels` of our keys on 2026-11-11; `gemini/gemini-3.8-flash-lite-tts` is pinnable with `model` as the cheaper option. Transport `gemini_tts` (`providers/gemini_tts.py`, raw HTTP, not LiteLLM): `generateContent` with `responseModalities: ["AUDIO"]` and `speechConfig.voiceConfig.prebuiltVoiceConfig.voiceName` for a prebuilt voice, or `speechConfig.voiceConfig.voice` for a replicated (cloned) voice id `voice_…` (`voice_config` / `is_replicated_voice` in the transport); the output is WAV, 24 kHz mono 16-bit PCM (verified live 2026-11-11). Paid keys only; the decision is recorded in [history/provider-choices.md](history/provider-choices.md). An answered reply with no audio books the usage Google reported, else `$0`.
 
+Queued speech (`/v1/speech/jobs`) treats a direct Google HTTP refusal (400, 401, 402, 403, 404,
+413, 422, 429) as unbilled: the attempt books $0, applies the ordinary key penalty and the job
+ends with `speech_request_refused`, with no retry on another key. Other failures keep the
+hold; see [api.md](api.md). Synchronous `/v1/speech` and the stream are unchanged.
+
 **Not live until the owner approves** (not part of the code change): add scope `llm:speech` to the paid gemini key labelled `demoniwwwe` and to the consuming project (SIM), optionally with a daily cost cap on that key. Until then `/v1/speech` returns `503`.
 
 ## Gemini Live (live, 2026-11-13)

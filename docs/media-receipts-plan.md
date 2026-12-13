@@ -209,6 +209,10 @@ after dispatch retain unsettled reservations (`started`/`uncertain`) and do not
 book the ordinary zero-cost error/refund policy. This is deliberately conservative,
 including post-fence HTTP refusals where payment/nonacceptance is not proven.
 
+Note 2026-12-13: the rule above is for media calls. Queued speech (`/v1/speech/jobs`) releases
+its hold on the Google HTTP refusals 400, 401, 402, 403, 404, 413, 422 and 429, which Google
+does not bill; see [api.md](api.md). Other post-fence speech failures still retain the hold.
+
 `record_usage` invokes `finalize` in the same transaction as actual cost, usage ID
 and reservation settlement. Failure rolls back all of those writes. `booked`
 reuses the stored usage ID on GET recovery and verifies the returned cost/binding;
