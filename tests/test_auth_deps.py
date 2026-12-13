@@ -119,8 +119,8 @@ async def test_require_admin_non_ascii_key_raises_401():
     assert exc.value.status_code == 401
 
 
-def test_owner_session_non_ascii_admin_header_raises_401():
+async def test_owner_session_non_ascii_admin_header_raises_401():
     req = _request({"x-admin-key": "ключ-é"})
     with pytest.raises(HTTPException) as exc:
-        require_owner_session(req)
+        await require_owner_session(req)
     assert exc.value.status_code == 401

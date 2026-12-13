@@ -110,8 +110,8 @@ Admin trail; rows are never updated, only deleted by retention (14 days for `cap
 | Column | Notes |
 |---|---|
 | `actor` | `admin` / `project:<name>` / `tg:<user_id>` / `dashboard` |
-| `action` | `project.create`, `key.create`, `cap_block`, `login.success`, ... (`vend` rows are historical — vending removed 2026-07-12) |
-| `target` | Free-form identifier |
+| `action` | `project.create`, `key.create`, `cap_block`, `login.success`, `session.revoke`, ... (`vend` rows are historical — vending removed 2026-07-12) |
+| `target` | Free-form identifier. For `login.success`: SHA-256 digest of the Telegram widget payload hash (marks the payload as used). For `session.revoke`: the logout cutoff as a Unix second; sessions issued at or before it are rejected |
 | `metadata` | JSONB |
 | `ip` | best-effort, from `X-Forwarded-For` or `client.host` |
 
