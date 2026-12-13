@@ -73,7 +73,9 @@ pinned to them are refused:
   `prompt_tokens_details.audio_tokens` (all prompt tokens if absent) are billed at
   `input_cost_per_audio_token` from LiteLLM's map, else `AUDIO_INPUT_USD_PER_M`:
   2.5-flash $1.00/M, 2.5-flash-lite $0.30/M, 3.1-flash-lite $0.50/M. The pre-call
-  reservation (`estimate_transcription_cost`) assumes 32 audio tokens/s.
+  reservation (`estimate_transcription_cost`) assumes 32 audio tokens/s. The audio
+  seconds it is sized from assume 16 kbps when `CONSERVATIVE_RESERVATIONS` is on (the
+  default), so the hold doubles; see [budget-reservations.md](budget-reservations.md).
 
 * Gemini TTS (`gemini/gemini-3.8-flash-tts`, `speech`, raw `generateContent` with `responseModalities: ["AUDIO"]`, 2026-11-11): $0.50/M text tokens in + $9.00/M audio tokens out. Audio is 25 tokens per second, about $0.0135 per minute of speech. Google list price through 2026-12-31; it doubles from 2027-01-01 to $1.00 in / $18.00 out per M. `gemini/gemini-3.8-flash-lite-tts` is $0.50 / $6.00 per M (about $0.009 per minute). The pre-call reservation (`estimate_speech_cost`) is estimated from the text length; the booked cost comes from the reported token counts. A reply with no audio that reports usage books that usage the same way; with no usage reported it books `$0`.
 

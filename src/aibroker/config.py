@@ -96,6 +96,9 @@ class Settings(BaseSettings):
     LIVE_MAX_SESSION_S: float = 540.0
     # The caller must send its `start` message this soon after the socket opens.
     LIVE_START_TIMEOUT_S: float = 10.0
+    # Upper-leaning pre-call holds (dense scripts, low-bitrate audio, live instructions and
+    # tools). Booked cost, prices and caps do not depend on it (docs/budget-reservations.md).
+    CONSERVATIVE_RESERVATIONS: bool = True
 
     # How long a request family stays pinned to the (provider, model, key) whose
     # provider-side prompt cache is warm (routing/affinity.py). Default 2h.

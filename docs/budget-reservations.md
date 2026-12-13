@@ -135,3 +135,42 @@ Operational gap: the ordinary autodeploy cannot guarantee steps2-4 itself. They
 need a separately approved maintenance execution with evidence before merge, or
 a reviewed deploy-orchestration change. This local preparation changes neither
 the production script nor CI and does not authorize production actions.
+
+## Conservative pre-call holds
+
+`CONSERVATIVE_RESERVATIONS` (default `true`; `false` restores the earlier holds)
+changes only the pre-call hold, the reservation taken before a call runs. Booked
+cost, prices, cap values, routing size filtering and size-ceiling learning are
+unchanged.
+
+- Audio transcription: `estimate_transcription_cost` sizes the held audio at
+  16 kbps instead of 32 kbps, so held seconds double. The booked-cost duration
+  fallback still assumes 32 kbps.
+- Chat: `reservation_prompt_tokens` counts ASCII at 4 chars/token, other Latin,
+  Greek and Cyrillic text (below U+0530) at 2 chars/token, and wider scripts
+  (CJK, Hangul, Thai, emoji, ...) at 1 char/token. The per-text count is
+  `conservative_text_tokens` (providers/context_limits.py). The hold is never below the
+  routing estimate, and tool declarations are included. Routing and size
+  learning keep `estimate_prompt_tokens`.
+- Live: `estimate_live_cost` adds the system instruction and tool declarations as
+  text input, counted once per 10 s of the session ceiling.
+
+Embeddings, decisions, TTS, image and video holds still use 4 chars/token.
+
+Measured effect on the hold (booked cost is not affected):
+
+- Short Russian chat: +1-3% (output tokens dominate the hold).
+- 20k-char Russian prompt: +28-52%; 20k-char CJK prompt: +100-188%.
+- One-minute voice file: the hold doubles (whisper-1 $0.006 to $0.012).
+- 25 MB upload: whisper-1 $0.66 to $1.31; gemini-3.5-transcribe $0.55 to $1.09.
+- Live, 540 s session with 3 tools: a 2k-char Russian system instruction $0.214
+  to $0.263 (+23%); 8k chars $0.385 (+80%); a 60k-char Russian system
+  instruction (the maximum) $1.43 (was $0.21).
+
+Consequence: with daily or key caps of about $1, a large upload or a Live call
+with a very long prompt can now be refused before the call, where it previously
+passed the cap check.
+
+These holds are still not strict upper bounds. Audio below 16 kbps (such as AMR
+or very low-bitrate Opus), very unusual text, and Live history re-billing can
+still exceed them.
