@@ -30,6 +30,7 @@ import contextlib
 import logging
 import os
 import time
+from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -103,6 +104,9 @@ _MAX_RETRIES = int(os.environ.get("JOB_MAX_RETRIES", "8"))
 # the same input (2026-10-04: ~36 attempts / 13 min for one job). One retry covers
 # the odd coin-flip empty; then the job fails with an honest message.
 _MAX_CONTENT_RETRIES = int(os.environ.get("JOB_MAX_CONTENT_RETRIES", "1"))
+# Worker deaths a transcription job survives: a re-run may be billed again. Only the
+# stale reclaim uses it; a failed attempt keeps the general budget.
+_TRANSCRIPTION_MAX_WORKER_DEATHS = 2
 # A `running` row whose worker died mid-call is re-queued after this long. Must
 # sit safely ABOVE the longest a live worker can hold a job: run_chat's own hard
 # backstop is _DEEP_CALL_TIMEOUT_S (19 min via asyncio.wait_for), so a live
@@ -203,32 +207,42 @@ def _backoff_s(retry_count: int) -> int:
 
 async def _requeue_stale_running() -> None:  # pragma: no cover
     """A `running` row past the stale window means its worker died mid-call
-    (a deploy/crash). Re-queue it (or error it if it's out of retries) so the
-    request isn't stuck forever. Idempotent; safe to run every tick.
+    (a deploy/crash). Re-queue it (or error it after too many dead workers) so
+    the request isn't stuck forever. Idempotent; safe to run every tick. The
+    limit is per capability (_max_worker_deaths) and compares `worker_deaths`
+    only; `retry_count` is still bumped, as for any run that must be repeated.
 
     Postgres-only (make_interval) — covered for real by the SKIP-LOCKED
     Postgres run: test_job_queue.py::test_requeue_stale_running_reclaims_dead_
     worker_job (skipif ON_SQLITE), invisible to the SQLite diff-cover run."""
     await _reconcile_stale_media()
     await _reconcile_stale_speech()
+    # CAST: Postgres would type a CASE made of bare parameters as text.
+    cap = ("CASE capability "
+           "  WHEN 'video' THEN CAST(:video AS INTEGER) "
+           "  WHEN 'image' THEN CAST(:image AS INTEGER) "
+           "  WHEN 'transcription' THEN CAST(:transcription AS INTEGER) "
+           "  ELSE CAST(:max AS INTEGER) END")
     async with get_session() as s:
         await s.execute(
             text(
                 "UPDATE deep_jobs SET "
-                "  status = CASE WHEN retry_count + 1 > :max THEN 'error' ELSE 'pending' END, "
-                "  error_message = CASE WHEN retry_count + 1 > :max "
+                f"  status = CASE WHEN worker_deaths + 1 > {cap} THEN 'error' ELSE 'pending' END, "
+                f"  error_message = CASE WHEN worker_deaths + 1 > {cap} "
                 "    THEN 'gave up after repeated worker deaths mid-run' ELSE error_message END, "
-                "  completed_at = CASE WHEN retry_count + 1 > :max THEN now() ELSE completed_at END, "
+                f"  completed_at = CASE WHEN worker_deaths + 1 > {cap} THEN now() ELSE completed_at END, "
                 "  started_at = NULL, "
-                "  retry_count = retry_count + 1 "
+                "  retry_count = retry_count + 1, "
+                "  worker_deaths = worker_deaths + 1 "
                 "WHERE status = 'running' AND capability NOT LIKE 'agent:%' "
                 "  AND capability <> 'speech' "
                 "  AND NOT EXISTS (SELECT 1 FROM media_dispatch m WHERE m.job_id=deep_jobs.id "
                 "    AND m.provider_id IS NOT NULL AND m.phase IN ('submitted','settled') "
-                "    AND (retry_count + 1 > :max OR error_message='reconciliation_manual_running')) "
+                f"    AND (worker_deaths + 1 > {cap} OR error_message='reconciliation_manual_running')) "
                 "  AND started_at < now() - make_interval(secs => :stale)"
             ),
-            {"max": _MAX_RETRIES, "stale": _STALE_RUNNING_S},
+            {**{c: _max_worker_deaths(c) for c in ("video", "image", "transcription")},
+             "max": _MAX_RETRIES, "stale": _STALE_RUNNING_S},
         )
 
 
@@ -261,8 +275,10 @@ async def _reconcile_stale_media() -> None:
             - timedelta(seconds=_STALE_RUNNING_S)))).all()
     for job in stale:
         if VIVIX_FIELD not in job.request:
-            await media_quarantine(job.id, job.started_at)
-            await media_wait(job.id, job.started_at, force=job.retry_count + 1 > _MAX_RETRIES)
+            await media_quarantine(job.id, job.started_at, worker_died=True)
+            # Same cap as the reclaim UPDATE, which skips a known receipt past it.
+            await media_wait(job.id, job.started_at, worker_died=True,
+                             force=job.worker_deaths + 1 > _max_worker_deaths("video"))
 
 
 @retry_stale_statement
@@ -434,6 +450,14 @@ async def _run_image_job(project: ProjectRow, req: dict[str, Any]):
 def _max_retries_for(capability: str) -> int | None:
     """Paid media lanes retry less than chat: each finished generation is billed."""
     return {"video": VIDEO_MAX_RETRIES, "image": IMAGE_MAX_RETRIES}.get(capability)
+
+
+def _max_worker_deaths(capability: str) -> int:
+    """How many dead workers a job survives before the stale reclaim gives up."""
+    if capability == "transcription":
+        return _TRANSCRIPTION_MAX_WORKER_DEATHS
+    cap = _max_retries_for(capability)
+    return _MAX_RETRIES if cap is None else cap
 
 
 async def _execute(row: DeepJobRow) -> None:  # pragma: no cover
@@ -806,6 +830,23 @@ async def _shutdown_inflight(inflight: set[asyncio.Task[Any]],
     await release_claimed_jobs()
 
 
+async def _run_sweep(name: str, sweep: Callable[[], Awaitable[object]],
+                     failures: _TickFailures) -> float:
+    """Run one maintenance sweep on its own: a failure never stops claiming or
+    another sweep. Returns 0.0, or the backoff before this sweep is worth retrying."""
+    try:
+        await sweep()
+    except Exception as e:  # noqa: BLE001 - a bad sweep must not kill the loop
+        wait, full = failures.failed()
+        if full:
+            log.exception("%s sweep failed (%d in a row): %s", name, failures.consecutive, e)
+        else:
+            log.warning("%s sweep failed (%d in a row): %s", name, failures.consecutive, e)
+        return wait
+    failures.ok()
+    return 0.0
+
+
 async def _dispatch(stop: asyncio.Event,
                     inflight: set[asyncio.Task[Any]]) -> None:  # pragma: no cover — loop harness
     """Forever: keep up to `_MAX_CONCURRENCY` jobs in flight, filling free slots
@@ -831,26 +872,30 @@ async def _dispatch(stop: asyncio.Event,
     log.info("job dispatcher started (concurrency=%d, idle poll=%.1fs, notify=%s)",
              _MAX_CONCURRENCY, idle_timeout, listener is not None)
     failures = _TickFailures()
+    requeue_failures, purge_failures = _TickFailures(), _TickFailures()
     while not stop.is_set():
         # Clear BEFORE claiming: a NOTIFY landing mid-pass re-sets it, so the
         # wait below returns immediately instead of losing that wake-up.
         wake.clear()
         claimed = 0
         extra_wait = 0.0
+        # Maintenance runs outside the claim's try: see _run_sweep.
+        if time.monotonic() - last_requeue >= _REQUEUE_STALE_EVERY_S:
+            wait = await _run_sweep("stale requeue", _requeue_stale_running, requeue_failures)
+            # After a failure the next run is due in `wait`, not a full period.
+            last_requeue = time.monotonic() - (_REQUEUE_STALE_EVERY_S - wait if wait else 0.0)
+        if time.monotonic() - last_sub_sweep >= _SUBSCRIPTION_SWEEP_EVERY_S:
+            await _sweep_subscription_first()   # never raises
+            last_sub_sweep = time.monotonic()
+        if listener is not None:          # Postgres-only (make_interval)
+            ticks_until_purge -= 1
+            if ticks_until_purge <= 0:
+                ticks_until_purge = _PURGE_EVERY_TICKS
+                for name, purge in (("job retention", purge_finished_jobs),
+                                    ("speech audio", speech_jobs._purge_speech_audio),
+                                    ("log retention", purge_old_logs)):
+                    await _run_sweep(name, purge, purge_failures)
         try:
-            if time.monotonic() - last_requeue >= _REQUEUE_STALE_EVERY_S:
-                await _requeue_stale_running()
-                last_requeue = time.monotonic()
-            if time.monotonic() - last_sub_sweep >= _SUBSCRIPTION_SWEEP_EVERY_S:
-                await _sweep_subscription_first()
-                last_sub_sweep = time.monotonic()
-            if listener is not None:          # Postgres-only (make_interval)
-                ticks_until_purge -= 1
-                if ticks_until_purge <= 0:
-                    ticks_until_purge = _PURGE_EVERY_TICKS
-                    await purge_finished_jobs()
-                    await speech_jobs._purge_speech_audio()
-                    await purge_old_logs()
             free = _MAX_CONCURRENCY - len(inflight)
             if free > 0:
                 for row in await _claim_batch(free):
