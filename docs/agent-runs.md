@@ -1133,6 +1133,9 @@ synced to its branch, not in a throwaway `run-<id>` workspace. Opt-in: the defau
 `Read(**),Glob(**),Grep(**),Edit(**),Write(**)` (scope `**`, no Bash). The caller cannot choose
 it. A refused entry (see `tool_problem`) disables the whole list: the run gets no tools, never a
 partial list. Codex gets no list; it stays sandboxed to the workspace as on the ephemeral path.
+The executor applies this list again at run start (`profile_tools` in `agent/executor_profile.py`):
+a non-ephemeral run gets it for `agent:claude` and none for `agent:codex`, whatever the stored
+request says. Only the ephemeral path still uses the request's `allowed_tools`.
 
 **Workspace.** `AGENT_EXECUTOR_WORKSPACE_ROOT/<project_key>` (default
 `/var/lib/aibroker/executor-workspaces/<project_key>`): one directory per project, kept after the
@@ -1142,14 +1145,21 @@ runs are discarded. A workspace whose `origin` is a different URL is refused
 (`workspace_sync_failed`).
 
 **Credentials.** `AGENT_EXECUTOR_REPOS` is JSON:
-`{"<key>": {"url": "https://github.com/owner/repo.git", "credential": "<name>", "branch": "master"}}`.
-`branch` defaults to `master`; `credential` is optional. The token is read from the file
-`AGENT_EXECUTOR_CREDENTIALS_DIR/<name>` (default `/run/secrets/aibroker-executor`) and handed only
-to that one git process through `GIT_CONFIG_COUNT` / `GIT_CONFIG_KEY_0` / `GIT_CONFIG_VALUE_0`
-env, as an http `extraheader`. It is never written to `.git/config`, the URL, argv, logs or
-events, so the CLI working in the same directory cannot read it there. A URL with userinfo, a
-scheme other than `https://` (or `file:///` for local tests), or a bad key, branch or credential
-name turns the profile off at load (logged as an error). Git failures expose only the exit code.
+`{"<key>": {"url": "git@github.com:owner/repo.git", "credential": "<name>", "branch": "master"}}`.
+`branch` defaults to `master`. No HTTPS and no PAT: `url` is an SSH remote of github.com in that
+form (or `file:///...` for local tests), and an SSH remote must name a `credential`. The credential
+is the repo's own write deploy key: the private key file `AGENT_EXECUTOR_CREDENTIALS_DIR/<name>`
+(default `/run/secrets/aibroker-executor`), a regular file (not a symlink), mode 0400 or 0600,
+owned by the worker user; otherwise the sync fails (`workspace_sync_failed`). Host keys are pinned
+in `AGENT_EXECUTOR_CREDENTIALS_DIR/known_hosts`, which must exist; `known_hosts` is reserved and
+cannot be a credential name. The key reaches only that one git process, through `GIT_SSH_COMMAND`
+(`ssh -F /dev/null -i <key> -o IdentitiesOnly=yes -o IdentityAgent=none -o BatchMode=yes
+-o StrictHostKeyChecking=yes -o UserKnownHostsFile=<known_hosts>`). It is never written to
+`.git/config`, the URL, the argv of the agent CLI, logs or events. Deploy keys are created per
+repository by the owner or coordinator: one key per repo, never shared between repos, and the
+private part lives only in that worker's own volume (one volume per worker x project). A URL
+outside the two forms above, or a bad key, branch or credential name, turns the profile off at
+load (logged as an error). Git failures expose only the exit code.
 `AGENT_EXECUTOR_GIT_TIMEOUT_S` bounds each git call.
 
 **Events.** `workspace.ready` (`WorkspaceReady`: `project_key`, `head_sha`, `branch`,
@@ -1174,8 +1184,8 @@ path or credential. Failures before the CLI starts end the run with `run.failed`
 
 **Code map.** `agent/executor_profile.py`: `ExecutorProfileRefused`, `ExecutorRepo`,
 `ExecutorProfileConfig`, `executor_profile_config`, `parse_repos`, `parse_tools`,
-`check_executor_submit`, `project_workspace_path`. `agent/executor_repo.py`: `ExecutorRepoError`,
-`SyncedRepo`, `credential_env`, `sync_project_repo`. `agent/run_workspace.py`: `RunWorkspace`,
+`check_executor_submit`, `profile_tools`, `project_workspace_path`. `agent/executor_repo.py`:
+`ExecutorRepoError`, `SyncedRepo`, `ssh_env`, `sync_project_repo`. `agent/run_workspace.py`: `RunWorkspace`,
 `open_run_workspace`, `prepare_run_workspace`, `close_run_workspace`. `agent/executor_capacity.py`:
 `ExecutorCapacity`, `project_key_in_flight`, `executor_capacity`. `agent/runs.py`:
 `ExecutorProjectBusy` (raised by `create_run` on the migration 035 index violation). `agent/events.py`:
@@ -1188,10 +1198,10 @@ path or credential. Failures before the CLI starts end the run with `run.failed`
 
 **Owner decisions before enabling.** Not done by this change:
 - (a) A dedicated broker project for Office, listed in `AGENT_EXECUTOR_PROJECT_IDS`.
-- (b) One fine-grained, repo-scoped GitHub token per repository (contents read; write only if
-  pushes are later allowed), placed as a 0400 file in a secrets mount. Never a shared key, never
-  committed, never in env.
-- (c) Network egress from the worker containers to `github.com:443` only. Today's compose does
+- (b) One write deploy key per repository, placed as a 0400 file `<name>` in the credentials
+  directory next to a pinned `known_hosts`. Never a shared key, never a token, never committed,
+  never in env.
+- (c) Network egress from the worker containers to `github.com:22` (SSH) only. Today's compose does
   not grant it, and this change does not alter it.
 - (d) A volume for `AGENT_EXECUTOR_WORKSPACE_ROOT` per worker container. The claude and codex
   workers must not share one root.

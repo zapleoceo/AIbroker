@@ -244,7 +244,8 @@ class Settings(BaseSettings):
     AGENT_FILES_IN_TABLE: bool = False
     # Profile "agent-executor" (docs/agent-runs.md#profile-agent-executor): off unless the owner
     # names the broker projects allowed to use it AND the repos it may clone. A credential is a
-    # NAME; its token is the file AGENT_EXECUTOR_CREDENTIALS_DIR/<name>, never an env value.
+    # NAME: the repo's own write deploy key is the file AGENT_EXECUTOR_CREDENTIALS_DIR/<name>
+    # (0400/0600, worker-owned), next to a pinned known_hosts; never an env value, never a PAT.
     AGENT_EXECUTOR_PROJECT_IDS: str = ""
     AGENT_EXECUTOR_WORKSPACE_ROOT: str = "/var/lib/aibroker/executor-workspaces"
     AGENT_EXECUTOR_REPOS: str = "{}"

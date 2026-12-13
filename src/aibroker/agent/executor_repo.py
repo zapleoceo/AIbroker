@@ -1,16 +1,17 @@
-"""Clone or update one project's repo inside its persistent workspace with a per-repo credential.
+"""Clone or update one project's repo inside its persistent workspace with a per-repo deploy key.
 
-The token is read from AGENT_EXECUTOR_CREDENTIALS_DIR/<credential name> and handed to the ONE git
-process through GIT_CONFIG_* environment entries: it is never written to .git/config, a remote
-URL, the argv, a log line or an event, so the agent CLI that later works in the same directory
-cannot read it there.
+The private key is the file AGENT_EXECUTOR_CREDENTIALS_DIR/<credential name> (a write deploy key
+of exactly that repository, owner decision 13.12) and reaches only the ONE git process through
+GIT_SSH_COMMAND: never .git/config, a remote URL, the argv of the agent CLI, a log line or an
+event. Host keys are pinned (AGENT_EXECUTOR_CREDENTIALS_DIR/known_hosts, StrictHostKeyChecking).
 """
 from __future__ import annotations
 
 import asyncio
-import base64
 import logging
 import os
+import shlex
+import stat
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -18,7 +19,7 @@ from aibroker.agent.executor_profile import ExecutorRepo
 
 log = logging.getLogger(__name__)
 
-_MAX_TOKEN_BYTES = 4096
+KNOWN_HOSTS = "known_hosts"
 
 
 class ExecutorRepoError(Exception):
@@ -32,23 +33,34 @@ class SyncedRepo:
     fresh_clone: bool
 
 
-def credential_env(credentials_dir: str, repo: ExecutorRepo) -> dict[str, str]:
-    """GIT_CONFIG_* entries carrying the repo's own token as an HTTP header (none for file://)."""
-    if repo.credential is None:
-        return {}
-    path = Path(credentials_dir) / repo.credential
+def _private_file(path: Path, what: str) -> Path:
+    """A regular file (not a symlink), unreadable by group/others, owned by this user."""
     try:
-        raw = path.read_bytes()[: _MAX_TOKEN_BYTES + 1]
+        info = path.lstat()
     except OSError as exc:
-        raise ExecutorRepoError(f"credential {repo.credential!r} is not readable") from exc
-    token = raw.decode("utf-8", "replace").strip()
-    if not token or len(raw) > _MAX_TOKEN_BYTES or any(c.isspace() for c in token):
-        raise ExecutorRepoError(f"credential {repo.credential!r} is empty or malformed")
-    basic = base64.b64encode(f"x-access-token:{token}".encode()).decode()
-    host = repo.url.split("//", 1)[1].split("/", 1)[0]
-    return {"GIT_CONFIG_COUNT": "1",
-            "GIT_CONFIG_KEY_0": f"http.https://{host}/.extraheader",
-            "GIT_CONFIG_VALUE_0": f"Authorization: Basic {basic}"}
+        raise ExecutorRepoError(f"{what} is not readable") from exc
+    if not stat.S_ISREG(info.st_mode):
+        raise ExecutorRepoError(f"{what} is not a regular file")
+    if os.name == "posix" and (info.st_mode & 0o077 or info.st_uid != os.getuid()):
+        raise ExecutorRepoError(f"{what} must be 0400/0600 and owned by the worker user")
+    return path
+
+
+def ssh_env(credentials_dir: str, repo: ExecutorRepo) -> dict[str, str]:
+    """GIT_SSH_COMMAND with the repo's own deploy key and pinned host keys (none for file://)."""
+    if repo.url.startswith("file://"):
+        return {}
+    if repo.credential is None:
+        raise ExecutorRepoError(f"repo {repo.project_key!r} names no deploy key")
+    root = Path(credentials_dir)
+    key = _private_file(root / repo.credential, f"deploy key {repo.credential!r}")
+    hosts = root / KNOWN_HOSTS
+    if not hosts.is_file():
+        raise ExecutorRepoError("pinned known_hosts is missing")
+    return {"GIT_SSH_COMMAND": " ".join([
+        "ssh", "-F", "/dev/null", "-i", shlex.quote(str(key)), "-o", "IdentitiesOnly=yes",
+        "-o", "IdentityAgent=none", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes",
+        "-o", f"UserKnownHostsFile={shlex.quote(str(hosts))}"])}
 
 
 def _git_env(extra: dict[str, str]) -> dict[str, str]:
@@ -81,7 +93,7 @@ async def sync_project_repo(workspace: Path, repo: ExecutorRepo, credentials_dir
     of an earlier run are discarded: the run starts from the remote branch, never from leftovers."""
     workspace.mkdir(parents=True, exist_ok=True, mode=0o700)
     os.chmod(workspace, 0o700)
-    env = _git_env(credential_env(credentials_dir, repo))
+    env = _git_env(ssh_env(credentials_dir, repo))
     fresh = not (workspace / ".git").is_dir()
     if fresh:
         if any(workspace.iterdir()):

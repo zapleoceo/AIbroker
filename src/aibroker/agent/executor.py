@@ -30,6 +30,7 @@ from aibroker.agent.codex_cli import CODEX_REFRESH_DUE_AFTER_S, CodexCLI, refres
 from aibroker.agent.codex_refresh_proof import PROOF as REFRESH_PROOF
 from aibroker.agent.codex_refresh_proof import RefreshProof
 from aibroker.agent.constants import project_allowed
+from aibroker.agent.executor_profile import profile_tools
 from aibroker.agent.images import collect_out_images
 from aibroker.agent.lock import Lease, StaleLease, check_fence, session_lock
 from aibroker.agent.policy import policy_violation
@@ -406,7 +407,8 @@ async def _drive_held_gate(run: AgentRunRow, job: DeepJobRow, adapter: AgentCLI,
         spec = AgentRunSpec(
             run_id=run_id, capability=run.capability, prompt=req["prompt"],
             workspace=workspace, account_id=run.account_id, session_id=run.resume_session_id,
-            allowed_tools=list(req.get("allowed_tools") or []), model=run.model,
+            allowed_tools=(list(req.get("allowed_tools") or []) if ws.ephemeral
+                           else profile_tools(run.capability)), model=run.model,
             attachments=attached,
             client_tools=list((req.get("client_job") or {}).get("tools") or []),
             tool_choice=(req.get("client_job") or {}).get("tool_choice"),

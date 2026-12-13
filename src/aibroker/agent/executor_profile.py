@@ -23,7 +23,8 @@ PROJECT_KEY_PATTERN = r"^[a-z0-9][a-z0-9_-]{0,62}$"
 _KEY = re.compile(PROJECT_KEY_PATTERN)
 _NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,62}$")
 _BRANCH = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_./-]{0,99}$")
-_URL = re.compile(r"^(https://[A-Za-z0-9.-]+/[A-Za-z0-9_./-]+|file:///[^\s]+)$")
+# a deploy-key SSH remote of github.com only (owner decision 13.12: no PAT); file:// for tests
+_URL = re.compile(r"^(git@github\.com:[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+\.git|file:///[^\s]+)$")
 
 
 class ExecutorProfileRefused(Exception):
@@ -69,9 +70,10 @@ def parse_repos(raw: str) -> dict[str, ExecutorRepo]:
                                 branch=spec.get("branch", "master"))
             if not (_KEY.match(key) and _URL.match(repo.url) and _BRANCH.match(repo.branch)):
                 raise ValueError(f"repo {key!r}: bad key, url or branch")
-            if "@" in repo.url.split("//", 1)[1].split("/", 1)[0]:
-                raise ValueError(f"repo {key!r}: the url must not carry a credential")
-            if repo.credential is not None and not _NAME.match(repo.credential):
+            if repo.url.startswith("git@") and repo.credential is None:
+                raise ValueError(f"repo {key!r}: an ssh remote needs its deploy key name")
+            if repo.credential is not None and (not _NAME.match(repo.credential)
+                                                or repo.credential == "known_hosts"):
                 raise ValueError(f"repo {key!r}: bad credential name")
             out[key] = repo
         return out
@@ -113,7 +115,16 @@ def check_executor_submit(cfg: ExecutorProfileConfig, project_id: int, capabilit
     if allowed_tools:
         raise ExecutorProfileRefused(422, "agent-executor runs use the profile's tool list; "
                                           "allowed_tools must be empty")
-    return [] if capability == "agent:codex" else list(cfg.allowed_tools)
+    return profile_tools(capability, cfg)
+
+
+def profile_tools(capability: str, cfg: ExecutorProfileConfig | None = None) -> list[str]:
+    """The server-side tool list of an agent-executor run, whatever the stored request
+    says: the executor applies it again at start, so a request written around the
+    submit check cannot widen it. Codex gets none (sandboxed by its own profile)."""
+    if capability == "agent:codex":
+        return []
+    return list((cfg or executor_profile_config()).allowed_tools)
 
 
 def project_workspace_path(root: str, project_key: str) -> Path:
