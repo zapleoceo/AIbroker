@@ -97,7 +97,10 @@ def _category(exc: Exception, provider: str | None) -> tuple[str, bool]:
 
 
 def public_error(exc: Exception, provider: str) -> str:
-    """A failed call for a client: provider, class, status, retryable, request id."""
+    """A failed call for a client: provider, class, status, retryable, request id. An error
+    the broker wrote itself (`public_message`) is already safe and says what to fix."""
+    if getattr(exc, "public_message", False):
+        return str(exc)
     category, retryable = _category(exc, provider or None)
     status = http_status_of(exc)
     request_id = current_request_id()

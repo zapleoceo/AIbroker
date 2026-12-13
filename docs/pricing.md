@@ -23,6 +23,34 @@ numbers here are what a PAID key would be charged. Code: `providers/pricing.py`
 
 The usage write after a successful paid call runs as its own tracked task behind `asyncio.shield` (`services/attempt.py`). The provider has already billed, so the ledger row lands even if the client disconnects: the cancel is raised at once and does not wait for the write, which completes in the background. A failed background write is logged with `log.error` (key, project, model).
 
+## Unpriced models on paid keys (`REFUSE_UNPRICED_PAID_CALLS`)
+
+A call on a `paid` key whose model has no price would reserve and book $0, so no cost cap
+would ever apply to it. With `REFUSE_UNPRICED_PAID_CALLS=true` (the default) it is refused
+before any provider request: `UnpricedModelError` (`services/attempt.py`) names the model.
+The refusal writes a `usage_log` row with `status=error`, `error_kind=UnpricedModel`,
+`http_status` NULL and $0; no hold is taken and the key is not penalised. `free` and `trial`
+keys are not affected, and recovery of an already submitted media job (`reserve=False`) is
+not refused. Set the variable to `false` to restore the old behaviour.
+
+"Has a price" is `has_known_price(model)` (`providers/cost.py`):
+
+* registry pricing `free` / `local` is a declared $0 and counts as a price;
+* `override` and `per_minute` need a non-zero registry rate;
+* `litellm` needs a non-zero LiteLLM token rate. A 0/0 LiteLLM answer is not a price:
+  LiteLLM answers 0/0 for an unknown model of a known provider instead of failing, so
+  `is_priced` cannot detect this case.
+
+Operational note: every model in a walk (chain) has a price. The pin-only models below have
+no price in the LiteLLM map bundled with the pinned `litellm==1.103.2`, so they are priced
+only from LiteLLM's remote price map, fetched at start-up. If that fetch fails, paid calls
+pinned to them are refused:
+
+* anthropic/claude-fable-5-2, anthropic/claude-haiku-5-5, anthropic/claude-opus-5-5,
+  anthropic/claude-sonnet-5-5
+* openai/gpt-6-luna, openai/gpt-6.1-terra, openai/gpt-6.2-astra, openai/gpt-6.2-sol
+* cloudflare/@cf/thinkingmachines/inkling-2-small
+
 ## Cached tokens
 
 `_cache_tokens(usage)` returns (read, write) as the SUBSET of `prompt_tokens`:
@@ -45,9 +73,11 @@ The usage write after a successful paid call runs as its own tracked task behind
   `prompt_tokens_details.audio_tokens` (all prompt tokens if absent) are billed at
   `input_cost_per_audio_token` from LiteLLM's map, else `AUDIO_INPUT_USD_PER_M`:
   2.5-flash $1.00/M, 2.5-flash-lite $0.30/M, 3.1-flash-lite $0.50/M. The pre-call
-  reservation (`estimate_transcription_cost`) assumes 32 audio tokens/s.
+  reservation (`estimate_transcription_cost`) assumes 32 audio tokens/s. The audio
+  seconds it is sized from assume 16 kbps when `CONSERVATIVE_RESERVATIONS` is on (the
+  default), so the hold doubles; see [budget-reservations.md](budget-reservations.md).
 
-* Gemini TTS (`gemini/gemini-3.8-flash-tts`, `speech`, raw `generateContent` with `responseModalities: ["AUDIO"]`, 2026-11-11): $0.50/M text tokens in + $9.00/M audio tokens out. Audio is 25 tokens per second, about $0.0135 per minute of speech. Google list price through 2026-12-31; it doubles from 2027-01-01 to $1.00 in / $18.00 out per M. `gemini/gemini-3.8-flash-lite-tts` is $0.50 / $6.00 per M (about $0.009 per minute). The pre-call reservation (`estimate_speech_cost`) is estimated from the text length; the booked cost comes from the reported token counts.
+* Gemini TTS (`gemini/gemini-3.8-flash-tts`, `speech`, raw `generateContent` with `responseModalities: ["AUDIO"]`, 2026-11-11): $0.50/M text tokens in + $9.00/M audio tokens out. Audio is 25 tokens per second, about $0.0135 per minute of speech. Google list price through 2026-12-31; it doubles from 2027-01-01 to $1.00 in / $18.00 out per M. `gemini/gemini-3.8-flash-lite-tts` is $0.50 / $6.00 per M (about $0.009 per minute). The pre-call reservation (`estimate_speech_cost`) is estimated from the text length; the booked cost comes from the reported token counts. A reply with no audio that reports usage books that usage the same way; with no usage reported it books `$0`.
 
 * Gemini Live (`gemini/gemini-3.8-live`, `live`, WebSocket BidiGenerateContent, 2026-11-13): $0.75/M text tokens in, $4.50/M text tokens out, $3.00/M audio tokens in, $12.00/M audio tokens out. Audio rates are ~$0.005/min of input speech heard (~30 input tokens/s), ~$0.018/min of output speech spoken (~25 output tokens/s). Google list price (2026-11-13). The same prices apply to `gemini/gemini-4-live` (pinnable on `live`, 2026-12-06). The pre-call reservation (`estimate_live_cost`) assumes the session runs at full capacity (both sides speaking continuously) for the session ceiling (`LIVE_MAX_SESSION_S`=540 s); the booked cost (`live_cost`) is computed per audio direction (input and output separately) as the larger of (tokens reported by Google's usageMetadata plus a local estimate of the audio no frame covers) and a local estimate for the whole session. A usageMetadata frame clears a direction's uncovered count only if it reports audio tokens for that direction. Once a turn's output audio is reported, the rest of that turn's output (until turnComplete or interrupted) is covered and not added again; a frame arriving after the turn ended covers nothing of the next turn (seconds of PCM x 32 tok/s in, x 25 tok/s out; `GeminiLiveSession.billed_usage()`, `PcmBytes`). Text tokens are only as reported, split by modality (`LiveUsage.text_in`, `audio_in`, `text_out`, `audio_out`). A call cut off by hang-up or the time limit is still booked; the 32 tok/s input constant is above Google's implied ~28-30, so booked input audio may be slightly over-estimated. See `providers/gemini_live.py`.
 
@@ -59,7 +89,7 @@ The usage write after a successful paid call runs as its own tracked task behind
 * `gemini/gemini-3-pro-image` (Nano Banana Pro): $2.00/M text input, $120/M image output. 1K and 2K are 1120 tokens (about $0.134), 4K 2000 tokens (about $0.24).
 * `gemini/gemini-3.1-flash-lite-image` (Nano Banana 2 Lite): $0.25/M text input, $30/M image output, not tuned for several references.
 
-Standard-tier list prices, Google pricing page 2026-11. Reference images are input tokens. Cost is prompt tokens x input price + (candidate + thought tokens) x image output price, an upper bound from the reported usage. The pre-call reservation (`estimate_image_cost`) is only an estimate; the booked cost is `image_cost`. A live 1K call with two PNG references (544 prompt and 1429 candidate tokens) cost about $0.086. Paid keys only.
+Standard-tier list prices, Google pricing page 2026-11. Reference images are input tokens. Cost is prompt tokens x input price + (candidate + thought tokens) x image output price, an upper bound from the reported usage. The pre-call reservation (`estimate_image_cost`) is only an estimate; the booked cost is `image_cost`. A reply with no image that reports `usageMetadata` books the reported tokens at the same prices (no size-table fallback); without reported usage it books `$0`. A live 1K call with two PNG references (544 prompt and 1429 candidate tokens) cost about $0.086. Paid keys only.
 
 ## Gemini pinned text models (2026-11-21)
 
@@ -123,6 +153,7 @@ price. Free models are marked `pricing="free"` in `providers/provider_specs/` (r
 - `audio_input_rate(model)` — USD per audio input token (LiteLLM map, else `AUDIO_INPUT_USD_PER_M`).
 - `audio_surcharge(model, audio_tokens)` — extra cost of audio tokens over the text rate.
 - `is_priced(model)` — whether LiteLLM's map (incl. our `register_model` entries) knows the model; used by the pricing regression test.
+- `has_known_price(model)` (in `providers/cost.py`) — whether a call on `model` has a real price; used to refuse unpriced paid calls (see "Unpriced models on paid keys" above).
 
 ## 2026-10-10 — OpenRouter decision / free models re-confirmed
 

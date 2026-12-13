@@ -9,6 +9,9 @@ check every key/project/global limit against settled spend and unresolved holds.
 The explicit free-tier zero-estimate bypass remains. `known_free_model` exempts
 the special paid cap-0 refusal only; it does not bypass an already exceeded cap.
 Unknown provider prices are not inferred from this accounting mechanism.
+For a `paid` key, a call on a model with no known price is refused before this path
+(`UnpricedModelError`, `REFUSE_UNPRICED_PAID_CALLS`; see [pricing.md](pricing.md)), so
+it reserves nothing.
 
 `admit_ordinary` acquires `lock_budget`, reloads the key, checks daily/monthly key
 and project limits and the global daily limit, then inserts the hold and updates
@@ -42,13 +45,28 @@ after acquiring the budget and key locks. Booking samples `budget_now` after
 the budget lock and binds the same UTC timestamp/date/month to usage and counters.
 It does not use PostgreSQL transaction-start `CURRENT_DATE`/`now()` for money
 windows, because a lock wait can cross midnight or the start of a month.
-Ordinary answered failures still book zero, as before; ordinary cancellation
-refunds. This preserves existing invoice-reconciliation policy for answerless
+Ordinary answered failures still book zero, as before, except a Gemini image or speech
+reply answered with `usageMetadata` but no usable result, which books the tokens Google
+counted (see [api.md](api.md)); ordinary cancellation refunds. This preserves existing invoice-reconciliation policy for answerless
 timeouts. Vivix ambiguous submissions instead retain their hold until verified
 reconciliation, and never retry POST automatically.
-A failed attempt's $0 settlement row is written even if penalizing the key raises or the
-call is cancelled. If that row cannot be written, the hold is released instead. Only a
+A failed attempt's settlement row (`$0`, or the billed usage of an answered Gemini image or speech
+reply with no result) is written even if penalizing the key raises or the
+call is cancelled. If that row cannot be written, the hold is released instead, unless the row
+carries billed usage: then the hold is kept. The Gemini image and speech transports attach the reported usage to the error with `with_billed_usage`, and `services/attempt.py` reads it with `billed_usage_of` (both in `providers/provider_errors.py`). Only a
 full database outage can still leave such a hold, with no automatic expiry.
+
+Queued speech (`/v1/speech/jobs`): after the send fence, a direct Google HTTP
+refusal of the generate call (400, 401, 402, 403, 404, 413, 422 or 429) books $0 and settles
+the hold, because Google bills no tokens for a 4xx. Every other failure after the send fence
+keeps its hold. See [api.md](api.md).
+
+Video (queued `/v1/video/jobs`): a Gemini create answered directly with HTTP 400, 401, 402,
+403, 404, 413, 422 or 429 is documented as unbilled and books $0. Any other create failure
+(5xx, 408, 409, 499, timeout, broken connection) keeps the hold. Any error after an accepted
+create keeps the hold, and the job is reconciled by GET only. HeyGen keeps the hold after
+every error following its create, since no status is documented as unbilled. Vivix
+ambiguous submissions are unchanged. See [api.md](api.md) and [heygen-video.md](heygen-video.md).
 
 Operational limits and review gates:
 
@@ -129,3 +147,42 @@ Operational gap: the ordinary autodeploy cannot guarantee steps2-4 itself. They
 need a separately approved maintenance execution with evidence before merge, or
 a reviewed deploy-orchestration change. This local preparation changes neither
 the production script nor CI and does not authorize production actions.
+
+## Conservative pre-call holds
+
+`CONSERVATIVE_RESERVATIONS` (default `true`; `false` restores the earlier holds)
+changes only the pre-call hold, the reservation taken before a call runs. Booked
+cost, prices, cap values, routing size filtering and size-ceiling learning are
+unchanged.
+
+- Audio transcription: `estimate_transcription_cost` sizes the held audio at
+  16 kbps instead of 32 kbps, so held seconds double. The booked-cost duration
+  fallback still assumes 32 kbps.
+- Chat: `reservation_prompt_tokens` counts ASCII at 4 chars/token, other Latin,
+  Greek and Cyrillic text (below U+0530) at 2 chars/token, and wider scripts
+  (CJK, Hangul, Thai, emoji, ...) at 1 char/token. The per-text count is
+  `conservative_text_tokens` (providers/context_limits.py). The hold is never below the
+  routing estimate, and tool declarations are included. Routing and size
+  learning keep `estimate_prompt_tokens`.
+- Live: `estimate_live_cost` adds the system instruction and tool declarations as
+  text input, counted once per 10 s of the session ceiling.
+
+Embeddings, decisions, TTS, image and video holds still use 4 chars/token.
+
+Measured effect on the hold (booked cost is not affected):
+
+- Short Russian chat: +1-3% (output tokens dominate the hold).
+- 20k-char Russian prompt: +28-52%; 20k-char CJK prompt: +100-188%.
+- One-minute voice file: the hold doubles (whisper-1 $0.006 to $0.012).
+- 25 MB upload: whisper-1 $0.66 to $1.31; gemini-3.5-transcribe $0.55 to $1.09.
+- Live, 540 s session with 3 tools: a 2k-char Russian system instruction $0.214
+  to $0.263 (+23%); 8k chars $0.385 (+80%); a 60k-char Russian system
+  instruction (the maximum) $1.43 (was $0.21).
+
+Consequence: with daily or key caps of about $1, a large upload or a Live call
+with a very long prompt can now be refused before the call, where it previously
+passed the cap check.
+
+These holds are still not strict upper bounds. Audio below 16 kbps (such as AMR
+or very low-bitrate Opus), very unusual text, and Live history re-billing can
+still exceed them.

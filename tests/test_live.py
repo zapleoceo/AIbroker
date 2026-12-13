@@ -536,7 +536,20 @@ async def test_call_books_the_real_cost_and_returns_the_transcript(monkeypatch):
     assert (kw["capability"], kw["status"], kw["workflow"]) == ("live", "ok", "call")
     assert kw["cost_usd"] == pytest.approx(gl.live_cost(MODEL, session.usage))
     assert reserve.await_args.kwargs["estimated_cost"] == pytest.approx(
-        gl.estimate_live_cost(MODEL, 540))
+        gl.estimate_live_cost(MODEL, 540, system="Ты Марина"))
+
+
+@pytest.mark.parametrize("on", [True, False])
+async def test_the_hold_counts_instructions_and_tools_when_conservative(monkeypatch, on):
+    monkeypatch.setattr(svc.get_settings(), "CONSERVATIVE_RESERVATIONS", on)
+    reserve = AsyncMock(return_value=None)
+    _wire(monkeypatch, picks=[_paid_key()], opener=AsyncMock(return_value=FakeSession()),
+          reserve=reserve)
+    tools = [{"name": "hang_up", "description": "d" * 300, "parameters": {}}]
+    await svc.run_live(project=PROJECT, req=_req(tools=tools), client=FakeCaller(hang=True))
+    expected = (gl.estimate_live_cost(MODEL, 540, system="Ты Марина", tools=tools) if on
+                else gl.estimate_live_cost(MODEL, 540))
+    assert reserve.await_args.kwargs["estimated_cost"] == pytest.approx(expected)
 
 
 async def test_a_key_that_cannot_connect_is_skipped(monkeypatch):

@@ -25,7 +25,7 @@ API or a claim of provider-side exactly-once execution. Vivix remains disabled.
 - `video_service.run_video` and `speech_service.run_speech` rotate paid keys after
   failed attempts. Video also has dispatcher retries; job_queue stale recovery
   requeues non-agent jobs. Broker request dedup alone does not prevent these calls.
-- Ordinary Attempt errors book zero/refund and cancellation refunds. A durable
+- Ordinary Attempt errors book zero/refund (except answered Gemini image/speech replies with reported usage, which book that usage) and cancellation refunds. A durable
   media submission with an uncertain upstream outcome needs a distinct policy
   retaining its reservation. Do not silently change all existing providers.
 
@@ -67,6 +67,11 @@ reservation ID. Only the worker that wins that transition may call POST. Do not
 hold a DB transaction across network IO. Recovered `submitting` means `unknown`,
 even if the process may have died before sending: availability is sacrificed
 when a second charge cannot be ruled out. No automatic reset to prepared.
+
+Note (2026-12-13): one exception. A Gemini video create answered directly with HTTP 400,
+401, 402, 403, 404, 413, 422 or 429 is documented as unbilled. After a $0 booking the fence
+is lifted (`MediaDispatch.reopen`, phase back to `prepared`). Every other failure after the
+fence keeps the hold as described above.
 
 For video, split transport submission from polling/download. Save the returned
 provider interaction ID before continuing; `submitted` recovery performs GET
@@ -208,6 +213,10 @@ does not reserve again or pick a replacement key/model. Exceptions/cancellation
 after dispatch retain unsettled reservations (`started`/`uncertain`) and do not
 book the ordinary zero-cost error/refund policy. This is deliberately conservative,
 including post-fence HTTP refusals where payment/nonacceptance is not proven.
+
+Note 2026-12-13: the rule above is for media calls. Queued speech (`/v1/speech/jobs`) releases
+its hold on the Google HTTP refusals 400, 401, 402, 403, 404, 413, 422 and 429, which Google
+does not bill; see [api.md](api.md). Other post-fence speech failures still retain the hold.
 
 `record_usage` invokes `finalize` in the same transaction as actual cost, usage ID
 and reservation settlement. Failure rolls back all of those writes. `booked`

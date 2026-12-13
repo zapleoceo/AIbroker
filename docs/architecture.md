@@ -381,7 +381,9 @@ its API process and sleeps on it. Three things set the event:
 - **Per-process sweep (safety net).** While anyone waits, one query per second checks all ids being
   waited on for a terminal status. It catches transitions written by paths that do not publish
   (stale-run reaper, agent runs, media reconciliation) and Redis outages. Its cost is bounded per process,
-  not per waiter, and it does not run when nobody waits.
+  not per waiter, and it does not run when nobody waits. The sweep and the Redis subscriber are each
+  started only if not already running: one shared task per process, never restarted by new waiters.
+  Without `REDIS_URL` only the sweep runs.
 - **Lost wake-up guard.** A waiter registers its events first and only then does the one DB re-check,
   so a transition that lands in between is caught by that check.
 
@@ -391,11 +393,16 @@ already sets on these paths, so no nginx change is needed.
 
 **Code map.** `wait_any()` registers an `asyncio.Event` for each id, then re-checks the DB once, and sleeps
 until an event fires or the wait ends. `publish_terminal()` is called by `deep_jobs._finish` and publishes
-the id on Redis (it also wakes local waiters directly). `terminal_ids()` is the one-query status check used
-by the waiter and by the sweep. `TooManyWaiters` is raised when a project holds `MAX_WAITERS_PER_PROJECT`
+the id on Redis (it also wakes local waiters directly). `terminal_ids()` is the status check used
+by the waiter and by the sweep; it queries in batches of 10,000 ids (asyncpg caps one statement at 32767 bind parameters). `TooManyWaiters` is raised when a project holds `MAX_WAITERS_PER_PROJECT`
 open waits and maps to HTTP 429. `get_jobs()` is the batch form of `get_job`, used by `POST /v1/jobs/wait`.
 The route handler `jobs_wait` (in `routes/proxy.py`) takes the request model `JobsWaitRequest` and returns
 `JobsWaitResponse`.
+
+**Response budget.** The route reads the listed jobs with `get_jobs(results=False)`, which leaves
+`result_text`/`result_meta` unloaded; `over_budget()` then decides, from sizes computed in the database,
+which finished jobs fit one `POST /v1/jobs/wait` response (16 MiB, `MAX_RESPONSE_BYTES`), and only those
+results are loaded.
 
 
 ## Tests & CI

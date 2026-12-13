@@ -23,13 +23,15 @@ from datetime import UTC, datetime, timedelta
 from enum import Enum, auto
 from typing import Any
 
+from aibroker.config import get_settings
 from aibroker.crypto import decrypt
 from aibroker.db.engine import get_session
 from aibroker.db.models import ApiKeyRow, ProjectRow
 from aibroker.providers.context_limits import is_too_large_error
-from aibroker.providers.cost import bills_on_free_key
+from aibroker.providers.cost import bills_on_free_key, has_known_price
 from aibroker.providers.observations import record_too_large
 from aibroker.providers.provider_errors import (
+    billed_usage_of,
     classify_provider_error,
     http_status_of,
     is_model_unavailable,
@@ -181,6 +183,17 @@ async def _penalize(key: ApiKeyRow, exc: Exception, *, capability: str | None = 
     return kind
 
 
+class UnpricedModelError(RuntimeError):
+    """A paid-tier call refused because nothing prices its model."""
+
+    public_message = True   # the broker's own text: public_error passes it through
+
+    def __init__(self, model: str) -> None:
+        self.model = model
+        super().__init__(f"model {model!r} has no price, so no cost cap could apply to it: "
+                         "paid call refused (REFUSE_UNPRICED_PAID_CALLS)")
+
+
 @dataclass(frozen=True)
 class Rejection:
     """A billed-but-unusable answer found by a quality gate (`Attempt.check`)."""
@@ -237,10 +250,11 @@ async def _record_error(
     capability: str, workflow: str | None, exc: Exception,
     reservation_id: str | None = None,
 ) -> None:
-    """Book a failed attempt in usage_log. A failed attempt always books $0
-    (the reservation is fully released): answerless calls must not consume
-    admission budget reserved for ANSWERS; real upstream timeout spend is
-    reconciled against the provider invoice out-of-band (2026-07-12 / 07-16).
+    """Book a failed attempt in usage_log. An answerless attempt books $0
+    (the reservation is fully released): it must not consume admission budget
+    reserved for ANSWERS; real upstream timeout spend is reconciled against the
+    provider invoice out-of-band (2026-07-12 / 07-16). An attempt the provider
+    answered with usage but no usable result (`billed_usage_of`) books that usage.
 
     `http_status` is the status the provider REALLY returned (None when the
     exception carries none: timeouts, network errors). It used to be fabricated
@@ -249,10 +263,14 @@ async def _record_error(
     now rides `status` (ok|rate_limit|auth_fail|error): cooldown counts
     `status = 'rate_limit'` rows (plus legacy http_status=429 rows)."""
     kind = classify_provider_error(exc, provider)
+    billed = billed_usage_of(exc)
     await record_usage(
         api_key_id=key.id, project_id=project.id, lease_id=None,
         provider=provider, model=model, capability=capability,
-        workflow=workflow, tokens_in=0, tokens_out=0, cost_usd=0.0,
+        workflow=workflow,
+        tokens_in=billed["tokens_in"] if billed else 0,
+        tokens_out=billed["tokens_out"] if billed else 0,
+        cost_usd=_billed_cost(key, billed, model=model) if billed else 0.0,
         latency_ms=None, status=_STATUS_BY_KIND.get(kind, "error"),
         error_kind=type(exc).__name__, http_status=http_status_of(exc),
         request_id=current_request_id(),
@@ -261,14 +279,15 @@ async def _record_error(
 
 
 async def _book_failed_attempt(a: Attempt, exc: Exception) -> None:
-    """The $0 row that settles a failed attempt's hold. If the row cannot be written the hold
-    is released instead: a held reservation counts against the caps with no expiry."""
+    """The row that settles a failed attempt's hold. If an unbilled row cannot be written the
+    hold is released instead: a held reservation counts against the caps with no expiry. A
+    billed one keeps the hold, like any answered call."""
     try:
         await _record_error(key=a.key, project=a.project, provider=a.provider, model=a.model,
                             capability=a.capability, workflow=a.workflow, exc=exc,
                             reservation_id=a.reservation_id)
     except Exception:
-        if a.reservation_id is not None:
+        if a.reservation_id is not None and billed_usage_of(exc) is None:
             await _release_reservation(a.key, a.estimated_cost, a.reservation_id)
         raise
 
@@ -310,7 +329,7 @@ async def _failure_verdict(a: Attempt, exc: Exception) -> Flow:
                  a.est_tokens, current_request_id(), _scrub_secrets(str(exc))[:600])
         return Flow.NEXT_PROVIDER  # bigger keys won't help
     log.warning("provider %s key %s failed (%s) request_id=%s: %s", a.provider, a.key.label,
-                kind, current_request_id(), exc)
+                kind, current_request_id(), _scrub_secrets(str(exc))[:600])
     return Flow.NEXT_KEY
 
 
@@ -331,6 +350,21 @@ async def _block_on_cap(a: Attempt, e: CostGuardError) -> Flow:
     if e.kind in ("project", "global"):
         return Flow.BUDGET_EXHAUSTED
     return a.cap_flow
+
+
+async def _refuse_unpriced(a: Attempt) -> AttemptResult:
+    """Book the refusal like a cap block ($0, visible in the usage view). No provider
+    request, no hold, no key penalty; NEXT_KEY because a free sibling may serve it."""
+    error = UnpricedModelError(a.model)
+    log.warning("provider %s key %s: %s", a.provider, a.key.label, error)
+    await record_usage(
+        api_key_id=a.key.id, project_id=a.project.id, lease_id=None,
+        provider=a.provider, model=a.model, capability=a.capability,
+        workflow=a.workflow, tokens_in=0, tokens_out=0, cost_usd=0.0,
+        latency_ms=None, status="error", error_kind="UnpricedModel",
+        http_status=None, request_id=current_request_id(),
+    )
+    return AttemptResult(Flow.NEXT_KEY, error=error, provider=a.provider)
 
 
 async def _record_rejection(a: Attempt, rej: Rejection, meta: dict[str, Any]) -> None:
@@ -359,6 +393,9 @@ async def run_attempt(a: Attempt) -> AttemptResult:
     """Run one key attempt to a verdict (see module docstring)."""
     a.reservation_id = a.recovered_reservation
     if a.reserve:
+        if (a.key.tier == "paid" and get_settings().REFUSE_UNPRICED_PAID_CALLS
+                and not has_known_price(a.model)):
+            return await _refuse_unpriced(a)
         try:
             spec = model_spec(a.model)
             a.reservation_id = await reserve_cost(api_key=a.key, project=a.project,
@@ -379,7 +416,10 @@ async def run_attempt(a: Attempt) -> AttemptResult:
         payload, meta = await a.call(plain)
         meta["cost_usd"] = _billed_cost(a.key, meta, model=a.model)
     except BaseException as e:  # noqa: BLE001 — classify, cool the key, try next
-        if a.media_dispatch is not None and await a.media_dispatch.started():
+        fenced = a.media_dispatch is not None and await a.media_dispatch.started()
+        # A create the provider refused and documents as unbilled is an ordinary failure.
+        refused = fenced and getattr(e, "unbilled_rejection", False)
+        if fenced and not refused:
             from aibroker.services.media_dispatch import MediaUnknown
             await a.media_dispatch.uncertain()
             if not isinstance(e, Exception):
@@ -395,7 +435,11 @@ async def run_attempt(a: Attempt) -> AttemptResult:
             if a.reservation_id is not None:
                 await _release_reservation(a.key, a.estimated_cost, a.reservation_id)
             raise
-        return AttemptResult(await _handle_call_error(a, e), error=e, provider=a.provider)
+        flow = await _handle_call_error(a, e)
+        if refused:
+            # After the $0 booking, so that a crash in between leaves the job fenced.
+            await a.media_dispatch.reopen()
+        return AttemptResult(flow, error=e, provider=a.provider)
     # Keep the hold through the quality gate and booking. record_usage swaps it
     # for real spend atomically; a failure leaves a conservative durable hold.
 

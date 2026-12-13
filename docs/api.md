@@ -75,7 +75,7 @@ adaptive cooldowns), so a CDN/browser must never cache a snapshot.
 | `POST` | `/v1/jobs?capability=<cap>` | `ChatRequest` (+ `key_tier`) | `JobSubmitResponse` (async — `202` + `job_id`). **The way to do chat.** |
 | `GET` | `/v1/jobs/{job_id}` | — | `JobResponse` (poll: `pending`\|`done`\|`error`\|`cancelled`; also `trace_id`, `labels`) |
 | `GET` | `/v1/jobs/{job_id}?wait=<seconds>` | — | same `JobResponse` as the plain poll; long poll: returns as soon as the job is terminal, else the pending state after `wait` s (optional, number ≥ 0, clamped to 25; default 0 = immediate). See "Long-poll job results" |
-| `POST` | `/v1/jobs/wait` | `{"ids": [int \| numeric string, 1..100], "wait": number ≥ 0 (default 25, clamped to 25)}` | `{done, pending, unknown}`: batch long poll, returns as soon as ANY listed job is terminal. See "Long-poll job results" |
+| `POST` | `/v1/jobs/wait` | `{"ids": [int \| numeric string, 1..100], "wait": number ≥ 0 (default 25, clamped to 25)}` | `{done, pending, unknown, deferred}`: batch long poll, returns as soon as ANY listed job is terminal. See "Long-poll job results" |
 | `POST` | `/v1/jobs/{job_id}/cancel` | — | `{job_id, state, status}` — `state` is `cancelled`, `cancel_requested` or `already_terminal`; `404` for another project's job. See "Cancel" below |
 | `POST` | `/v1/jobs/cancel` | `{"trace_id": …}` **or** `{"labels": {…}}` | `{cancelled: [ids], cancel_requested: [ids], already_terminal: n}` — bulk cancel of this project's in-flight jobs |
 | `POST` | `/v1/jobs/{job_id}/tool-results` | `{call_id, success, content, terminal?}` (`terminal: true` requires `success: true` and a tool the job named in `terminal_tools`: the job then ends `done` with empty text instead of another model turn) | `202` with `{accepted: bool}` for the authenticated project's pending Codex subscription tool call; an accepted result is always delivered, while a call past its deadline (`AGENT_TOOL_WAIT_S`: 90 s in production, code default 300 s) without a result, or a still-waiting call withdrawn after lease loss, gets `409`; see [subscription tool loop](subscription-tool-loop.md) |
@@ -372,7 +372,7 @@ per-key cap just moves to the provider's next key. Whisper calls are priced
 per audio-minute (`whisper_cost`; the pre-call reservation uses
 `estimate_transcription_cost`) (`openai/whisper-1` $0.006/min; groq whisper at list) from
 the provider-reported duration, or a bitrate estimate when it is absent. Free
-keys are unchanged: $0, no reservation. Live calls reserve `estimate_live_cost` for the whole session ceiling and book `live_cost` after the call ends, from the larger of Google-reported usage and a local PCM-byte estimate (see `/v1/live` Constraints).
+keys are unchanged: $0, no reservation. Live calls reserve `estimate_live_cost` for the whole session ceiling and book `live_cost` after the call ends, from the larger of Google-reported usage and a local PCM-byte estimate (see `/v1/live` Constraints). With `CONSERVATIVE_RESERVATIONS` on (the default), the holds for transcription (16 kbps audio assumed), chat and live (system instruction and tool declarations included) are larger; they are described in [budget-reservations.md](budget-reservations.md#conservative-pre-call-holds). Booked cost is unchanged.
 
 **Monthly caps (2026-10-13).** `monthly_cost_cap_usd`, on the project and on its keys, is enforced on every reserving endpoint (`/v1/jobs`, `/v1/embed`, `/v1/transcribe`, `/v1/decisions`) over the current UTC calendar month. It was stored but ignored before. `0` means the same as for the daily cap: free providers only at project level, and that key is excluded at key level. A spent monthly cap returns `monthly budget cap reached — retry after the 1st of next month, 00:00 UTC` (a spent daily cap still returns `daily budget cap reached — retry after 00:00 UTC`). On the monthly text, stop resubmitting until the first day of the next UTC month.
 
@@ -430,7 +430,7 @@ For a project the owner listed in `SUBSCRIPTION_PRIMARY`, a chat job on an allow
 - A subscription answer finishes the job as `done`, and the poll shows the subscription evidence as for any subscription job. It is not billed per token and does not count against the project's `$` cap.
 - The poll result has the same response shape as any chat job.
 - `max_tokens` and `temperature` are not applied on the subscription leg, because the CLI cannot set them. A client that needs exact values on every call should not rely on this lane.
-- If the subscription fails, the same `job_id` is answered later by the normal API walk. Keep polling: the job does not fail because of the subscription error. A subscription-first run that no codex worker slot claims within 20 s (`queue_timeout_s`, the default; lane full or worker down) is timed out, and the answer comes from the API walk within about 20-30 s with the default 20 s (`queue_timeout_s` plus up to ~10 s of sweep and dispatcher delay). A project's share of the codex lane is capped too (`max_concurrent`, default 2): when that share is full, the job goes straight to the API walk without queueing.
+- If the subscription fails, the same `job_id` is answered later by the normal API walk. Keep polling: the job does not fail because of the subscription error. A subscription-first run that no codex worker slot claims within 20 s (`queue_timeout_s`, the default; lane full or worker down) is timed out, and the answer comes from the API walk within about 20-30 s with the default 20 s (`queue_timeout_s` plus up to ~10 s of sweep and dispatcher delay). A project's share of the codex lane is capped too (`max_concurrent`, default 2): when that share is full, the job goes straight to the API walk without queueing. The same happens when the subscription account is known to be logged out or paused on quota (see [routing.md](routing.md#subscription-first-chat-lanes-2026-11-26)); the job is still answered, from the API walk.
 - A request that sets `key_tier` explicitly, or pins an API `model`, keeps its API path and is never sent to the subscription. Tool requests, client tool history and image input on a model without vision also stay on the API path.
 
 #### Priority (migration 023)
@@ -591,15 +591,24 @@ Body: `{"ids": [123, "124"], "wait": 25}`
 Response `200`:
 
 ```
-{"done":    [ <job payload, exactly as GET /v1/jobs/{id} returns it>, ... ],
- "pending": [ 125, ... ],
- "unknown": [ "999", "abc" ]}
+{"done":     [ <job payload, exactly as GET /v1/jobs/{id} returns it>, ... ],
+ "pending":  [ 125, 126, ... ],
+ "unknown":  [ "999", "abc" ],
+ "deferred": [ 126, ... ]}
 ```
 
-- The call returns as soon as ANY listed job is terminal. All terminal jobs are returned in
-  `done`, in request order. If some are already terminal it returns immediately.
+- The call returns as soon as ANY listed job is terminal. Terminal jobs are returned in `done`,
+  in request order, up to a size budget. If some are already terminal it returns immediately.
 - After `wait` seconds with nothing finished: `done: []` and all of the caller's jobs in `pending`.
-- `pending` is a list of integer ids of the caller's jobs that are not terminal yet.
+- `deferred` (integer ids, always present, usually empty): finished jobs whose results did not fit
+  this response. They are also listed in `pending`.
+- Size budget: one response carries at most 16 MiB of stored results (result text/base64, stored
+  result metadata, produced files as base64; approximate). The constant is `MAX_RESPONSE_BYTES`
+  and is not configurable. Finished jobs that do not fit are put in `deferred`, not in `done`.
+  The budget goes to the longest-finished job first. That job is always delivered even if it alone
+  exceeds 16 MiB, so every call makes progress.
+- `pending` is a list of integer ids of the caller's jobs not delivered in `done`: jobs that are not
+  terminal yet, plus `deferred` jobs.
 - `unknown` lists ids that are not this project's pollable jobs: another project's, pruned,
   malformed, typed speech jobs and keyed transcription jobs (they have their own poll routes), and
   agent jobs the project may no longer read. They never fail the whole batch, and the broker
@@ -614,6 +623,11 @@ both forms answer `429` with `Retry-After: 2`. Plain polls are never limited by 
 **Client guidance.** Run one waiter per process that calls `POST /v1/jobs/wait` with all of its
 outstanding ids and `wait=25` in a loop. This replaces per-job 1–2 s polling. The `poll_after_s`
 of submit responses still applies to plain `GET /v1/jobs/{id}` polling.
+
+Remove ids delivered in `done` from the outstanding list before the next call. A `deferred` job
+then arrives on a following call, which returns immediately. Alternatively, fetch it with
+`GET /v1/jobs/{id}`, which is not limited by the budget. A client that keeps re-sending already
+delivered ids may never receive the deferred ones.
 
 How the wake-up works (in-process waiters, Redis channel, sweep) is described in
 [architecture.md](architecture.md#long-poll-waiters-servicesjob_waitpy).
@@ -784,6 +798,7 @@ live 2026-11-11); `audio_s` is the duration in seconds.
 - **Paid keys only.** The lane rotates gemini keys with `tier='paid'` and scope `llm:speech` (`run_speech`). A free key is never picked.
 - **Caps apply.** The reservation goes through `run_attempt` like the other lanes. A spent project or global daily cap returns `502` with the cap message (not `503`).
 - **Price.** `gemini-3.8-flash-tts`: $0.50 per million text tokens in, $9.00 per million audio tokens out (25 audio tokens per second, about $0.0135 per minute of speech). Google list price through 2026-12-31; it doubles from 2027-01-01. The lite model is $0.50 / $6.00 per million (about $0.009 per minute). See [pricing.md](pricing.md).
+- **No audio.** A `200` reply with no audio (blocked or empty) is a failed attempt. If Google reported `usageMetadata`, that attempt books the reported tokens and their cost (the same price as a successful call); without it, `$0`.
 - **Timeout.** `GEMINI_TTS_TIMEOUT_S` (default 60 s).
 - **Bad key.** Only a 400 whose JSON body has `error.details[].reason` `API_KEY_INVALID` marks the key as bad (expired keys too); the walk then tries the next paid key. Other HTTP 400 responses are not read as a bad key.
 - **Errors.** `403` without `llm:speech`; `422` invalid body or unknown voice; `400` pinned model that does not serve speech; `503` no paid key carries `llm:speech`; `502` every key failed, or a spent cap.
@@ -821,7 +836,8 @@ POST /v1/speech/stream
   after it the streaming response's disconnect closes the reader. Either way the synthesis stops: the next part raises
   `StopStream` (`providers/gemini_tts_stream.py`) out of the caller's sink, which closes Google's stream, and
   the one attempt is booked ONCE with what Google already produced (usage from `usageMetadata`, or by the
-  produced audio at 25 audio tokens per second). The parts wait for the caller in a bounded `Relay`
+  produced audio at 25 audio tokens per second). A stream that ends with no audio at all books the usage
+  Google reported, if any, like `/v1/speech`; a stream cut after audio is unchanged. The parts wait for the caller in a bounded `Relay`
   (`routes/speech_stream.py`, `QUEUE_PARTS` = 256, ~18 s of audio): a slow reader slows the synthesis down,
   memory never grows without limit. The end of the synthesis is a flag of its own (`Relay.finish`), not a
   queue item, so a full buffer never swallows it: a slow reader gets every part and then the end.
@@ -877,7 +893,8 @@ raw upstream response body to 12 MiB. After the send fence, timeout/uncertain
 outcomes become `unknown`:
 never rotate, auto-resend, or fall back to synchronous speech. No upstream
 receipt is available to fetch a possibly billed reply; conservatively retain
-its hold for accounting. Cancellation after dispatch may still be billed.
+its hold for accounting, unless Google refused it with an HTTP 4xx (see the refusal
+paragraph below). Cancellation after dispatch may still be billed.
 Settlement requires both usage counters and positive audio output tokens,
 even when the returned WAV passes structural checks. Missing or zero output
 usage leaves the outcome unknown and retains the hold.
@@ -886,6 +903,16 @@ actual cost as an unsuccessful attempt and returns terminal
 `speech_result_unsupported`, with no result and no automatic retry.
 Successful bytes and accounting commit together; input is stripped on
 terminalization. Existing synchronous, video and live routes are unchanged.
+
+A Google HTTP refusal of the generate call with status 400, 401, 402, 403, 404, 413, 422
+or 429 is not billed: Google's billing FAQ documents an HTTP 4xx answer as not billed for
+tokens (https://aistudio.google.com/docs/billing), and the TTS models are token-billed. Such an attempt books $0 with that
+`http_status`, settles the hold and gets the ordinary key penalty: 429 cools the key;
+401, 403 and a bad-key 400 mark it dead; a plain 400 or 404 is not penalised. The job
+ends `error` with `speech_request_refused`. There is no retry and no other key. Any
+other status (5xx, 408, 409, 499), redirect, timeout or broken connection keeps the
+hold and ends `unknown`. Jobs already stuck `unknown` are not released by this change;
+the admin resolve endpoint still accepts video only.
 
 Speech admission is disabled by default (`ASYNC_SPEECH_ADMISSION_ENABLED`).
 Enable only after all production queue workers on the same release have the
@@ -933,7 +960,10 @@ See [Vivix integration and remaining gates](vivix.md).
 
 - **Paid keys only.** `run_video` rotates gemini keys with `tier='paid'` and scope `llm:video`; a free key is never picked. With no such key the job is requeued like any job with no capacity.
 - **Caps apply.** The reservation is `estimate_video_cost`, through `run_attempt`. A spent project or global cap ends the job with the normal budget message.
-- **Retries.** `VideoRejected` (HTTP 400, a blocked prompt, or an answer with no clip) ends the job in `error` at once: no other key, no retry. `VideoFailed` (every key failed) is retried at most `VIDEO_MAX_RETRIES` (2) times instead of the usual eight, because every finished generation is billed. A worker that dies mid-render is reclaimed at most 2 times (`worker_deaths`).
+- **Retries.** `VideoFailed` (every key failed) is retried at most `VIDEO_MAX_RETRIES` (2) times instead of the usual eight, because every finished generation is billed. A worker that dies mid-render is reclaimed at most 2 times (`worker_deaths`). A create with an unknown outcome, and any error after an accepted create, is never resubmitted automatically; see Rejected video below.
+- **Rejected video.** A create that Google answers directly with HTTP 400, 401, 402, 403, 404, 413, 422 or 429 is documented as unbilled, so the job books $0 and releases its hold. The ordinary key penalty applies (429 cools the key, 401/403 marks it dead, 400 is not penalised unless it is a bad-key error), and the dispatch fence is lifted so the job may POST again. A 400 ends the job in `error` at once (`gemini-video HTTP 400`): no other key, no retry. The other statuses try the next paid key; if all fail, the job is retried at most `VIDEO_MAX_RETRIES` (2) times.
+  - A create answered with 5xx, 408, 409, 499, any other status, a redirected refusal, a timeout or a broken connection has an unknown outcome. The hold stays, the key is not penalised, and no other key or new POST is tried. The job ends in `error` with `media outcome unknown; automatic resubmit prohibited` until reconciliation.
+  - Any HTTP error on a poll or download after an accepted create (any status, including 4xx), and a 200 answer with no clip (for example a blocked prompt) when a receipt id was stored, keep the hold and apply no key penalty. The job is re-checked with GET only, at most 2 times, then parked as `reconciliation_required`.
 - **Timeout.** One ceiling, `GEMINI_VIDEO_TIMEOUT_S` (default 420 s), covers the create call, polling of a still-running interaction, the wait for the hosted file to become `ACTIVE`, and the MP4 download. Poll interval: `GEMINI_VIDEO_POLL_S` (default 5 s). Running out of time raises a plain `RuntimeError`, not `TimeoutError`, so the paid key (shared with speech and live) is not cooled.
 - **Output.** Clips always carry a native audio track (the API has no switch for it) and Google's invisible SynthID watermark.
 - **Price.** About $0.12 for a 5 s 360p clip, about $0.35 for a 5 s 720p clip. See [pricing.md](pricing.md).
@@ -969,7 +999,7 @@ Poll `GET /v1/jobs/{id}`. A finished image job has `text: null` and carries `ima
 
 - **Paid keys only.** `run_image` rotates gemini keys with `tier='paid'` that hold scope `llm:image`. The key and the project both need the scope. A free key is never picked. With no such key the job is requeued like any job with no capacity.
 - **Caps apply.** The spend goes through the usual reservation (`estimate_image_cost`) and is booked with `image_cost` after the call. A spent project or global cap ends the job with the normal budget message. On Nano Banana 3, the broker reserves estimated spend including headroom for extra output; the Google endpoint does not accept a caller-set `maxOutputTokens` for this model. If candidate usage is missing but an image was returned, the broker counts the preset's output tokens (1,120 at 1K; 1,680 at 2K) plus any reported thinking tokens.
-- **Refusals and retries.** `ImageRejected` (HTTP 400, a prompt blocked through `promptFeedback.blockReason`, or a reply with no image) ends the job in `error` at once, with no other key and no retry. A bad or expired key is also HTTP 400 at Google. It is an auth failure only when the JSON body's `error.details[].reason` is `API_KEY_INVALID` (Google sends it for expired keys too); then a plain error is raised, the key is marked dead (`auth`) and the job tries the next paid key. Any other 400, including a non-JSON body or free text such as "API key expired", stays `ImageRejected`. Other failures are retried at most `IMAGE_MAX_RETRIES` (2) times (`job_queue._max_retries_for`, the same cap as video), because every finished image is billed. `ImageFailed` is the outcome when every key failed.
+- **Refusals and retries.** `ImageRejected` (HTTP 400, a prompt blocked through `promptFeedback.blockReason`, or a reply with no image) ends the job in `error` at once, with no other key and no retry. A `200` reply with no image that reports `usageMetadata` books the tokens Google counted (same prices as a returned image); the size-table fallback is not used for it, and without reported tokens it books `$0`. A bad or expired key is also HTTP 400 at Google. It is an auth failure only when the JSON body's `error.details[].reason` is `API_KEY_INVALID` (Google sends it for expired keys too); then a plain error is raised, the key is marked dead (`auth`) and the job tries the next paid key. Any other 400, including a non-JSON body or free text such as "API key expired", stays `ImageRejected`. Other failures are retried at most `IMAGE_MAX_RETRIES` (2) times (`job_queue._max_retries_for`, the same cap as video), because every finished image is billed. `ImageFailed` is the outcome when every key failed.
 - **No media fence.** The generation is one synchronous Google call with no remote job id to resume. A worker that dies after Google has answered runs the call again and pays for one more image; the worker-death cap (2) bounds that.
 - **Timeout.** `GEMINI_IMAGE_TIMEOUT_S` (default 180 s). Running out of time raises a plain `RuntimeError`, not `TimeoutError`, so the paid key is not cooled.
 - **Errors.** `403` without `llm:image`; `422` invalid body (blank prompt, unknown `aspect_ratio` or `image_size`, more than 8 references); `400` bad reference or a pinned model that does not serve `image`. Generation failures show on the job, not at submit.

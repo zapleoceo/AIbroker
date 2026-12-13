@@ -41,10 +41,17 @@ gates (`docs`, `test`, `integration`, `quality`) before merge; the `deploy` job 
 5. **`deploy` job** — `needs: [docs, test, integration, quality]`. SSH to
    `aib.zapleo.com`; key on the server is wired to
    `command="/usr/local/bin/aibroker-deploy"` in `authorized_keys`.
-   The wrapper (`infra/aibroker-deploy.sh`) does `git fetch` +
-   `reset --hard origin/master` → `docker compose build` → `--profile agent build`
+   The job sends `GITHUB_SHA` (the commit whose gates just passed) as the ssh command.
+   The wrapper (`infra/aibroker-deploy.sh`) receives it in `SSH_ORIGINAL_COMMAND`, checks
+   it is a full 40-hex id on `origin/master` and not older than the server checkout, then
+   `git reset --hard` to that exact commit → `docker compose build` → `--profile agent build`
    of the three agent workers → `up -d --remove-orphans` → recreate of the workers that
-   were running → drift gate (exit 12) → health gate, up to 180s (exit 11). See "Deploy entrypoint" below.
+   were running → drift gate (exit 12) → health gate, up to 180s (exit 11). It prints
+   `deployed-sha: <HEAD>` after the health gate, and the job fails unless that equals `GITHUB_SHA`.
+   See "Deploy entrypoint" below.
+
+   A commit merged while another one was in its gates is never shipped untested: the server
+   gets the commit that was tested, not whatever `origin/master` points to at deploy time.
 
 ### Dependency parity
 
@@ -91,8 +98,9 @@ Public part appended to `/root/.ssh/authorized_keys` on the server:
 command="/usr/local/bin/aibroker-deploy",no-port-forwarding,no-X11-forwarding,no-agent-forwarding,no-pty ssh-ed25519 AAAA…
 ```
 
-If this key leaks, the worst an attacker can do is re-run our deploy
-script. No shell, no scp, no port-forward.
+If this key leaks, the worst an attacker can do is ask the deploy script to
+deploy a commit that is on `origin/master` and not older than the server's
+checkout. No shell, no scp, no port-forward, and no way to roll the server back.
 
 ## Job retention (2026-07-26)
 
@@ -671,7 +679,9 @@ runs are fully parallel. A two-run live canary is still worth doing as a smoke t
 
 - `AGENT_SUBSCRIPTION_CODEX_ENABLED=true`;
 - the model in `AGENT_SUBSCRIPTION_VERIFIED_MODELS`;
-- the project in `AGENT_ALLOWED_PROJECT_IDS` (or allowed on the dashboard), with scope `llm:agent` granted to it.
+- the project in `AGENT_ALLOWED_PROJECT_IDS` (or allowed on the dashboard), with scope `llm:agent` granted to it;
+- `AGENT_CODEX_PAID_CONTINUATION_VERIFIED_OFF=true` (the billing gate; the `api` service reads it for the handoff too);
+- the codex login is not reported logged out in `agent_login_status`, and the account has no active quota or account-down pause (both checked per job, see [routing.md](routing.md#subscription-first-chat-lanes-2026-11-26)).
 
 Capacity: the codex lane is shared, with concurrency `AGENT_CONCURRENCY_CODEX` (10 on prod). A run takes about 13 to 29 s (p50).
 
@@ -688,7 +698,8 @@ Activation for vera (project 2) on prod, all chat lanes (owner decision 2026-11-
 1. Confirm `codex-sub/gpt-6.1-sol` is in `AGENT_SUBSCRIPTION_VERIFIED_MODELS` and `AGENT_SUBSCRIPTION_CODEX_ENABLED=true`.
 2. Add `2` to `AGENT_ALLOWED_PROJECT_IDS`.
 3. Grant scope `llm:agent` to project 2.
-4. Set `SUBSCRIPTION_PRIMARY={"2":{"model":"codex-sub/gpt-6.1-sol","capabilities":["chat:fast","chat:smart","chat:sales","chat:code","chat:edit","structured","prefilter","translate"],"max_concurrent":2,"queue_timeout_s":20}}` in the server `.env`, then recreate the services that read it, as for any `.env` change.
+4. Set `AGENT_CODEX_PAID_CONTINUATION_VERIFIED_OFF=true` in the server `.env` (the same value the codex worker uses). `docker-compose.yml` passes it to the `api` service as well as `agent-worker-codex`; the `api` container must be recreated on deploy so it reads the value.
+5. Set `SUBSCRIPTION_PRIMARY={"2":{"model":"codex-sub/gpt-6.1-sol","capabilities":["chat:fast","chat:smart","chat:sales","chat:code","chat:edit","structured","prefilter","translate"],"max_concurrent":2,"queue_timeout_s":20}}` in the server `.env`, then recreate the services that read it, as for any `.env` change.
 
 Rollback: set `SUBSCRIPTION_PRIMARY={}` and recreate the same services. Jobs already handed off finish on their subscription run or fall back to the API walk, because the fallback is recorded on each job.
 
@@ -729,6 +740,56 @@ Installing is deliberately NOT part of the deploy: a deploy must not rewrite
 the entrypoint currently executing it. CI does not install it either. The server
 runs the INSTALLED copy, so a change to `infra/aibroker-deploy.sh` takes effect
 only after an operator runs `infra/install-deploy.sh` on the server.
+
+### Deployed commit is the gated commit (since 2026-12-13)
+
+The `deploy` job sends `GITHUB_SHA` as the ssh command. The forced command gets it
+in `SSH_ORIGINAL_COMMAND`; the script never evaluates it and accepts only a full
+40-character lowercase hex id. The script then:
+
+- takes the lock `.git/aibroker-deploy.lock` (flock), waiting up to 300 s;
+- refuses a commit that is not on `origin/master`;
+- refuses a commit that does not contain the server checkout's HEAD (no moving backwards);
+- resets to that commit, deploys, and prints `deployed-sha: <HEAD>` after the health gate.
+  The workflow fails unless that line names `GITHUB_SHA`.
+
+Exit codes (existing 11 and 12 are unchanged):
+
+| Exit | Meaning |
+|---|---|
+| 2 | no commit id, or not a full 40-hex id |
+| 11 | health gate failed |
+| 12 | drift gate failed |
+| 13 | commit is not on `origin/master` |
+| 14 | server HEAD is not contained in the requested commit (refuses to go backwards) |
+| 15 | another deploy still holds the lock after 300 s |
+
+Out-of-order deploys, and manual re-runs of an old workflow run, cannot roll the
+server back: they fail red and the `notify-failure` alert fires. Re-deploying the
+same commit is allowed. A re-run of a run created before this change sends no commit
+id and is refused (exit 2).
+
+**One-time rollout.** The server runs the INSTALLED copy at
+`/usr/local/bin/aibroker-deploy`, and nothing installs it automatically. Until an
+operator runs `bash /var/www/aibroker/infra/install-deploy.sh`, the old entrypoint
+ignores the commit id and still deploys `origin/master`, so the first deploy after
+the merge can ship ungated code just as before. The workflow job then fails with
+"did not confirm". After the merge:
+
+1. run `bash /var/www/aibroker/infra/install-deploy.sh` on the server;
+2. re-run the failed job (if newer commits merged meanwhile, re-run the newest run instead).
+
+**Manual run on the server** (same checks, same lock):
+
+```
+SSH_ORIGINAL_COMMAND=<full 40-hex sha> /usr/local/bin/aibroker-deploy
+```
+
+**Intentional rollback.** The normal way is a revert commit on `master`, which moves
+forward. Moving the server backwards is a deliberate manual action on the server only;
+the automated deploy never does it. If someone runs `git pull` or commits by hand in
+the server checkout, deploys of older or diverged commits are refused (exit 14) until
+the deployed commit contains that HEAD. Do not leave hand-made commits in the checkout.
 
 ### Agent workers in every deploy (since 2026-10-13)
 
@@ -1202,13 +1263,17 @@ connections (hence `DIRECT_DATABASE_URL`), `pool_pre_ping` stays on.
 
 ## Manual deploy fallback
 
+Prefer the entrypoint, which runs the same checks and the same lock as CI:
+
 ```
 ssh hetzner-root
-cd /var/www/aibroker
-git pull
-docker compose build
-docker compose up -d
+SSH_ORIGINAL_COMMAND=<full 40-hex sha of the gated commit> /usr/local/bin/aibroker-deploy
 ```
+
+Only if the entrypoint itself is broken, and only for a commit already on `origin/master`:
+`cd /var/www/aibroker && git fetch origin master && git reset --hard <sha>`, then
+`docker compose build` and `docker compose up -d`. Do not use a bare `git pull`: it moves
+the checkout to the tip of `master` without the gates for that commit.
 
 ## Secrets
 
@@ -1227,8 +1292,10 @@ Obsolete `SIGNUP_*` variables (settings of the removed public registration) may 
 | `TELEGRAM_BOT_USERNAME` | for embedding the widget on `/login` |
 | `OWNER_TELEGRAM_ID` | only this Telegram user can log into dashboard |
 | `GLOBAL_DAILY_CAP_USD` | global daily spend cap |
+| `REFUSE_UNPRICED_PAID_CALLS` | api (set by `docker-compose.yml`; default `true`): a call on a `paid` key whose model has no known price is refused before the provider request (`UnpricedModelError`) instead of booking $0 past every cap; `false` restores the old behaviour. See [pricing](pricing.md) |
 | `PUBLIC_HOST` | for absolute URLs on login page; must be the dashboard's host, matched as the exact origin `https://PUBLIC_HOST` (http and `null` refused), otherwise every dashboard POST answers 403 (`require_same_origin`) |
 | `LOG_LEVEL` | INFO / DEBUG; applied by `aibroker.logging_setup.configure_logging` in the api AND in every agent worker (`run_worker`) - before 2026-10-14 the workers never configured logging and dropped all INFO |
+| `CONSERVATIVE_RESERVATIONS` | `true` (default; api env in `docker-compose.yml`, `.env.example`): larger pre-call money holds for audio transcription, chat and Live prompts; `false` restores the earlier estimates. Affects only the hold, not booked cost or caps. See [budget-reservations.md](budget-reservations.md#conservative-pre-call-holds) |
 | `AGENT_SUBSCRIPTION_IMAGE_OUTPUT_VERIFIED_MODELS` | JSON `{"codex-sub":[...]}` (api; default empty): verified Codex models whose live image generation was confirmed - the catalog lists them with `output_modalities` `["text", "image"]`; prod 2026-10-14: `gpt-6.1-sol` (PNG jobs 551063, 551214) |
 | `DB_POOL_SIZE` / `DB_MAX_OVERFLOW` | per-process SQLAlchemy pool (defaults 10 / 20, the api). `docker-compose.yml` sets 2 / 3 for `monitor` and the two Claude agent workers, which use the DB lightly, and 4 / 6 for `agent-worker-codex`, which runs `AGENT_CONCURRENCY_CODEX` (6-7) runs at once (each run: event writes, 1 s cancel poll, lease/auth-gate heartbeats, client-tool poll); read in `aibroker.db.engine.init_engine` |
 | `AGENT_CODEX_REFRESH_PROOF_S` | codex worker (default 1800, range 0..3600): after a gated run proves the login at the current `last_refresh`, new Codex runs skip the `__codex_auth__` start-up gate this long; 0 = gate every due start-up. See [agent-runs](agent-runs.md) |
