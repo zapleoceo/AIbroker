@@ -19,7 +19,7 @@
 
 The broker has no self-service signup. The owner creates every project key (dashboard or `POST /admin/projects`), so no unauthenticated route creates credentials. The former public registration endpoints, the `GET /signup` form and their settings were removed. What still bounds a key:
 
-- **Blast radius per key.** `daily_cost_cap_usd = 0` (free providers only; `cost_guard` refuses any paid estimate) and, when set, a lifetime `total_request_cap`. The cap is enforced atomically by `admit_request` in `services/request_cap.py` (`UPDATE ... WHERE used < cap RETURNING`, so concurrent requests cannot overshoot). Exhaustion answers `429 {"error": "request_cap_exhausted"}`.
+- **Blast radius per key.** `daily_cost_cap_usd = 0` (free providers only; `cost_guard` refuses any paid estimate) and, when set, a lifetime `total_request_cap`. The cap is enforced atomically in `services/request_cap.py` (`UPDATE ... WHERE used < cap RETURNING`, so concurrent requests cannot overshoot): `admit_request` for synchronous calls, and `admit_keyed_request` inside the job insert's transaction for queued submits that create a job. Exhaustion answers `429 {"error": "request_cap_exhausted"}`.
 - **Dashboard login.** The owner signs in with the Telegram Login Widget (see the Telegram login row in the threat model).
 - **Projects from the former registration.** They keep their stored caps and keep working. The dashboard still shows their self-signup badge and the `?signup=1` filter, and the video MCP refuses them. Their trail is the self-signup flag column (added by migration `016_projects_self_signup.sql`), `signup_ip`, and `signup_verified_at` / `signup_telegram_id` (migration 033). Disable or delete one like any other project.
 

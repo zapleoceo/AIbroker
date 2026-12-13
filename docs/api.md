@@ -19,7 +19,7 @@ There is no public registration. The owner creates every project key, in the das
 The owner sets the limits on each key:
 
 - **Cost caps.** `daily_cost_cap_usd = 0` means *free providers only*: a paid-tier key is refused unless the model is registry-known free (an unpriced model counts as paid). Free-tier and `trial` keys are unaffected. `0` is not "unlimited"; `NULL` is.
-- **Lifetime request cap.** `total_request_cap` is a lifetime count of **client requests**: one per `POST` to `/v1/jobs`, `/v1/deep`, `/v1/embed`, `/v1/decisions`, `/v1/speech`, `/v1/transcribe`, `/v1/video/jobs`, `/v1/images/jobs` and `/v1/transcribe/jobs`, however many providers the broker tries behind it. Polling (`GET /v1/jobs/{id}`), `/v1/models` and requests rejected for scope or body errors are free. A request counts once admitted, even if the provider then fails. `NULL` = unlimited. Once the cap is spent, later counted calls get `429` with the body `{"error": "request_cap_exhausted", "limit": 100, "used": 100, "message": "..."}`. A raised cap takes effect on the next request.
+- **Lifetime request cap.** `total_request_cap` is a lifetime count of **client requests**, however many providers the broker tries behind each one. Synchronous calls (`/v1/embed`, `/v1/decisions`, `/v1/speech`, `/v1/transcribe`, and the speech stream and live routes) count once admitted, even if the provider then fails. Queued submits (`/v1/jobs`, including subscription model pins, `/v1/deep`, `/v1/transcribe/jobs`, `/v1/speech/jobs`, `/v1/video/jobs` including Vivix, and `/v1/images/jobs`) count only when the submit creates a new job, charged in the same transaction as the job insert. A refused submit (400, 403, 409 including `idempotency_key_conflict`, 429) creates nothing and returns its error. `Idempotency-Key` replays and deduplicated resubmits of an identical in-flight job are free and return the existing job even when the cap is spent. Polling (`GET /v1/jobs/{id}`), `/v1/models` and requests rejected for scope or body errors are free. `NULL` = unlimited. Once the cap is spent, later counted calls get `429` with the body `{"error": "request_cap_exhausted", "limit": 100, "used": 100, "message": "..."}`. A raised cap takes effect on the next request.
 
 Projects created through the former public registration keep working with their stored caps and are otherwise ordinary projects.
 
@@ -198,7 +198,8 @@ is shared with other queued routes in that project.
 
 For a keyed submission, `admit_keyed_request` records the request allowance
 in the same transaction as the winning job insertion. A competing duplicate
-does not spend a second allowance. Replays return the original result or
+does not spend a second allowance. A submit refused by the cap leaves no job
+behind. Replays return the original result or
 status, not a new provider run.
 
 Keyed 202 returns `job_id` and a typed `poll_url`. Read the same ID with

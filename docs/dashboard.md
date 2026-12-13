@@ -116,7 +116,7 @@ providers hold active keys (the public pages must not reveal per-provider key st
 turns a blank form value into "absent", so a blank value alone cannot mean "unlimited" - this also
 keeps an older client from silently lifting a cap). `_parse_request_cap` accepts a whole
 number >= 0 (0 blocks every request). The daily cost cap stays required on create (`0` = free-only).
-Raising the cap takes effect on the next request (`admit_request` re-reads the live row).
+Raising the cap takes effect on the next request (`admit_request` and `admit_keyed_request` re-read the live row).
 
 ## Review fixes (2026-10-03)
 
