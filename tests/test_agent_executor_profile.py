@@ -30,7 +30,7 @@ from aibroker.agent.executor_profile import (
 from aibroker.agent.executor_repo import ExecutorRepoError, credential_env, sync_project_repo
 from aibroker.agent.fake import FakeAgentCLI
 from aibroker.agent.registry import clear_adapters, register_adapter
-from aibroker.agent.runs import create_run, list_events
+from aibroker.agent.runs import ExecutorProjectBusy, append_event, create_run, list_events
 from aibroker.auth import generate_project_key, hash_project_key
 from aibroker.config import get_settings
 from aibroker.db import get_session
@@ -99,8 +99,8 @@ async def _run(pid: int, *, key: str | None = "vera3", cap: str = "agent:claude"
                idem: str | None = None) -> int:
     rid, _ = await create_run(
         project=SimpleNamespace(id=pid, total_request_cap=None), capability=cap, prompt="p",
-        task_id="T", account_id="acc", session_id=None, idempotency_key=idem, wall_timeout_s=30,
-        idle_timeout_s=30, allowed_tools=[], executor_project_key=key)
+        task_id=idem or "T", account_id="acc", session_id=None, idempotency_key=idem,
+        wall_timeout_s=30, idle_timeout_s=30, allowed_tools=[], executor_project_key=key)
     async with get_session() as s:
         (await s.get(DeepJobRow, rid)).status = "running"
     return rid
@@ -289,3 +289,13 @@ async def test_api_submit_capacity_and_busy(profile):
         assert stray.status_code == 422
         got = await c.get(f"/v1/agent/runs/{first.json()['run_id']}", headers=headers)
         assert (got.json()["profile"], got.json()["project_key"]) == ("agent-executor", "vera3")
+
+
+async def test_database_refuses_a_second_unfinished_run_per_project(profile):
+    _, pid = await _project()
+    first = await _run(pid, idem="office:1")
+    with pytest.raises(ExecutorProjectBusy, match="project_workspace_busy"):
+        await _run(pid, idem="office:2")                # no pre-check here: the index refuses it
+    assert await _run(pid, idem="office:1") == first     # the same key still dedupes
+    await append_event(first, ev.RunCancelled())
+    assert await _run(pid, idem="office:2") != first
