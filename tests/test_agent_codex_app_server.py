@@ -4,13 +4,14 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+from datetime import UTC, datetime
 from types import SimpleNamespace
 
 import pytest
 
 from aibroker.agent import events as ev
 from aibroker.agent.adapter import AgentRunSpec
-from aibroker.agent.client_tools import ClientToolConflict
+from aibroker.agent.client_tools import ClientToolCancelled, ClientToolConflict
 from aibroker.agent.codex_app_server import (
     MAX_APP_SERVER_FRAME_BYTES,
     _is_response,
@@ -113,6 +114,7 @@ class _Adapter:
     def __init__(self, home):
         self._env = {"CODEX_HOME": str(home)}
         self._proc = None
+        self._stderr = bytearray()
 
     def preflight(self, run):
         return None
@@ -532,7 +534,8 @@ async def test_payloads_never_reach_logs_or_errors_on_failure(monkeypatch, tmp_p
 # --- model-retry inside one run: rejected arguments, reminder turn -------------------------
 
 class _Dyn(_Writer):
-    """Answer each of OUR messages with ``react(message)`` -> server messages to emit."""
+    """Answer each of OUR messages with ``react(message)`` -> server messages to emit
+    (``None`` closes the server's stdout)."""
 
     def __init__(self, reader, react):
         super().__init__(reader)
@@ -547,7 +550,10 @@ class _Dyn(_Writer):
             self.reader.put({"id": 2, "result": {"thread": {"id": "thread-1"}}})
         else:
             for item in self.react(message):
-                self.reader.put(item)
+                if item is None:
+                    self.reader.queue.put_nowait(b"")
+                else:
+                    self.reader.put(item)
 
 
 def _call(req_id, call_id, args, turn="turn-1", tool="lookup"):
@@ -564,10 +570,11 @@ def _done(turn):
 
 
 async def _dyn(monkeypatch, tmp_path, react, publish, *, arg_retries=2, reminders=1,
-               tool_choice="required", taken=(True, "{}")):
+               tool_choice="required", taken=(True, "{}"), stderr=b""):
     from dataclasses import replace
 
     from aibroker.config import get_settings
+    tmp_path.mkdir(exist_ok=True)
     run, home = _run(tmp_path)
     run = replace(run, tool_choice=tool_choice)
     process = _Process()
@@ -585,7 +592,9 @@ async def _dyn(monkeypatch, tmp_path, react, publish, *, arg_retries=2, reminder
     monkeypatch.setattr("aibroker.agent.codex_app_server.permission_overrides", lambda _h, _w: ["a=b"])
     monkeypatch.setattr("aibroker.agent.codex_app_server.publish_call", publish)
     monkeypatch.setattr("aibroker.agent.codex_app_server.take_result", take)
-    events = [item async for item in run_tool_turn(_Adapter(home), run)]
+    adapter = _Adapter(home)
+    adapter._stderr.extend(stderr)
+    events = [item async for item in run_tool_turn(adapter, run)]
     return events, process.stdin.sent
 
 
@@ -810,3 +819,118 @@ async def test_a_refused_interrupt_fails_closed(monkeypatch, tmp_path):
         return []
     events, _ = await _dyn(monkeypatch, tmp_path, react, _ok_publish, taken=(True, "ack", True))
     assert events[-1].type == "run.failed" and "interrupt" in events[-1].message
+
+
+# --- subscription quota and usage of a turn that did not complete ---------------------------
+
+LIMIT = "You've hit your usage limit. Try again in 30 minutes."
+
+
+def _failed(error, turn="turn-1"):
+    return {"method": "turn/completed", "params": {
+        "threadId": "thread-1", "turn": {"id": turn, "status": "failed", "error": error}}}
+
+
+def _error(error, will_retry=False):
+    return {"method": "error", "params": {
+        "threadId": "thread-1", "turnId": "turn-1", "error": error, "willRetry": will_retry}}
+
+
+def _on_turn(*messages):
+    return lambda m: list(messages) if m.get("method") == "turn/start" else []
+
+
+def _assert_usage_then_quota(events):
+    assert [e.type for e in events][-2:] == ["usage", "run.failed"], events
+    assert [e.type for e in events].count("usage") == 1
+    assert (events[-2].input_tokens, events[-2].output_tokens) == (40, 12)
+    assert events[-1].error_class == "quota_exhausted"
+
+
+@pytest.mark.parametrize("error", [
+    {"message": LIMIT, "codexErrorInfo": "usageLimitExceeded"},
+    {"message": LIMIT, "codexErrorInfo": None},            # wording alone, like `codex exec`
+    {"message": "Try again in 30 minutes.", "codexErrorInfo": "usageLimitExceeded"},
+])
+async def test_usage_limit_on_a_failed_turn_is_quota_exhausted_with_usage_and_reset(
+        monkeypatch, tmp_path, error):
+    before = datetime.now(UTC)
+    events, _ = await _dyn(monkeypatch, tmp_path, _on_turn(
+        _TURN_OK, _usage("turn-1", 12), _error(error), _failed(error)), _ok_publish)
+    _assert_usage_then_quota(events)
+    assert events[-1].message == error["message"]
+    wait = (datetime.fromisoformat(events[-1].reset_at) - before).total_seconds()
+    assert 1790 < wait < 1900
+
+
+async def test_failed_turn_without_its_own_error_uses_the_error_notification(
+        monkeypatch, tmp_path):
+    events, _ = await _dyn(monkeypatch, tmp_path, _on_turn(
+        _TURN_OK, _usage("turn-1", 12), _error({"message": LIMIT}), _failed(None)), _ok_publish)
+    _assert_usage_then_quota(events)
+
+
+async def test_usage_limit_error_then_closed_stream_is_quota_exhausted(monkeypatch, tmp_path):
+    events, _ = await _dyn(monkeypatch, tmp_path, _on_turn(
+        _TURN_OK, _usage("turn-1", 12), _error({"message": LIMIT}), None), _ok_publish)
+    _assert_usage_then_quota(events)
+
+
+async def test_usage_limit_on_stderr_of_a_closed_app_server_is_quota_exhausted(
+        monkeypatch, tmp_path):
+    events, _ = await _dyn(monkeypatch, tmp_path, _on_turn(
+        _TURN_OK, _usage("turn-1", 12), None), _ok_publish, stderr=LIMIT.encode())
+    _assert_usage_then_quota(events)
+
+
+async def test_usage_limit_refusing_the_turn_is_quota_exhausted(monkeypatch, tmp_path):
+    events, _ = await _dyn(monkeypatch, tmp_path, _on_turn(
+        {"id": 3, "error": {"code": -32000, "message": LIMIT}}), _ok_publish)
+    assert events[-1].type == "run.failed" and events[-1].error_class == "quota_exhausted"
+    assert events[-1].reset_at and "usage" not in [e.type for e in events]
+
+
+async def test_usage_limit_on_the_reminder_turn_is_quota_exhausted(monkeypatch, tmp_path):
+    def react(m):
+        if m.get("method") != "turn/start":
+            return []
+        if m["id"] == 3:
+            return [_TURN_OK, _usage("turn-1", 12), *_done("turn-1")]
+        return [{"id": 4, "result": {"turn": {"id": "turn-2"}}},
+                _failed({"message": LIMIT}, turn="turn-2")]
+    events, _ = await _dyn(monkeypatch, tmp_path, react, _ok_publish)
+    _assert_usage_then_quota(events)
+
+
+@pytest.mark.parametrize("tail", [[_failed({"message": SECRET, "codexErrorInfo": "other"})],
+                                  [None]])
+async def test_another_turn_failure_stays_a_protocol_failure_and_keeps_usage(
+        monkeypatch, tmp_path, tail):
+    events, _ = await _dyn(monkeypatch, tmp_path, _on_turn(
+        _TURN_OK, _usage("turn-1", 12), *tail), _ok_publish, stderr=b"segfault")
+    assert [e.type for e in events][-2:] == ["usage", "run.failed"]
+    assert events[-1].error_class == "client_tool_protocol"
+    assert SECRET not in events[-1].message
+
+
+async def test_a_retried_rate_limit_does_not_decide_the_turn(monkeypatch, tmp_path):
+    retried = _error({"message": "rate limit, reconnecting"}, will_retry=True)
+
+    def react(m):
+        if m.get("method") == "turn/start":
+            return [_TURN_OK, retried, _call(7, "c1", {"id": 1})]
+        return _done("turn-1") if m.get("id") == 7 else []
+    events, _ = await _dyn(monkeypatch, tmp_path, react, _ok_publish)
+    assert events[-1].type == "run.completed", events[-1]
+    events, _ = await _dyn(monkeypatch, tmp_path / "again", _on_turn(
+        _TURN_OK, retried, _failed(None)), _ok_publish)
+    assert events[-1].error_class == "client_tool_protocol"
+
+
+async def test_cancel_during_the_tool_wait_keeps_the_usage(monkeypatch, tmp_path):
+    async def cancelled(*_a):
+        raise ClientToolCancelled("cancelled")
+
+    events, _ = await _dyn(monkeypatch, tmp_path, _on_turn(
+        _TURN_OK, _usage("turn-1", 12), _call(7, "c1", {"id": 1})), cancelled)
+    assert [e.type for e in events][-2:] == ["usage", "run.cancelled"]

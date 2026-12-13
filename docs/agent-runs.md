@@ -55,7 +55,8 @@ counts remain `null`. `codex exec --json` uses its final turn usage, while the
 App Server callback path uses `thread/tokenUsage/updated.tokenUsage.total` from
 the pinned 0.162.1 protocol. A structured worker log line correlates these
 non-secret counts with `job_id` and `run_id`, without prompt or credentials.
-`cost_usd` remains `null` when no price is confirmed.
+`cost_usd` remains `null` when no price is confirmed. On the App Server path this
+usage is emitted once also when the run fails or is cancelled, not only on success.
 
 Codex App Server stdout is newline-delimited JSON. Its Python subprocess
 reader has a **20 MiB per-frame hard limit**. A real `asyncio.StreamReader`
@@ -523,6 +524,17 @@ wording and the reset time, e.g. `You've hit your weekly limit ... (reset 2026-1
 the job deadline)`; `/v1/jobs` shows it as `error_message: quota_exhausted: ...`. Never retried on another
 account. Cancel works while waiting. So a reset later than the deadline (e.g. a weekly cap) ends the job
 failed with that reason, not after days.
+
+The Codex App Server client-tool path (`codex_app_server.py`) reports a spent subscription limit the
+same way: `run.failed quota_exhausted` with `reset_at` parsed from the message. A limit is
+`codexErrorInfo` `usageLimitExceeded` or the usual limit wording, looked for in: a `turn/completed` with
+status `failed` (its `turn.error`, else the last `error` notification without `willRetry`); a JSON-RPC
+error reply to `turn/start`; or, when the App Server closes before `turn/completed`, its last such
+notification, else its stderr tail. Other turn failures stay `client_tool_protocol`. The frame shapes come
+from the public app-server protocol and are UNVERIFIED against a real run. Limitation (as for `codex exec`): when no reset
+time is parsed (`parse_reset_at` reads `|<epoch>`, "in N minutes/hours" and `resets ...` forms), the wait
+uses the backoff, and a subscription-first job fails at once without a time pause on the account
+(`accounts._reset_of` returns no pause).
 
 ## Input attachments
 
