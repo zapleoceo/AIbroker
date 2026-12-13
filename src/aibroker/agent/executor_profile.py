@@ -41,11 +41,12 @@ class ExecutorRepo:
     url: str
     credential: str | None = None
     branch: str = "master"
+    # the broker projects bound to THIS repo (Dot #9027): a project may submit only its own repos
+    project_ids: frozenset[int] = frozenset()
 
 
 @dataclass(frozen=True)
 class ExecutorProfileConfig:
-    project_ids: frozenset[int]
     workspace_root: str
     repos: dict[str, ExecutorRepo]
     credentials_dir: str
@@ -54,11 +55,25 @@ class ExecutorProfileConfig:
     git_timeout_s: float
 
     @property
+    def project_ids(self) -> frozenset[int]:
+        """Every broker project bound to at least one repo."""
+        return frozenset().union(*(r.project_ids for r in self.repos.values()))
+
+    @property
     def enabled(self) -> bool:
-        return bool(self.project_ids) and bool(self.repos) and self.slots > 0
+        return bool(self.repos) and self.slots > 0
+
+    def repo_for(self, project_id: int, project_key: str | None) -> ExecutorRepo | None:
+        """The repo only if THIS project is bound to it; read again at submit and at worker
+        start, so removing the binding from the config revokes runs not yet started."""
+        repo = self.repos.get(project_key or "")
+        return repo if repo is not None and project_id in repo.project_ids else None
+
+    def keys_of(self, project_id: int) -> list[str]:
+        return sorted(k for k, r in self.repos.items() if project_id in r.project_ids)
 
 
-def parse_repos(raw: str) -> dict[str, ExecutorRepo]:
+def parse_repos(raw: str, *, allow_file_remotes: bool = False) -> dict[str, ExecutorRepo]:
     """AGENT_EXECUTOR_REPOS -> repos by key. Malformed or unsafe -> {} (the profile is off)."""
     try:
         data = json.loads(raw or "{}")
@@ -66,8 +81,15 @@ def parse_repos(raw: str) -> dict[str, ExecutorRepo]:
             raise ValueError("not an object")
         out: dict[str, ExecutorRepo] = {}
         for key, spec in data.items():
+            ids = spec["project_ids"]
+            if (not isinstance(ids, list) or not ids
+                    or not all(isinstance(i, int) and not isinstance(i, bool) and i > 0
+                               for i in ids)):
+                raise ValueError(f"repo {key!r}: project_ids must list broker project ids")
             repo = ExecutorRepo(project_key=key, url=spec["url"], credential=spec.get("credential"),
-                                branch=spec.get("branch", "master"))
+                                branch=spec.get("branch", "master"), project_ids=frozenset(ids))
+            if repo.url.startswith("file://") and not allow_file_remotes:
+                raise ValueError(f"repo {key!r}: file:// remotes are for tests only")
             if not (_KEY.match(key) and _URL.match(repo.url) and _BRANCH.match(repo.branch)):
                 raise ValueError(f"repo {key!r}: bad key, url or branch")
             if repo.url.startswith("git@") and repo.credential is None:
@@ -94,10 +116,11 @@ def parse_tools(raw: str) -> tuple[str, ...]:
 
 def executor_profile_config() -> ExecutorProfileConfig:
     s = get_settings()
-    ids = frozenset(int(p) for p in s.AGENT_EXECUTOR_PROJECT_IDS.split(",") if p.strip().isdigit())
     return ExecutorProfileConfig(
-        project_ids=ids, workspace_root=s.AGENT_EXECUTOR_WORKSPACE_ROOT,
-        repos=parse_repos(s.AGENT_EXECUTOR_REPOS), credentials_dir=s.AGENT_EXECUTOR_CREDENTIALS_DIR,
+        workspace_root=s.AGENT_EXECUTOR_WORKSPACE_ROOT,
+        repos=parse_repos(s.AGENT_EXECUTOR_REPOS,
+                          allow_file_remotes=s.AGENT_EXECUTOR_ALLOW_FILE_REMOTES),
+        credentials_dir=s.AGENT_EXECUTOR_CREDENTIALS_DIR,
         allowed_tools=parse_tools(s.AGENT_EXECUTOR_ALLOWED_TOOLS), slots=s.AGENT_EXECUTOR_SLOTS,
         git_timeout_s=s.AGENT_EXECUTOR_GIT_TIMEOUT_S)
 
@@ -112,6 +135,8 @@ def check_executor_submit(cfg: ExecutorProfileConfig, project_id: int, capabilit
         raise ExecutorProfileRefused(403, "project is not allowed to use the agent-executor profile")
     if not project_key or project_key not in cfg.repos:
         raise ExecutorProfileRefused(422, "project_key is not a configured executor project")
+    if cfg.repo_for(project_id, project_key) is None:
+        raise ExecutorProfileRefused(403, "this project is not bound to that project_key")
     if allowed_tools:
         raise ExecutorProfileRefused(422, "agent-executor runs use the profile's tool list; "
                                           "allowed_tools must be empty")

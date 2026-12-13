@@ -49,7 +49,8 @@ def open_run_workspace(root: str, run_id: int, request: dict[str, Any],
     return RunWorkspace(path=path, project_key=key, held=True)
 
 
-async def prepare_run_workspace(ws: RunWorkspace, cfg: ExecutorProfileConfig | None = None,
+async def prepare_run_workspace(ws: RunWorkspace, cfg: ExecutorProfileConfig | None = None, *,
+                                project_id: int | None = None,
                                 ) -> ev.WorkspaceReady | ev.RunFailed | None:
     """None for an ephemeral run; else the repo sync outcome as an event to record."""
     if ws.ephemeral:
@@ -58,10 +59,14 @@ async def prepare_run_workspace(ws: RunWorkspace, cfg: ExecutorProfileConfig | N
         return ev.RunFailed(error_class="workspace_busy",
                             message="another run holds this project's workspace")
     cfg = cfg or executor_profile_config()
-    repo = cfg.repos.get(ws.project_key or "")
-    if repo is None:
+    if ws.project_key not in cfg.repos:
         return ev.RunFailed(error_class="workspace_unconfigured",
                             message="project_key is no longer a configured executor project")
+    # the project↔repo binding is read again at worker start: removing it revokes queued runs
+    repo = cfg.repo_for(project_id, ws.project_key) if project_id is not None else None
+    if repo is None:
+        return ev.RunFailed(error_class="workspace_not_allowed",
+                            message="this project is not bound to the project_key")
     try:
         synced = await sync_project_repo(Path(ws.path), repo, cfg.credentials_dir,
                                          cfg.git_timeout_s)

@@ -1,7 +1,7 @@
 -- Order (docs/deploy-ops.md#schema-migrations): apply BEFORE deploying the code that reads it. The ORM
 -- selects every agent_runs column, so code without this column applied fails every agent-run read:
 --   docker exec -i aibroker-postgres psql -v ON_ERROR_STOP=1 -U aibroker aibroker \
---     < /var/www/aibroker/infra/sql/migrations/035_agent_runs_executor_project.sql
+--     < /var/www/aibroker/infra/sql/migrations/036_agent_runs_executor_project.sql
 -- Run it with `psql -v ON_ERROR_STOP=1 -f` (autocommit per statement), NOT `psql -1` / a wrapping
 -- transaction: CREATE INDEX CONCURRENTLY cannot run inside one.
 --

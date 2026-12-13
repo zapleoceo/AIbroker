@@ -37,7 +37,7 @@ async def project_key_in_flight(project_key: str, *, project_id: int | None = No
                                 idempotency_key: str | None = None) -> bool:
     """True while any unfinished agent-executor run (any capability) holds this project. The
     caller's own run under the same idempotency key does not count: its retry must dedupe.
-    A fast pre-check only: the unique index of migration 035 is what closes the race."""
+    A fast pre-check only: the unique index of migration 036 is what closes the race."""
     query = (select(func.count()).select_from(AgentRunRow)
              .where(AgentRunRow.outcome.is_(None),
                     AgentRunRow.executor_project_key == project_key))
@@ -49,10 +49,11 @@ async def project_key_in_flight(project_key: str, *, project_id: int | None = No
         return bool((await s.execute(query)).scalar_one())
 
 
-async def executor_capacity(cfg: ExecutorProfileConfig, capability: str) -> ExecutorCapacity:
+async def executor_capacity(cfg: ExecutorProfileConfig, capability: str,
+                            project_id: int) -> ExecutorCapacity:
     """`free` = profile slots minus unfinished executor runs of this capability (a run parked
     in waiting_quota still holds its slot and is counted in `waiting_quota` too). `projects`
-    lists the configured keys no unfinished executor run of ANY capability holds."""
+    lists the keys bound to THIS project that no unfinished executor run of ANY capability holds."""
     async with get_session() as s:
         every = (await s.execute(_unfinished_executor_runs())).all()
     rows = [r for r in every if r[0] == capability]
@@ -63,4 +64,4 @@ async def executor_capacity(cfg: ExecutorProfileConfig, capability: str) -> Exec
         profile=PROFILE_EXECUTOR, capability=capability, enabled=cfg.enabled, slots=cfg.slots,
         in_flight=in_flight, waiting_quota=waiting,
         free=max(0, cfg.slots - in_flight) if cfg.enabled else 0,
-        projects=sorted(k for k in cfg.repos if k not in busy_projects))
+        projects=[k for k in cfg.keys_of(project_id) if k not in busy_projects])

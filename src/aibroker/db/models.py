@@ -358,7 +358,7 @@ class AgentRunRow(Base):
     usage_turns: Mapped[int | None] = mapped_column(Integer)
     cost_usd: Mapped[float | None] = mapped_column(Float)
     quota_waits: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
-    # Profile agent-executor (migration 035): unique among unfinished runs, so two concurrent
+    # Profile agent-executor (migration 036): unique among unfinished runs, so two concurrent
     # submits for one project cannot both be queued.
     executor_project_key: Mapped[str | None] = mapped_column(String(63))
 

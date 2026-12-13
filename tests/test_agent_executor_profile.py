@@ -66,9 +66,11 @@ def upstream(tmp_path) -> tuple[str, Path]:
 @pytest.fixture
 def profile(monkeypatch, tmp_path, upstream):
     s = get_settings()
-    monkeypatch.setattr(s, "AGENT_EXECUTOR_PROJECT_IDS", "")
+    monkeypatch.setattr(s, "AGENT_EXECUTOR_ALLOW_FILE_REMOTES", True)
     monkeypatch.setattr(s, "AGENT_EXECUTOR_WORKSPACE_ROOT", str(tmp_path / "exec"))
-    monkeypatch.setattr(s, "AGENT_EXECUTOR_REPOS", json.dumps({"vera3": {"url": upstream[0]}}))
+    # no project bound yet (profile off); _project() binds each new project to every repo
+    monkeypatch.setattr(s, "AGENT_EXECUTOR_REPOS", json.dumps(
+        {"vera3": {"url": upstream[0], "project_ids": []}}))
     monkeypatch.setattr(s, "AGENT_EXECUTOR_SLOTS", 1)
     monkeypatch.setattr(s, "AGENT_EXECUTOR_GIT_TIMEOUT_S", 60.0)
     monkeypatch.setattr(s, "AGENT_SUBSCRIPTION_CODEX_ENABLED", True)
@@ -86,13 +88,32 @@ def cfg(tmp_path):
                       codex_paid_continuation_verified_off=True)
 
 
-async def _project() -> tuple[str, int]:
+def _bind(pid: int, *keys: str) -> None:
+    """Add pid to the project_ids of the named repos (all repos when none are named)."""
+    s = get_settings()
+    repos = json.loads(s.AGENT_EXECUTOR_REPOS)
+    for key, spec in repos.items():
+        if not keys or key in keys:
+            spec["project_ids"] = sorted({*spec.get("project_ids", []), pid})
+    s.AGENT_EXECUTOR_REPOS = json.dumps(repos)
+
+
+def _unbind(pid: int, key: str) -> None:
+    s = get_settings()
+    repos = json.loads(s.AGENT_EXECUTOR_REPOS)
+    repos[key]["project_ids"] = [p for p in repos[key]["project_ids"] if p != pid]
+    s.AGENT_EXECUTOR_REPOS = json.dumps(repos)
+
+
+async def _project(*, bind: bool = True) -> tuple[str, int]:
     _PID[0] += 1
     plain = generate_project_key()
     async with get_session() as s:
         await s.execute(insert(ProjectRow).values(
             id=_PID[0], name=f"ex_{_PID[0]}", project_key_hash=hash_project_key(plain),
             project_key_prefix=plain[:12], allowed_scopes=[AGENT_SCOPE], is_active=True, notes=""))
+    if bind:
+        _bind(_PID[0])
     return plain, _PID[0]
 
 
@@ -111,16 +132,32 @@ async def _run(pid: int, *, key: str | None = "vera3", cap: str = "agent:claude"
 # --- config and submit rules -------------------------------------------------
 
 
-def test_parse_repos_takes_only_deploy_key_ssh_remotes_of_github():
-    ok = parse_repos('{"vera3": {"url": "git@github.com:o/r.git", "credential": "muai"}}')
-    assert ok["vera3"] == ExecutorRepo("vera3", "git@github.com:o/r.git", "muai", "master")
-    for bad in ('{"vera3": {"url": "https://github.com/o/r.git", "credential": "muai"}}',
-                '{"vera3": {"url": "https://x-access-token:t@github.com/o/r.git"}}',
-                '{"vera3": {"url": "git@github.com:o/r.git"}}',
-                '{"vera3": {"url": "git@evil.example:o/r.git", "credential": "muai"}}',
-                '{"../x": {"url": "git@github.com:o/r.git", "credential": "muai"}}',
-                '{"v": {"url": "ssh://github.com/o/r"}}', "not json"):
+def test_parse_repos_takes_only_bound_deploy_key_ssh_remotes_of_github():
+    ok = parse_repos('{"vera3": {"url": "git@github.com:o/r.git", "credential": "muai", '
+                     '"project_ids": [7]}}')
+    assert ok["vera3"] == ExecutorRepo("vera3", "git@github.com:o/r.git", "muai", "master",
+                                       frozenset({7}))
+    tail = ', "project_ids": [7]}}'
+    for bad in ('{"vera3": {"url": "https://github.com/o/r.git", "credential": "muai"' + tail,
+                '{"vera3": {"url": "https://x-access-token:t@github.com/o/r.git"' + tail,
+                '{"vera3": {"url": "git@github.com:o/r.git"' + tail,
+                '{"vera3": {"url": "git@evil.example:o/r.git", "credential": "muai"' + tail,
+                '{"../x": {"url": "git@github.com:o/r.git", "credential": "muai"' + tail,
+                '{"v": {"url": "ssh://github.com/o/r"' + tail,
+                '{"v": {"url": "git@github.com:o/r.git", "credential": "known_hosts"' + tail,
+                '{"v": {"url": "git@github.com:o/r.git", "credential": "muai"}}',
+                '{"v": {"url": "git@github.com:o/r.git", "credential": "muai", '
+                '"project_ids": []}}',
+                '{"v": {"url": "git@github.com:o/r.git", "credential": "muai", '
+                '"project_ids": [true]}}', "not json"):
         assert parse_repos(bad) == {}
+
+
+def test_file_remotes_only_in_the_test_environment():
+    raw = '{"v": {"url": "file:///srv/r.git", "project_ids": [7]}}'
+    assert parse_repos(raw) == {}
+    assert parse_repos(raw, allow_file_remotes=True)["v"].url == "file:///srv/r.git"
+    assert type(get_settings()).model_fields["AGENT_EXECUTOR_ALLOW_FILE_REMOTES"].default is False
 
 
 def test_parse_tools_is_all_or_nothing():
@@ -128,14 +165,17 @@ def test_parse_tools_is_all_or_nothing():
     assert parse_tools("Read(**),Bash(*)") == ()
 
 
-def test_submit_rules(profile):
+def test_submit_rules(profile, upstream):
     cfg = executor_profile_config()
     with pytest.raises(ExecutorProfileRefused) as off:
         check_executor_submit(cfg, 1, "agent:claude", "vera3", [])
-    assert off.value.status == 503            # no broker project allowed yet: profile off
-    profile.AGENT_EXECUTOR_PROJECT_IDS = "7"
+    assert off.value.status == 503            # no broker project bound yet: profile off
+    profile.AGENT_EXECUTOR_REPOS = json.dumps({
+        "vera3": {"url": upstream[0], "project_ids": [7]},
+        "sim": {"url": upstream[0], "project_ids": [9]}})
     cfg = executor_profile_config()
-    for pid, key, tools, status in ((8, "vera3", [], 403), (7, "other", [], 422),
+    for pid, key, tools, status in ((8, "vera3", [], 403), (9, "vera3", [], 403),
+                                    (7, "sim", [], 403), (7, "other", [], 422),
                                     (7, None, [], 422), (7, "vera3", ["Read(a)"], 422)):
         with pytest.raises(ExecutorProfileRefused) as err:
             check_executor_submit(cfg, pid, "agent:claude", key, tools)
@@ -277,7 +317,7 @@ async def test_busy_project_fails_the_run_before_the_cli(profile, cfg):
 @needs_git
 async def test_sync_failure_fails_the_run_without_leaking_output(profile, cfg, tmp_path):
     profile.AGENT_EXECUTOR_REPOS = json.dumps(
-        {"vera3": {"url": (tmp_path / "missing.git").resolve().as_uri()}})
+        {"vera3": {"url": (tmp_path / "missing.git").resolve().as_uri(), "project_ids": []}})
     _, pid = await _project()
     rid = await _run(pid)
     fake = FakeAgentCLI([ev.RunCompleted(final_text="x")])
@@ -292,15 +332,14 @@ async def test_sync_failure_fails_the_run_without_leaking_output(profile, cfg, t
 
 
 async def test_capacity_counts_executor_runs_only(profile):
-    profile.AGENT_EXECUTOR_PROJECT_IDS = "1"
     _, pid = await _project()
     await _run(pid, key=None)
-    cap = await executor_capacity(executor_profile_config(), "agent:claude")
+    cap = await executor_capacity(executor_profile_config(), "agent:claude", pid)
     assert (cap.free, cap.in_flight, cap.projects) == (1, 0, ["vera3"])
     rid = await _run(pid, idem="k1")
     async with get_session() as s:
         (await s.get(AgentRunRow, rid)).quota_waits = 1
-    cap = await executor_capacity(executor_profile_config(), "agent:claude")
+    cap = await executor_capacity(executor_profile_config(), "agent:claude", pid)
     assert (cap.free, cap.in_flight, cap.waiting_quota, cap.projects) == (0, 1, 1, [])
     assert await project_key_in_flight("vera3")
     assert not await project_key_in_flight("vera3", project_id=pid, idempotency_key="k1")
@@ -308,7 +347,6 @@ async def test_capacity_counts_executor_runs_only(profile):
 
 async def test_api_submit_capacity_and_busy(profile):
     plain, pid = await _project()
-    profile.AGENT_EXECUTOR_PROJECT_IDS = str(pid)
     body = {"capability": "agent:claude", "prompt": "p", "task_id": "T", "account_id": "acc",
             "profile": "agent-executor", "project_key": "vera3", "idempotency_key": "office:1"}
     headers = {"X-Project-Key": plain}
@@ -341,3 +379,42 @@ async def test_database_refuses_a_second_unfinished_run_per_project(profile):
     assert await _run(pid, idem="office:1") == first     # the same key still dedupes
     await append_event(first, ev.RunCancelled())
     assert await _run(pid, idem="office:2") != first
+
+
+
+@needs_git
+async def test_two_isolated_projects_cannot_run_each_others_repo(profile, cfg, upstream):
+    profile.AGENT_EXECUTOR_REPOS = json.dumps({
+        "vera3": {"url": upstream[0], "project_ids": []},
+        "sim": {"url": upstream[0], "project_ids": []}})
+    plain_a, pid_a = await _project(bind=False)
+    _, pid_b = await _project(bind=False)
+    _bind(pid_a, "vera3")
+    _bind(pid_b, "sim")
+    body = {"capability": "agent:claude", "prompt": "p", "task_id": "T", "account_id": "acc",
+            "profile": "agent-executor", "project_key": "sim", "idempotency_key": "x:1"}
+    headers = {"X-Project-Key": plain_a}
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://t") as c:
+        foreign = await c.post("/v1/agent/runs", json=body, headers=headers)
+        assert foreign.status_code == 403 and "not bound" in foreign.text
+        cap = await c.get("/v1/agent/executor/capacity", params={"capability": "agent:claude"},
+                          headers=headers)
+        assert cap.status_code == 200 and cap.json()["projects"] == ["vera3"]
+    rid = await _run(pid_a, key="sim")            # a row written around the submit check
+    fake = FakeAgentCLI([ev.RunCompleted(final_text="x")])
+    register_adapter("agent:claude", lambda: fake)
+    assert await execute_run(rid, cfg) == "failed"
+    assert (await list_events(rid))[-1].payload["error_class"] == "workspace_not_allowed"
+    assert fake.started is None
+
+
+@needs_git
+async def test_unbinding_revokes_a_queued_run_at_worker_start(profile, cfg):
+    _, pid = await _project()
+    rid = await _run(pid)
+    _unbind(pid, "vera3")
+    fake = FakeAgentCLI([ev.RunCompleted(final_text="x")])
+    register_adapter("agent:claude", lambda: fake)
+    assert await execute_run(rid, cfg) == "failed"
+    assert (await list_events(rid))[-1].payload["error_class"] == "workspace_not_allowed"
+    assert fake.started is None and not run_workspace._BUSY

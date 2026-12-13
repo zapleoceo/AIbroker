@@ -247,7 +247,7 @@ async def agent_executor_capacity(
     cfg = executor_profile_config()
     if ctx.project.id not in cfg.project_ids:
         raise HTTPException(403, "project is not allowed to use the agent-executor profile")
-    return (await executor_capacity(cfg, capability)).as_dict()
+    return (await executor_capacity(cfg, capability, ctx.project.id)).as_dict()
 
 
 async def _owned_run(run_id: int, ctx: ProjectCtx) -> Any:

@@ -190,7 +190,7 @@ CREATE TABLE IF NOT EXISTS agent_runs (
 );
 CREATE UNIQUE INDEX IF NOT EXISTS ux_agent_runs_idem
   ON agent_runs(project_id, idempotency_key) WHERE idempotency_key IS NOT NULL;
--- 035: one unfinished agent-executor run per project key.
+-- 036: one unfinished agent-executor run per project key.
 CREATE UNIQUE INDEX IF NOT EXISTS ux_agent_runs_executor_project
   ON agent_runs(executor_project_key) WHERE executor_project_key IS NOT NULL AND outcome IS NULL;
 CREATE INDEX IF NOT EXISTS ix_agent_runs_session ON agent_runs(project_id, account_id, session_id);

@@ -1,5 +1,5 @@
 """Profile agent-executor on real PostgreSQL: concurrent submits for one project key. The unique
-partial index of migration 035 (not the submit pre-check) must leave exactly one unfinished run."""
+partial index of migration 036 (not the submit pre-check) must leave exactly one unfinished run."""
 from __future__ import annotations
 
 import asyncio
@@ -74,3 +74,47 @@ async def test_a_finished_run_frees_the_project_key():
     await append_event(first, ev.RunCancelled())
     assert await _submit(project, "office:b") != first
     assert await _unfinished("vera3") == 1
+
+
+async def test_migration_036_applies_after_the_other_035_and_twice():
+    """035 is taken by AIbroker #214 (deep_jobs.worker_deaths); 036 must apply on top of it,
+    twice, in its own schema, and leave a VALID partial index (CONCURRENTLY needs autocommit)."""
+    from pathlib import Path
+    from uuid import uuid4
+
+    from sqlalchemy import text
+
+    from aibroker.db import engine as db_engine
+
+    root = Path(__file__).resolve().parents[1] / "infra/sql/migrations"
+    body = "\n".join(line for line in (root / "036_agent_runs_executor_project.sql")
+                     .read_text().splitlines() if not line.lstrip().startswith("--"))
+    statements = [s.strip() for s in body.split(";") if s.strip()]
+    schema = "exec036_" + uuid4().hex
+    async with db_engine._engine.connect() as raw:
+        conn = await raw.execution_options(isolation_level="AUTOCOMMIT")
+        assert (await conn.scalar(text("SELECT current_database()"))).endswith("_test")
+        await conn.execute(text(f'CREATE SCHEMA "{schema}"'))
+        try:
+            await conn.execute(text(f'SET search_path TO "{schema}"'))
+            await conn.execute(text("CREATE TABLE deep_jobs (id BIGINT PRIMARY KEY)"))
+            await conn.execute(text("CREATE TABLE agent_runs (run_id BIGINT PRIMARY KEY, "
+                                    "outcome TEXT)"))
+            # AIbroker #214's 035, already applied
+            await conn.execute(text("ALTER TABLE deep_jobs ADD COLUMN IF NOT EXISTS "
+                                    "worker_deaths INTEGER NOT NULL DEFAULT 0"))
+            for _ in range(2):
+                for statement in statements:
+                    await conn.execute(text(statement))
+            valid = await conn.scalar(text(
+                "SELECT indisvalid FROM pg_index WHERE indexrelid = "
+                f"'\"{schema}\".ux_agent_runs_executor_project'::regclass"))
+            assert valid is True
+            await conn.execute(text("INSERT INTO agent_runs VALUES (1, NULL)"))
+            cols = set((await conn.execute(text(
+                "SELECT column_name FROM information_schema.columns "
+                f"WHERE table_schema = '{schema}'"))).scalars())
+            assert {"executor_project_key", "worker_deaths"} <= cols
+        finally:
+            await conn.execute(text("RESET search_path"))
+            await conn.execute(text(f'DROP SCHEMA "{schema}" CASCADE'))
