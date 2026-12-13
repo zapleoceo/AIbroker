@@ -96,13 +96,13 @@ async def voice_reply_endpoint(
     except asyncio.CancelledError:
         gone.set()                    # the attempt in flight ends; no other key is tried
         raise
+    except VoiceReplyFailed as e:
+        raise HTTPException(502, f"voice reply failed: {e.reason}") from None
     finally:
         if watcher is not None:
             watcher.cancel()
             with contextlib.suppress(asyncio.CancelledError, Exception):
                 await watcher
-    except VoiceReplyFailed as e:
-        raise HTTPException(502, f"voice reply failed: {e.reason}") from None
     if outcome is None:
         raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE,
                             "no paid gemini key carries llm:chat for this model now")
