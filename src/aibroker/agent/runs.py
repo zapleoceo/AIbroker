@@ -45,6 +45,14 @@ class RunConflict(Exception):
     """The request clashes with existing state (HTTP 409)."""
 
 
+class ExecutorProjectBusy(RunConflict):
+    """An unfinished agent-executor run already holds the project key (HTTP 409)."""
+
+    def __init__(self, project_key: str) -> None:
+        super().__init__(f"project_workspace_busy: an unfinished agent-executor run holds "
+                         f"project {project_key!r}")
+
+
 class RunRejected(Exception):
     """The request is not allowed as stated (HTTP 400)."""
 
@@ -155,6 +163,7 @@ async def create_run(
                 run_id=job.id, project_id=project.id, capability=capability,
                 task_id=task_id, account_id=account_id, resume_session_id=session_id,
                 idempotency_key=idempotency_key, model=model,
+                executor_project_key=executor_project_key,
             ))
             run_id = job.id
     except IntegrityError:   # lost the idempotency_key race: the winner's run is the answer
@@ -164,9 +173,11 @@ async def create_run(
                 raise
             return winner, False
         hit = await _find_by_idempotency(project.id, idempotency_key) if idempotency_key else None
-        if hit is None:
-            raise
-        return hit[0].run_id, False
+        if hit is not None:
+            return hit[0].run_id, False
+        if executor_project_key is not None:   # ux_agent_runs_executor_project (migration 035)
+            raise ExecutorProjectBusy(executor_project_key) from None
+        raise
     return run_id, True
 
 

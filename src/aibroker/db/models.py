@@ -323,6 +323,11 @@ class AgentRunRow(Base):
     The queue row owns status/result/retention; this row owns what only an
     agent run has (see docs/agent-runs.md)."""
     __tablename__ = "agent_runs"
+    __table_args__ = (
+        Index("ux_agent_runs_executor_project", "executor_project_key", unique=True,
+              postgresql_where=text("executor_project_key IS NOT NULL AND outcome IS NULL"),
+              sqlite_where=text("executor_project_key IS NOT NULL AND outcome IS NULL")),
+    )
 
     run_id: Mapped[int] = mapped_column(
         BigInteger().with_variant(Integer, "sqlite"),
@@ -353,6 +358,9 @@ class AgentRunRow(Base):
     usage_turns: Mapped[int | None] = mapped_column(Integer)
     cost_usd: Mapped[float | None] = mapped_column(Float)
     quota_waits: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    # Profile agent-executor (migration 035): unique among unfinished runs, so two concurrent
+    # submits for one project cannot both be queued.
+    executor_project_key: Mapped[str | None] = mapped_column(String(63))
 
 
 class AgentSessionLeaseRow(Base):

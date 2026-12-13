@@ -185,10 +185,14 @@ CREATE TABLE IF NOT EXISTS agent_runs (
   usage_cache_read_tokens INTEGER,
   usage_turns INTEGER,
   cost_usd DOUBLE PRECISION,
-  quota_waits INTEGER NOT NULL DEFAULT 0
+  quota_waits INTEGER NOT NULL DEFAULT 0,
+  executor_project_key VARCHAR(63)
 );
 CREATE UNIQUE INDEX IF NOT EXISTS ux_agent_runs_idem
   ON agent_runs(project_id, idempotency_key) WHERE idempotency_key IS NOT NULL;
+-- 035: one unfinished agent-executor run per project key.
+CREATE UNIQUE INDEX IF NOT EXISTS ux_agent_runs_executor_project
+  ON agent_runs(executor_project_key) WHERE executor_project_key IS NOT NULL AND outcome IS NULL;
 CREATE INDEX IF NOT EXISTS ix_agent_runs_session ON agent_runs(project_id, account_id, session_id);
 CREATE TABLE IF NOT EXISTS agent_run_events (
   run_id BIGINT NOT NULL REFERENCES deep_jobs(id) ON DELETE CASCADE,

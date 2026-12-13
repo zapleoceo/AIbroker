@@ -9,7 +9,7 @@ from sqlalchemy import func, or_, select
 
 from aibroker.agent.executor_profile import PROFILE_EXECUTOR, ExecutorProfileConfig
 from aibroker.db import get_session
-from aibroker.db.models import AgentRunRow, DeepJobRow
+from aibroker.db.models import AgentRunRow
 
 
 @dataclass(frozen=True)
@@ -29,21 +29,18 @@ class ExecutorCapacity:
 
 def _unfinished_executor_runs() -> Any:
     return (select(AgentRunRow.capability, AgentRunRow.quota_waits,
-                   DeepJobRow.request["project_key"].as_string())
-            .join(DeepJobRow, DeepJobRow.id == AgentRunRow.run_id)
-            .where(AgentRunRow.outcome.is_(None),
-                   DeepJobRow.request["profile"].as_string() == PROFILE_EXECUTOR))
+                   AgentRunRow.executor_project_key)
+            .where(AgentRunRow.outcome.is_(None), AgentRunRow.executor_project_key.is_not(None)))
 
 
 async def project_key_in_flight(project_key: str, *, project_id: int | None = None,
                                 idempotency_key: str | None = None) -> bool:
     """True while any unfinished agent-executor run (any capability) holds this project. The
-    caller's own run under the same idempotency key does not count: its retry must dedupe."""
+    caller's own run under the same idempotency key does not count: its retry must dedupe.
+    A fast pre-check only: the unique index of migration 035 is what closes the race."""
     query = (select(func.count()).select_from(AgentRunRow)
-             .join(DeepJobRow, DeepJobRow.id == AgentRunRow.run_id)
              .where(AgentRunRow.outcome.is_(None),
-                    DeepJobRow.request["profile"].as_string() == PROFILE_EXECUTOR,
-                    DeepJobRow.request["project_key"].as_string() == project_key))
+                    AgentRunRow.executor_project_key == project_key))
     if idempotency_key is not None:
         query = query.where(or_(AgentRunRow.project_id != project_id,
                                 AgentRunRow.idempotency_key.is_(None),
