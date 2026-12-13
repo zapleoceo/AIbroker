@@ -62,7 +62,7 @@ async def _transcribe_via_gemini_asr(
     except httpx.HTTPError as e:
         raise RuntimeError(f"gemini-asr unreachable: {e}") from e
     latency_ms = int((time.time() - t0) * 1000)
-    if resp.status_code >= 400:
+    if not 200 <= resp.status_code < 300:
         raise RuntimeError(f"gemini-asr {resp.status_code}: {resp.text[:200]}")
     data = resp.json()
     parts = ((data.get("candidates") or [{}])[0].get("content") or {}).get("parts") or []

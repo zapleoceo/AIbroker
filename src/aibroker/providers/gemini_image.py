@@ -171,7 +171,7 @@ async def generate_via_gemini(
         raise RuntimeError(f"gemini-image HTTP 400 invalid api key: {resp.text[:200]}")
     if resp.status_code == 400:
         raise ImageRejected(f"gemini-image HTTP 400: {resp.text[:300]}")
-    if resp.status_code >= 400:
+    if not 200 <= resp.status_code < 300:
         raise RuntimeError(f"gemini-image HTTP {resp.status_code}: {resp.text[:200]}")
     data = resp.json()
     usage = data.get("usageMetadata") or {}
