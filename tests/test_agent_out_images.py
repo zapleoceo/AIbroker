@@ -1,6 +1,8 @@
 """Images the run wrote under out/ itself (a shell) are collected; absolute paths are normalised."""
 from __future__ import annotations
 
+import errno
+import hashlib
 import io
 import logging
 import os
@@ -280,3 +282,100 @@ def test_the_capped_selection_is_sorted_and_a_bad_files_entry_does_not_drop_the_
     bad = FileRef(path="x.bin", size=3, content_b64="!!not base64!!")
     assert [r.path for r in _collect_out_images(str(tmp_path), [bad], [], _cfg())] == [
         "out/a.png", "out/k.png"]
+
+
+_SID = "11111111-2222-3333-4444-555555555555"
+
+
+def _generated(tmp_path: Path) -> tuple[Path, Path, str]:
+    """(CODEX_HOME with one generated PNG, empty workspace, the name the export gives it)."""
+    png = _img("PNG", (4, 4))
+    gen = tmp_path / "home" / "generated_images" / _SID
+    gen.mkdir(parents=True)
+    (gen / "call_1.png").write_bytes(png)
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    return tmp_path / "home", ws, f"generated-1-{hashlib.sha256(png).hexdigest()[:12]}.png"
+
+
+def _link(src: Path, dst: Path, *, directory: bool = False) -> None:
+    try:
+        os.symlink(src, dst, target_is_directory=directory)
+    except (OSError, NotImplementedError):
+        pytest.skip("symlinks not available")
+
+
+def _exported(home: Path, ws: Path):
+    return export_generated_pngs(str(home), str(ws), 0, session_id=_SID, **_CAPS)
+
+
+def _assert_refused(refs):
+    assert [(r.path, r.skipped, r.content_b64, r.sha256) for r in refs] == [
+        ("out/call_1.png", "unsafe_path", None, None)]
+
+
+@pytest.mark.parametrize("exists", [True, False])
+def test_the_export_never_writes_through_a_symlinked_out_dir(tmp_path, exists):
+    home, ws, _ = _generated(tmp_path)
+    outside = tmp_path / "outside"
+    if exists:
+        outside.mkdir()
+    _link(outside, ws / "out", directory=True)
+    _assert_refused(_exported(home, ws))
+    assert (list(outside.iterdir()) == []) if exists else not outside.exists()
+
+
+@pytest.mark.parametrize("exists", [True, False])
+def test_the_export_never_writes_through_a_symlinked_target(tmp_path, exists):
+    home, ws, name = _generated(tmp_path)
+    outside = tmp_path / "victim"
+    if exists:
+        outside.write_text("keep")
+    (ws / "out").mkdir()
+    _link(outside, ws / "out" / name)
+    _assert_refused(_exported(home, ws))
+    assert outside.read_text() == "keep" if exists else not outside.exists()
+
+
+def test_the_export_replaces_a_hardlinked_target_instead_of_writing_into_it(tmp_path):
+    home, ws, name = _generated(tmp_path)
+    outside = tmp_path / "victim"
+    outside.write_text("keep")
+    (ws / "out").mkdir()
+    try:
+        os.link(outside, ws / "out" / name)
+    except (OSError, NotImplementedError, AttributeError):
+        pytest.skip("hardlinks not available")
+    refs = _exported(home, ws)
+    assert outside.read_text() == "keep"
+    assert [r.path for r in refs] == [f"out/{name}"]
+    assert (ws / "out" / name).read_bytes() == _img("PNG", (4, 4))
+
+
+@pytest.mark.parametrize("blocker", ["out_is_a_file", "target_is_a_dir"])
+def test_the_export_lists_a_blocked_target_instead_of_failing(tmp_path, blocker):
+    home, ws, name = _generated(tmp_path)
+    if blocker == "out_is_a_file":
+        (ws / "out").write_text("x")
+    else:
+        (ws / "out" / name).mkdir(parents=True)
+    _assert_refused(_exported(home, ws))
+
+
+def test_an_unrelated_write_error_is_not_reported_as_an_unsafe_path(tmp_path, monkeypatch):
+    home, ws, _ = _generated(tmp_path)
+
+    def full(*_a, **_k):
+        raise OSError(errno.ENOSPC, "no space left")
+    monkeypatch.setattr("aibroker.agent.images.os.fdopen", _fail_on_write(os.fdopen, full))
+    with pytest.raises(OSError, match="no space"):
+        _exported(home, ws)
+
+
+def _fail_on_write(real_fdopen, fail):
+    def fdopen(fd, mode="r", *a, **k):
+        if "w" not in mode:
+            return real_fdopen(fd, mode, *a, **k)
+        os.close(fd)
+        return fail()
+    return fdopen

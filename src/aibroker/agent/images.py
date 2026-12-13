@@ -7,10 +7,12 @@ Only real, decodable PNG files are taken: the fresh CLI thread's UUID directory,
 run's snapshot, size and
 count capped, content verified with Pillow (dimensions come from the decoded image). Each is copied into
 the run's `out/` and reported with its sha256, width and height so a critic can be given the real image.
+The run owns its workspace, so the copy never follows a link it may have left there (`_write_out_file`).
 """
 from __future__ import annotations
 
 import base64
+import errno
 import hashlib
 import io
 import itertools
@@ -91,11 +93,49 @@ def snapshot_generated_paths(codex_home: str | None) -> set[str] | None:
 
 
 def _too_large(path: Path, root: Path, size: int, reason: str = "too_large") -> FileRef:
-    """An over-cap generated image: named by its Codex call id only (never a host path)."""
+    """A generated image listed without content (over a cap, or its copy was refused): named by its
+    Codex call id only (never a host path)."""
     call_id = path.stem if path.parent == root and _CALL_ID.fullmatch(path.stem) else None
     return FileRef(path=f"{OUT_DIR}/{call_id or 'generated'}.png", size=size,
                    skipped=reason, image_call_id=call_id,
                    image_provenance="artifact_filename" if call_id else None)
+
+
+def _write_out_file(workspace: Path, name: str, data: bytes) -> bool:
+    """Create <workspace>/out/<name> as a new file, never through a link the run left behind.
+    False (nothing written) when the workspace, out/ or the target is a symlink, out/ is not a
+    directory or the target is not a regular file. An existing regular file is unlinked first, so a
+    hardlinked one is replaced, not written into. Other OS errors are raised."""
+    out_dir = workspace / OUT_DIR
+    if workspace.is_symlink() or out_dir.is_symlink():
+        return False
+    dir_fd = None
+    try:
+        out_dir.mkdir(mode=0o700, exist_ok=True)
+        target: str | Path = out_dir / name
+        if os.open in os.supports_dir_fd:       # pin out/: a later swap for a link changes nothing
+            dir_fd = os.open(out_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            target = name
+        try:
+            st = os.stat(target, dir_fd=dir_fd, follow_symlinks=False)
+        except FileNotFoundError:
+            pass
+        else:
+            if not stat.S_ISREG(st.st_mode):
+                return False
+            os.unlink(target, dir_fd=dir_fd)
+        flags = (os.O_WRONLY | os.O_CREAT | os.O_EXCL
+                 | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0))
+        with os.fdopen(os.open(target, flags, 0o666, dir_fd=dir_fd), "wb") as fh:
+            fh.write(data)
+    except OSError as exc:
+        if exc.errno not in (errno.EEXIST, errno.ELOOP, errno.ENOTDIR):
+            raise
+        return False
+    finally:
+        if dir_fd is not None:
+            os.close(dir_fd)
+    return True
 
 
 def export_generated_pngs(codex_home: str | None, workspace: str, since: float, *,
@@ -108,7 +148,8 @@ def export_generated_pngs(codex_home: str | None, workspace: str, since: float, 
     undecodable or over the count is skipped silently (never partially copied). An image over
     `max_bytes` is reported as a FileRef with `skipped="too_large"` and its size (no content),
     so the caller sees why the picture is missing instead of an empty `files`. `total_bytes` is the
-    budget for all exported images together: one that would pass it is `skipped="total_budget"`."""
+    budget for all exported images together: one that would pass it is `skipped="total_budget"`.
+    One whose copy would go through a symlink (or onto a non-file) is `skipped="unsafe_path"`."""
     if not codex_home or not session_id or not _SESSION_ID.fullmatch(session_id):
         return []
     root = Path(codex_home) / GENERATED_DIR
@@ -122,7 +163,6 @@ def export_generated_pngs(codex_home: str | None, workspace: str, since: float, 
     if root.is_symlink() or not root.is_dir():
         return []
     real_root = root.resolve()
-    out_dir = Path(workspace) / OUT_DIR
     expires = (datetime.now(UTC) + timedelta(seconds=ttl_s)).isoformat()
     refs: list[FileRef] = []
     seen: set[str] = set()
@@ -157,11 +197,13 @@ def export_generated_pngs(codex_home: str | None, workspace: str, since: float, 
         if total_bytes is not None and used + len(data) > total_bytes:
             refs.append(_too_large(path, root, len(data), "total_budget"))
             continue
+        name = f"generated-{len(refs) + 1}-{digest[:12]}.png"
+        if not _write_out_file(Path(workspace), name, data):
+            log.warning("generated image not copied: unsafe path under %s/", OUT_DIR)
+            refs.append(_too_large(path, root, len(data), "unsafe_path"))
+            continue
         seen.add(digest)
         used += len(data)
-        out_dir.mkdir(mode=0o700, exist_ok=True)
-        name = f"generated-{len(refs) + 1}-{digest[:12]}.png"
-        (out_dir / name).write_bytes(data)
         call_id = path.stem if path.parent == root and _CALL_ID.fullmatch(path.stem) else None
         refs.append(FileRef(
             path=f"{OUT_DIR}/{name}", size=len(data), sha256=digest, width=dims[0], height=dims[1],

@@ -1351,7 +1351,7 @@ workspace only: an absolute path inside the workspace is listed relative, one ou
 listed at all), the PNGs Codex generated, and every PNG/JPEG/WebP the run wrote under `out/`
 itself (`collect_out_images`: sha256, width, height and content like a generated image, never twice
 for the same bytes or path). A rejected file is listed with `skipped` and no content:
-`unsafe_path` (a symlink, a hardlinked or non-regular file), `empty`, `too_large`, `not_an_image`,
+`unsafe_path` (a symlink, a hardlinked or non-regular file; for a generated PNG also a link in the workspace or `out/`), `empty`, `too_large`, `not_an_image`,
 `total_budget` (all images of one job together are capped by `AGENT_IMAGES_TOTAL_BYTES`, 24 MiB).
 The catalog builds the fields with `input_modalities()`, `output_modalities()` and `supports_tools()`. The image flag comes from `subscription_image_output_verified()`, which fails closed (`False`) on an invalid setting without touching the catalog or routing; it lists only verified `codex-sub` models.
 `job_request` describes the Broker's validation of `POST /v1/jobs` for each
