@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import contextlib
+import math
 from datetime import datetime
 
 from fastapi import APIRouter, Depends, HTTPException, Request
@@ -19,12 +20,25 @@ from aibroker.crypto import encrypt
 from aibroker.db import get_session
 from aibroker.db.models import ApiKeyRow, ProjectRow
 from aibroker.providers.registry import get_spec, provider_names
+from aibroker.routes.dashboard_scopes import _KNOWN_SCOPES, _PROJECT_SCOPES
 from aibroker.telemetry import audit
 
 # include_in_schema=False (2026-10-02): keeps the public /openapi.json to the
 # client API; the admin endpoints are documented on the landing page / docs/api.md.
 router = APIRouter(tags=["admin"], dependencies=[Depends(require_admin)],
                    include_in_schema=False)
+
+
+def _reject_bad_grant(scopes: list[str], known: tuple[str, ...],
+                      **caps: float | None) -> None:
+    """422 for what the dashboard forms refuse: a scope outside `known`, or a cost cap that is
+    not a finite number >= 0 (a NaN cap never trips `>=`, i.e. no cap at all). Checked here, not
+    on the pydantic models: their 422 echoes the input, and NaN / inf cannot be serialised."""
+    if any(scope not in known for scope in scopes):
+        raise HTTPException(422, f"unknown scope; known: {', '.join(known)}")
+    for field, cap in caps.items():
+        if cap is not None and not (math.isfinite(cap) and cap >= 0):
+            raise HTTPException(422, f"{field} must be a finite number >= 0")
 
 
 class MediaResumeRequest(BaseModel):
@@ -125,6 +139,9 @@ class ProjectCreated(ProjectOut):
 @router.post("/projects", response_model=ProjectCreated)
 async def create_project(body: ProjectCreate, request: Request,
                           _: AdminCtx = Depends(require_admin)) -> ProjectCreated:
+    _reject_bad_grant(body.allowed_scopes, _PROJECT_SCOPES,
+                      daily_cost_cap_usd=body.daily_cost_cap_usd,
+                      monthly_cost_cap_usd=body.monthly_cost_cap_usd)
     plain = generate_project_key()
     h = hash_project_key(plain)
     async with get_session() as s:
@@ -220,6 +237,9 @@ async def create_key(body: ApiKeyCreate, request: Request) -> ApiKeyOut:
     # was later rendered into the dashboard (2026-10-02 review).
     if get_spec(body.provider) is None:
         raise HTTPException(400, f"unknown provider; known: {', '.join(sorted(provider_names()))}")
+    _reject_bad_grant(body.scopes, _KNOWN_SCOPES,
+                      daily_cost_cap_usd=body.daily_cost_cap_usd,
+                      monthly_cost_cap_usd=body.monthly_cost_cap_usd)
     async with get_session() as s:
         existing = (
             await s.execute(

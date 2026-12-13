@@ -90,6 +90,8 @@ If `X-Project-Key` leaks:
 - **`/openapi.json`** stays public but no longer lists `/dashboard/*`, `/admin/*`, `/login`, `/logout`, `/api/tg_login` (`include_in_schema=False` on the dashboard and admin routers).
 - **Provider validation:** `POST /admin/keys` answers 400 and `POST /dashboard/keys/create` flashes an error for a provider outside the provider registry; the dashboard also refuses to add a key for a provider that is in no routing chain (mistral today). The scope-checkbox tooltip now HTML-escapes the provider.
 - **Dashboard forms:** cost caps parse through `dashboard._parse_cost_cap` (blank = none; junk, negative, `nan`, `inf` -> flash instead of a 500 or a cap that never trips); flash redirects are percent-encoded (`dashboard._flash_url`); key labels and project names are capped at 100 characters (`_MAX_NAME_LEN`). `GET /logout` (`dashboard.logout_get`) no longer logs out — it redirects to `/dashboard`; the nav button POSTs `/logout`.
+- **Admin API grant validation:** `POST /admin/projects` and `POST /admin/keys` run `routes/admin._reject_bad_grant`, which answers 422 and stores nothing for an unknown scope or a NaN, infinite or negative cost cap.
+- **Non-ASCII admin key or session cookie:** the `X-Admin-Key` and session-cookie comparisons use `hmac.compare_digest` on bytes, so a non-ASCII value gets 401 instead of a 500.
 - **Editing a key whose provider is in no chain** keeps its stored scopes (all of its scope boxes are disabled, so the form submits none).
 - **Privacy wording** on the landing page: request bodies are not logged, but async job payloads (`/v1/jobs`, `/v1/deep`, `/v1/transcribe/jobs`) are stored in `deep_jobs` and purged after `JOB_RETENTION_DAYS` (default 7).
 

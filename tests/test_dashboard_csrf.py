@@ -134,3 +134,14 @@ def test_non_ascii_headers_and_cookies_are_refused_never_a_500(path, headers):
     assert r.status_code in (401, 403)
     assert _key_active()
 
+
+@pytest.mark.parametrize("path", ["/dashboard", "/admin/projects"])
+@pytest.mark.parametrize("headers", [
+    {"X-Admin-Key": "k\u00e9y"},
+    {"Cookie": f"{COOKIE_NAME}=1.9999999999.s\u00edg"},
+])
+def test_non_ascii_credentials_on_reads_are_never_a_500(path, headers):
+    raw = {k: v.encode("latin-1") for k, v in headers.items()}
+    r = TestClient(app, raise_server_exceptions=False).get(path, headers=raw, follow_redirects=False)
+    assert r.status_code < 500
+

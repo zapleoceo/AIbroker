@@ -42,7 +42,7 @@ def verify_telegram_widget(data: dict[str, str]) -> int | None:
     data_check_string = "\n".join(f"{k}={v}" for k, v in pairs)
     secret_key = hashlib.sha256(s.TELEGRAM_BOT_TOKEN.encode()).digest()
     expected = hmac.new(secret_key, data_check_string.encode(), hashlib.sha256).hexdigest()
-    if not hmac.compare_digest(expected, incoming_hash):
+    if not hmac.compare_digest(expected.encode(), incoming_hash.encode()):
         log.warning("TG widget signature mismatch")
         return None
     try:

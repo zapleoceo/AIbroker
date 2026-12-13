@@ -1159,6 +1159,8 @@ instead of grepping timestamps against provider/model/workflow.
 | `POST` | `/admin/keys/{id}/disable` | Soft-disable |
 | `DELETE` | `/admin/keys/{id}` | Hard delete |
 
+`POST /admin/projects` and `POST /admin/keys` answer 422 and store nothing when a scope is not in the known list (`dashboard_scopes._PROJECT_SCOPES` for projects, `_KNOWN_SCOPES` for keys), or when `daily_cost_cap_usd` / `monthly_cost_cap_usd` is NaN, infinite or negative. `0`, omitted and `null` stay valid. An empty scope list is still accepted. Existing projects and keys are not changed. The check is `_reject_bad_grant` in `routes/admin.py`.
+
 ## `model` vs `model_served` (2026-09-13)
 
 Every response that names a model carries two fields:
