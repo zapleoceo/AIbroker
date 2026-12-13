@@ -1,0 +1,291 @@
+"""Profile agent-executor: config parsing, submit rules, per-project repo sync on a local bare
+repo, the executor path (workspace.ready, persistent workspace) and the capacity read.
+The ephemeral path is covered by test_agent_worker.py and must stay unchanged."""
+from __future__ import annotations
+
+import json
+import shutil
+import subprocess
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+from httpx import ASGITransport, AsyncClient
+from sqlalchemy import insert
+
+from aibroker.agent import events as ev
+from aibroker.agent import run_workspace
+from aibroker.agent.constants import AGENT_SCOPE
+from aibroker.agent.executor import ExecConfig, execute_run
+from aibroker.agent.executor_capacity import executor_capacity, project_key_in_flight
+from aibroker.agent.executor_profile import (
+    ExecutorProfileRefused,
+    ExecutorRepo,
+    check_executor_submit,
+    executor_profile_config,
+    parse_repos,
+    parse_tools,
+    project_workspace_path,
+)
+from aibroker.agent.executor_repo import ExecutorRepoError, credential_env, sync_project_repo
+from aibroker.agent.fake import FakeAgentCLI
+from aibroker.agent.registry import clear_adapters, register_adapter
+from aibroker.agent.runs import create_run, list_events
+from aibroker.auth import generate_project_key, hash_project_key
+from aibroker.config import get_settings
+from aibroker.db import get_session
+from aibroker.db.models import AgentRunRow, DeepJobRow, ProjectRow
+from aibroker.main import app
+
+needs_git = pytest.mark.skipif(shutil.which("git") is None, reason="git is not installed")
+_PID = [17000]
+_GIT_ID = ["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false"]
+
+
+def _git(cwd: Path, *args: str) -> str:
+    return subprocess.run(["git", *_GIT_ID, *args], cwd=cwd, check=True, capture_output=True,
+                          text=True).stdout.strip()
+
+
+@pytest.fixture
+def upstream(tmp_path) -> tuple[str, Path]:
+    """A bare repo with one commit on master, plus a work clone to push more commits."""
+    if shutil.which("git") is None:
+        pytest.skip("git is not installed")
+    bare, work = tmp_path / "up.git", tmp_path / "up-work"
+    _git(tmp_path, "init", "--bare", "-b", "master", str(bare))
+    _git(tmp_path, "clone", str(bare), str(work))
+    (work / "README").write_text("v1")
+    _git(work, "add", "README")
+    _git(work, "commit", "-m", "v1")
+    _git(work, "push", "origin", "HEAD:master")
+    return bare.resolve().as_uri(), work
+
+
+@pytest.fixture
+def profile(monkeypatch, tmp_path, upstream):
+    s = get_settings()
+    monkeypatch.setattr(s, "AGENT_EXECUTOR_PROJECT_IDS", "")
+    monkeypatch.setattr(s, "AGENT_EXECUTOR_WORKSPACE_ROOT", str(tmp_path / "exec"))
+    monkeypatch.setattr(s, "AGENT_EXECUTOR_REPOS", json.dumps({"vera3": {"url": upstream[0]}}))
+    monkeypatch.setattr(s, "AGENT_EXECUTOR_SLOTS", 1)
+    monkeypatch.setattr(s, "AGENT_EXECUTOR_GIT_TIMEOUT_S", 60.0)
+    monkeypatch.setattr(s, "AGENT_SUBSCRIPTION_CODEX_ENABLED", True)
+    run_workspace._BUSY.clear()
+    clear_adapters()
+    yield s
+    clear_adapters()
+    run_workspace._BUSY.clear()
+
+
+@pytest.fixture
+def cfg(tmp_path):
+    return ExecConfig(workspace_root=str(tmp_path / "ws"), cancel_poll_s=0.05, cancel_grace_s=1.0,
+                      env={}, paid_continuation_verified_off=True,
+                      codex_paid_continuation_verified_off=True)
+
+
+async def _project() -> tuple[str, int]:
+    _PID[0] += 1
+    plain = generate_project_key()
+    async with get_session() as s:
+        await s.execute(insert(ProjectRow).values(
+            id=_PID[0], name=f"ex_{_PID[0]}", project_key_hash=hash_project_key(plain),
+            project_key_prefix=plain[:12], allowed_scopes=[AGENT_SCOPE], is_active=True, notes=""))
+    return plain, _PID[0]
+
+
+async def _run(pid: int, *, key: str | None = "vera3", cap: str = "agent:claude",
+               idem: str | None = None) -> int:
+    rid, _ = await create_run(
+        project=SimpleNamespace(id=pid, total_request_cap=None), capability=cap, prompt="p",
+        task_id="T", account_id="acc", session_id=None, idempotency_key=idem, wall_timeout_s=30,
+        idle_timeout_s=30, allowed_tools=[], executor_project_key=key)
+    async with get_session() as s:
+        (await s.get(DeepJobRow, rid)).status = "running"
+    return rid
+
+
+# --- config and submit rules -------------------------------------------------
+
+
+def test_parse_repos_refuses_credentials_in_url_and_bad_keys():
+    ok = parse_repos('{"vera3": {"url": "https://github.com/o/r.git", "credential": "muai"}}')
+    assert ok["vera3"] == ExecutorRepo("vera3", "https://github.com/o/r.git", "muai", "master")
+    assert parse_repos('{"vera3": {"url": "https://x-access-token:t@github.com/o/r.git"}}') == {}
+    assert parse_repos('{"../x": {"url": "https://github.com/o/r.git"}}') == {}
+    assert parse_repos('{"v": {"url": "ssh://github.com/o/r"}}') == {}
+    assert parse_repos("not json") == {}
+
+
+def test_parse_tools_is_all_or_nothing():
+    assert parse_tools("Read(**),Grep(**)") == ("Read(**)", "Grep(**)")
+    assert parse_tools("Read(**),Bash(*)") == ()
+
+
+def test_submit_rules(profile):
+    cfg = executor_profile_config()
+    with pytest.raises(ExecutorProfileRefused) as off:
+        check_executor_submit(cfg, 1, "agent:claude", "vera3", [])
+    assert off.value.status == 503            # no broker project allowed yet: profile off
+    profile.AGENT_EXECUTOR_PROJECT_IDS = "7"
+    cfg = executor_profile_config()
+    for pid, key, tools, status in ((8, "vera3", [], 403), (7, "other", [], 422),
+                                    (7, None, [], 422), (7, "vera3", ["Read(a)"], 422)):
+        with pytest.raises(ExecutorProfileRefused) as err:
+            check_executor_submit(cfg, pid, "agent:claude", key, tools)
+        assert err.value.status == status
+    assert check_executor_submit(cfg, 7, "agent:claude", "vera3", []) == list(cfg.allowed_tools)
+    assert check_executor_submit(cfg, 7, "agent:codex", "vera3", []) == []
+
+
+def test_project_workspace_is_one_directory_per_key(tmp_path):
+    assert project_workspace_path(str(tmp_path), "vera3") == tmp_path / "vera3"
+    with pytest.raises(ValueError):
+        project_workspace_path(str(tmp_path), "../vera3")
+
+
+def test_credential_env_reads_the_named_file_only(tmp_path):
+    (tmp_path / "muai").write_text("tok123\n")
+    repo = ExecutorRepo("vera3", "https://github.com/o/r.git", "muai")
+    env = credential_env(str(tmp_path), repo)
+    assert env["GIT_CONFIG_KEY_0"] == "http.https://github.com/.extraheader"
+    assert "tok123" not in json.dumps(env)        # only as base64 inside the header value
+    assert env["GIT_CONFIG_VALUE_0"].startswith("Authorization: Basic ")
+    assert credential_env(str(tmp_path), ExecutorRepo("v", "file:///r")) == {}
+    with pytest.raises(ExecutorRepoError, match="not readable"):
+        credential_env(str(tmp_path), ExecutorRepo("v", "https://github.com/o/r", "missing"))
+
+
+# --- repo sync on a local bare repo ------------------------------------------
+
+
+@needs_git
+async def test_sync_clones_then_resets_to_the_remote(tmp_path, upstream):
+    url, work = upstream
+    repo = ExecutorRepo("vera3", url)
+    ws = tmp_path / "exec" / "vera3"
+    first = await sync_project_repo(ws, repo, str(tmp_path), 60)
+    assert first.fresh_clone and first.head_sha == _git(work, "rev-parse", "HEAD")
+    (ws / "README").write_text("local edit")
+    (ws / "leftover.txt").write_text("x")
+    (work / "README").write_text("v2")
+    _git(work, "commit", "-am", "v2")
+    _git(work, "push", "origin", "HEAD:master")
+    second = await sync_project_repo(ws, repo, str(tmp_path), 60)
+    assert not second.fresh_clone and second.head_sha == _git(work, "rev-parse", "HEAD")
+    assert (ws / "README").read_text() == "v2" and not (ws / "leftover.txt").exists()
+    assert "extraheader" not in (ws / ".git" / "config").read_text()
+
+
+@needs_git
+async def test_sync_refuses_a_workspace_of_another_remote(tmp_path, upstream):
+    ws = tmp_path / "exec" / "vera3"
+    await sync_project_repo(ws, ExecutorRepo("vera3", upstream[0]), str(tmp_path), 60)
+    other = ExecutorRepo("vera3", (tmp_path / "other.git").resolve().as_uri())
+    with pytest.raises(ExecutorRepoError, match="different remote"):
+        await sync_project_repo(ws, other, str(tmp_path), 60)
+
+
+# --- the executor path -------------------------------------------------------
+
+
+@needs_git
+async def test_executor_run_syncs_records_workspace_ready_and_keeps_workspace(profile, cfg):
+    _, pid = await _project()
+    rid = await _run(pid)
+    fake = FakeAgentCLI([("write", "notes.txt", "hi"), ev.RunCompleted(final_text="done")])
+    register_adapter("agent:claude", lambda: fake)
+    assert await execute_run(rid, cfg) == "completed"
+    types = [e.type for e in await list_events(rid)]
+    assert types[:3] == ["run.started", "workspace.ready", "billing.attested"]
+    ready = (await list_events(rid))[1].payload
+    assert ready["project_key"] == "vera3" and ready["fresh_clone"] is True
+    ws = Path(profile.AGENT_EXECUTOR_WORKSPACE_ROOT) / "vera3"
+    assert fake.started.workspace == str(ws)
+    assert fake.started.allowed_tools == list(executor_profile_config().allowed_tools)
+    assert (ws / "notes.txt").read_text() == "hi" and (ws / ".git").is_dir()
+    assert not run_workspace._BUSY
+
+
+async def test_ephemeral_run_is_unchanged(profile, cfg):
+    _, pid = await _project()
+    rid = await _run(pid, key=None)
+    register_adapter("agent:claude", lambda: FakeAgentCLI([ev.RunCompleted(final_text="x")]))
+    assert await execute_run(rid, cfg) == "completed"
+    assert "workspace.ready" not in [e.type for e in await list_events(rid)]
+    async with get_session() as s:
+        run = await s.get(AgentRunRow, rid)
+        job = await s.get(DeepJobRow, rid)
+    assert run.workspace.endswith(f"run-{rid}") and not Path(run.workspace).exists()
+    assert "profile" not in job.request
+
+
+async def test_busy_project_fails_the_run_before_the_cli(profile, cfg):
+    _, pid = await _project()
+    rid = await _run(pid)
+    run_workspace._BUSY.add("vera3")
+    fake = FakeAgentCLI([ev.RunCompleted(final_text="x")])
+    register_adapter("agent:claude", lambda: fake)
+    assert await execute_run(rid, cfg) == "failed"
+    assert (await list_events(rid))[-1].payload["error_class"] == "workspace_busy"
+    assert fake.started is None and {"vera3"} == run_workspace._BUSY
+
+
+@needs_git
+async def test_sync_failure_fails_the_run_without_leaking_output(profile, cfg, tmp_path):
+    profile.AGENT_EXECUTOR_REPOS = json.dumps(
+        {"vera3": {"url": (tmp_path / "missing.git").resolve().as_uri()}})
+    _, pid = await _project()
+    rid = await _run(pid)
+    fake = FakeAgentCLI([ev.RunCompleted(final_text="x")])
+    register_adapter("agent:claude", lambda: fake)
+    assert await execute_run(rid, cfg) == "failed"
+    last = (await list_events(rid))[-1].payload
+    assert last["error_class"] == "workspace_sync_failed" and "exit code" in last["message"]
+    assert fake.started is None and not run_workspace._BUSY
+
+
+# --- capacity and submit API -------------------------------------------------
+
+
+async def test_capacity_counts_executor_runs_only(profile):
+    profile.AGENT_EXECUTOR_PROJECT_IDS = "1"
+    _, pid = await _project()
+    await _run(pid, key=None)
+    cap = await executor_capacity(executor_profile_config(), "agent:claude")
+    assert (cap.free, cap.in_flight, cap.projects) == (1, 0, ["vera3"])
+    rid = await _run(pid, idem="k1")
+    async with get_session() as s:
+        (await s.get(AgentRunRow, rid)).quota_waits = 1
+    cap = await executor_capacity(executor_profile_config(), "agent:claude")
+    assert (cap.free, cap.in_flight, cap.waiting_quota, cap.projects) == (0, 1, 1, [])
+    assert await project_key_in_flight("vera3")
+    assert not await project_key_in_flight("vera3", project_id=pid, idempotency_key="k1")
+
+
+async def test_api_submit_capacity_and_busy(profile):
+    plain, pid = await _project()
+    profile.AGENT_EXECUTOR_PROJECT_IDS = str(pid)
+    body = {"capability": "agent:claude", "prompt": "p", "task_id": "T", "account_id": "acc",
+            "profile": "agent-executor", "project_key": "vera3", "idempotency_key": "office:1"}
+    headers = {"X-Project-Key": plain}
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://t") as c:
+        r = await c.get("/v1/agent/executor/capacity", params={"capability": "agent:claude"},
+                        headers=headers)
+        assert r.status_code == 200 and r.json()["free"] == 1
+        first = await c.post("/v1/agent/runs", json=body, headers=headers)
+        assert first.status_code == 202
+        again = await c.post("/v1/agent/runs", json=body, headers=headers)
+        assert again.status_code == 202 and again.json()["run_id"] == first.json()["run_id"]
+        other = await c.post("/v1/agent/runs", json=body | {"idempotency_key": "office:2"},
+                             headers=headers)
+        assert other.status_code == 409 and "project_workspace_busy" in other.text
+        tools = await c.post("/v1/agent/runs", json=body | {"allowed_tools": ["Read(a)"]},
+                             headers=headers)
+        assert tools.status_code == 422
+        stray = await c.post("/v1/agent/runs", json={**body, "profile": "ephemeral"},
+                             headers=headers)
+        assert stray.status_code == 422
+        got = await c.get(f"/v1/agent/runs/{first.json()['run_id']}", headers=headers)
+        assert (got.json()["profile"], got.json()["project_key"]) == ("agent-executor", "vera3")
