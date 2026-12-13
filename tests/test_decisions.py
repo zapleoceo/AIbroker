@@ -220,9 +220,10 @@ async def test_every_key_failing_raises_decision_failed(monkeypatch):
     async def dead(**kw):
         raise RuntimeError("boom")
     _wire(monkeypatch, picks=[_paid_key(1), _paid_key(2)], decide=dead)
-    with pytest.raises(svc.DecisionFailed, match="boom"):
+    with pytest.raises(svc.DecisionFailed, match="openrouter: provider_error") as err:
         await svc.run_decision(project=SimpleNamespace(id=1, name="vera"),
                                state="s", questions={"u": NOUL}, model=None, workflow=None)
+    assert "boom" not in str(err.value)
 
 
 async def test_no_paid_key_returns_none(monkeypatch):
@@ -313,9 +314,9 @@ async def test_fatal_cap_block_still_gets_a_free_answer(monkeypatch):
 
 async def test_jev_and_fallback_both_failing_raises_decision_failed(monkeypatch):
     fake, seen = _decide_by_model(jev_exc=RuntimeError("jev boom"),
-                                  fb_exc=RuntimeError("mercury boom"))
+                                  fb_exc=TimeoutError("mercury boom"))
     _wire(monkeypatch, picks=[_paid_key(1), _paid_key(2)], decide=fake)
-    with pytest.raises(svc.DecisionFailed, match="mercury boom"):
+    with pytest.raises(svc.DecisionFailed, match="openrouter: timeout"):   # the fallback's
         await svc.run_decision(project=_PROJ, state="s", questions={"u": NOUL},
                                model=None, workflow=None)
     assert seen == [_JEV, _FB, _JEV, _FB]
@@ -344,7 +345,7 @@ async def test_fallback_failure_never_penalises_the_decision_key(monkeypatch):
 async def test_pinned_model_never_falls_back(monkeypatch):
     fake, seen = _decide_by_model(jev_exc=RuntimeError("boom"))
     _wire(monkeypatch, picks=[_paid_key()], decide=fake)
-    with pytest.raises(svc.DecisionFailed, match="boom"):
+    with pytest.raises(svc.DecisionFailed, match="openrouter: provider_error"):
         await svc.run_decision(project=_PROJ, state="s", questions={"u": NOUL},
                                model=_JEV, workflow=None)
     assert seen == [_JEV]

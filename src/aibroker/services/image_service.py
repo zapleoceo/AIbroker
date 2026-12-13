@@ -19,6 +19,7 @@ from typing import Any
 from aibroker.db.models import ProjectRow
 from aibroker.providers.catalog import resolve_pin
 from aibroker.providers.gemini_image import ImageRejected, ImageRequest, estimate_image_cost
+from aibroker.providers.public_errors import public_rejection
 from aibroker.providers.registry import model_for
 from aibroker.providers.transport import generate_image
 from aibroker.routing import chain_for, pick_and_reserve, scope_for
@@ -131,7 +132,7 @@ async def run_image(
                 model_served=meta.get("model_served"),
             )
         if isinstance(res.error, ImageRejected):
-            raise res.error
+            raise ImageRejected(public_rejection(res.error)) from res.error
         if res.flow is Flow.BUDGET_EXHAUSTED:
             return _exhausted_for(res.error)
         last_error = _failure_text(res)

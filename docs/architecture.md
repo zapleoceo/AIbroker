@@ -166,6 +166,7 @@ services/attempt.py        ONE key attempt: reserve → decrypt → call → rel
   ├─ providers/prompt_cache.py     anthropic marks, cache-token parsing, stable cache key
   ├─ providers/adapters.py         per-provider REQUEST quirks (instances live on the specs)
   ├─ providers/provider_errors.py  sign tables (scoped signs come from the specs) + verdicts
+  ├─ providers/public_errors.py    client-facing text of a failed provider call (scrubbed; full text stays in the log)
   ├─ routing/chains.py             capability → provider ORDER + scope (policy)
   ├─ routing/selector.py           key pick (SKIP LOCKED), record_usage, only_key_id
   ├─ routing/affinity.py           key pin + route pin (shared_state, fail-open)

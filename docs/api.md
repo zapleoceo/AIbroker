@@ -391,6 +391,20 @@ at once as a terminal `error`: `provider <name> rejected the request (HTTP 400):
 for example `provider gemini rejected the request (HTTP 400): The specified schema produces a constraint
 that has too many states for serving`. No key rotation and no requeue happen, so resubmit only after the
 request is changed. Bad keys, throttles, billing, gone models and over-size prompts do not produce this error.
+The provider's message is cleaned before it leaves the broker: URLs, keys, account/project ids, e-mail
+addresses and IP addresses are replaced with `[url]` or `[redacted]`, and the text is cut at 300 characters.
+The same cleaning applies to image and video refusal messages (for example `gemini-image HTTP 400: ...`).
+
+**Provider error text in client responses (sync routes, jobs, `/v1/live`).** On the lanes below, a client does not receive the raw
+provider exception (agent and subscription runs are not covered). A failed provider call is reported as
+`provider <name>: <category> (HTTP <status>), retryable|not retryable, request_id=<id>`, used in the 502 body
+of `/v1/embed`, `/v1/decisions`, `/v1/transcribe` and `/v1/speech` (after the route prefix such as `embed failed: `),
+in the `/v1/live` error frame, and in the text of a job `error` (for example `run failed: ...`). `(HTTP <status>)`
+and `request_id` appear only when known. Categories: `timeout` (retryable), `rate_limited` (retryable),
+`provider_auth_error` (retryable; a broker key problem, not the caller's), `provider_error` (retryable),
+`request_too_large` (not retryable), `model_unavailable` (not retryable), `request_rejected` (not retryable).
+Route prefixes, response shapes, status codes and budget-cap messages are unchanged. `/v1/speech/stream` is unchanged.
+The full provider text stays in the server log; attempt warnings there carry the `request_id`.
 
 **json_schema limits on Gemini.** Gemini serves a `json_schema` only within its state limits, and a 400
 "too many states for serving" means the schema is too complex. Keep the schema simple: avoid a large
@@ -994,7 +1008,7 @@ Errors: `{"type": "error", "code": ..., "detail": "..."}` then close with `4000 
 - `4408` (408) — no `start` message within `LIVE_START_TIMEOUT_S`
 - `4422` (422) — invalid start message body
 - `4429` (429) — project cap exhausted
-- `4502` (502) — every paid key failed to open a session (inner detail: key auth, model error, timeout)
+- `4502` (502) — every paid key failed to open a session (the error frame's `detail` is the public provider summary, see "Provider error text in client responses" above, e.g. `provider gemini: timeout, retryable`)
 - `4503` (503) — no paid key carries `llm:live` on this project
 
 **Message fields:**

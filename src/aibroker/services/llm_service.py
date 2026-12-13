@@ -43,7 +43,8 @@ from aibroker.providers.peak_pricing import peak_multiplier
 from aibroker.providers.prompt_cache import cache_key_for
 
 # Re-exported: tests and services/__init__ import classify_provider_error from here.
-from aibroker.providers.provider_errors import classify_provider_error, rejection_message
+from aibroker.providers.provider_errors import classify_provider_error
+from aibroker.providers.public_errors import public_detail, public_error
 from aibroker.providers.registry import (
     max_keys_for,
     model_for,
@@ -239,7 +240,7 @@ class RequestRejected:
     """run_chat result when every provider that was tried refused the REQUEST itself
     (HTTP 400 / INVALID_ARGUMENT - e.g. a json_schema Gemini cannot serve) and nothing
     else went wrong. Retrying cannot help: the job fails at once with `message`, the
-    provider's own error text."""
+    provider's own reason with URLs, keys and account ids cut out."""
     __slots__ = ("message", "provider")
 
     def __init__(self, provider: str, message: str) -> None:
@@ -577,7 +578,7 @@ async def run_chat(
             flow = res.flow
             if flow is Flow.REQUEST_REJECTED:
                 if rejected is None and res.error is not None:
-                    rejected = RequestRejected(provider, rejection_message(res.error))
+                    rejected = RequestRejected(provider, public_detail(res.error))
                 break      # sibling keys would refuse it the same way; next provider
             if flow is not Flow.SUCCESS:
                 if res.rejection in _CONTENT_FAILURES:
@@ -772,11 +773,11 @@ def _embed_call(model: str, inputs: list[str]):
 
 
 def _failure_text(res: AttemptResult) -> str:
-    """Message for a failed attempt: the cap message for any cap block, else the
-    provider error text."""
+    """Client-facing message for a failed attempt: the cap message for any cap block,
+    else the safe summary of the provider error (the log has the full text)."""
     if isinstance(res.error, CostGuardError):
         return cap_message(res.error.window)
-    return str(res.error) if res.error else "attempt failed"
+    return public_error(res.error, res.provider) if res.error else "attempt failed"
 
 
 # ─── Typed decisions ────────────────────────────────────────────────────────
