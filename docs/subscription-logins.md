@@ -116,15 +116,17 @@ race a code submit:
 | paste the Claude code | dashboard | `subscription_login_code()` → `submit_code()` |
 | hand the code over | worker | `take_code()` |
 | cancel | dashboard | `subscription_login_cancel()` → `cancel_session()` |
+| hold runs back while the new credentials are swapped in | worker | `runs_held_back()` (`agent/login_gate.py`); `login_pending()` is what the claim checks |
 | result | worker | `finish()`, then a fresh probe and `record_status()` |
 
-Other helpers: `latest_session()`, `get_login()`, `advance()`, and `expire_orphans()`, which at
+Other helpers: `latest_session()`, `get_login()`, `advance()`, `is_over()`, and `expire_orphans()`, which at
 worker start-up expires sessions a previous process was running.
 
 **Claude** — `claude auth login --claudeai [--email <last known mailbox>]` prints a sign-in
 link (`parse_login_url()` accepts only `claude.com`, `claude.ai` and `auth.openai.com` https
 links) and waits for the code on stdin. The owner opens the link, signs in to the account the
-slot should use, and pastes the code into the dashboard. The panel stops polling while the
+slot should use, and pastes the code into the dashboard. The CLI signs in to a staging
+directory, never to the live files; the swap is described below. The panel stops polling while the
 code box is open, so a refresh never wipes a half-pasted code.
 
 **Codex** — `codex login` (browser flow, NOT `--device-auth`, which needs device-code sign-in
@@ -144,7 +146,8 @@ nor writes credentials within 120 s now fails with "the CLI did not finish after
 sign-in" instead of a misleading "time limit".
 
 The Codex sign-in runs in a STAGING home (`$CODEX_HOME/.login-<session>`), and the new
-`auth.json` replaces the live one (atomic rename, mode 600) only after the CLI succeeded.
+`auth.json` replaces the live one (atomic rename, mode 600, fsynced before and after the rename: `sync()` in
+`agent/login_install.py`) only after the CLI succeeded.
 Running `codex login` straight in the live home deleted the working login as soon as the
 sign-in started (prod 2026-11-11 16:48: a cancelled re-login left Codex logged out). A
 cancelled, expired or failed sign-in now leaves the working login untouched; the staging
@@ -154,6 +157,63 @@ Time limits: the link must appear within 45 s, the Claude code within
 `AGENT_LOGIN_CODE_WAIT_S` (600 s) for both apps, the CLI must exit
 within 120 s of receiving the code. Each outcome ends in a terminal state with a message;
 the CLI output tail is shown on failure with the code replaced by `***`.
+
+### Credentials are swapped in only while no run is in flight
+
+A running CLI keeps the old credentials in memory and may write them back at a token refresh,
+over a new login. So the live credential files are replaced only while no run of the same
+login is in flight (`agent/login_gate.py`). Both apps sign in to a staging home, so the CLI
+never writes the live files, and runs are held back only for the swap itself, for both apps:
+
+- `runs_held_back()` takes a lease row in `agent_session_leases` (account `__login__`, session
+  `<capability>:<AGENT_ACCOUNT_ID>`) and waits until this worker's lane has no `running` run.
+  It yields a `Hold`. While that lease is live (`lock.lease_live()`), `claim_agent_runs` claims
+  nothing; queued runs stay `pending` with no events and no retry count. A claim is re-checked
+  after it commits and is undone if a re-login started in between (`login_pending()`).
+- Each account and lane has its own lease. A re-login of one Claude account does not pause the
+  other Claude account or Codex, and a Codex re-login does not pause the Claude slots.
+- `await hold.problem()` is asked immediately before anything is written. It renews the lease. If the lease is expired, taken over or cannot be renewed, the
+  session ends `failed` with "lost the hold on running jobs"; a cancel ends it `cancelled`.
+  Nothing is written in either case.
+- **Codex and Claude alike:** the sign-in runs in a staging home and touches no live file. The
+  lane is waited on, and the lease taken, only for the swap, which is checked with
+  `hold.problem()` first. A cancel, a timeout or a failed sign-in therefore never holds runs back.
+- **Claude:** the swap is `install_claude()` (below). Nothing is rolled back, because the live
+  files were never written by the CLI.
+- A session ends `done` only if the CLI flow itself succeeded. A probe that still sees the old
+  login does not turn a failed sign-in into `done`; it ends `failed`.
+- While waiting, the panel shows "waiting for running jobs to finish". Cancel works and keeps the
+  old login (`is_over()`). The wait is capped at 7800 s (`WAIT_MAX_S`); then the session is
+  `failed` with a message and the old login is kept (the swap is skipped).
+- A lease left by a killed worker expires by itself (TTL about 120 s).
+- Not verified: whether the real CLIs actually write old credentials back. The broker only
+  no longer allows the overlap.
+
+### Installing a new Claude login (`agent/login_install.py`)
+
+- `claude auth login` runs with `CLAUDE_CONFIG_DIR` AND `HOME` both set to the staging directory
+  `$CLAUDE_CONFIG_DIR/.login-<session>`. In the worker image `HOME` is the live config dir, so it
+  is moved as well. The CLI is never given the live files. The staging directory is removed in
+  every outcome.
+- On success `install_claude()` takes `.credentials.json` and ONLY the `oauthAccount` key of the
+  staged `.claude.json`; the rest of the live `.claude.json` is kept. Both are written aside in
+  the staging directory and fsynced, one directory rename to `.login-ready` commits the pair, and
+  then both are moved into the live directory.
+- It fails closed, with the old login kept, when the CLI wrote no `.credentials.json`, when the staged
+  `.claude.json` is missing or has no `oauthAccount` key, when files are unreadable, or when the live
+  `.claude.json` is not a JSON object.
+- `recover()` runs at worker start through `run_worker.recover_logins()`, before anything is
+  claimed, for each capability's home: it finishes a committed `.login-ready` pair and removes
+  unfinished `.login-*` staging directories.
+- Crash guarantee: a worker killed at any instant leaves each live file whole. After the next
+  start both files are old (killed before the commit) or both are new (killed after it). Between
+  a kill after the commit and the next start the two files may differ in age.
+- Not verified against the real CLI. The public Claude Code docs say `CLAUDE_CONFIG_DIR` relocates
+  `.credentials.json` and `.claude.json`, but the pinned version's `auth login` has not been run
+  this way. The following are assumptions: that it signs in successfully in an empty config dir,
+  that `oauthAccount` is the only account part it needs in `.claude.json`, and that it writes
+  nothing needed outside those two files. The first real re-login after a deploy should be checked
+  from the dashboard: the panel, and the next login check.
 
 ### Why the pasted line is sealed, not Fernet-encrypted
 
@@ -190,3 +250,7 @@ docker exec -i aibroker-postgres psql -v ON_ERROR_STOP=1 -U aibroker aibroker \
 Then rebuild/restart api, monitor and the three `agent-worker*` services (compose profile
 `agent`). Within one probe interval every slot shows a state; a slot that is already logged
 out sends its one "dropped" message at the first monitor tick after that.
+
+The first worker start after this deploy runs `recover_logins()`; nothing has to be run by hand.
+A Claude slot's first dashboard re-login after the deploy goes through the new staging and swap
+(see "Installing a new Claude login"); check it as described there.
