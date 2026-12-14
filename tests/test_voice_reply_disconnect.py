@@ -19,7 +19,14 @@ from uvicorn.protocols.http.h11_impl import H11Protocol
 
 import aibroker.routes.voice_reply as route
 import aibroker.services.attempt as attempt
+from aibroker.config import get_settings
 from tests.test_voice_reply import BODY, _paid_key, _run, _wire, app, svc
+
+
+@pytest.fixture(autouse=True)
+def _voice_reply_on(monkeypatch):
+    """The route is off by default (VOICE_REPLY_ENABLED); these tests are about it on."""
+    monkeypatch.setattr(get_settings(), "VOICE_REPLY_ENABLED", True)
 
 
 def principal() -> SimpleNamespace:

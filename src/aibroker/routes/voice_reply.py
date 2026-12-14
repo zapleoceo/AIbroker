@@ -15,6 +15,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request, status
 from pydantic import BaseModel, Field
 
 from aibroker.auth import ProjectCtx, require_project
+from aibroker.config import get_settings
 from aibroker.providers.gemini_voice_reply import Turn
 from aibroker.routes.proxy import _require_capability_scope, _validate_pin
 from aibroker.routing import scope_for
@@ -75,7 +76,10 @@ async def voice_reply_endpoint(
     ctx: ProjectCtx = Depends(require_project),
     request: Request = None,  # type: ignore[assignment]  # FastAPI injects it
 ) -> VoiceReplyResponse:
-    """One short reply text for a live call, or a fast, fixed failure."""
+    """One short reply text for a live call, or a fast, fixed failure. Off (404) unless
+    `VOICE_REPLY_ENABLED`: nothing is admitted, reserved or asked."""
+    if not get_settings().VOICE_REPLY_ENABLED:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "voice reply is not enabled")
     _require_capability_scope(ctx, scope_for(CAPABILITY))
     _validate_pin(body.model, CAPABILITY, [PROVIDER])
     await admit_request(ctx.project)

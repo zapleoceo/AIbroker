@@ -885,6 +885,9 @@ POST /v1/speech/stream
 
 ### `/v1/voice/reply` — the text of a spoken reply in a live call (2026-12-13)
 
+**Off by default: `VOICE_REPLY_ENABLED=false` answers `404 voice reply is not enabled` before anything is
+admitted, reserved or asked.** It is turned on only when SIM's cloned voice in calls is released.
+
 The narrow sync exception to the async chat lane (`services/voice_reply.py`, `routes/voice_reply.py`,
 `providers/gemini_voice_reply.py`). A phone call needs the text of her reply in about half a second:
 through `/v1/jobs` (litellm) `gemini-3.5-flash-lite` took 1.0-1.65 s on a 30k-char call system, the raw

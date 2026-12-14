@@ -13,9 +13,16 @@ from fastapi.testclient import TestClient
 
 import aibroker.providers.gemini_voice_reply as gv
 import aibroker.services.voice_reply as svc
+from aibroker.config import get_settings
 from aibroker.main import app
 from aibroker.providers.provider_errors import classify_provider_error
 from tests.test_routes_proxy import _make_project
+
+
+@pytest.fixture(autouse=True)
+def _voice_reply_on(monkeypatch):
+    """The route is off by default (VOICE_REPLY_ENABLED); these tests are about it on."""
+    monkeypatch.setattr(get_settings(), "VOICE_REPLY_ENABLED", True)
 
 client = TestClient(app)
 PROJECT = SimpleNamespace(id=1, name="sim")
@@ -312,3 +319,13 @@ async def test_after_he_hangs_up_a_failed_attempt_is_booked_and_no_other_key_is_
         await asyncio.wait_for(walk, 2)
     assert len(calls) == 1 and len(seen) == 1         # one key picked, one attempt, no second
     booked.assert_awaited_once()                      # the failed attempt is booked once
+
+
+async def test_the_route_is_off_unless_enabled(monkeypatch):
+    """Dot #9631: released on purpose only — off, it answers 404 and spends nothing."""
+    monkeypatch.setattr(get_settings(), "VOICE_REPLY_ENABLED", False)
+    plain, _ = await _make_project(["llm:chat"])
+    with patch("aibroker.routes.voice_reply.run_voice_reply", AsyncMock()) as run:
+        r = client.post("/v1/voice/reply", headers={"X-Project-Key": plain}, json=BODY)
+    assert r.status_code == 404 and r.json()["detail"] == "voice reply is not enabled"
+    run.assert_not_awaited()
