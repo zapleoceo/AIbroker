@@ -428,9 +428,8 @@ For subscription pins (`claude-sub/…`, `codex-sub/…`) the dedup compares the
 account the broker picks: an identical resubmit within the window returns the in-flight `job_id` whatever
 account the broker would choose now, including a job parked waiting for quota on its account. A keyless
 submit can also return an identical job that was submitted with an `Idempotency-Key`.
-Rollout: keyless subscription jobs stored before the deploy carry the old hash (which included the picked
-account). They never cause a `409`; an identical resubmit of one still in flight at deploy time can create
-one extra run, only within the 30-minute window after deploy. Stored keyed jobs are unaffected.
+Keyless subscription jobs stored before this change carry a hash that included the account the broker picked.
+When the new comparison finds no in-flight job, the broker also rebuilds that old hash with each in-flight job's own account and returns the matching `job_id`, so a request accepted before the deploy and resubmitted after it does not run a second time (within the usual 30-minute in-flight window). This fallback is permanent, not a temporary rollout switch, and it applies only to keyless subscription pins.
 
 #### Subscription-first projects (2026-11-26)
 

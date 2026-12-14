@@ -63,16 +63,40 @@ async def _find_by_idempotency(project_id: int, key: str) -> tuple[AgentRunRow, 
     return (row[0], row[1]) if row else None
 
 
-async def _find_inflight(project_id: int, capability: str, phash: str) -> int | None:
+def _inflight_where(project_id: int, capability: str) -> tuple[Any, ...]:
     cutoff = _now() - timedelta(seconds=_DEDUP_WINDOW_S)
+    return (DeepJobRow.project_id == project_id, DeepJobRow.capability == capability,
+            DeepJobRow.status.in_(IN_FLIGHT), DeepJobRow.created_at > cutoff)
+
+
+async def _find_inflight(project_id: int, capability: str, phash: str) -> int | None:
     async with get_session() as s:
         return (await s.execute(
-            select(DeepJobRow.id).where(
-                DeepJobRow.project_id == project_id, DeepJobRow.capability == capability,
-                DeepJobRow.payload_hash == phash, DeepJobRow.status.in_(IN_FLIGHT),
-                DeepJobRow.created_at > cutoff,
-            ).order_by(DeepJobRow.created_at.desc()).limit(1)
+            select(DeepJobRow.id)
+            .where(*_inflight_where(project_id, capability), DeepJobRow.payload_hash == phash)
+            .order_by(DeepJobRow.created_at.desc()).limit(1)
         )).scalars().first()
+
+
+async def _find_inflight_by_account_hash(project_id: int, capability: str,
+                                         request: dict[str, Any]) -> int | None:
+    """A keyless /v1/jobs run stored while its dedup hash still held the broker-picked account.
+    That hash is rebuilt with each in-flight run's OWN account, so neither today's pick nor a
+    changed account list can miss it."""
+    async with get_session() as s:
+        rows = (await s.execute(
+            select(DeepJobRow.id, DeepJobRow.payload_hash, AgentRunRow.account_id)
+            .join(AgentRunRow, AgentRunRow.run_id == DeepJobRow.id)
+            .where(*_inflight_where(project_id, capability))
+            .order_by(DeepJobRow.created_at.desc())
+        )).all()
+    hashes: dict[str, str] = {}
+    for run_id, stored, account in rows:
+        if account not in hashes:
+            hashes[account] = payload_hash(project_id, capability, {**request, "account_id": account})
+        if stored == hashes[account]:
+            return run_id
+    return None
 
 
 async def _check_resume(project_id: int, capability: str, account_id: str, session_id: str) -> None:
@@ -133,6 +157,8 @@ async def create_run(
             return existing, False
     else:
         existing = await _find_inflight(project.id, capability, phash)
+        if existing is None and job_payload_hash:   # a broker-picked account (/v1/jobs)
+            existing = await _find_inflight_by_account_hash(project.id, capability, request)
         if existing is not None:
             return existing, False
     if session_id:

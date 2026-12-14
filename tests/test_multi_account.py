@@ -34,6 +34,7 @@ from aibroker.main import app
 from aibroker.providers.catalog import listing
 from aibroker.providers.subscriptions import subscription_model_verified
 from aibroker.routes import proxy
+from aibroker.services.deep_jobs import payload_hash
 
 CAP = "agent:claude"
 MODEL = "claude-sonnet-5-5"
@@ -504,6 +505,41 @@ async def test_jobs_resubmit_is_one_run_whichever_account_the_broker_picks(monke
     async with get_session() as s:
         stored = (await s.execute(select(DeepJobRow.id).where(DeepJobRow.project_id == pid))).all()
     assert len(stored) == 2
+
+
+async def _store_as_before(job_id: int) -> None:
+    """The dedup hash as it was stored before this change: over the whole stored run request,
+    the broker-picked account included."""
+    async with get_session() as s:
+        row = await s.get(DeepJobRow, job_id)
+        row.payload_hash = payload_hash(row.project_id, row.capability, row.request)
+
+
+@pytest.mark.parametrize("old_account", ["owner", "claude-2"])
+@pytest.mark.parametrize("picked_now", ["owner", "claude-2"])
+async def test_a_run_accepted_before_the_hash_change_is_not_run_again(
+        monkeypatch, _jobs_env, old_account, picked_now):
+    _, plain = await _project()
+    _policy(monkeypatch, ["owner", "claude-2"])
+    monkeypatch.setattr(proxy, "pick_account", AsyncMock(return_value=old_account))
+    old_id = _submit(plain).json()["job_id"]
+    await _store_as_before(old_id)
+    monkeypatch.setattr(proxy, "pick_account", AsyncMock(return_value=picked_now))
+    again = _submit(plain)
+    assert again.status_code == 202, again.text
+    assert again.json()["job_id"] == old_id
+    assert _submit(plain, "another request").json()["job_id"] != old_id
+
+
+async def test_an_old_run_is_matched_after_its_account_left_the_policy(monkeypatch, _jobs_env):
+    _, plain = await _project()
+    _policy(monkeypatch, ["retired"])       # a label no list of known accounts contains
+    monkeypatch.setattr(proxy, "pick_account", AsyncMock(return_value="retired"))
+    old_id = _submit(plain).json()["job_id"]
+    await _store_as_before(old_id)
+    _policy(monkeypatch, ["owner"])
+    monkeypatch.setattr(proxy, "pick_account", AsyncMock(return_value="owner"))
+    assert _submit(plain).json()["job_id"] == old_id
 
 
 async def test_an_account_the_client_names_stays_part_of_the_dedup():
