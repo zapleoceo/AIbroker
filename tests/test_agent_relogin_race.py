@@ -53,15 +53,15 @@ class _Codex(CodexCLI):
         return None
 
 
-async def _queued_run(pid: int) -> int:
+async def _queued_run(pid: int, capability: str = "agent:codex", account: str = "a") -> int:
     plain = generate_project_key()
     async with get_session() as s:
         await s.execute(insert(ProjectRow).values(
             id=pid, name=f"relogin_{pid}", project_key_hash=hash_project_key(plain),
             project_key_prefix=plain[:12], allowed_scopes=[AGENT_SCOPE], is_active=True, notes=""))
     run_id, _ = await create_run(
-        project=SimpleNamespace(id=pid), capability="agent:codex", prompt="p", task_id="t",
-        account_id="a", session_id=None, idempotency_key=None, wall_timeout_s=60,
+        project=SimpleNamespace(id=pid), capability=capability, prompt="p", task_id="t",
+        account_id=account, session_id=None, idempotency_key=None, wall_timeout_s=60,
         idle_timeout_s=60, allowed_tools=[])
     return run_id
 
@@ -251,7 +251,7 @@ def test_a_lease_left_by_a_stopped_worker_is_waited_out(tmp_path) -> None:
 
         async def take() -> None:
             async with login_gate.runs_held_back("agent:codex", sid) as held:
-                entered.append(held)
+                entered.append(await held.problem())
 
         task = asyncio.create_task(take())
         await asyncio.sleep(0.1)

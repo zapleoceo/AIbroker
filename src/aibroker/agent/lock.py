@@ -109,13 +109,17 @@ async def _acquire_lease(s: AsyncSession, account_id: str, session_id: str, run_
     return Lease(account_id, session_id, run_id, int(row[1]))
 
 
-async def renew_lease(lease: Lease, ttl_s: float = DEFAULT_TTL_S) -> bool:
-    """Extend the lease of the CURRENT holder -> False when it is no longer ours."""
+async def renew_lease(lease: Lease, ttl_s: float = DEFAULT_TTL_S, *,
+                      only_live: bool = False) -> bool:
+    """Extend the lease of the CURRENT holder -> False when it is no longer ours.
+    `only_live`: also False for an expired lease nobody took (in one statement, so an expiry
+    between a check and the renewal cannot be revived)."""
     async with get_session() as s:
         now, until, _past, params = _clock(s, ttl_s)
+        live = f" AND lease_until >= {now}" if only_live else ""
         res = await s.execute(text(
             f"UPDATE agent_session_leases SET lease_until = {until}, heartbeat_at = {now} "
-            "WHERE account_id = :a AND session_id = :s AND run_id = :r AND fence = :f"),
+            f"WHERE account_id = :a AND session_id = :s AND run_id = :r AND fence = :f{live}"),
             {"a": lease.account_id, "s": lease.session_id, "r": lease.run_id, "f": lease.fence,
              **params})
     return bool(res.rowcount)

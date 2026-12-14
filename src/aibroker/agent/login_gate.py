@@ -10,22 +10,66 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import logging
 from collections.abc import AsyncIterator
+from dataclasses import dataclass
 
 from sqlalchemy import func, select
 
 from aibroker.agent import login_sessions as ls
-from aibroker.agent.lock import Lease, lease_live, session_lock
+from aibroker.agent.lock import Lease, lease_live, renew_lease, session_lock
 from aibroker.config import get_settings
 from aibroker.db import get_session
 from aibroker.db.models import AgentRunRow, DeepJobRow
 
+log = logging.getLogger(__name__)
 LEASE_ACCOUNT = "__login__"
 POLL_S = 1.0
 # the longest wall timeout a run may ask for (routes/agent.py) plus the stale-run sweep's grace
 WAIT_MAX_S = 7200.0 + 600.0
 WAITING = "waiting for running jobs to finish before the login is replaced"
 STILL_BUSY = "jobs were still running, the login was not replaced; start the sign-in again"
+LOST = "lost the hold on running jobs, the login was not replaced; start the sign-in again"
+
+
+@dataclass
+class Hold:
+    """A re-login's hold on its lane."""
+    capability: str
+    session_id: int
+    lease: Lease | None = None
+    refused: str | None = None      # why the wait ended without the lane being ours
+
+    async def _ours(self) -> bool:
+        """Still the holder. Renews, so the lease cannot expire during the write that follows."""
+        if self.lease is None or self.lease.lost.is_set():
+            return False
+        try:
+            # an expired lease is lost even when nobody took it: runs were claimed again
+            ours = await renew_lease(self.lease, only_live=True)
+        except Exception:  # noqa: BLE001 - an unconfirmed hold is a lost one
+            log.warning("could not confirm the re-login hold", exc_info=True)
+            ours = False
+        if not ours:
+            self.lease.lost.set()
+        return ours
+
+    async def problem(self) -> str | None:
+        """None while the credentials may be written, else why not."""
+        if self.refused:
+            return self.refused
+        if not await self._ours():
+            return "cancelled" if await ls.is_over(self.session_id) else LOST
+        return "cancelled" if await ls.is_over(self.session_id) else None
+
+    async def may_roll_back(self) -> bool:
+        """Undoing a CLI's own write is a write too: without the hold only while no run is alive."""
+        if await self._ours():
+            return True
+        try:
+            return not await _running(self.capability)
+        except Exception:  # noqa: BLE001 - without a database nothing can be claimed either
+            return True
 
 
 def _key(capability: str) -> tuple[str, str]:
@@ -48,37 +92,38 @@ async def _running(capability: str) -> int:
         return int((await s.execute(stmt)).scalar_one())
 
 
-async def _wait_idle(capability: str, session_id: int, lease: Lease,
-                     deadline: float) -> str | None:
-    """None once the lease is ours and nothing runs; else 'cancelled' or STILL_BUSY."""
+async def _wait_idle(hold: Hold, deadline: float) -> str | None:
+    """None once nothing runs; else 'cancelled', LOST or STILL_BUSY."""
     told = False
     while True:
-        if await ls.is_over(session_id):
-            return "cancelled"
-        if not lease.lost.is_set() and not await _running(capability):
+        if problem := await hold.problem():
+            return problem
+        if not await _running(hold.capability):
             return None
         if asyncio.get_running_loop().time() >= deadline:
             return STILL_BUSY
         if not told:
-            told = await ls.advance(session_id, ls.ACTIVE, message=WAITING)
+            told = await ls.advance(hold.session_id, ls.ACTIVE, message=WAITING)
         await asyncio.sleep(POLL_S)
 
 
 @contextlib.asynccontextmanager
-async def runs_held_back(capability: str, session_id: int) -> AsyncIterator[str | None]:
-    """Yields None when the credentials may be written (and keeps the runs away until the block
-    ends); else why they must not be: 'cancelled' or STILL_BUSY."""
+async def runs_held_back(capability: str, session_id: int) -> AsyncIterator[Hold]:
+    """Waits until this worker's lane is idle and keeps runs away until the block ends.
+    `await hold.problem()` must be None immediately before anything is written."""
     deadline = asyncio.get_running_loop().time() + WAIT_MAX_S
     while True:
         async with session_lock(*_key(capability)) as lease:
             if lease is not None:
-                yield await _wait_idle(capability, session_id, lease, deadline)
+                hold = Hold(capability, session_id, lease)
+                hold.refused = await _wait_idle(hold, deadline)
+                yield hold
                 return
         # a stopped worker's lease is still live: it expires by itself
         if await ls.is_over(session_id):
-            yield "cancelled"
+            yield Hold(capability, session_id, refused="cancelled")
             return
         if asyncio.get_running_loop().time() >= deadline:
-            yield STILL_BUSY
+            yield Hold(capability, session_id, refused=STILL_BUSY)
             return
         await asyncio.sleep(POLL_S)
