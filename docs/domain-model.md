@@ -71,6 +71,8 @@ vend operations, not requests.
 
 Indexed on `(project_id, leased_at)` (migration 007).
 
+The ORM (`src/aibroker/db/models.py`) has no model for this table. The table and the `usage_log.lease_id` foreign key exist only in the SQL schema (`infra/sql/init.sql`), so the test database built from the ORM does not contain it.
+
 ### `usage_log`
 
 Billing + analytics; rows are never updated, only deleted by retention (120 days).

@@ -40,7 +40,6 @@ _API = "https://generativelanguage.googleapis.com/v1beta"
 _INTERACTIONS_URL = f"{_API}/interactions"
 # Output tokens Google bills per second of generated video (pricing page, 2026-11).
 VIDEO_TOKENS_PER_S = {"360p": 1931, "720p": 5792}
-VIDEO_ASPECT_RATIOS = ("9:16", "16:9")
 VIDEO_MIN_S, VIDEO_MAX_S = 3, 15
 # Pre-call reservation only: prompt characters per token, and what one reference
 # image is assumed to cost on input.
