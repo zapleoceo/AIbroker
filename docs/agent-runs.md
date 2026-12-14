@@ -197,7 +197,7 @@ configured candidate ids and the text-only jobs contract;
 `GET /internal/v1/health` reports queue readiness; and
 `POST /internal/v1/wake` accepts only a numeric job id and returns `202` even
 when the job is unknown or belongs elsewhere. The worker checks the database
-and project policy when claiming it. No prompt or credential crosses RPC.
+and project policy when claiming it. No prompt or credential crosses RPC. A caller that closes the connection before the reply is sent (the API gives a wake 0.25 s) is not logged as an error.
 The ordinary `/v1/jobs` and `/v1/agent/runs` clients are unchanged. If RPC is
 unavailable, the worker still polls the database. The RPC volumes contain no
 CLI auth files, have no host port, and do not change worker networks or the
