@@ -264,7 +264,7 @@ async def _requeue_stale_running() -> None:  # pragma: no cover
 
 async def _sweep_subscription_first() -> None:
     """Hand subscription-first runs that got no codex slot in time back to the API walk.
-    A no-op without SUBSCRIPTION_PRIMARY; never breaks the dispatcher loop."""
+    Runs even with SUBSCRIPTION_PRIMARY empty (leftover handoffs); never breaks the loop."""
     try:
         await subscription_primary.expire_overdue()
     except Exception as e:  # noqa: BLE001
