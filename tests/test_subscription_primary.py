@@ -278,10 +278,35 @@ async def test_a_run_waiting_too_long_for_a_slot_goes_back_to_the_api_walk(prima
     assert (job.capability, job.status) == ("chat:smart", "pending")
 
 
-async def test_the_sweep_is_free_when_nothing_is_configured():
-    assert get_settings().SUBSCRIPTION_PRIMARY == "{}"
-    assert not subscription_primary.enabled()
-    assert await subscription_primary.expire_overdue() == 0
+@pytest.mark.parametrize("table", [
+    "{}",                                                                      # turned off
+    json.dumps({"2": {"model": MODEL, "capabilities": ["chat:smart"]}}),       # project removed
+    json.dumps({str(PID): {"model": MODEL, "capabilities": ["chat:fast"]}}),   # lane removed
+], ids=["emptied", "project-removed", "lane-removed"])
+async def test_turning_it_off_does_not_strand_a_handed_off_job(primary_on, monkeypatch, table):
+    project = await _project(["llm:chat", "llm:agent"])
+    row = await _running_job(990914)
+    assert await subscription_primary.hand_off(row, project, dict(_REQ))
+    async with get_session() as s:
+        handed = (await s.get(DeepJobRow, 990914)).run_after
+    monkeypatch.setattr(get_settings(), "SUBSCRIPTION_PRIMARY", table)
+    late = handed + timedelta(seconds=subscription_primary.DEFAULT_QUEUE_TIMEOUT_S + 1)
+    assert await subscription_primary.expire_overdue(now=late) == 1
+    async with get_session() as s:
+        job = await s.get(DeepJobRow, 990914)
+    assert (job.capability, job.status) == ("chat:smart", "pending")
+    assert job.request["messages"] == _REQ["messages"]
+
+
+async def test_the_sweep_leaves_other_agent_runs_alone():
+    queued_at = datetime(2026, 11, 26, 13, 1)
+    async with get_session() as s:
+        for job_id, client_job in ((990915, None), (990916, {"capability": "chat:smart"})):
+            s.add(DeepJobRow(id=job_id, project_id=PID, capability="agent:codex",
+                             status="pending", retry_count=0, run_after=queued_at,
+                             created_at=queued_at, request={"client_job": client_job}))
+    assert await subscription_primary.expire_overdue(now=queued_at + timedelta(days=1)) == 0
+    assert await _capability_of(990915) == await _capability_of(990916) == "agent:codex"
 
 
 # --- preflight: a subscription that cannot serve is never handed a job -------------------------------

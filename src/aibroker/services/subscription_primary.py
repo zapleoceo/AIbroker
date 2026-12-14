@@ -88,10 +88,6 @@ def _table() -> dict[str, Any]:
     return _parse(get_settings().SUBSCRIPTION_PRIMARY or "{}")
 
 
-def _configured_projects() -> list[int]:
-    return [int(k) for k in _table() if str(k).isdigit()]
-
-
 def _entry(project_id: int) -> dict[str, Any] | None:
     entry = _table().get(str(project_id))
     if (not isinstance(entry, dict) or not isinstance(entry.get("model"), str)
@@ -127,11 +123,6 @@ def primary_model(project_id: int, capability: str) -> str | None:
         return None
     lanes = entry["capabilities"]
     return entry["model"] if capability in PRIMARY_CAPABILITIES and capability in lanes else None
-
-
-def enabled() -> bool:
-    """Any project configured at all (lets the dispatcher skip the sweep without a query)."""
-    return bool(_table())
 
 
 async def _in_flight(s: Any, project_id: int) -> int:
@@ -270,19 +261,19 @@ async def expire_overdue(now: datetime | None = None) -> int:
     created. The executor checks deadlines only at claim, so a full or dead codex lane would
     otherwise keep them; this runs in the LLM dispatcher every few seconds, works with no agent
     worker alive, and each timeout reverts the job to the API walk through the normal terminal
-    path. Returns how many were timed out."""
+    path. It does not depend on SUBSCRIPTION_PRIMARY: a job handed off before the setting was
+    emptied (or its project removed) still comes back, after the default queue timeout.
+    Returns how many were timed out."""
     from aibroker.agent.events import RunTimedOut
     from aibroker.agent.runs import RunConflict, append_event
 
-    if not enabled():
-        return 0
     now = now or datetime.now(UTC).replace(tzinfo=None)
     async with get_session() as s:
         rows = (await s.execute(
             select(DeepJobRow.id, DeepJobRow.project_id, DeepJobRow.created_at,
                    DeepJobRow.run_after, DeepJobRow.request["client_job"]["subscription_first"])
-            .where(DeepJobRow.capability == "agent:codex", DeepJobRow.status == "pending",
-                   DeepJobRow.project_id.in_(_configured_projects())))).all()
+            .where(DeepJobRow.capability == "agent:codex",
+                   DeepJobRow.status == "pending"))).all()
     expired = 0
     for job_id, project_id, created_at, handed_at, first in rows:
         if first not in (True, "true"):
