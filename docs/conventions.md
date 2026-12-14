@@ -47,6 +47,7 @@ src/aibroker/
     cost.py            pricing (litellm map + registry overrides, per-minute audio, live cost)
     prompt_cache.py    anthropic marks, cache-token parsing, stable cache-key param
     provider_errors.py Error classification (sign tables + verdicts)
+    public_errors.py  what a client may see about a failed provider call (public_error, public_detail, public_rejection, scrub_secrets)
     health_probes.py   Cheapest call per provider
     model_scores.py    Artificial Analysis Intelligence Index: static table, exact name match only
   routes/

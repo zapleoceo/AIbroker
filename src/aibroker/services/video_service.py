@@ -22,6 +22,7 @@ from aibroker.providers.gemini_video import (
 )
 from aibroker.providers.heygen_video import estimate_heygen_cost
 from aibroker.providers.provider_specs.heygen import HEYGEN_SCOPE
+from aibroker.providers.public_errors import public_rejection
 from aibroker.providers.registry import model_for
 from aibroker.providers.transport import generate_video
 from aibroker.routing import chain_for, pick_and_reserve, scope_for
@@ -155,7 +156,9 @@ async def run_video(
                 key_label=key.label, request_id=res.usage_id or 0,
                 model_served=meta.get("model_served"),
             )
-        if isinstance(res.error, VideoRejected | MediaUnknown):
+        if isinstance(res.error, VideoRejected):
+            raise VideoRejected(public_rejection(res.error)) from res.error
+        if isinstance(res.error, MediaUnknown):
             raise res.error
         if recovering:
             raise MediaUnknown("original media binding failed; no rotation")

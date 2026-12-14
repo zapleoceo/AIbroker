@@ -16,7 +16,6 @@ from __future__ import annotations
 import asyncio
 import functools
 import logging
-import re
 from collections.abc import Awaitable, Callable
 from contextvars import ContextVar
 from dataclasses import dataclass, field
@@ -40,6 +39,7 @@ from aibroker.providers.provider_errors import (
     is_timeout,
     rejection_message,
 )
+from aibroker.providers.public_errors import scrub_secrets as _scrub_secrets
 from aibroker.providers.registry import model_spec
 from aibroker.routing import (
     CostGuardError,
@@ -77,26 +77,6 @@ class Flow(Enum):
     BUDGET_EXHAUSTED = auto()  # project/global cap spent — abort the whole walk
     REQUEST_REJECTED = auto()  # provider 400 on the request itself: no key rotation
     SUCCESS = auto()
-
-
-# Key-shaped substrings a provider may echo back in an error body. The dashboard
-# renders `last_error` verbatim and it lands in every DB backup, so scrub BEFORE
-# persisting — docs/security.md promises provider keys are never logged.
-_SECRET_PATTERNS = (
-    re.compile(r"\bsk-[A-Za-z0-9_\-]{8,}"),          # openai/anthropic/deepseek-style
-    re.compile(r"\bAIza[0-9A-Za-z_\-]{20,}"),         # google
-    re.compile(r"\bgsk_[A-Za-z0-9]{16,}"),             # groq
-    re.compile(r"\bcsk-[A-Za-z0-9]{16,}"),             # cerebras
-    re.compile(r"(?i)bearer\s+[A-Za-z0-9._\-]{16,}"),
-    re.compile(r"(?i)(api[_-]?key|token|key)=[^&\s\"']{8,}"),
-)
-
-
-def _scrub_secrets(text: str) -> str:
-    """Replace anything that looks like a credential with a fixed marker."""
-    for pat in _SECRET_PATTERNS:
-        text = pat.sub("[redacted]", text)
-    return text
 
 
 def _billed_cost(key: ApiKeyRow, meta: dict[str, Any], *, model: str | None = None) -> float:
@@ -206,6 +186,8 @@ async def _penalize(key: ApiKeyRow, exc: Exception, *, capability: str | None = 
 class UnpricedModelError(RuntimeError):
     """A paid-tier call refused because nothing prices its model."""
 
+    public_message = True   # the broker's own text: public_error passes it through
+
     def __init__(self, model: str) -> None:
         self.model = model
         super().__init__(f"model {model!r} has no price, so no cost cap could apply to it: "
@@ -255,6 +237,7 @@ class AttemptResult:
     meta: dict[str, Any] = field(default_factory=dict)
     usage_id: int | None = None
     error: Exception | None = None          # the exception behind a non-SUCCESS flow
+    provider: str = ""                      # who was asked (client-facing failure text)
     rejection: str | None = None            # error_kind of a quality-gate veto (EmptyBody...)
 
 
@@ -324,15 +307,17 @@ async def _failure_verdict(a: Attempt, exc: Exception) -> Flow:
     # other models work and sibling keys run the same dead model. Do NOT penalize
     # the key; move to the next provider.
     if is_model_unavailable(exc):
-        log.warning("provider %s model %s unavailable (%s) — next provider",
-                    a.provider, a.model, type(exc).__name__)
+        log.warning("provider %s model %s unavailable (%s) — next provider request_id=%s: %s",
+                    a.provider, a.model, type(exc).__name__, current_request_id(),
+                    _scrub_secrets(str(exc))[:600])
         return Flow.NEXT_PROVIDER
     # The provider refused the request itself (400 / INVALID_ARGUMENT: schema,
     # payload). Not the key's fault - no penalty - and its sibling keys would refuse
     # it the same way, so the walk leaves this provider (2026-11-22).
     if is_request_rejected(exc, a.provider):
-        log.warning("provider %s rejected the request (model %s, key %s): %s", a.provider,
-                    a.model, a.key.label, _scrub_secrets(rejection_message(exc)))
+        log.warning("provider %s rejected the request (model %s, key %s) request_id=%s: %s",
+                    a.provider, a.model, a.key.label, current_request_id(),
+                    _scrub_secrets(rejection_message(exc)))
         return Flow.REQUEST_REJECTED
     kind = (await _penalize(a.key, exc, capability=a.capability, model=a.model)) if a.penalize else \
         classify_provider_error(exc, a.provider)
@@ -340,9 +325,11 @@ async def _failure_verdict(a: Attempt, exc: Exception) -> Flow:
     # is skipped for prompts >= this size next time (no hardcoded cap).
     if a.est_tokens and is_too_large_error(exc):
         await record_too_large(a.provider, a.est_tokens)
-        log.info("learned: %s rejects ~%d tok prompts", a.provider, a.est_tokens)
+        log.info("learned: %s rejects ~%d tok prompts request_id=%s: %s", a.provider,
+                 a.est_tokens, current_request_id(), _scrub_secrets(str(exc))[:600])
         return Flow.NEXT_PROVIDER  # bigger keys won't help
-    log.warning("provider %s key %s failed (%s): %s", a.provider, a.key.label, kind, exc)
+    log.warning("provider %s key %s failed (%s) request_id=%s: %s", a.provider, a.key.label,
+                kind, current_request_id(), _scrub_secrets(str(exc))[:600])
     return Flow.NEXT_KEY
 
 
@@ -377,7 +364,7 @@ async def _refuse_unpriced(a: Attempt) -> AttemptResult:
         latency_ms=None, status="error", error_kind="UnpricedModel",
         http_status=None, request_id=current_request_id(),
     )
-    return AttemptResult(Flow.NEXT_KEY, error=error)
+    return AttemptResult(Flow.NEXT_KEY, error=error, provider=a.provider)
 
 
 async def _record_rejection(a: Attempt, rej: Rejection, meta: dict[str, Any]) -> None:
@@ -415,7 +402,7 @@ async def run_attempt(a: Attempt) -> AttemptResult:
                                estimated_cost=a.estimated_cost,
                                known_free_model=spec is not None and spec.pricing == "free")
         except CostGuardError as e:
-            return AttemptResult(await _block_on_cap(a, e), error=e)
+            return AttemptResult(await _block_on_cap(a, e), error=e, provider=a.provider)
     mark = paid_call.get() or PaidCall()
     sent_before = mark.sent
     try:
@@ -452,13 +439,14 @@ async def run_attempt(a: Attempt) -> AttemptResult:
         if refused:
             # After the $0 booking, so that a crash in between leaves the job fenced.
             await a.media_dispatch.reopen()
-        return AttemptResult(flow, error=e)
+        return AttemptResult(flow, error=e, provider=a.provider)
     # Keep the hold through the quality gate and booking. record_usage swaps it
     # for real spend atomically; a failure leaves a conservative durable hold.
 
     if a.check is not None and (rej := a.check(payload, meta)) is not None:
         await _record_rejection(a, rej, meta)
-        return AttemptResult(rej.flow, payload=payload, meta=meta, rejection=rej.error_kind)
+        return AttemptResult(rej.flow, payload=payload, meta=meta, rejection=rej.error_kind,
+                             provider=a.provider)
 
     # The provider already answered and billed: a client disconnect cancelling the
     # request here must not drop the ledger row. The write runs as its own task, so
@@ -485,7 +473,8 @@ async def run_attempt(a: Attempt) -> AttemptResult:
         await affinity.note_success(a.project.id, a.workflow, a.capability,
                                     a.pinned_model, a.provider, a.model, a.key.id,
                                     prefix=a.prefix)
-    return AttemptResult(Flow.SUCCESS, payload=payload, meta=meta, usage_id=usage_id)
+    return AttemptResult(Flow.SUCCESS, payload=payload, meta=meta, usage_id=usage_id,
+                         provider=a.provider)
 
 
 async def _shield_booking(write: Awaitable[int], a: Attempt) -> int:

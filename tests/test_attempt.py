@@ -5,11 +5,13 @@ branch, independently of any capability runner."""
 from __future__ import annotations
 
 import asyncio
+import logging
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
 
+from aibroker.db.models import ApiKeyRow
 from aibroker.providers.provider_errors import with_billed_usage
 from aibroker.routing.cost_guard import CostGuardError
 from aibroker.services import attempt as att
@@ -351,3 +353,18 @@ async def test_hold_is_kept_when_a_billed_failure_row_cannot_be_written(rig):
         await run_attempt(rig.attempt(key=_key("paid"), estimated_cost=0.5,
                                       call=AsyncMock(side_effect=_unusable())))
     rig.release.assert_not_awaited()
+
+
+async def test_the_failed_call_log_line_is_scrubbed_and_bounded(caplog):
+    """The raw exception may quote a key: the warning carries it scrubbed and cut."""
+    secret = "AIzaSy" + "A1b2C3d4" * 4
+    error = RuntimeError(f"HTTP 500 upstream said key={secret} " + "x" * 2000)
+    attempt = Attempt(key=ApiKeyRow(id=1, label="k1", provider="gemini"),
+                                  project=None, provider="gemini", model="gemini/x",
+                                  capability="chat:fast", workflow=None, call=None,
+                                  penalize=False)
+    with caplog.at_level(logging.WARNING, logger=att.log.name):
+        await att._failure_verdict(attempt, error)
+    line = next(r.getMessage() for r in caplog.records if "failed (" in r.getMessage())
+    assert secret not in line and len(line) < 800
+

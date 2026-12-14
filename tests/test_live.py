@@ -563,7 +563,7 @@ async def test_a_key_that_cannot_connect_is_skipped(monkeypatch):
 async def test_every_key_failing_raises_live_failed(monkeypatch):
     _wire(monkeypatch, picks=[_paid_key(1), _paid_key(2)],
           opener=AsyncMock(side_effect=RuntimeError("boom")))
-    with pytest.raises(svc.LiveFailed, match="boom"):
+    with pytest.raises(svc.LiveFailed, match="gemini: provider_error"):
         await svc.run_live(project=PROJECT, req=_req(), client=FakeCaller())
 
 

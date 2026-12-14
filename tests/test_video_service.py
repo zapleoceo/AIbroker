@@ -137,7 +137,7 @@ async def test_every_key_failing_raises_video_failed(monkeypatch):
     async def dead(**kw):
         raise RuntimeError("boom")
     _wire(monkeypatch, picks=[_paid_key(1), _paid_key(2)], gen=dead)
-    with pytest.raises(svc.VideoFailed, match="boom"):
+    with pytest.raises(svc.VideoFailed, match="gemini: provider_error"):
         await _run()
 
 
