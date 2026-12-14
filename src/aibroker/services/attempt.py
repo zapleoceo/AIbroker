@@ -61,8 +61,9 @@ _COOLDOWN = timedelta(minutes=5)
 
 @dataclass
 class PaidCall:
-    """True once a paid call went out and may be billed. A failed call resets it; media
-    with a dispatch fence is excluded (its receipt rules decide what may be re-run)."""
+    """True once a paid call went out and may be billed. A failed call resets it, unless its
+    error says `may_still_bill` (no answer, but the provider may charge); media with a
+    dispatch fence is excluded (its receipt rules decide what may be re-run)."""
     sent: bool = False
 
 
@@ -77,6 +78,12 @@ class Flow(Enum):
     BUDGET_EXHAUSTED = auto()  # project/global cap spent — abort the whole walk
     REQUEST_REJECTED = auto()  # provider 400 on the request itself: no key rotation
     SUCCESS = auto()
+
+
+def may_be_billed(key: ApiKeyRow, model: str) -> bool:
+    """Can a call of `model` on this key cost money: a paid-tier key, or a free key on a
+    model the provider charges for anyway."""
+    return key.tier != "free" or bills_on_free_key(model)
 
 
 def _billed_cost(key: ApiKeyRow, meta: dict[str, Any], *, model: str | None = None) -> float:
@@ -411,7 +418,7 @@ async def run_attempt(a: Attempt) -> AttemptResult:
         if a.media_dispatch is not None:
             a.media_dispatch.bind(a.key, a.reservation_id, a.model)
         plain = decrypt(a.key.token_encrypted)
-        if a.media_dispatch is None and (a.key.tier != "free" or bills_on_free_key(a.model)):
+        if a.media_dispatch is None and may_be_billed(a.key, a.model):
             mark.sent = True
         payload, meta = await a.call(plain)
         meta["cost_usd"] = _billed_cost(a.key, meta, model=a.model)
@@ -425,7 +432,7 @@ async def run_attempt(a: Attempt) -> AttemptResult:
             if not isinstance(e, Exception):
                 raise
             raise MediaUnknown("media result uncertain; hold retained, no key rotation") from e
-        if isinstance(e, Exception):
+        if isinstance(e, Exception) and not getattr(e, "may_still_bill", False):
             mark.sent = sent_before    # no answer: left to the normal retry budget
         # The attempt is over however it ends — fully release the reservation so
         # an answerless call (incl. a paid timeout) consumes NO admission budget.

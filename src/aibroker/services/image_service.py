@@ -9,6 +9,8 @@ Always asynchronous: the route only enqueues a job and the dispatcher
 (services/job_queue.py) runs `run_image`. One generateContent call has no remote
 job id to resume, so a worker that dies after Google answered re-runs the call
 (one more image billed); IMAGE_MAX_RETRIES bounds that and every other retry.
+A paid call that runs out of time may be billed as well: the walk stops there
+(ImagePaidTimeout) and the re-run counts against that same limit.
 """
 from __future__ import annotations
 
@@ -18,12 +20,17 @@ from typing import Any
 
 from aibroker.db.models import ProjectRow
 from aibroker.providers.catalog import resolve_pin
-from aibroker.providers.gemini_image import ImageRejected, ImageRequest, estimate_image_cost
+from aibroker.providers.gemini_image import (
+    ImageRejected,
+    ImageRequest,
+    ImageTimedOut,
+    estimate_image_cost,
+)
 from aibroker.providers.public_errors import public_rejection
 from aibroker.providers.registry import model_for
 from aibroker.providers.transport import generate_image
 from aibroker.routing import chain_for, pick_and_reserve, scope_for
-from aibroker.services.attempt import Attempt, Flow, run_attempt
+from aibroker.services.attempt import Attempt, Flow, may_be_billed, run_attempt
 from aibroker.services.llm_service import (
     _BudgetExhausted,
     _exhausted_for,
@@ -57,6 +64,11 @@ class ImageOutcome:
 
 class ImageFailed(Exception):
     """Every paid key failed (the job is retried, then ends in error)."""
+
+
+class ImagePaidTimeout(ImageFailed):
+    """A paid call ran out of time and may be billed: no other key was asked, and the job
+    counts the re-run as a paid repeat."""
 
 
 def _generate_call(model: str, request: ImageRequest):
@@ -98,6 +110,7 @@ async def run_image(
 
     None -> no such key right now (the job is retried); the budget sentinel -> a
     project/global cap is spent; ImageFailed -> every key tried and failed;
+    ImagePaidTimeout -> a paid call ran out of time, no further key;
     ImageRejected -> the request itself was refused, no other key is tried."""
     provider = chain_for(CAPABILITY)[0]
     use_model = (resolve_pin(model, CAPABILITY, [provider])[0].model if model
@@ -136,6 +149,8 @@ async def run_image(
         if res.flow is Flow.BUDGET_EXHAUSTED:
             return _exhausted_for(res.error)
         last_error = _failure_text(res)
+        if isinstance(res.error, ImageTimedOut) and may_be_billed(key, use_model):
+            raise ImagePaidTimeout(last_error)
     if not any_key_seen:
         return None
     raise ImageFailed(last_error or "all keys failed")
