@@ -527,19 +527,12 @@ All form posts go through `require_owner_session`; an unauth POST returns
 (Origin must be `https://PUBLIC_HOST`, else 403); an `X-Admin-Key` request is exempt. Every mutation writes an `audit_log` row through
 `telemetry.audit()`.
 
-**Static shell vs data (2026-07-05).** The ~17KB of CSS + JS behind the
-dashboard never changes per request, but used to be inlined into the same
-HTML document as live key/project/usage data — and the whole document is
-served `Cache-Control: no-store` (the data must never be Chrome-heuristic-
-cached, see the login-page no-store note above). Every navigation was
-re-downloading and re-parsing identical markup. Split into
-`_DASHBOARD_CSS`/`_DASHBOARD_JS`, served from `GET /dashboard/assets.css`
-and `GET /dashboard/assets.js` — both public (no user data in them) and
-long-cached (`Cache-Control: public, max-age=31536000, immutable`),
-versioned via `?v={ASSETS_VERSION}` (a sha256 of the CSS+JS content,
-`routes/dashboard_assets.py`) in `_dash_html`, so the URL changes exactly when
-the content does. The HTML document itself still `<link>`s/`<script src>`s
-these and stays `no-store`.
+**Static files.** The dashboard's CSS, JS and vendored libraries are real files under
+`src/aibroker/web/static/`, served from `GET /dashboard/static/{path}`: public (no user data in
+them), long-cached (`Cache-Control: public, max-age=31536000, immutable`) and versioned via
+`?v={ASSETS_VERSION}`, a sha256 of the files' content (`routes/dashboard_assets.py`), so the URL
+changes exactly when the content does. The pages themselves are Jinja templates
+(`web/templates/`) served `no-store`; see [dashboard.md](dashboard.md).
 
 ### Add-key form is provider-driven
 
@@ -608,10 +601,9 @@ Discovered by hard experience: my first version only counted requests,
 and the dashboard happily showed Cerebras at 6 % while three keys were
 already past 100 % of the token quota (Cerebras emailed user a
 '90 % free tokens' alert before the dashboard caught up). Fixed
-2026-06-28; regression test `test_main_render_keys_show_token_axis_when_dominant`
-locks it in.
+2026-06-28.
 
-Render (`dashboard_render.py`): compact per-axis chips (`'84% tok · 15%
+Render (`routes/dashboard_views.py`): compact per-axis chips (`'84% tok · 15%
 req'`) from `axes_for_key()`, with the dominant axis driving the bar width.
 Bar coloured by `severity_class()` (blue <70 %, yellow 70-89 %, red ≥90 %).
 Tooltip spells out used/cap per axis + the cap's source. (The older

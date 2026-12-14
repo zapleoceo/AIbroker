@@ -21,8 +21,8 @@ gates (`docs`, `test`, `integration`, `quality`) before merge; the `deploy` job 
    three. `ci.yml` runs the same split on every push and PR.
 4. **`quality` job** — strict static analysis on the diff:
    - **Ruff** with `E,F,W,I,B,UP,SIM,C4,RET` (simplify, comprehensions,
-     unreachable-after-return). E501/E402 ignored (no formatter; tests
-     set env before import). Diff-only: legacy code is grandfathered,
+     unreachable-after-return). E501/E402/B008 ignored (no formatter; tests
+     set env before import; a `Depends()` default is FastAPI's idiom). Diff-only: legacy code is grandfathered,
      strict rules apply to whatever this push touched.
    - **Vulture** `--min-confidence 80` on changed files — surfaces dead
      funcs/classes ruff's F401/F841 doesn't see. It checks each changed file as a whole,

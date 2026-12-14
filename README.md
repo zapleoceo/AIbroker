@@ -110,18 +110,20 @@ AIbroker/
 │   │   ├── admin.py            # /admin/projects, /admin/keys
 │   │   ├── health.py           # /healthz, /v1/health
 │   │   ├── dashboard.py        # /dashboard (routes)
-│   │   ├── dashboard_assets.py # dashboard CSS/JS assets
+│   │   ├── dashboard_pages.py  # dashboard pages (GET)
+│   │   ├── dashboard_assets.py # static asset versioning
 │   │   ├── dashboard_data.py   # dashboard data queries
-│   │   ├── dashboard_render.py # dashboard HTML render
 │   │   └── dashboard_scopes.py # dashboard scope helpers
 │   ├── providers/
 │   │   ├── adapters.py         # ProviderAdapter registry (adapter_for)
-│   │   ├── litellm_adapter.py  # LLM chat/embed via litellm SDK
+│   │   ├── litellm_client.py   # LLM chat/embed via litellm SDK
+│   │   ├── transport.py        # transport protocols and dispatch
 │   │   └── health_probes.py    # cheapest call per provider
 │   ├── telemetry/
 │   │   ├── notifier.py         # Telegram alerts
 │   │   └── audit.py            # audit_log writer
 │   ├── services/               # llm_service, job_queue, deep_jobs, …
+│   ├── web/                    # dashboard templates and static files
 │   └── scripts/
 │       └── bootstrap.py        # create admin project
 ├── migrations/README.md        # how schema changes are applied

@@ -22,7 +22,7 @@ through; cohere's real value is `chat`, which now works.
 ## Anthropic on Sonnet 5 (2026-07-02)
 
 `chat:smart`, `chat:code`, `vision`, and **`chat:edit`** on anthropic moved
-sonnet-4-6 → `claude-sonnet-5` (`DEFAULT_MODEL["anthropic"]`). Same $3/$15
+sonnet-4-6 → `claude-sonnet-5` (anthropic's `ProviderSpec.defaults`). Same $3/$15
 sticker ($2/$10 intro through 2026-08-31); near-Opus coding/agentic quality.
 Verified live: the key reaches `claude-sonnet-5`, and `litellm.drop_params`
 (above) strips the broker's `temperature=0.7` that Sonnet 5 otherwise rejects.
@@ -75,7 +75,7 @@ computed and discarded:
 - `usage_log.cache_read_tokens` / `cache_write_tokens` (migration 006)
   persist every call's cache activity.
 - `run_chat` → `ChatOutcome.cache_read_tokens/cache_write_tokens` → the chat
-  `JobResponse` — `/v1/jobs` callers can see their own cache hit rate.
+  `DeepJobResponse` — `/v1/jobs` callers can see their own cache hit rate.
 - `/dashboard/projects/{id}` shows a **Prompt cache** KPI card (read/write
   token totals + reuse ratio) for the selected range — hidden entirely when a
   project never touches caching (most calls don't route through anthropic).
@@ -97,6 +97,8 @@ computed and discarded:
 | **nvidia** | — (chat:deep only: nemotron-3-ultra-550b-a55b) | — | — | — | — | — |
 | **zai** | glm-5.3-flash (2026-11-21: glm-4.7-flash left the free key's list) | — | — | — | — | — |
 | **voyage** | — | — | — | — | — | voyage-4 |
+| **heygen** (`video` lane only: heygen-video-1, paid, per-project opt-in; see [heygen-video.md](heygen-video.md)) | — | — | — | — | — | — |
+| **vivix** (disabled: no routable model, see [vivix.md](vivix.md)) | — | — | — | — | — | — |
 
 2026-09-12 — model refresh from a live `/models` inventory on our own keys
 (details and every measurement in `docs/routing.md`, "2026-09-12"):
@@ -227,7 +229,7 @@ hold; see [api.md](api.md). Synchronous `/v1/speech` and the stream are unchange
 
 ## Gemini Omni video (video, 2026-11-14)
 
-`gemini` is the only provider in the `video` chain. Model `gemini/gemini-omni-1.2-flash` (`transport: gemini_video`, `pricing: override`, not registered with LiteLLM). Veo is no longer served on the Gemini API; Omni Flash is Google's named replacement. Transport `GeminiVideoTransport` (`providers/gemini_video.py`, raw HTTP, not LiteLLM): `generate_via_gemini` POSTs the body built by `interaction_body` to `https://generativelanguage.googleapis.com/v1beta/interactions` (`response_format` `type: "video"`, `delivery: "uri"`). A still-running interaction is polled by id; a hosted clip is polled until its file is `ACTIVE`, then downloaded. Inline base64 `data` is accepted too. The whole generation runs under one ceiling, `GEMINI_VIDEO_TIMEOUT_S` (420 s), polled every `GEMINI_VIDEO_POLL_S` (5 s). Input modalities `["text", "image"]`, output `["video"]`; the dashboard lists it under the "Video" capability chip group. Paid keys only; the decision is recorded in [history/provider-choices.md](history/provider-choices.md).
+The `video` chain holds `gemini` (the default) and `heygen` (opt-in per project, chosen by the request's `provider`, see [heygen-video.md](heygen-video.md)). Gemini model `gemini/gemini-omni-1.2-flash` (`transport: gemini_video`, `pricing: override`, not registered with LiteLLM). Veo is no longer served on the Gemini API; Omni Flash is Google's named replacement. Transport `GeminiVideoTransport` (`providers/gemini_video.py`, raw HTTP, not LiteLLM): `generate_via_gemini` POSTs the body built by `interaction_body` to `https://generativelanguage.googleapis.com/v1beta/interactions` (`response_format` `type: "video"`, `delivery: "uri"`). A still-running interaction is polled by id; a hosted clip is polled until its file is `ACTIVE`, then downloaded. Inline base64 `data` is accepted too. The whole generation runs under one ceiling, `GEMINI_VIDEO_TIMEOUT_S` (420 s), polled every `GEMINI_VIDEO_POLL_S` (5 s). Input modalities `["text", "image"]`, output `["video"]`; the dashboard lists it under the "Video" capability chip group. Paid keys only; the decision is recorded in [history/provider-choices.md](history/provider-choices.md).
 
 **Live-verified 2026-11-21** with a paid gemini key (job 627633: a 5 s 9:16 720p clip, 38 s, $0.349). Scope `llm:video` must be on the paid gemini key and on the consuming project; without it video jobs cannot find a key.
 

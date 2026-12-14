@@ -981,7 +981,7 @@ provider in a chain has a `DEFAULT_MODEL` entry.
 | `embedding` | voyage → cohere | `llm:embed` | voyage primary; cohere fallback (embed-english-v3) |
 | `speech` | gemini (`gemini-3.8-flash-tts`; `gemini-3.8-flash-lite-tts` via a `model` pin) | `llm:speech` | **New 2026-11-11 (owner: persona voice on the newest Google TTS).** Text → speech, `POST /v1/speech` (sync, not a `/v1/jobs` capability); `POST /v1/speech/stream` (2026-12-13) runs the same walk and streams the PCM while it is generated (`services/speech_stream.py`). **Paid gemini keys only** (`run_speech`, `require_tier="paid"`); a free key is never picked. Single-provider chain, no fallback. `providers/gemini_tts.py`. See `docs/api.md`. |
 | `live` | gemini (`gemini-3.8-live`; `gemini-4-live` via a `model` pin) | `llm:live` | **New 2026-11-13 (owner: Gemini Live real-time speech-to-speech).** WebSocket call between caller and model (16 kHz in, 24 kHz out PCM), `WebSocket /v1/live`. **Paid gemini keys only** (`run_live`, `require_tier="paid"`); a free key is never picked. Single-provider chain, no fallback. `providers/gemini_live.py`. See `docs/api.md`. |
-| `video` | gemini (`gemini-omni-1.2-flash`) | `llm:video` | **New 2026-11-14 (owner: short video clips; Veo is gone from the Gemini API).** Prompt (+ optional reference image) → MP4, `POST /v1/video/jobs` (async only, not a sync route). **Paid gemini keys only** (`run_video`, `require_tier="paid"`); a free key is never picked. Single-provider chain, no fallback. `providers/gemini_video.py`. See `docs/api.md`. |
+| `video` | gemini (`gemini-omni-1.2-flash`), heygen (`heygen-video-1`; chosen by the request's `provider`, needs `llm:video:heygen`) | `llm:video` | **New 2026-11-14 (owner: short video clips; Veo is gone from the Gemini API).** Prompt (+ optional reference image) → MP4, `POST /v1/video/jobs` (async only, not a sync route). **Paid gemini keys only** (`run_video`, `require_tier="paid"`); a free key is never picked. No fallback between providers; `gemini` is the default. `providers/gemini_video.py`, `providers/heygen_video.py`. See `docs/api.md`. |
 | `image` | gemini (`gemini-3.1-flash-image` default; `gemini-3-pro-image` and `gemini-3.1-flash-lite-image` via a `model` pin) | `llm:image` | **New 2026-11-21 (owner: image generation for SIM).** Prompt (+ up to 8 reference images) → image, `POST /v1/images/jobs` (async only, not a sync route). **Paid gemini keys only** (`run_image`); a free key is never picked. Single-provider chain, no fallback. `providers/gemini_image.py`. See `docs/api.md`. |
 | `decision` | openrouter | `llm:decision` | Typed decision model (TypeSafe Jev) — **paid openrouter keys only**, `POST /v1/decisions` (not a `/v1/jobs` capability; see `docs/api.md`). `run_decision` reserves against the project and global caps. Jev is primary; on a Jev failure or a cap block (caller did not pin `model`), Inception Mercury Decide (`mercury-decide:free`, $0) answers on the same key, unreserved — owner decision 2026-10-03, because in a 2026-10-03 series on real Vera events (mean of 4 runs, 126 + 42 calls) it matched Jev on project (69% vs 66%) but was clearly weaker on importance (exact 30% vs 53%) and slightly on needs_action (76% vs 80%), so it is never the primary. |
 
@@ -1330,7 +1330,8 @@ not a general LiteLLM classification failure.
 The 429 cooldown is not a flat 5 min: it is provider-signal first (retry-after
 hint, then UTC midnight/hour/month for quota messages — see "Cooldown
 resolution" above) and falls back to the per-provider adaptive backoff below.
-`routing/cooldown.py` (`COOLDOWN_BASE_S`) exposes:
+The base values are `ProviderSpec.cooldown_base_s` (`providers/provider_specs/`), read by
+`routing/cooldown.py`:
 
 | Provider | Base cooldown | Why |
 |---|---|---|
@@ -1519,7 +1520,7 @@ shared (not duplicated) as `routing.selector.FRESH_DAILY_USED_SQL` /
 `FRESH_DAILY_COST_SQL` so the read-side check, the atomic reservation, and the
 final-cost write can never disagree on what "today" means.
 
-**Cost source** (`providers/litellm_adapter.py:estimate_llm_cost`): LiteLLM's
+**Cost source** (`providers/cost.py:estimate_llm_cost`): LiteLLM's
 `cost_per_token(model, prompt_tokens, completion_tokens)` pricing map, summed.
 Unpriced models return 0 and are logged **once per model** — the guard must
 never silently zero costs. (It did: `completion_cost(prompt_tokens=…)` lost that
@@ -1616,8 +1617,8 @@ observations override.
 | Signal | manual (operator) | learned (observed) | seed (code) |
 |---|---|---|---|
 | daily req/tok/in/out quota | `manual_*_limit` | `discovered_*` (response headers) | `PROVIDER_QUOTAS` |
-| single-request size ceiling | — | `provider_observations` (from 413s) | `SEED_MAX_REQUEST_TOKENS` |
-| cooldown duration | — | adaptive exponential backoff | `COOLDOWN_BASE_S` |
+| single-request size ceiling | — | `provider_observations` (from 413s) | `ProviderSpec.max_request_tokens` |
+| cooldown duration | — | adaptive exponential backoff | `ProviderSpec.cooldown_base_s` |
 
 A seed that's overridden by reality is a legitimate bootstrap, not a
 crutch: it's used only until the provider teaches us the real value.
@@ -1648,8 +1649,8 @@ Existing bogus rows (4 groq keys, `discovered_tok_limit=8000` /
 `PROVIDER_QUOTAS['groq']` (14,400 req / 500,000 tok) now applies until a
 genuinely daily-scoped header is observed.
 
-Don't confuse this with `SEED_MAX_REQUEST_TOKENS['groq'] = 8_000`
-(`context_limits.py`) — same 8k figure, entirely different axis: that one is
+Don't confuse this with groq's `max_request_tokens=8_000` seed
+(`providers/provider_specs/groq.py`) — same 8k figure, entirely different axis: that one is
 correctly a **single-request** size ceiling (a lone request bigger than
 groq's TPM burst always 413s), not a daily cumulative cap. The bug was
 specifically applying the header's rolling-bucket number to the *daily* axis.
