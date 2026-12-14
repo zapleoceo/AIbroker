@@ -125,7 +125,8 @@ def test_logout_is_a_post_form_in_the_shell():
 
 def test_overview_with_data_shows_chart_attention_and_provider_health():
     ds.seed_demo()
-    body = _get("/dashboard", params={"range": "today"}).text
+    # Not "today": the demo rows are minutes old and fall into yesterday just after midnight.
+    body = _get("/dashboard", params={"range": "7d"}).text
     assert 'id="chart-usage-data"' in body and 'data-chart="stacked"' in body
     assert "dead key" in body and "alive-key" not in body.split("Needs attention")[1][:400]
     assert 'href="/dashboard/providers#p-gemini"' in body
