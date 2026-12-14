@@ -1,0 +1,45 @@
+{% extends "base.html" %}
+{% import "_macros.html" as m with context %}
+{% block topbar_actions %}{% endblock %}
+{% block content %}
+<p class="muted">{{ t("Paid calls whose outcome at the provider is unknown. Each hold counts against every daily and monthly limit until you close it. Check the provider invoice first: nothing is charged or refunded automatically.", "Платные вызовы с неизвестным исходом у провайдера. Каждый холд учитывается во всех дневных и месячных лимитах, пока вы его не закроете. Сначала проверьте счёт провайдера: автоматически ничего не списывается и не возвращается.") }}</p>
+<section class="card" aria-label="{{ 'Unknown holds' }}">
+  {% if holds %}
+  <p class="card-pad">{{ tn(holds|length, "open hold", "open holds", "открытый холд", "открытых холда", "открытых холдов") }} · <span class="mono">{{ total|money }}</span></p>
+  <div class="table-wrap"><table class="table rtable">
+    <thead><tr><th>{{ t("Called", "Вызов") }}</th><th>{{ t("Project", "Проект") }}</th><th>{{ t("Model", "Модель") }}</th><th>{{ t("Amount", "Сумма") }}</th><th>{{ t("Provider reference", "ID у провайдера") }}</th><th>{{ t("Status", "Статус") }}</th><th>{{ t("Action", "Действие") }}</th></tr></thead>
+    <tbody>
+      {% for h in holds %}
+      <tr>
+        <td data-label="Called" class="nowrap">{% if h.since %}{{ h.since|time_tag("mdhms") }}{% else %}<span class="dim">—</span>{% endif %}</td>
+        <td data-label="Project">{{ h.project }}</td>
+        <td data-label="Model" class="wrap-any"><span class="pill">{{ h.kind }}</span> {{ h.model or "—" }}</td>
+        <td data-label="Amount" class="mono nowrap">{{ h.amount|money(4) }}</td>
+        <td data-label="Reference" class="wrap-any"><span class="mono">{{ h.provider_ref or "—" }}</span>
+          <a href="/dashboard/requests?open=job-{{ h.job_id }}&range=all">job-{{ h.job_id }}</a></td>
+        <td data-label="Status">
+          {% if h.aged %}<span class="chip bad">{{ t("estimate / not reconciled", "оценка / не сверено") }}</span>
+          {% else %}<span class="chip warn">{{ t("held", "удержано") }}</span>{% endif %}
+        </td>
+        <td data-label="Action" class="full">
+          <div class="row">
+            <form method="post" action="/dashboard/holds/{{ h.ref }}/charge" class="inline"
+                  data-confirm="Charge ${{ '%.4f'|format(h.amount) }} to {{ h.project }} as spend? Only after checking the provider invoice.{% if h.provider_ref %} The result of job {{ h.job_id }} can no longer be fetched.{% endif %}">
+              <button class="btn btn-sm" type="submit" {% if h.charge_blocked %}disabled{% endif %}>{{ t("Charge", "Списать") }}</button>
+            </form>
+            <form method="post" action="/dashboard/holds/{{ h.ref }}/refund" class="inline"
+                  data-confirm="Release ${{ '%.4f'|format(h.amount) }} of {{ h.project }}? Only if the provider invoice shows no charge for this call.">
+              <button class="btn btn-sm" type="submit" {% if h.refund_blocked %}disabled{% endif %}>{{ t("Refund", "Вернуть") }}</button>
+            </form>
+          </div>
+          {% if h.charge_blocked %}<div class="muted small">{{ t("Charge", "Списать") }}: {{ t(h.charge_blocked[0], h.charge_blocked[1]) }}</div>{% endif %}
+          {% if h.refund_blocked %}<div class="muted small">{{ t("Refund", "Вернуть") }}: {{ t(h.refund_blocked[0], h.refund_blocked[1]) }}</div>{% endif %}
+        </td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table></div>
+  <p class="card-pad muted small">{{ t("After", "Через") }} {{ age_hours }} {{ t("h without confirmation a hold reads “estimate / not reconciled”. It stays in the limits and can still be closed.", "ч без подтверждения холд получает статус «оценка / не сверено». Он остаётся в лимитах, и его всё так же можно закрыть.") }}</p>
+  {% else %}{{ m.empty("check", "No unknown holds", "Неясных холдов нет", "Every paid call has a confirmed outcome.", "У всех платных вызовов исход подтверждён.") }}{% endif %}
+</section>
+{% endblock %}

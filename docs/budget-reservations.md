@@ -78,7 +78,9 @@ Operational limits and review gates:
   No rolling mix of old/new accounting implementations is supported.
 - No hold expiry or automatic crash refund. Process death and failed booking
   leave durable obligations for explicit reconciliation. There is no new public
-  reconciliation API or operator UI in this change. Do not purge held rows or
+  reconciliation API or operator UI in this change (later: the dashboard page
+  `/dashboard/holds` is the operator UI for unknown-outcome holds, see
+  [Unknown-outcome holds](#unknown-outcome-holds); the admin routes are unchanged). Do not purge held rows or
   settled idempotency records as ordinary job/usage retention.
 - The singleton serializes budget mutations across projects. PostgreSQL load,
   contention and concurrency validation remain required before release; local
@@ -162,7 +164,7 @@ a refusal). Its holds depend on whether a call was sent (see [api.md](api.md)):
   A failed sent call on the non-fenced lanes (and a job whose worker died mid-run) ends
   `sent_call_not_retried`, is not requeued, and keeps its request unit; its hold and usage follow the ordinary
   failed-attempt rule.
-- A sent speech call ends `speech_outcome_unknown`. A sent video generation keeps its existing reconciliation
+- A sent speech call ends `speech_outcome_unknown`; its hold can be charged or refunded by hand on `/dashboard/holds` (see [Unknown-outcome holds](#unknown-outcome-holds)). A sent video generation keeps its existing reconciliation
   state: with no receipt the media outcome is unknown; with a known receipt it is `reconciliation_required`,
   resumable by an admin after the project is re-enabled. A sent Vivix job ends with the error
   `VIVIX_UNRESOLVED` ("Vivix submission requires reconciliation") and its hold kept.
@@ -212,3 +214,106 @@ passed the cap check.
 These holds are still not strict upper bounds. Audio below 16 kbps (such as AMR
 or very low-bitrate Opus), very unusual text, and Live history re-billing can
 still exceed them.
+
+## Unknown-outcome holds
+
+Dashboard page `/dashboard/holds` (see [dashboard.md](dashboard.md)). Code:
+`services/unknown_holds.py` (list, ageing), `services/unknown_hold_actions.py`
+(charge, refund), `routes/dashboard_holds.py`, `web/templates/holds.html`. No schema
+change. Nothing on this page calls a provider, and nothing is charged or refunded
+automatically. Every action is an operator click.
+
+### What is listed
+
+`list_holds()`, oldest first:
+
+- Media (image, video, speech): a `media_dispatch` row in phase `unknown` or `submitted`,
+  whose reservation is `held`, and whose job row is absent or not `pending`/`running`.
+  Kind is the job's capability, else the receipt model's capability, else `unknown`.
+  A `submitted` receipt is listed whether or not the provider returned an id; with an
+  id, refund is refused (see below).
+- Vivix: a ledger row with a key and `reserved_usd > 0`, state `unknown` or `submitting`,
+  and no `pending`/`running` job. Ref is `vivix-<job id>`.
+
+### Ageing
+
+`AGE_AFTER` = 72 h. A hold is aged when `now - since >= 72 h`:
+
+- Media: `since` is the receipt's `claim` time. If the claim falls on a later day than
+  the admission day, the admission day's midnight is used instead.
+- Vivix: the job's `started_at`, else `created_at`. A Vivix hold whose job row is gone
+  has no `since` and counts as aged at once.
+
+Ageing is derived when the list is read. Nothing is stored on the hold, and the state stays
+`held`, so admission is unchanged. An aged hold reads "estimate / not reconciled" on the
+page, and the overview attention item turns `bad` (see [dashboard.md](dashboard.md)). It is
+not booked as spend, and there is no automatic refund or charge and no provider billing
+lookup.
+
+The transition is logged once per hold by the monitor. `mark_aged()` runs on every monitor
+pass (`MONITOR_INTERVAL_S`, default 600 s) and checks the audit log for an existing
+`hold.estimate_unreconciled` row with that hold ref. For each new one it writes a log
+warning and an audit row (actor `monitor`, target = hold ref, metadata `project_id`,
+`job_id`, `kind`, `amount_usd`). A failure in this check does not stop the other monitor
+checks.
+
+### What an open hold counts against
+
+A held hold keeps the UTC day and month it was admitted on (`day`, `month`,
+`debit_daily`, `debit_monthly`), but that stamp does not limit where it counts. Until it is
+closed, it counts against every current day's and month's key, project and global limit.
+`ordinary_held` sums all held rows regardless of date. `uncounted_key_holds` adds only the
+rows the key's current window counter does not already include: a row is skipped when its
+debit flag is set, the key's reset date equals the current window and the row's stamp equals
+it. Every other held row is added.
+
+- Charge books the usage row on the day of the charge (the charge's day and month), not
+  the call's day.
+- Refund subtracts from a key counter only while that counter is still the hold's own
+  window (`refund_debit`). A window already reset by then is left alone.
+
+### Charge
+
+`close_hold(ref, "charge")`. Media without a receipt id: image settles through
+`resolve_unknown_billed` (the job's `error_message` becomes
+`image outcome resolved: billed (...)`). Other media books the held estimate as spend with
+`record_usage` (status `error`, error kind `HoldCharged`, reservation = the hold), and the
+receipt moves to `settled`. Speech jobs keep their own message. Vivix: `recover_submission`
+first if the state is `submitting`, then reconcile with actual = the hold amount.
+
+Refused, checked in this order, with nothing written:
+
+- Hold not listed: "This hold is already closed, or its job is still running."
+- Kind unknown (no job row and the model does not name a kind): job row gone and the model unidentified.
+- Key deleted (any kind): the hold can only be settled by hand.
+- Project deleted: spend cannot be booked to it (any kind).
+- Media with a provider receipt id, job `error` with `reconciliation_required`, and not
+  aged: "Reconcile it instead (POST /admin/media/jobs/{id}/reconcile)... Charging opens up
+  72 h after the call." Once aged, charge is allowed.
+- Image without a receipt id whose job did not end in `error`: "The job did not end in error,
+  so the resolution path refuses it."
+
+A `MediaUnknown`, `VideoRejected` or `ValueError` raised while charging is returned as the refusal text.
+
+### Refund
+
+`close_hold(ref, "refund")`. Speech without a receipt id: releases the cost (`release_cost`);
+the job keeps `speech_outcome_unknown`. Other media: `resolve_unknown_without_submission`
+(releases the hold). Vivix: reconcile with actual = 0.
+
+Refused, checked in this order:
+
+- Hold not listed (as above).
+- Kind unknown, key deleted: as for charge.
+- Media with a provider receipt id (any kind, speech included): "The provider accepted this
+  submission (it has a reference): it must be reconciled, not released."
+- Job row present but not `error` (or not in the receipt's project or capability) — the
+  resolution path refuses it (`job_allows_resolution`): "The job did not end in error, so the
+  resolution path refuses it." With no job row, the receipt's model must name the kind.
+- A kept provider response shows the submission was accepted (a `video_id=` in the body, or a 2xx
+  POST): refund would drop a billed generation. Reconcile or charge instead.
+- Vivix: only when its key or project is gone (same rules as charge).
+
+Each refusal is audited as `hold.charge_refused` / `hold.refund_refused` with the reason
+text. A success is audited as `hold.charge` / `hold.refund`. See [dashboard.md](dashboard.md)
+for actor and CSRF.

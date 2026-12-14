@@ -31,6 +31,8 @@ UNSAFE_PATHS = [
     "/dashboard/subscriptions/claude-sub/claude-2/login",
     "/dashboard/subscriptions/login/1/code",
     "/dashboard/subscriptions/login/1/cancel",
+    "/dashboard/holds/x/charge",
+    "/dashboard/holds/x/refund",
 ]
 
 FOREIGN = [

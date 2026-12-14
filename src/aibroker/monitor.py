@@ -35,6 +35,7 @@ from aibroker.providers.health_probes import probe_all
 from aibroker.providers.provider_errors import is_billing_error
 from aibroker.providers.quotas import quota_for_key
 from aibroker.routing.chains import chain_for, has_paid_tail, scope_for
+from aibroker.services.unknown_holds import mark_aged
 from aibroker.telemetry import alert, recover
 
 log = logging.getLogger(__name__)
@@ -404,7 +405,8 @@ async def main() -> None:  # pragma: no cover — process entrypoint loop
                 await tick(sweep)
             except Exception as e:
                 log.exception("monitor tick failed: %s", e)
-            for check in (check_local_services, check_queue_backlog, check_backup_freshness):
+            for check in (check_local_services, check_queue_backlog, check_backup_freshness,
+                          mark_aged):
                 try:
                     await check()
                 except Exception as e:  # noqa: BLE001 — one check must not stop the others

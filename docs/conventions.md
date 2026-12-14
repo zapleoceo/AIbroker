@@ -28,6 +28,8 @@ src/aibroker/
     image_service.py   run_image (the image lane), ImageOutcome, ImageFailed, ImagePaidTimeout, image_job_payload / image_request_from_job
     image_unknown.py   end_unknown_image, IMAGE_UNKNOWN, RESOLVED_BILLED, resolve_unknown_billed (a timed-out image call: job ends unknown, hold kept)
     media_dispatch.py  media receipts: resolve_unknown_without_submission, job_allows_resolution (resolves an unknown receipt with or without its job row)
+    unknown_holds.py   list_holds, Hold, AGE_AFTER, mark_aged: money holds with an unknown provider outcome (read-only list; 72 h ageing derived, logged once by the monitor)
+    unknown_hold_actions.py  close_hold, HoldRefused: charge or refund one listed hold; operator-triggered only, never automatic
     speech_stream.py   run_speech_stream — the /v1/speech/stream key walk (rotation only before the first audio part), SpeechStreamOutcome, SpeechStreamFailed (reason = category: rate_limited / budget / cut_after_audio / provider_error)
     attempt.py         the ONE key-attempt template (reserve→call→release→gate→record→affinity), may_be_billed (can a call on this key cost money: paid key, or free key on a charged model)
     job_queue.py       dispatcher_loop — claims + drains pending jobs
@@ -61,6 +63,7 @@ src/aibroker/
     jobs_control.py    GET /v1/jobs?label.k=v + /v1/jobs/{id}/cancel + /v1/jobs/cancel
     admin.py           /admin/* (X-Admin-Key)
     dashboard*.py      /login + /dashboard + /dashboard/* (split: dashboard.py + dashboard_assets/data/render/scopes.py)
+    dashboard_holds.py /dashboard/holds page + POST /dashboard/holds/{ref}/charge and /refund: holds_page, charge_hold, refund_hold
   telemetry/
     audit.py           append-only audit_log writer
     notifier.py        Telegram alert + throttle

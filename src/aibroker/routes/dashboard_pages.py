@@ -41,6 +41,7 @@ from aibroker.routes.dashboard_scopes import _KNOWN_SCOPES, _scope_checkboxes
 from aibroker.routes.dashboard_time import client_tz, today_in
 from aibroker.routing.chains import CAPABILITY_CHAINS, usable_scopes_for_provider
 from aibroker.services.job_queue import _USAGE_RETENTION_DAYS
+from aibroker.services.unknown_holds import list_holds
 from aibroker.web.render import render
 
 router = APIRouter(include_in_schema=False)
@@ -58,6 +59,8 @@ NAV: list[dict[str, Any]] = [
      "en": "Providers", "ru": "Провайдеры"},
     {"key": "subscriptions", "href": "/dashboard/subscriptions", "icon": "power",
      "primary": True, "en": "Subscriptions", "ru": "Подписки"},
+    {"key": "holds", "href": "/dashboard/holds", "icon": "alert", "primary": False,
+     "en": "Unknown holds", "ru": "Неясные холды"},
     {"key": "audit", "href": "/dashboard/audit", "icon": "shield", "primary": False,
      "en": "Audit log", "ru": "Аудит"},
     {"key": "settings", "href": "/dashboard/settings", "icon": "sliders", "primary": False,
@@ -162,14 +165,14 @@ async def overview(request: Request) -> Response:
     prev = rng.previous()
     today_where = _range_where(today_in(tz), today_in(tz), tz)
     (keys, projects, tokens_today, key_act, cur, series, by_model, p95, act_1h,
-     today_spend, proj_stats, jobs) = await q.gather(
+     today_spend, proj_stats, jobs, holds) = await q.gather(
         _fetch_keys(), _fetch_projects(), _fetch_tokens_today(tz),
         q.key_activity(now - timedelta(days=7)),
         q.range_totals(rng.start, rng.end), q.time_series(cs, ce, bucket),
         q.usage_by_model_series(cs, ce, bucket), q.latency_percentile(rng.start, rng.end),
         q.provider_activity(now - timedelta(hours=1)),
         _fetch_range_and_proj_spend(*today_where),
-        q.project_range_stats(rng.start, rng.end, bucket), q.job_overview(),
+        q.project_range_stats(rng.start, rng.end, bucket), q.job_overview(), list_holds(),
     )
     prev_tot = p95_prev = None
     if prev:
@@ -182,7 +185,7 @@ async def overview(request: Request) -> Response:
         "overview.html",
         **_ctx(request, "overview", ("Overview", "Обзор"), rng=rng),
         kpis=views.build_kpis(cur, prev_tot, p95, p95_prev, series, groups),
-        attention=views.build_attention(key_rows, groups, cards, jobs),
+        attention=views.build_attention(key_rows, groups, cards, jobs, holds),
         groups=groups, by_model=by_model, bucket=bucket,
         top_projects=sorted(cards, key=lambda c: (-c["spend"], -c["calls"]))[:5],
         jobs=jobs, empty=cur["calls"] == 0,
