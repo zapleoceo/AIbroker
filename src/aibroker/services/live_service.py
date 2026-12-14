@@ -175,19 +175,24 @@ async def _greet(session: Any, client: LiveClient, ready: dict[str, Any],
                  greeting: str | None) -> bool:
     """`ready` to the caller, then the greeting upstream. False (session closed) when
     the caller is already gone: the key did its job, so this must not reach the key
-    error path. An upstream failure raises, with the session closed."""
+    error path. An upstream failure raises, with the session closed. A failing close
+    is only logged: it must not change either outcome."""
+    greeted = False
     try:
         try:
             await client.send_event(ready)
         except Exception as e:  # noqa: BLE001 — whatever the caller's socket raises
             log.warning("live caller gone before ready: %s", type(e).__name__)
-            await session.close()
             return False
         if greeting and greeting.strip():
             await session.send_text(greeting)
-    except BaseException:
-        await session.close()      # relay, which closes it, is never reached
-        raise
+        greeted = True
+    finally:
+        if not greeted:            # relay, which closes it, is never reached
+            try:
+                await session.close()
+            except Exception as e:  # noqa: BLE001
+                log.warning("live session close failed: %s", type(e).__name__)
     return True
 
 

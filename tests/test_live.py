@@ -386,34 +386,57 @@ async def test_a_caller_gone_before_ready_ends_the_call_without_blaming_the_key(
     assert ws.closed and ws.sent == []                     # no greeting to a dead call
 
 
-async def test_an_upstream_failure_on_the_greeting_still_moves_to_the_next_key(monkeypatch):
+@pytest.mark.parametrize("close_fails", [False, True], ids=["closes", "close-fails"])
+async def test_an_upstream_failure_on_the_greeting_still_moves_to_the_next_key(
+        monkeypatch, close_fails):
     class Broken(FakeSession):
         async def send_text(self, text: str) -> None:
             raise RuntimeError("greeting failed")
 
-    sessions = [Broken(hang=True), Broken(hang=True)]
+    sessions = [Broken(close_fails=close_fails), Broken(close_fails=close_fails)]
     opener = AsyncMock(side_effect=sessions)
     _wire(monkeypatch, picks=[_paid_key(1), _paid_key(2)], opener=opener)
     penalize = AsyncMock(return_value="error")
     monkeypatch.setattr("aibroker.services.attempt._penalize", penalize)
     with pytest.raises(svc.LiveFailed):
         await svc.run_live(project=PROJECT, req=_req(greeting="hi"), client=FakeCaller())
-    assert opener.await_count == 2 and penalize.await_count == 2
-    assert all(session.closed for session in sessions)
+    assert opener.await_count == 2
+    # the key is judged on the greeting error, not on what closing did afterwards
+    assert [str(c.args[1]) for c in penalize.await_args_list] == ["greeting failed"] * 2
+    assert [session.closes for session in sessions] == [1, 1]
+
+
+async def test_a_failing_close_after_the_caller_left_still_does_not_blame_the_key(monkeypatch):
+    class Gone(FakeCaller):
+        async def send_event(self, event: dict) -> None:
+            raise WebSocketDisconnect(1006)
+
+    session = FakeSession(close_fails=True)
+    opener = AsyncMock(return_value=session)
+    calls = _wire(monkeypatch, picks=[_paid_key(1), _paid_key(2)], opener=opener)
+    penalize = AsyncMock(return_value="error")
+    monkeypatch.setattr("aibroker.services.attempt._penalize", penalize)
+    out = await svc.run_live(project=PROJECT, req=_req(greeting="hi"), client=Gone())
+    assert out.end_reason == "caller_hung_up"
+    assert opener.await_count == 1 and len(calls["pick"]) == 1
+    penalize.assert_not_awaited()
+    assert session.closes == 1 and session.texts == []
 
 
 # ─── relay ──────────────────────────────────────────────────────────────
 
 
 class FakeSession:
-    def __init__(self, events=(), *, hang=False, fail=False) -> None:
+    def __init__(self, events=(), *, hang=False, fail=False, close_fails=False) -> None:
         self._events = list(events)
         self.hang = hang
         self.fail = fail
+        self.close_fails = close_fails
         self.audio: list[bytes] = []
         self.texts: list[str] = []
         self.tool_results: list[tuple[str, str]] = []
         self.closed = False
+        self.closes = 0
         self.usage = gl.LiveUsage(text_in=100, audio_in=320, audio_out=250)
         self.model_served = "gemini-3.8-live"
 
@@ -440,6 +463,9 @@ class FakeSession:
 
     async def close(self) -> None:
         self.closed = True
+        self.closes += 1
+        if self.close_fails:
+            raise OSError("close failed")
 
 
 class FakeCaller:
