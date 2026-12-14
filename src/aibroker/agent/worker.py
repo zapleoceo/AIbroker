@@ -11,12 +11,13 @@ from collections.abc import Iterable, Mapping
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
-from sqlalchemy import select
+from sqlalchemy import select, update
 
 from aibroker.agent import events as ev
 from aibroker.agent.constants import AGENT_CAPABILITIES
 from aibroker.agent.executor import ExecConfig, exec_config_from_settings, execute_run
 from aibroker.agent.lock import expired_owner_leases, owner_key
+from aibroker.agent.login_gate import login_pending
 from aibroker.agent.real_cli import register_real_adapters
 from aibroker.agent.runs import RunConflict, append_event
 from aibroker.config import get_settings
@@ -39,7 +40,7 @@ def _now() -> datetime:
 WORKER_MARKER = "/etc/aibroker-agent-worker"
 
 
-_REQUIRED_HOME = {"agent:claude": "CLAUDE_CONFIG_DIR", "agent:codex": "CODEX_HOME"}
+REQUIRED_HOME = {"agent:claude": "CLAUDE_CONFIG_DIR", "agent:codex": "CODEX_HOME"}
 
 
 def worker_capabilities() -> tuple[str, ...]:
@@ -59,7 +60,7 @@ def worker_image_problem(env: Mapping[str, str] | None = None, marker: str = WOR
     if account_id is not None and "agent:claude" in capabilities and not account_id.strip():
         return "AGENT_ACCOUNT_ID is not set (a Claude worker must name its account)"
     for cap in capabilities:
-        home = _REQUIRED_HOME.get(cap)
+        home = REQUIRED_HOME.get(cap)
         if home and not e.get(home):
             return f"{home} is not set"
     if not Path(marker).exists():
@@ -83,8 +84,9 @@ async def claim_agent_runs(capability: str, limit: int, *,
                            interactive_only: bool = False) -> list[int]:
     """Atomically move up to `limit` eligible pending runs of ONE capability to running,
     interactive (priority 0) before batch, oldest first within a priority.
-    `interactive_only` skips batch runs (the reserved slots)."""
-    if limit <= 0:
+    `interactive_only` skips batch runs (the reserved slots). Claims nothing while a re-login
+    of this worker's login is writing credentials (login_gate.py)."""
+    if limit <= 0 or await login_pending(capability):
         return []
     now = _now()
     stmt = select(DeepJobRow).where(
@@ -105,7 +107,20 @@ async def claim_agent_runs(capability: str, limit: int, *,
         for r in rows:
             r.status = "running"
             r.started_at = now
-        return [r.id for r in rows]
+        ids = [r.id for r in rows]
+    # Asked again AFTER the claim committed: a re-login that started in between either counted
+    # these rows as running or is seen here.
+    if ids and await login_pending(capability):
+        await _unclaim(ids)
+        return []
+    return ids
+
+
+async def _unclaim(ids: list[int]) -> None:
+    async with get_session() as s:
+        await s.execute(update(DeepJobRow).where(
+            DeepJobRow.id.in_(ids), DeepJobRow.status == "running")
+            .values(status="pending", started_at=None))
 
 
 async def claim_for_lane(capability: str, free: int, concurrency: int) -> list[int]:

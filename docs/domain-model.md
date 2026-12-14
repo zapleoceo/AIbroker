@@ -138,7 +138,7 @@ continuity). Submit only enqueues (`pending`); a per-worker dispatcher
 | `result_text` / `result_meta` | Set on `done` |
 | `error_message` | Set on `error` |
 | `retry_count` | Queue state (migration 009): bumped each requeue (including a stale reclaim), errors past `JOB_MAX_RETRIES` |
-| `worker_deaths` | Migration 035: dead-worker losses (stale reclaims and media parkings by the reclaim; a graceful shutdown that interrupts a paid call). Errors past the per-capability cap (video, image, transcription 2; others `JOB_MAX_RETRIES`, see architecture.md). Capacity waits and failed attempts do not count; a graceful shutdown counts only for an interrupted paid call |
+| `worker_deaths` | Migration 035: dead-worker losses (stale reclaims and media parkings by the reclaim; a graceful shutdown that interrupts a paid call). Errors past the per-capability cap (video, image, transcription 2; others `JOB_MAX_RETRIES`, see architecture.md). Capacity waits and failed attempts do not count; a graceful shutdown counts only for an interrupted paid call; a timed-out paid image call is never re-run and ends `unknown` instead (`ImagePaidTimeout`, `IMAGE_UNKNOWN`) |
 | `run_after` | Earliest eligible time (exponential backoff); NULL = eligible now |
 | `started_at` | When a dispatcher claimed the row (→ `running`); a row stuck past the stale window is re-queued by the next tick |
 | `created_at` / `completed_at` | Lifecycle timestamps |

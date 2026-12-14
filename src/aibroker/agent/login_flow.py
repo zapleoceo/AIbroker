@@ -7,10 +7,14 @@ the owner's browser is sent there after sign-in, cannot reach it, and the owner 
 address, which the worker replays locally. The pasted line arrives sealed to a key pair made
 for this one login (login_seal.py).
 
-Codex signs in to a STAGING home and its auth.json replaces the live one only after a
-successful sign-in. Running `codex login` straight in the live CODEX_HOME deleted the working
-login the moment the sign-in started (prod 2026-11-11 16:48: a cancelled re-login left the
-worker logged out).
+Both sign in to a STAGING home inside the login's volume; only a successful sign-in replaces
+the live files, atomically (login_install.py), so a cancel, a failure or a killed worker leaves
+the working login whole. Running `codex login` straight in the live CODEX_HOME deleted the
+working login the moment the sign-in started (prod 2026-11-11 16:48: a cancelled re-login left
+the worker logged out).
+
+The live files are swapped only while no run of the lane is in flight (login_gate.py): a running
+CLI could otherwise write the old credentials back over the new ones.
 """
 from __future__ import annotations
 
@@ -24,7 +28,9 @@ from pathlib import Path
 import httpx
 
 from aibroker.agent import login_sessions as ls
+from aibroker.agent.login_gate import runs_held_back
 from aibroker.agent.login_identity import LoginReport, codex_callback, parse_login_url, strip_ansi
+from aibroker.agent.login_install import install_claude, sync
 from aibroker.agent.login_probe import codex_env, codex_overrides, kill_group, probe
 from aibroker.agent.login_seal import new_key, public_pem, unseal
 from aibroker.agent.login_status import record_status
@@ -80,11 +86,6 @@ class _Output:
         self._task.cancel()
 
 
-async def _cancelled(session_id: int) -> bool:
-    row = await ls.get_login(session_id)
-    return row is None or row.state not in ls.ACTIVE
-
-
 async def _wait_exit(out: _Output, session_id: int, timeout: float) -> str | None:
     """None once the CLI exited; else 'cancelled' or 'expired'."""
     loop = asyncio.get_running_loop()
@@ -92,7 +93,7 @@ async def _wait_exit(out: _Output, session_id: int, timeout: float) -> str | Non
     while loop.time() < deadline:
         if out.proc.returncode is not None:
             return None
-        if await _cancelled(session_id):
+        if await ls.is_over(session_id):
             return "cancelled"
         await asyncio.sleep(POLL_S)
     return "expired"
@@ -108,7 +109,7 @@ async def _await_paste(session_id: int, provider: str, url: str) -> tuple[str | 
     loop = asyncio.get_running_loop()
     deadline = loop.time() + get_settings().AGENT_LOGIN_CODE_WAIT_S
     while loop.time() < deadline:
-        if await _cancelled(session_id):
+        if await ls.is_over(session_id):
             return None, "cancelled"
         if sealed := await ls.take_code(session_id):
             return unseal(key, sealed), None
@@ -116,13 +117,27 @@ async def _await_paste(session_id: int, provider: str, url: str) -> tuple[str | 
     return None, "expired"
 
 
+def _staging(live: Path, session_id: int) -> Path:
+    staging = live / f".login-{session_id}"
+    shutil.rmtree(staging, ignore_errors=True)
+    staging.mkdir(mode=0o700, parents=True)
+    return staging
+
+
 async def _claude(session_id: int, email: str | None) -> str | None:
-    """-> None when the CLI finished, else why it stopped. stdin is not a terminal, so the
+    """-> None when the new login is in place, else why it is not. HOME moves to the staging
+    directory too: in the worker image it IS the live config dir. stdin is not a terminal, so the
     code is never echoed into the output; it is scrubbed from the reported tail anyway."""
+    home = os.environ.get("CLAUDE_CONFIG_DIR", "")
+    if not home:
+        return "CLAUDE_CONFIG_DIR is not set on this worker"
+    live = Path(home)
+    staging = _staging(live, session_id)
     argv = ["claude", "auth", "login", "--claudeai"] + (["--email", email] if email else [])
     proc = await asyncio.create_subprocess_exec(
         *argv, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.STDOUT, env=cli_env(), start_new_session=True)
+        stderr=asyncio.subprocess.STDOUT, start_new_session=True, cwd=str(staging),
+        env={**cli_env(), "CLAUDE_CONFIG_DIR": str(staging), "HOME": str(staging)})
     out = _Output(proc)
     try:
         if not await out.until(parse_login_url, LINK_WAIT_S):
@@ -134,12 +149,15 @@ async def _claude(session_id: int, email: str | None) -> str | None:
         proc.stdin.write((code + "\n").encode())
         await proc.stdin.drain()
         proc.stdin.close()
-        stopped = await _wait_exit(out, session_id, EXIT_WAIT_S)
-        if stopped or proc.returncode == 0:
+        if stopped := await _wait_exit(out, session_id, EXIT_WAIT_S):
             return stopped
-        return f"the CLI refused the code: {out.tail(code)}"
+        if proc.returncode != 0:
+            return f"the CLI refused the code: {out.tail(code)}"
+        async with runs_held_back("agent:claude", session_id) as hold:
+            return await hold.problem() or install_claude(staging, live)
     finally:
         await out.stop()
+        shutil.rmtree(staging, ignore_errors=True)
 
 
 async def _replay_callback(url: str) -> str | None:
@@ -175,7 +193,7 @@ async def _await_credentials(out: _Output, staging: Path, session_id: int) -> st
         if (staging / "auth.json").is_file():
             await asyncio.sleep(SETTLE_S)      # the 302 follows the completed write; be safe
             return None
-        if await _cancelled(session_id):
+        if await ls.is_over(session_id):
             return "cancelled"
         await asyncio.sleep(POLL_S)
     return f"the CLI did not finish after the sign-in: {out.tail()}"
@@ -187,7 +205,9 @@ def _install(staging: Path, live: Path) -> str | None:
     if not new.is_file():
         return "the CLI finished but wrote no credentials"
     os.chmod(new, 0o600)
+    sync(new)
     os.replace(new, live / "auth.json")
+    sync(live)
     return None
 
 
@@ -196,9 +216,7 @@ async def _codex(session_id: int) -> str | None:
     if not home:
         return "CODEX_HOME is not set on this worker"
     live = Path(home)
-    staging = live / f".login-{session_id}"
-    shutil.rmtree(staging, ignore_errors=True)
-    staging.mkdir(mode=0o700, parents=True)
+    staging = _staging(live, session_id)
     proc = await asyncio.create_subprocess_exec(
         "codex", "login", *codex_overrides(), stdin=asyncio.subprocess.DEVNULL,
         stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT,
@@ -223,7 +241,9 @@ async def _codex(session_id: int) -> str | None:
             return stopped
         if not (staging / "auth.json").is_file() and proc.returncode not in (None, 0):
             return f"sign-in did not complete: {out.tail(pasted)}"
-        return _install(staging, live)
+        # the sign-in went to the staging home, so runs are held back only for the swap
+        async with runs_held_back("agent:codex", session_id) as hold:
+            return await hold.problem() or _install(staging, live)
     finally:
         await out.stop()
         shutil.rmtree(staging, ignore_errors=True)
@@ -244,7 +264,7 @@ async def run_login(provider: str, account_id: str, session_id: int,
         await ls.finish(session_id, ls.EXPIRED, "no sign-in within the time limit")
     elif stopped == "cancelled":
         await ls.finish(session_id, ls.CANCELLED, "cancelled")
-    elif report.logged_in:
+    elif stopped is None and report.logged_in:    # the probe alone may see the OLD login
         await ls.finish(session_id, ls.DONE, f"signed in as {report.email or 'unknown'}")
     elif stopped is None and report.failed:
         await ls.finish(session_id, ls.DONE,

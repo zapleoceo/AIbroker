@@ -3,6 +3,9 @@
 <div class="login-panel stack-sm" id="login-{{ p.provider }}-{{ p.account_id }}"
      {% if p.polling %}hx-get="{{ p.url }}" hx-trigger="every 2s" hx-swap="outerHTML"{% endif %}>
 {% set row = p.row %}
+{% if p.active and row.message and row.message.startswith("waiting for running jobs") %}
+  <p class="muted">{{ t("Waiting for running jobs to finish before the login is replaced…", "Ждём завершения запущенных задач, потом заменим вход…") }}</p>
+{% endif %}
 {% if row is none %}
 {% elif p.state in ("requested", "starting") %}
   <p class="muted">⏳ {{ t("The worker is starting the sign-in…", "Воркер запускает вход…") }}</p>

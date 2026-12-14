@@ -91,7 +91,15 @@ load, every project is refused, including env-listed projects. After loading:
 A refused `/v1/agent/runs` request (create, get, events, cancel) gets 403
 `{"error": "agent_project_not_allowed"}` (`AgentProjectNotAllowed`) after the scope check.
 The worker re-checks before starting a queued run; refusal is `run.failed project_not_allowed`,
-with no CLI start or `billing.attested`. Compose passes the legacy env settings to API and workers.
+with no CLI start or `billing.attested`. The worker also checks the project's `is_active` flag before the CLI
+starts, and again after an auth-gate wait: a deactivated or deleted project gets `run.failed project_disabled`
+(error code `project_disabled`), with no CLI start or `billing.attested`. A run that never started gives its
+request-cap unit back; a run refused this way is not reverted to the API walk (see [api.md](api.md)).
+Workers on the restricted `aibroker_agent` role see `projects.is_active` as NULL (`infra/agent-db-role/role.sql`).
+NULL means unknown, so such a worker refuses nothing. The LLM dispatcher instead ends PENDING runs of disabled
+projects every few seconds (`fail_disabled_project_runs` in `agent/runs.py`, through `end_disabled_run`). A
+restricted-role worker can still claim a run in the window between the switch-off and the next sweep (about
+5 s). Workers on the owner URL check the flag directly at claim and before the CLI starts. Compose passes the legacy env settings to API and workers.
 
 **Dashboard account selection (migration 026).** The Settings tab's "Agent runs" card
 (`agent_view` in `routes/dashboard_agent_access.py`) now offers subscription accounts, not model
@@ -260,7 +268,10 @@ Status: `pending|running|completed|failed|cancelled|timed_out`. Events items are
 
 Rules enforced at submit:
 - **Dedupe**: same `idempotency_key` -> same run (`deduplicated: true`); the same key with a
-  different payload -> 409. An identical payload still pending/running -> same run.
+  different payload -> 409. An identical payload still pending/running -> same run. Concurrent
+  identical submits also yield one run (PostgreSQL: a row lock on the project row,
+  `SELECT ... FOR NO KEY UPDATE`, held for the insert transaction; works under transaction
+  pooling).
 - **Request cap**: the submit charges the project's `total_request_cap` in the same transaction that creates
   the run; over the cap -> 429 `request_cap_exhausted` and no run is created. Deduplicated repeats and
   `Idempotency-Key` replays are free and return the existing run even when the cap is spent. A refused
@@ -348,6 +359,10 @@ writes files into the workspace.
 - `fail_stale_agent_runs`: a `running` run past `started_at + wall_timeout + 300 s` becomes `run.failed worker_lost`, but only when no executor holds a live ownership lease on that attempt: the sweep takes the lease first (atomically) and writes the terminal event while holding it. A live lease leaves the run untouched; a run with no lease row is ended by the deadline as before.
   It is **never re-run** (a CLI run has side effects).
   The scan selects only `id`, `started_at` and `request->wall_timeout_s`, never whole rows.
+- **Re-login hold.** While a dashboard re-login of this worker's login is waiting to swap its credentials in or is swapping them (both apps; the sign-in itself holds nothing back) (lease `__login__` / `<capability>:<AGENT_ACCOUNT_ID>` in `agent_session_leases`, see
+  [subscription-logins](subscription-logins.md)), `claim_agent_runs` returns `[]` for that capability (`login_pending()`,
+  `lock.lease_live()`). Queued runs stay `pending` with no events and no retry count. A claim that
+  committed just before the lease appeared is undone (`_unclaim`).
 - **Shutdown drain (agent-worker containers).** On SIGTERM (every deploy that rebuilds code) the worker stops claiming and lets runs in flight finish for up to `AGENT_DRAIN_S` (default 180 s; `_drain`). Every execution of a claimed run holds an ownership lease in `agent_session_leases` (`run_ownership`, key from `owner_key`: run id + attempt start), renewed by heartbeat; a clean end deletes it (`delete_lease`). If the lease cannot be assumed ours, the CLI is stopped and nothing is written.
   When the drain time runs out, the run tasks are cancelled and NOTHING terminal is written. The lease (TTL 120 s) expires only after the old container is gone, so the run is failed about 5 minutes after SIGTERM (the last heartbeat plus the TTL, then the next sweep). A run is never put back into the queue for the CLI. Keep `AGENT_DRAIN_S` below the `stop_grace_period` of 200 s that compose gives the three worker services.
 - **Abandoned runs.** `fail_abandoned_runs` (part of the stale-run sweep, every housekeeping tick, any worker) fails as `run.failed worker_lost` only `running` runs whose ownership lease has expired (`expired_owner_leases`); it takes that lease over atomically and writes the terminal event while holding it, and account strings play no part. A run with no lease row is left to the old deadline reaper (`fail_stale_agent_runs`).

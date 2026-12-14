@@ -45,7 +45,7 @@ after acquiring the budget and key locks. Booking samples `budget_now` after
 the budget lock and binds the same UTC timestamp/date/month to usage and counters.
 It does not use PostgreSQL transaction-start `CURRENT_DATE`/`now()` for money
 windows, because a lock wait can cross midnight or the start of a month.
-Ordinary answered failures still book zero, as before, except a Gemini image or speech
+Ordinary answered failures still book zero, as before (a timed-out paid image call is the exception, see below), except a Gemini image or speech
 reply answered with `usageMetadata` but no usable result, which books the tokens Google
 counted (see [api.md](api.md)); ordinary cancellation refunds. This preserves existing invoice-reconciliation policy for answerless
 timeouts. Vivix ambiguous submissions instead retain their hold until verified
@@ -55,6 +55,8 @@ reply with no result) is written even if penalizing the key raises or the
 call is cancelled. If that row cannot be written, the hold is released instead, unless the row
 carries billed usage: then the hold is kept. The Gemini image and speech transports attach the reported usage to the error with `with_billed_usage`, and `services/attempt.py` reads it with `billed_usage_of` (both in `providers/provider_errors.py`). Only a
 full database outage can still leave such a hold, with no automatic expiry.
+
+An image call that times out with a possible charge (`ImagePaidTimeout`, `services/image_unknown.py`) is the exception: its usage row books $0 but does not settle the hold. The reservation stays `held`, tied to the job by a `media_dispatch` row in phase `unknown`, and counts against the key, project (daily and monthly) and global caps until an operator resolves it: released when Google did not bill (`resolve_unknown_without_submission`), or settled at the held estimate as spend when it did (`resolve_unknown_billed`, usage booked on the day of resolution). A held hold never expires, and it outlives the job row: the nightly retention script can delete the job (see deploy-ops.md, Retention), but the receipt and the hold survive and resolve without it.
 
 Queued speech (`/v1/speech/jobs`): after the send fence, a direct Google HTTP
 refusal of the generate call (400, 401, 402, 403, 404, 413, 422 or 429) books $0 and settles
@@ -147,6 +149,30 @@ Operational gap: the ordinary autodeploy cannot guarantee steps2-4 itself. They
 need a separately approved maintenance execution with evidence before merge, or
 a reviewed deploy-orchestration change. This local preparation changes neither
 the production script nor CI and does not authorize production actions.
+
+## Holds of a disabled project's queued job
+
+A queued job of a deactivated or deleted project is stopped by the gate (`is_disabled` in
+`services/project_gate.py`: the project is gone, or its `is_active` is known to be false; a NULL flag is not
+a refusal). Its holds depend on whether a call was sent (see [api.md](api.md)):
+
+- Gate trips before anything was sent: the job ends `project_disabled`, a prepared speech hold is released,
+  and a prepared, never submitted Vivix ledger hold is released by `release_unsent` (`services/vivix_jobs.py`).
+- A call already sent is never reported as `project_disabled`. Its answer is delivered and booked as usual.
+  A failed sent call on the non-fenced lanes (and a job whose worker died mid-run) ends
+  `sent_call_not_retried`, is not requeued, and keeps its request unit; its hold and usage follow the ordinary
+  failed-attempt rule.
+- A sent speech call ends `speech_outcome_unknown`. A sent video generation keeps its existing reconciliation
+  state: with no receipt the media outcome is unknown; with a known receipt it is `reconciliation_required`,
+  resumable by an admin after the project is re-enabled. A sent Vivix job ends with the error
+  `VIVIX_UNRESOLVED` ("Vivix submission requires reconciliation") and its hold kept.
+- A call resolved while the project was still active and then requeued ends `project_disabled`; its booking stays.
+
+A call already in flight at a provider is not interrupted by the deactivation. `queued_job()` yields a
+`QueuedJob` for the attempts of a claimed job, `note_call_sent()` marks it when a call leaves, and
+`check_queued_attempt` (called by `run_attempt`) raises `ProjectDisabled` before the hold of a queued
+attempt whose project is off. Request-cap units are returned by `return_request` (`services/request_cap.py`)
+only for jobs that never reached a provider.
 
 ## Conservative pre-call holds
 

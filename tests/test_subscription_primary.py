@@ -5,17 +5,26 @@ import json
 import re
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 import pytest
+from sqlalchemy import select
 from sqlalchemy.exc import SQLAlchemyError
 
 from aibroker.agent.events import RunCompleted, RunFailed, RunTimedOut
 from aibroker.agent.runs import append_event
 from aibroker.config import get_settings
 from aibroker.db import get_session
-from aibroker.db.models import AgentLoginStatusRow, AgentRunRow, DeepJobRow, ProjectRow
-from aibroker.services import job_queue, subscription_primary
+from aibroker.db.models import (
+    AgentLoginStatusRow,
+    AgentRunRow,
+    ApiKeyRow,
+    DeepJobRow,
+    ProjectRow,
+    UsageLogRow,
+)
+from aibroker.services import attempt, job_queue, llm_service, subscription_primary
 
 MODEL = "codex-sub/gpt-6.1-sol"
 PID = 990901
@@ -278,10 +287,36 @@ async def test_a_run_waiting_too_long_for_a_slot_goes_back_to_the_api_walk(prima
     assert (job.capability, job.status) == ("chat:smart", "pending")
 
 
-async def test_the_sweep_is_free_when_nothing_is_configured():
-    assert get_settings().SUBSCRIPTION_PRIMARY == "{}"
-    assert not subscription_primary.enabled()
-    assert await subscription_primary.expire_overdue() == 0
+@pytest.mark.parametrize("table", [
+    "{}",                                                                      # turned off
+    json.dumps({"2": {"model": MODEL, "capabilities": ["chat:smart"]}}),       # project removed
+    json.dumps({str(PID): {"model": MODEL, "capabilities": ["chat:fast"]}}),   # lane removed
+], ids=["emptied", "project-removed", "lane-removed"])
+async def test_turning_it_off_does_not_strand_a_handed_off_job(primary_on, monkeypatch, table):
+    project = await _project(["llm:chat", "llm:agent"])
+    row = await _running_job(990914)
+    assert await subscription_primary.hand_off(row, project, dict(_REQ))
+    async with get_session() as s:
+        handed = (await s.get(DeepJobRow, 990914)).run_after
+    monkeypatch.setattr(get_settings(), "SUBSCRIPTION_PRIMARY", table)
+    late = handed + timedelta(seconds=subscription_primary.DEFAULT_QUEUE_TIMEOUT_S + 1)
+    assert await subscription_primary.expire_overdue(now=late) == 1
+    async with get_session() as s:
+        job = await s.get(DeepJobRow, 990914)
+    assert (job.capability, job.status) == ("chat:smart", "pending")
+    assert job.request["messages"] == _REQ["messages"]
+
+
+async def test_the_sweep_leaves_other_agent_runs_alone():
+    queued_at = datetime(2026, 11, 26, 13, 1)
+    await _project(["llm:chat"])
+    async with get_session() as s:
+        for job_id, client_job in ((990915, None), (990916, {"capability": "chat:smart"})):
+            s.add(DeepJobRow(id=job_id, project_id=PID, capability="agent:codex",
+                             status="pending", retry_count=0, run_after=queued_at,
+                             created_at=queued_at, request={"client_job": client_job}))
+    assert await subscription_primary.expire_overdue(now=queued_at + timedelta(days=1)) == 0
+    assert await _capability_of(990915) == await _capability_of(990916) == "agent:codex"
 
 
 # --- preflight: a subscription that cannot serve is never handed a job -------------------------------
@@ -383,3 +418,162 @@ def test_compose_gives_the_dispatcher_the_codex_billing_gate():
     assert api
     assert ("\n      AGENT_CODEX_PAID_CONTINUATION_VERIFIED_OFF: "
             "${AGENT_CODEX_PAID_CONTINUATION_VERIFIED_OFF:-false}\n") in api.group(1)
+
+
+# --- a returned job runs under the same budget and routing rules as any queued job ------------------
+
+
+@pytest.fixture
+def api_walk(primary_on, monkeypatch):
+    """The real walk, budget admission and booking. Only the Postgres key picker, the decrypt, the
+    provider call and the clock-dependent peak price are stubbed. The picker offers a paid key
+    first wherever the walk does not demand a tier."""
+    walk = SimpleNamespace(keys={}, picks=[], sent=[])
+
+    async def pick(provider, scope=None, require_tier=None, **kw):
+        walk.picks.append((provider, scope, require_tier, kw.get("project_id"),
+                           tuple(kw.get("models") or ())))
+        tiers = [require_tier] if require_tier else ["paid", "free"]
+        return next((walk.keys[provider, t] for t in tiers if (provider, t) in walk.keys), None)
+
+    async def call(**kw):
+        walk.sent.append(kw["api_key"])
+        return '{"ok": 1}', {"model": kw["model"], "tokens_in": 1, "tokens_out": 1,
+                             "cost_usd": 0.0, "latency_ms": 1}
+
+    monkeypatch.setattr(llm_service, "pick_and_reserve", pick)
+    monkeypatch.setattr(llm_service, "call_llm", call)
+    monkeypatch.setattr(llm_service, "peak_multiplier", lambda *a: 1.0)
+    monkeypatch.setattr(llm_service.affinity, "lookup_route", AsyncMock(return_value=None))
+    monkeypatch.setattr(attempt, "decrypt", lambda token: token)
+    monkeypatch.setattr(job_queue, "alert", AsyncMock())
+    return walk
+
+
+async def _add_keys(walk, *keys: tuple[str, str]) -> None:
+    async with get_session() as s:
+        for n, (provider, tier) in enumerate(keys):
+            row = ApiKeyRow(id=990950 + n, provider=provider, label=f"{tier}-{provider}",
+                            tier=tier, scopes=["llm:chat"], token_encrypted=f"{tier}:{provider}")
+            s.add(row)
+            walk.keys[provider, tier] = row
+
+
+_PAID = [("gemini", "paid"), ("deepseek", "paid"), ("sambanova", "paid"), ("anthropic", "paid")]
+
+
+async def _returned_job(job_id: int, monkeypatch, **project_rules) -> None:
+    """A job handed off, then returned because the project left SUBSCRIPTION_PRIMARY."""
+    project = await _project(["llm:chat", "llm:agent"])
+    async with get_session() as s:
+        stored = await s.get(ProjectRow, PID)
+        for name, value in project_rules.items():
+            setattr(stored, name, value)
+    assert await subscription_primary.hand_off(await _running_job(job_id), project, dict(_REQ))
+    async with get_session() as s:
+        handed = (await s.get(DeepJobRow, job_id)).run_after
+    monkeypatch.setattr(get_settings(), "SUBSCRIPTION_PRIMARY", "{}")
+    late = handed + timedelta(seconds=subscription_primary.DEFAULT_QUEUE_TIMEOUT_S + 1)
+    assert await subscription_primary.expire_overdue(now=late) == 1
+
+
+async def _dispatch_claimed(job_id: int, retry_count: int = 0) -> DeepJobRow:
+    async with get_session() as s:
+        row = await s.get(DeepJobRow, job_id)
+        row.status, row.retry_count = "running", retry_count
+        row.started_at = datetime(2026, 11, 26, 13, 5)
+    await job_queue._execute(row)
+    async with get_session() as s:
+        return await s.get(DeepJobRow, job_id)
+
+
+@pytest.mark.parametrize("cap", ["daily_cost_cap_usd", "monthly_cost_cap_usd"])
+async def test_a_returned_job_never_takes_a_paid_key_the_project_cap_forbids(api_walk, monkeypatch,
+                                                                            cap):
+    await _add_keys(api_walk, *_PAID, ("sambanova", "free"))
+    await _returned_job(990931, monkeypatch, **{cap: 0})
+    job = await _dispatch_claimed(990931)
+    assert job.status == "done" and job.result_meta["key_label"] == "free-sambanova"
+    assert api_walk.sent == ["free:sambanova"]
+    assert api_walk.picks[0][:3] == ("gemini", "llm:chat", None)   # a paid key was on offer
+
+
+@pytest.mark.parametrize(("cap", "window"), [("daily_cost_cap_usd", "daily"),
+                                             ("monthly_cost_cap_usd", "monthly")])
+async def test_a_returned_job_with_no_free_key_ends_in_the_normal_budget_refusal(
+        api_walk, monkeypatch, cap, window):
+    await _add_keys(api_walk, *_PAID)
+    await _returned_job(990932, monkeypatch, **{cap: 0})
+    job = await _dispatch_claimed(990932, retry_count=job_queue._MAX_RETRIES)
+    assert (job.status, job.error_message) == ("error", llm_service.cap_message(window))
+    assert api_walk.sent == []
+
+
+async def test_a_returned_job_of_a_deleted_project_is_refused_without_a_key(api_walk, monkeypatch):
+    await _add_keys(api_walk, *_PAID, ("gemini", "free"))
+    await _returned_job(990933, monkeypatch)
+    async with get_session() as s:
+        row = await s.get(DeepJobRow, 990933)
+        row.status, row.started_at = "running", datetime(2026, 11, 26, 13, 5)
+    async with get_session() as s:
+        await s.delete(await s.get(ProjectRow, PID))   # Postgres also cascades the job away
+    finish = AsyncMock()
+    monkeypatch.setattr(job_queue, "_finish", finish)
+    await job_queue._execute(row)
+    finish.assert_awaited_once_with(990933, status="error",
+                                    error_message="project_disabled",
+                                    result_meta={"error_class": "project_disabled"},
+                                    expect_started_at=row.started_at)
+    assert api_walk.picks == api_walk.sent == []
+
+
+@pytest.mark.parametrize("rules", [{}, {"daily_cost_cap_usd": 0}], ids=["uncapped", "capped"])
+async def test_a_returned_job_is_walked_exactly_like_a_queued_one(api_walk, monkeypatch, rules):
+    await _add_keys(api_walk, *_PAID, ("sambanova", "free"))
+    await _returned_job(990934, monkeypatch, **rules)
+    await _running_job(990935)                        # never handed off
+    returned = await _dispatch_claimed(990934)
+    walked = (list(api_walk.picks), list(api_walk.sent))
+    api_walk.picks.clear()
+    api_walk.sent.clear()
+    queued = await _dispatch_claimed(990935)
+    assert (api_walk.picks, api_walk.sent) == walked
+    assert (queued.status, queued.error_message) == (returned.status, returned.error_message)
+
+
+@pytest.mark.parametrize("emptied", [True, False], ids=["emptied", "still-configured"])
+async def test_a_disabled_projects_handoff_ends_instead_of_reaching_the_api(api_walk, monkeypatch,
+                                                                              emptied):
+    await _add_keys(api_walk, *_PAID, ("gemini", "free"))
+    project = await _project(["llm:chat", "llm:agent"])
+    assert await subscription_primary.hand_off(await _running_job(990936), project, dict(_REQ))
+    async with get_session() as s:
+        (await s.get(ProjectRow, PID)).is_active = False
+        handed = (await s.get(DeepJobRow, 990936)).run_after
+    if emptied:
+        monkeypatch.setattr(get_settings(), "SUBSCRIPTION_PRIMARY", "{}")
+    late = handed + timedelta(seconds=subscription_primary.DEFAULT_QUEUE_TIMEOUT_S + 1)
+    assert await subscription_primary.expire_overdue(now=late) == 1
+    async with get_session() as s:
+        job = await s.get(DeepJobRow, 990936)
+        run = await s.get(AgentRunRow, 990936)
+        usage = (await s.scalars(select(UsageLogRow))).all()
+    assert (job.capability, job.status) == ("agent:codex", "error")
+    assert job.error_message == job.result_meta["error_class"] == "project_disabled"
+    assert "fallback_request" not in job.request["client_job"] and run.outcome == "failed"
+    assert usage == [] and api_walk.picks == api_walk.sent == []
+    assert await subscription_primary.expire_overdue(now=late) == 0
+
+
+async def test_a_missing_projects_handoff_is_not_returned_to_the_api(primary_on):
+    project = await _project(["llm:chat", "llm:agent"])
+    assert await subscription_primary.hand_off(await _running_job(990937), project, dict(_REQ))
+    async with get_session() as s:
+        handed = (await s.get(DeepJobRow, 990937)).run_after
+    async with get_session() as s:
+        await s.delete(await s.get(ProjectRow, PID))   # Postgres also cascades the job away
+    late = handed + timedelta(seconds=subscription_primary.DEFAULT_QUEUE_TIMEOUT_S + 1)
+    await subscription_primary.expire_overdue(now=late)
+    async with get_session() as s:
+        job = await s.get(DeepJobRow, 990937)
+    assert job is None or (job.capability, job.status) == ("agent:codex", "error")

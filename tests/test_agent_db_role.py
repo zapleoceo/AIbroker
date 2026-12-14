@@ -55,6 +55,7 @@ from aibroker.db.models import (
     DeepJobRow,
     ProjectRow,
 )
+from aibroker.services.project_gate import project_enabled
 
 ROOT = Path(__file__).resolve().parent.parent
 DIR = ROOT / "infra" / "agent-db-role"
@@ -388,6 +389,16 @@ async def test_failure_quota_wait_and_subscription_first_revert(role, tmp_path):
     assert await _drive(role, [quota], _cfg(tmp_path)) == (reverted, "failed")
     job, run = await _job(reverted)
     assert (job.status, job.capability, run.outcome) == ("pending", "chat:smart", "failed")
+
+
+@pg_only
+async def test_the_masked_view_hides_is_active_so_the_worker_refuses_nothing(role):
+    await _project()
+    async with get_session() as s:
+        await s.execute(update(ProjectRow).where(ProjectRow.id == PID).values(is_active=False))
+    async with role.worker():
+        assert await project_enabled(PID)                    # NULL through the view
+    assert not await project_enabled(PID)                    # the dispatcher's role sees it
 
 
 @pg_only
