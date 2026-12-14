@@ -1,4 +1,0 @@
-# Codex CLI session transcripts of the AIbroker agent worker. The broker never resumes old
-# sessions and keeps job results in its own DB. Owner decision 2026-12-12: keep 30 days.
-# Runs daily at 03:30 server time.
-30 3 * * * root find /var/lib/docker/volumes/aibroker_agent_codex_auth/_data/sessions -type f -name "*.jsonl" -mtime +30 -delete && find /var/lib/docker/volumes/aibroker_agent_codex_auth/_data/sessions -mindepth 1 -type d -empty -delete

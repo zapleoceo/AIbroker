@@ -185,11 +185,10 @@ is separate. This script does not replace it.
 
 ### Host cron jobs
 
-`infra/host/` holds copies of the cron entries that are installed by hand on the server. A deploy does not install them.
-
-- `crontab.root` (root crontab, 04:15): `aibroker-prune-jobs.sh` deletes `done`/`error` `deep_jobs` older than 7 days and runs `VACUUM ANALYZE`. `cancelled` rows are not covered.
-- `cron.d/aibroker-retention` (04:45): runs `aibroker-retention` from `infra/aibroker-retention.sh` (see above).
-- `cron.d/aibroker-codex-sessions-retention` (03:30): deletes Codex CLI session transcripts (`*.jsonl`) older than 30 days from the agent worker auth volume, then removes empty session directories.
+The host runs a few jobs outside docker compose (job pruning, log retention, CLI transcript expiry).
+They are set up by hand on the server.
+A deploy does not install them.
+The file `infra/host/cron-jobs.example` is a disabled, comment-only example.
 
 ## Graceful shutdown returns in-flight jobs (2026-10-13)
 
