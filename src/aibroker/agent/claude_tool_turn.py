@@ -23,6 +23,7 @@ from aibroker.agent.client_tools import (
     ClientToolCancelled,
     ClientToolConflict,
     ClientToolInvalidArguments,
+    next_call_id,
     publish_call,
     take_result,
 )
@@ -151,7 +152,7 @@ async def run_tool_turn(adapter: Any, run: AgentRunSpec) -> AsyncIterator[Stream
     parser = ClaudeParser(run.workspace)
     arg_retries = settings.AGENT_TOOL_ARG_RETRIES
     reminders_left = settings.AGENT_TOOL_REQUIRED_REMINDERS
-    rejected = calls = seq = 0
+    rejected = calls = 0
     broker_uses: set[str] = set()
     answered: set[str] = set()
     terminal = False
@@ -224,12 +225,11 @@ async def run_tool_turn(adapter: Any, run: AgentRunSpec) -> AsyncIterator[Stream
                     if stop_deadline is not None:
                         raise ClientToolConflict("model requested another tool after terminal "
                                                  "output")
-                    seq += 1
-                    call_id = f"call_claude_{run.run_id}_{seq}"
                     name, arguments = params.get("name"), params.get("arguments")
                     arguments = {} if arguments is None else arguments
                     if not isinstance(name, str):
                         raise ClientToolConflict("invalid MCP tool call")
+                    call_id = await next_call_id(run.run_id, run.fence_leases)
                     try:
                         await publish_call(run.run_id, call_id, name, arguments,
                                            run.fence_leases)

@@ -51,6 +51,7 @@ from aibroker.routing import (
 )
 from aibroker.routing.model_cooldown import mark_model_cooldown
 from aibroker.routing.selector import mark_cooldown, mark_dead, record_usage
+from aibroker.services.project_gate import check_queued_attempt, note_call_sent
 from aibroker.telemetry import audit
 from aibroker.telemetry.request_context import current_request_id
 
@@ -61,8 +62,9 @@ _COOLDOWN = timedelta(minutes=5)
 
 @dataclass
 class PaidCall:
-    """True once a paid call went out and may be billed. A failed call resets it; media
-    with a dispatch fence is excluded (its receipt rules decide what may be re-run)."""
+    """True once a paid call went out and may be billed. A failed call resets it, unless its
+    error says `may_still_bill` (no answer, but the provider may charge); media with a
+    dispatch fence is excluded (its receipt rules decide what may be re-run)."""
     sent: bool = False
 
 
@@ -77,6 +79,12 @@ class Flow(Enum):
     BUDGET_EXHAUSTED = auto()  # project/global cap spent — abort the whole walk
     REQUEST_REJECTED = auto()  # provider 400 on the request itself: no key rotation
     SUCCESS = auto()
+
+
+def may_be_billed(key: ApiKeyRow, model: str) -> bool:
+    """Can a call of `model` on this key cost money: a paid-tier key, or a free key on a
+    model the provider charges for anyway."""
+    return key.tier != "free" or bills_on_free_key(model)
 
 
 def _billed_cost(key: ApiKeyRow, meta: dict[str, Any], *, model: str | None = None) -> float:
@@ -245,13 +253,19 @@ class AttemptResult:
 _STATUS_BY_KIND = {"rate_limit": "rate_limit", "auth": "auth_fail"}
 
 
+def _hold_stays(a: Attempt, exc: Exception) -> bool:
+    """A billable call that got no answer but may still be charged: its hold is not settled
+    at $0 or released, it stays until the outcome is resolved (services/image_unknown)."""
+    return getattr(exc, "may_still_bill", False) and may_be_billed(a.key, a.model)
+
+
 async def _record_error(
     *, key: ApiKeyRow, project: ProjectRow, provider: str, model: str,
     capability: str, workflow: str | None, exc: Exception,
     reservation_id: str | None = None,
 ) -> None:
     """Book a failed attempt in usage_log. An answerless attempt books $0
-    (the reservation is fully released): it must not consume admission budget
+    (the reservation is fully released, except under _hold_stays): it must not consume admission budget
     reserved for ANSWERS; real upstream timeout spend is reconciled against the
     provider invoice out-of-band (2026-07-12 / 07-16). An attempt the provider
     answered with usage but no usable result (`billed_usage_of`) books that usage.
@@ -281,12 +295,18 @@ async def _record_error(
 async def _book_failed_attempt(a: Attempt, exc: Exception) -> None:
     """The row that settles a failed attempt's hold. If an unbilled row cannot be written the
     hold is released instead: a held reservation counts against the caps with no expiry. A
-    billed one keeps the hold, like any answered call."""
+    billed one keeps the hold, like any answered call. Under _hold_stays the row settles
+    nothing and its failure changes nothing."""
+    kept = _hold_stays(a, exc)
     try:
         await _record_error(key=a.key, project=a.project, provider=a.provider, model=a.model,
                             capability=a.capability, workflow=a.workflow, exc=exc,
-                            reservation_id=a.reservation_id)
+                            reservation_id=None if kept else a.reservation_id)
     except Exception:
+        if kept:
+            log.exception("could not book the unanswered call on key %s - hold retained",
+                          a.key.id)
+            return
         if a.reservation_id is not None and billed_usage_of(exc) is None:
             await _release_reservation(a.key, a.estimated_cost, a.reservation_id)
         raise
@@ -391,6 +411,7 @@ async def _record_rejection(a: Attempt, rej: Rejection, meta: dict[str, Any]) ->
 
 async def run_attempt(a: Attempt) -> AttemptResult:
     """Run one key attempt to a verdict (see module docstring)."""
+    await check_queued_attempt(a.project.id)   # before the hold and the provider call
     a.reservation_id = a.recovered_reservation
     if a.reserve:
         if (a.key.tier == "paid" and get_settings().REFUSE_UNPRICED_PAID_CALLS
@@ -411,8 +432,9 @@ async def run_attempt(a: Attempt) -> AttemptResult:
         if a.media_dispatch is not None:
             a.media_dispatch.bind(a.key, a.reservation_id, a.model)
         plain = decrypt(a.key.token_encrypted)
-        if a.media_dispatch is None and (a.key.tier != "free" or bills_on_free_key(a.model)):
+        if a.media_dispatch is None and may_be_billed(a.key, a.model):
             mark.sent = True
+        note_call_sent()
         payload, meta = await a.call(plain)
         meta["cost_usd"] = _billed_cost(a.key, meta, model=a.model)
     except BaseException as e:  # noqa: BLE001 — classify, cool the key, try next
@@ -425,10 +447,11 @@ async def run_attempt(a: Attempt) -> AttemptResult:
             if not isinstance(e, Exception):
                 raise
             raise MediaUnknown("media result uncertain; hold retained, no key rotation") from e
-        if isinstance(e, Exception):
+        if isinstance(e, Exception) and not getattr(e, "may_still_bill", False):
             mark.sent = sent_before    # no answer: left to the normal retry budget
         # The attempt is over however it ends — fully release the reservation so
-        # an answerless call (incl. a paid timeout) consumes NO admission budget.
+        # an answerless call (incl. a paid timeout) consumes NO admission budget,
+        # unless the provider may still charge for it (_hold_stays).
         # BaseException so a cancelled request (CancelledError) releases too; it
         # is re-raised untouched.
         if not isinstance(e, Exception):

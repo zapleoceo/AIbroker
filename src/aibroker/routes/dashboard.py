@@ -527,7 +527,7 @@ async def dash_delete_project(
     auditable; the per-project drill-down 404s). deep_jobs rows go WITH the
     project (FK ondelete=CASCADE, db/models.py): a pending job vanishes and
     its poller gets 404; a job already mid-flight finishes into the void
-    (_execute's "project no longer exists" branch then updates 0 rows)."""
+    (its terminal write then updates 0 rows)."""
     async with get_session() as s:
         row = await s.get(ProjectRow, project_id)
         if not row:
