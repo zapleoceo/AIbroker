@@ -30,5 +30,5 @@ def test_account_selection_has_no_rollout_switch():
     from aibroker.config import Settings
 
     assert "AGENT_ACCOUNT_ONLY_UI_ENABLED" not in Settings.model_fields
-    compose = (Path(__file__).resolve().parents[1] / "docker-compose.yml").read_text()
+    compose = (Path(__file__).resolve().parents[1] / "docker-compose.yml").read_text(encoding="utf-8")
     assert "AGENT_ACCOUNT_ONLY_UI_ENABLED" not in compose
