@@ -55,6 +55,7 @@ from aibroker.providers.subscriptions import (
     subscription_model,
     subscription_model_verified,
 )
+from aibroker.services.project_gate import PROJECT_DISABLED
 from aibroker.telemetry import audit
 
 log = logging.getLogger(__name__)
@@ -68,7 +69,6 @@ DEFAULT_MAX_CONCURRENT = 2
 DEFAULT_QUEUE_TIMEOUT_S = 20
 _LOCK_NAMESPACE = 0x5B5C   # two-int advisory lock: (namespace, project id)
 _ACCOUNT = "owner"         # Codex has a single login
-PROJECT_DISABLED = "project_disabled"   # a handoff of an inactive or missing project ends so
 
 # Lanes a subscription may serve first (chat:deep stays on its long-context lane).
 PRIMARY_CAPABILITIES = frozenset({"chat:fast", "chat:smart", "chat:sales", "chat:code",
