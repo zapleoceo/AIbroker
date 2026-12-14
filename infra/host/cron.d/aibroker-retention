@@ -1,0 +1,1 @@
+45 4 * * * root /usr/local/bin/aibroker-retention >> /var/log/aibroker-retention.log 2>&1

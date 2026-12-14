@@ -183,6 +183,14 @@ The script vacuums with `PARALLEL 0`: parallel vacuum workers do not fit the con
 The older host cron job that prunes `done`/`error` `deep_jobs` after 7 days (see "Job retention")
 is separate. This script does not replace it.
 
+### Host cron jobs
+
+`infra/host/` holds copies of the cron entries that are installed by hand on the server. A deploy does not install them.
+
+- `crontab.root` (root crontab, 04:15): `aibroker-prune-jobs.sh` deletes `done`/`error` `deep_jobs` older than 7 days and runs `VACUUM ANALYZE`. `cancelled` rows are not covered.
+- `cron.d/aibroker-retention` (04:45): runs `aibroker-retention` from `infra/aibroker-retention.sh` (see above).
+- `cron.d/aibroker-codex-sessions-retention` (03:30): deletes Codex CLI session transcripts (`*.jsonl`) older than 30 days from the agent worker auth volume, then removes empty session directories.
+
 ## Graceful shutdown returns in-flight jobs (2026-10-13)
 
 A deploy recreates `aibroker-api`. Before this, a job it was executing stayed

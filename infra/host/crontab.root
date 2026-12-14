@@ -1,0 +1,2 @@
+# Line of root's crontab on the server (crontab -l).
+15 4 * * * /usr/local/bin/aibroker-prune-jobs.sh >> /var/log/aibroker-prune.log 2>&1

@@ -1,0 +1,3 @@
+*.sh text eol=lf
+cron.d/* text eol=lf
+crontab.root text eol=lf
