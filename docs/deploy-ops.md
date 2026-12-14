@@ -1247,6 +1247,8 @@ between the app containers and `postgres`:
 - **Rollback**: flip `DATABASE_URL` back to `postgres:5432` and redeploy.
   Nothing else in the app knows the pooler exists.
 
+**Second pool for the agent workers.** The CLI agent workers connect through the same pgbouncer with their own URL, `AGENT_DATABASE_URL` (role `aibroker_agent`). pgbouncer keeps a pool per database and user, so the role gets its own pool of `DEFAULT_POOL_SIZE` server connections and the pooler can open more server connections in total. Unset, the workers use the owner URL as before. Setup and the recreate steps: [runbooks/db-roles.md](runbooks/db-roles.md#agent-worker-role-aibroker_agent).
+
 **Why (threshold history, kept as background).** `db/engine.py` runs
 `pool_size=10 + max_overflow=20` = 30 connections max per process; 2
 uvicorn workers in `api` → 60 max from the API alone, plus the `monitor`
