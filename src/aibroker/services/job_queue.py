@@ -51,9 +51,11 @@ from aibroker.services.deep_jobs import AUDIO_FIELD, JOBS_CHANNEL, _finish
 from aibroker.services.image_service import (
     IMAGE_FIELD,
     IMAGE_MAX_RETRIES,
+    ImagePaidTimeout,
     image_request_from_job,
     run_image,
 )
+from aibroker.services.image_unknown import end_unknown_image
 from aibroker.services.job_control import cancel_flag
 from aibroker.services.job_meta import log_tag
 from aibroker.services.llm_service import (
@@ -471,7 +473,8 @@ async def _run_video_job(project: ProjectRow, req: dict[str, Any], dispatch: Med
 async def _run_image_job(project: ProjectRow, req: dict[str, Any]):
     """Async image: rebuild the queued request and walk the paid image keys. An
     ImageRejected (ValueError) ends the job at once; ImageFailed is retried at most
-    IMAGE_MAX_RETRIES times, because every finished image is billed."""
+    IMAGE_MAX_RETRIES times, because every finished image is billed; after
+    ImagePaidTimeout the job is never run again."""
     return await run_image(
         project=project, request=image_request_from_job(req[IMAGE_FIELD]),
         model=req.get("model"), workflow=req.get("workflow"),
@@ -575,6 +578,17 @@ async def _execute(row: DeepJobRow) -> None:  # pragma: no cover
         if not await media_quarantine(row.id, row.started_at):
             await _requeue_or_fail(row.id, row.retry_count, str(e),
                                    expect_started_at=row.started_at, max_retries=VIDEO_MAX_RETRIES)
+        return
+    except ImagePaidTimeout as e:
+        log.warning("job %d (%s) paid call timed out, outcome unknown, hold %s kept: %s%s",
+                    row.id, row.capability, e.reservation_id, e, tag)
+        # A shutdown waits for this write: the released claim must not be run again.
+        write = asyncio.ensure_future(end_unknown_image(row.id, row.started_at, e))
+        try:
+            await asyncio.shield(write)
+        except asyncio.CancelledError:
+            await write
+            raise
         return
     except UnknownModel as e:
         # The pin is not in the catalog (queued before a registry change): no retry

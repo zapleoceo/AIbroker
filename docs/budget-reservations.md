@@ -45,7 +45,7 @@ after acquiring the budget and key locks. Booking samples `budget_now` after
 the budget lock and binds the same UTC timestamp/date/month to usage and counters.
 It does not use PostgreSQL transaction-start `CURRENT_DATE`/`now()` for money
 windows, because a lock wait can cross midnight or the start of a month.
-Ordinary answered failures still book zero, as before, except a Gemini image or speech
+Ordinary answered failures still book zero, as before (a timed-out paid image call is the exception, see below), except a Gemini image or speech
 reply answered with `usageMetadata` but no usable result, which books the tokens Google
 counted (see [api.md](api.md)); ordinary cancellation refunds. This preserves existing invoice-reconciliation policy for answerless
 timeouts. Vivix ambiguous submissions instead retain their hold until verified
@@ -55,6 +55,8 @@ reply with no result) is written even if penalizing the key raises or the
 call is cancelled. If that row cannot be written, the hold is released instead, unless the row
 carries billed usage: then the hold is kept. The Gemini image and speech transports attach the reported usage to the error with `with_billed_usage`, and `services/attempt.py` reads it with `billed_usage_of` (both in `providers/provider_errors.py`). Only a
 full database outage can still leave such a hold, with no automatic expiry.
+
+An image call that times out with a possible charge (`ImagePaidTimeout`, `services/image_unknown.py`) is the exception: its usage row books $0 but does not settle the hold. The reservation stays `held`, tied to the job by a `media_dispatch` row in phase `unknown`, and counts against the key, project (daily and monthly) and global caps until an operator resolves it: released when Google did not bill (`resolve_unknown_without_submission`), or settled at the held estimate as spend when it did (`resolve_unknown_billed`, usage booked on the day of resolution). A held hold never expires, and it outlives the job row: the nightly retention script can delete the job (see deploy-ops.md, Retention), but the receipt and the hold survive and resolve without it.
 
 Queued speech (`/v1/speech/jobs`): after the send fence, a direct Google HTTP
 refusal of the generate call (400, 401, 402, 403, 404, 413, 422 or 429) books $0 and settles

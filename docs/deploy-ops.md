@@ -143,6 +143,8 @@ deletes old rows from the broker database:
 because the monthly caps add up the current month's `usage_log` rows. Deleting a `deep_jobs` row
 cascades to `agent_runs`, their events and `deep_job_files`.
 
+Unknown media outcomes do not stop this. The script deletes an unknown image or video job's row like any other finished job, because `media_dispatch` has no foreign key to `deep_jobs`. The receipt and its budget hold survive and are resolved from the admin routes without the job row (`job_allows_resolution`, see api.md); the operator needs the job id and project id, from the server log warning, the audit log or the `media_dispatch` table.
+
 Consequence: `GET /v1/usage` and the dashboard show no history older than the retention window.
 Caps are unaffected: they read the current day and month and the request counter.
 
@@ -212,7 +214,7 @@ stored, the release also increments `worker_deaths` (the counter of the stale re
 035). Past the per-capability cap (video, image and transcription 2, others `JOB_MAX_RETRIES`) the job
 ends in `error` with "gave up after repeated interruptions of a paid call" instead of being released;
 a job with `cancel_requested` is not ended this way. A job that never reached a provider, a free-key
-call and a paid call that had already failed with an error are not counted. Video calls under the
+call and a paid call that had already failed with an error are not counted, except a timed-out paid image call (`ImagePaidTimeout`): it may still have been billed, so a shutdown that cancels before the job is closed counts it (the job then ends `unknown`, see api.md). Video calls under the
 media_dispatch fence follow the receipt rules unchanged.
 
 Shutdown budget (SIGKILL arrives `stop_grace_period` after SIGTERM, so the whole

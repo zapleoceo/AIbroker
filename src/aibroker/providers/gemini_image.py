@@ -55,6 +55,14 @@ class ImageRejected(ValueError):
     request_refused = True  # classify_provider_error: never the key's fault
 
 
+class ImageTimedOut(RuntimeError):
+    """The request was sent (or partly sent) and the time ran out: Google may still render
+    and bill the image. Deliberately NOT a TimeoutError: a slow render says nothing about
+    the key, and cooling it would also stop speech and chat calls on it."""
+
+    may_still_bill = True  # run_attempt: keep the job's paid-call mark
+
+
 @dataclass(frozen=True)
 class ImageRequest:
     """One image: what the caller asked for, already validated by the route.
@@ -153,17 +161,17 @@ async def generate_via_gemini(
     *, model: str, request: ImageRequest, api_key: str,
 ) -> tuple[bytes, dict[str, Any]]:
     """Prompt (+ references) -> image bytes. ImageRejected on a refusal or HTTP 400;
-    RuntimeError (status in the text, for classify_provider_error) on anything else,
-    a bad or expired key included (Google answers that with HTTP 400 too)."""
+    ImageTimedOut on a read/write timeout; RuntimeError (status in the text, for
+    classify_provider_error) on anything else, a bad or expired key included (Google
+    answers that with HTTP 400 too)."""
     timeout = get_settings().GEMINI_IMAGE_TIMEOUT_S
     url = _GEMINI_IMAGE_URL.format(name=model.split("/", 1)[1])
     t0 = time.time()
     try:
         resp = await _post_gemini_image(url, api_key, image_body(request, model), timeout)
-    except httpx.TimeoutException as e:
-        # Deliberately NOT a TimeoutError: a slow render says nothing about the key, and
-        # cooling it would also stop speech and chat calls on it.
-        raise RuntimeError(f"gemini-image gave up after {timeout:g}s") from e
+    except (httpx.ReadTimeout, httpx.WriteTimeout) as e:
+        # A connect or pool timeout never sent the request: it falls through as unreachable.
+        raise ImageTimedOut(f"gemini-image gave up after {timeout:g}s") from e
     except httpx.HTTPError as e:
         raise RuntimeError(f"gemini-image unreachable: {e}") from e
     if resp.status_code == 400 and is_bad_key(resp.text):
