@@ -10,6 +10,7 @@ import httpx
 import pytest
 from sqlalchemy import select
 
+from aibroker.auth import generate_project_key, hash_project_key
 from aibroker.config import get_settings
 from aibroker.db.budget_models import BudgetReservationRow
 from aibroker.db.engine import get_session
@@ -26,7 +27,10 @@ from aibroker.main import app
 from aibroker.routing.budget_admission import admit_ordinary
 from aibroker.routing.cost_guard import CostGuardError
 from aibroker.services import unknown_hold_actions as actions
-from aibroker.services.media_dispatch import RECONCILIATION_REQUIRED
+from aibroker.services.media_dispatch import (
+    RECONCILIATION_REQUIRED,
+    RESOLVED_NO_SUBMISSION,
+)
 from aibroker.services.unknown_hold_actions import close_hold
 from aibroker.services.unknown_hold_confirmation import HoldRefused
 from aibroker.services.unknown_holds import AGED_ACTION, list_holds, mark_aged
@@ -114,7 +118,7 @@ async def test_charge_books_the_confirmed_amount_with_its_evidence(kind):
     if kind == "speech":    # the client's `unknown` state is read from this message
         assert job.error_message == "speech_outcome_unknown"
     else:
-        assert job.error_message == f"{kind} outcome resolved: billed (INV 2026/77: 1.25 USD)"
+        assert job.error_message == f"{kind} outcome resolved: billed"
     [row] = await _closings()
     assert (row.actor, row.action, row.target) == ("tg:42", "hold.charge", "inv 2026/77")
     meta = row.metadata_
@@ -137,10 +141,43 @@ async def test_refund_releases_the_hold_and_books_nothing(kind):
     if kind == "speech":
         assert job.error_message == "speech_outcome_unknown"
     else:
-        assert job.error_message.endswith("(ticket-9: 0 USD)")
+        assert job.error_message == RESOLVED_NO_SUBMISSION
     [row] = await _closings()
     assert (row.action, row.target, row.metadata_["amount_usd"]) == ("hold.refund", "ticket-9", "0")
     assert await list_holds() == []
+
+
+@pytest.mark.parametrize("kind", ["image", "speech", "video"])
+@pytest.mark.parametrize(("action", "amount", "outcome"), [
+    ("charge", "1.337", "outcome resolved: billed"), ("refund", "0", RESOLVED_NO_SUBMISSION)])
+async def test_the_tenant_sees_the_outcome_but_none_of_the_operators_figures(
+        kind, action, amount, outcome):
+    ref = await seed_hold(1, kind, error="speech_outcome_unknown" if kind == "speech" else "x")
+    key = generate_project_key()
+    async with get_session() as s:
+        project = await s.get(ProjectRow, 1)
+        project.project_key_hash = hash_project_key(key)
+        project.allowed_scopes = ["llm:chat", "llm:image", "llm:video", "llm:speech"]
+        (await s.get(DeepJobRow, 1)).labels = {"run": "r1"}
+
+    await close(ref, action, amount=amount, reference="SECRETREF-77", operator=987654321)
+
+    auth = {"X-Project-Key": key}
+    async with _client() as c:
+        views = [await c.post("/v1/jobs/wait", json={"ids": [1], "wait": 0}, headers=auth),
+                 await c.get("/v1/jobs?label.run=r1", headers=auth),
+                 # speech is typed: the generic poll does not serve it
+                 await c.get("/v1/speech/jobs/1" if kind == "speech" else "/v1/jobs/1",
+                             headers=auth)]
+    assert [v.status_code for v in views] == [200] * len(views)
+    seen = " ".join(f"{v.text} {dict(v.headers)}" for v in views)
+    assert ("speech_outcome_unknown" if kind == "speech" else outcome) in seen
+    for private in ("SECRETREF", "secretref", "1.337", "987654321", "USD"):
+        assert private not in seen
+    [row] = await _closings()                    # ...all of which the audit row keeps
+    meta = row.metadata_
+    assert (meta["reference"], meta["amount_usd"], meta["operator"]) == (
+        "SECRETREF-77", amount, 987654321)
 
 
 @pytest.mark.parametrize(("action", "bad", "words"), [

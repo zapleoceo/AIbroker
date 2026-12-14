@@ -62,10 +62,10 @@ class _Charged:
         receipt, job = await _open_receipt(s, self.hold)
         await record(s, self.hold, self.confirmed)
         receipt.phase, receipt.usage_id = "settled", usage_id
-        # speech clients read the unknown state from the job's message
+        # The tenant reads this message, so it names the outcome only; the operator's figures
+        # stay in the audit row. Speech clients read the unknown state from it: left as is.
         if job is not None and job.capability != "speech":
-            job.error_message = (f"{job.capability} outcome resolved: billed "
-                                 f"({self.confirmed.evidence})")
+            job.error_message = f"{job.capability} outcome resolved: billed"
 
 
 async def _charge(hold: Hold, confirmed: Confirmation) -> None:
@@ -93,7 +93,7 @@ async def _refund(hold: Hold, confirmed: Confirmation) -> None:
         await refund_debit(s, row)
         row.state = "released"
         if job is not None and job.capability != "speech":
-            job.error_message = f"{RESOLVED_NO_SUBMISSION} ({confirmed.evidence})"
+            job.error_message = RESOLVED_NO_SUBMISSION    # tenant-visible: no evidence
             job.completed_at = job.completed_at or datetime.now(UTC).replace(tzinfo=None)
 
 

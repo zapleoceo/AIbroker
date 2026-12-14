@@ -298,10 +298,12 @@ The admin routes `POST /admin/media/jobs/{job_id}/resolve-no-submission` and
 be above or below the estimate and is recorded as entered. In one transaction under the budget
 lock: `record_usage` (status `error`, error kind `HoldCharged`, cost = confirmed amount,
 reservation = the hold) refunds the estimate and books the actual; the receipt moves to
-`settled`; a non-speech job's error message becomes `<capability> outcome resolved: billed
-(<reference>: <amount> USD)`; the `hold.charge` audit row is written. Vivix:
-`recover_submission` first if the state is `submitting`, then reconcile with actual = the
-confirmed amount, the audit row written in the ledger's settlement transaction.
+`settled`; a non-speech job's error message becomes `<capability> outcome resolved: billed`
+(tenant-visible, so it names no reference or amount); the `hold.charge` audit row, with the
+reference, amount and operator, is written. Vivix: `recover_submission` first if the state is
+`submitting`, then reconcile with actual = the confirmed amount; the evidence
+(`<reference>: <amount> USD`) goes to the ledger's `billing_evidence` (not shown to tenants),
+and the audit row is written in the ledger's settlement transaction.
 
 ### Refusals
 
@@ -331,9 +333,10 @@ ref, metadata `reason`, and the submitted amount, currency and reference.
 
 `close_hold(ref, "refund")` (amount 0) releases the hold: state `released`, `refund_debit`
 against the hold's own window, no usage row. A non-speech job's error message becomes
-`<RESOLVED_NO_SUBMISSION> (<reference>: 0 USD)` and `completed_at` is set if empty. Speech:
-the job message is unchanged and keeps `speech_outcome_unknown`. Vivix: reconcile with actual
-0. The `hold.refund` audit row is written in the same transaction.
+the `RESOLVED_NO_SUBMISSION` text with no reference or amount (tenant-visible), and
+`completed_at` is set if empty. The `hold.refund` audit row carries the reference and operator.
+Speech: the job message is unchanged and keeps `speech_outcome_unknown`. Vivix: reconcile with
+actual 0. The `hold.refund` audit row is written in the same transaction.
 
 ### Audit record
 
