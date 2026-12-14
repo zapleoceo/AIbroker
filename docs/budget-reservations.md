@@ -231,7 +231,7 @@ automatically. Every action is an operator click.
   whose reservation is `held`, and whose job row is absent or not `pending`/`running`.
   Kind is the job's capability, else the receipt model's capability, else `unknown`.
   A `submitted` receipt is listed whether or not the provider returned an id; with an
-  id, refund is refused (see below).
+  id, neither action is allowed (see below).
 - Vivix: a ledger row with a key and `reserved_usd > 0`, state `unknown` or `submitting`,
   and no `pending`/`running` job. Ref is `vivix-<job id>`.
 
@@ -248,7 +248,8 @@ Ageing is derived when the list is read. Nothing is stored on the hold, and the 
 `held`, so admission is unchanged. An aged hold reads "estimate / not reconciled" on the
 page, and the overview attention item turns `bad` (see [dashboard.md](dashboard.md)). It is
 not booked as spend, and there is no automatic refund or charge and no provider billing
-lookup.
+lookup. The label is the only effect of age: at 72 h nothing about what may be done with the
+hold changes. A hold with a provider reference stays blocked at any age.
 
 The transition is logged once per hold by the monitor. `mark_aged()` runs on every monitor
 pass (`MONITOR_INTERVAL_S`, default 600 s) and checks the audit log for an existing
@@ -272,48 +273,73 @@ it. Every other held row is added.
 - Refund subtracts from a key counter only while that counter is still the hold's own
   window (`refund_debit`). A window already reset by then is left alone.
 
+### Operator input
+
+`confirm` (`services/unknown_hold_confirmation.py`) validates every input server-side,
+before the hold is looked up:
+
+- Operator: a session with a user id. An `X-Admin-Key` session is refused on these POSTs.
+- Currency: `USD` only, chosen explicitly.
+- Amount: a plain decimal, at most 9 integer and 8 fractional digits. Charge: above 0.
+  Refund: exactly 0 (the provider charged nothing).
+- Reference: the invoice or ticket number, 3 to 100 characters of Latin letters, digits,
+  spaces and `. _ / # : -`. Whitespace is collapsed; the stored target is lower-cased.
+
+One reference closes one hold. A reference already used by a `hold.charge` or `hold.refund`
+row is refused, so a repeated or second submit books nothing. A lost acknowledgement of the
+same attempt is recognised by its attempt id and is not booked twice.
+
+The admin routes `POST /admin/media/jobs/{job_id}/resolve-no-submission` and
+`resolve-billed` are unchanged and do not apply these rules (see [api.md](api.md)).
+
 ### Charge
 
-`close_hold(ref, "charge")`. Media without a receipt id: image settles through
-`resolve_unknown_billed` (the job's `error_message` becomes
-`image outcome resolved: billed (...)`). Other media books the held estimate as spend with
-`record_usage` (status `error`, error kind `HoldCharged`, reservation = the hold), and the
-receipt moves to `settled`. Speech jobs keep their own message. Vivix: `recover_submission`
-first if the state is `submitting`, then reconcile with actual = the hold amount.
+`close_hold(ref, "charge")` books the CONFIRMED amount as spend, not the held estimate. It may
+be above or below the estimate and is recorded as entered. In one transaction under the budget
+lock: `record_usage` (status `error`, error kind `HoldCharged`, cost = confirmed amount,
+reservation = the hold) refunds the estimate and books the actual; the receipt moves to
+`settled`; a non-speech job's error message becomes `<capability> outcome resolved: billed
+(<reference>: <amount> USD)`; the `hold.charge` audit row is written. Vivix:
+`recover_submission` first if the state is `submitting`, then reconcile with actual = the
+confirmed amount, the audit row written in the ledger's settlement transaction.
 
-Refused, checked in this order, with nothing written:
+### Refusals
 
-- Hold not listed: "This hold is already closed, or its job is still running."
-- Kind unknown (no job row and the model does not name a kind): job row gone and the model unidentified.
-- Key deleted (any kind): the hold can only be settled by hand.
-- Project deleted: spend cannot be booked to it (any kind).
-- Media with a provider receipt id, job `error` with `reconciliation_required`, and not
-  aged: "Reconcile it instead (POST /admin/media/jobs/{id}/reconcile)... Charging opens up
-  72 h after the call." Once aged, charge is allowed.
-- Image without a receipt id whose job did not end in `error`: "The job did not end in error,
-  so the resolution path refuses it."
+Checked in this order, with nothing written. The rules apply to charge and refund alike
+unless noted:
 
-A `MediaUnknown`, `VideoRejected` or `ValueError` raised while charging is returned as the refusal text.
+- Operator and input rules above (including `CHARGE_ZERO` / `REFUND_NONZERO`).
+- Hold not listed (closed, or its job running): "This hold is already closed, or its job is
+  still running." The listing is re-read under the budget lock before any write.
+- Kind unknown: no job row and the model does not name a kind.
+- Key deleted: the hold can only be settled by hand.
+- Project deleted: charge only, since spend cannot be booked to it.
+- A provider reference: a media receipt with a provider id, or a Vivix `task_id`. Both actions
+  are refused at any age: reconcile first (`POST /admin/media/jobs/<job id>/reconcile` for media).
+- A kept provider response shows acceptance (a `video_id=` in the body, or a 2xx POST): both
+  actions are refused at any age.
+- Non-speech media whose job row is not `error` (or not in the receipt's project or capability):
+  "The job did not end in error, so the resolution path refuses it." Speech is exempt.
+- An error raised while moving the money (`MediaUnknown`, `VideoRejected`, `ValueError`) is
+  returned as the refusal text.
+- A reference already used by a closing row (see Operator input).
+
+Each refusal is audited as `hold.charge_refused` / `hold.refund_refused`: target = the hold
+ref, metadata `reason`, and the submitted amount, currency and reference.
 
 ### Refund
 
-`close_hold(ref, "refund")`. Speech without a receipt id: releases the cost (`release_cost`);
-the job keeps `speech_outcome_unknown`. Other media: `resolve_unknown_without_submission`
-(releases the hold). Vivix: reconcile with actual = 0.
+`close_hold(ref, "refund")` (amount 0) releases the hold: state `released`, `refund_debit`
+against the hold's own window, no usage row. A non-speech job's error message becomes
+`<RESOLVED_NO_SUBMISSION> (<reference>: 0 USD)` and `completed_at` is set if empty. Speech:
+the job message is unchanged and keeps `speech_outcome_unknown`. Vivix: reconcile with actual
+0. The `hold.refund` audit row is written in the same transaction.
 
-Refused, checked in this order:
+### Audit record
 
-- Hold not listed (as above).
-- Kind unknown, key deleted: as for charge.
-- Media with a provider receipt id (any kind, speech included): "The provider accepted this
-  submission (it has a reference): it must be reconciled, not released."
-- Job row present but not `error` (or not in the receipt's project or capability) — the
-  resolution path refuses it (`job_allows_resolution`): "The job did not end in error, so the
-  resolution path refuses it." With no job row, the receipt's model must name the kind.
-- A kept provider response shows the submission was accepted (a `video_id=` in the body, or a 2xx
-  POST): refund would drop a billed generation. Reconcile or charge instead.
-- Vivix: only when its key or project is gone (same rules as charge).
-
-Each refusal is audited as `hold.charge_refused` / `hold.refund_refused` with the reason
-text. A success is audited as `hold.charge` / `hold.refund`. See [dashboard.md](dashboard.md)
-for actor and CSRF.
+A success writes `hold.charge` / `hold.refund` in the same transaction as the money, under the
+budget lock. Its target is the reference (lower-cased, spaces collapsed); its metadata holds
+the hold ref, job, project, kind, model, held amount, confirmed amount, currency, reference,
+operator and attempt id; its `ip` column holds the client IP. Retention keeps these rows
+forever (see [deploy-ops.md](deploy-ops.md)). Actor is `tg:<telegram id>`; the admin key cannot
+close a hold. See [dashboard.md](dashboard.md) for the POST contract.

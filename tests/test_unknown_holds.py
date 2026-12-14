@@ -1,7 +1,8 @@
-"""Unknown-outcome holds: the list, the two operator actions, ageing and the dashboard.
+"""Unknown-outcome holds: the list, the operator's confirmed actions, ageing and the dashboard.
 Real SQLite accounting; no provider is ever called."""
 from __future__ import annotations
 
+import asyncio
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 
@@ -24,8 +25,10 @@ from aibroker.db.vivix_models import VivixJobRow
 from aibroker.main import app
 from aibroker.routing.budget_admission import admit_ordinary
 from aibroker.routing.cost_guard import CostGuardError
+from aibroker.services import unknown_hold_actions as actions
 from aibroker.services.media_dispatch import RECONCILIATION_REQUIRED
-from aibroker.services.unknown_hold_actions import HoldRefused, close_hold
+from aibroker.services.unknown_hold_actions import close_hold
+from aibroker.services.unknown_hold_confirmation import HoldRefused
 from aibroker.services.unknown_holds import AGED_ACTION, list_holds, mark_aged
 from tests import dash_seed as ds
 
@@ -38,7 +41,7 @@ def _now() -> datetime:
 
 
 @pytest.fixture(autouse=True)
-async def base(db):
+async def base(writable_audit_log):
     async with get_session() as s:
         s.add(ProjectRow(id=1, name="holds-project", project_key_hash="h", project_key_prefix="p",
                          allowed_scopes=["llm:chat"], daily_cost_cap_usd=10,
@@ -78,31 +81,54 @@ async def _rows(ref: str, job_id: int):
                 await s.get(DeepJobRow, job_id), (await s.scalars(select(UsageLogRow))).all())
 
 
+async def close(ref: str, action: str, *, amount: str | None = None, currency: str = "USD",
+                reference: str = "INV-100", operator: int | None = 42):
+    default = "1.5" if action == "charge" else "0"
+    return await close_hold(ref, action, operator=operator, currency=currency,
+                            amount=default if amount is None else amount, reference=reference)
+
+
+async def _closings() -> list[AuditLogRow]:
+    async with get_session() as s:
+        return list((await s.scalars(select(AuditLogRow).where(
+            AuditLogRow.action.in_(("hold.charge", "hold.refund"))))).all())
+
+
+async def _untouched(ref: str, job_id: int = 1) -> None:
+    hold, receipt, _job, usage = await _rows(ref, job_id)
+    assert (hold.state, receipt.usage_id, usage, await _closings()) == ("held", None, [], [])
+
+
 @pytest.mark.parametrize("kind", ["image", "speech", "video"])
-async def test_charge_books_the_held_amount_as_spend_once(kind):
+async def test_charge_books_the_confirmed_amount_with_its_evidence(kind):
     ref = await seed_hold(1, kind, error="speech_outcome_unknown" if kind == "speech" else "x")
 
-    await close_hold(ref, "charge")
+    await close(ref, "charge", amount="1.25", reference="INV 2026/77")
 
     hold, receipt, job, usage = await _rows(ref, 1)
+    async with get_session() as s:
+        key = await s.get(ApiKeyRow, 1)
     assert (hold.state, receipt.phase, receipt.usage_id) == ("settled", "settled", usage[0].id)
-    assert [(u.cost_usd, u.capability, u.project_id) for u in usage] == [(4.0, kind, 1)]
+    assert [(u.cost_usd, u.capability, u.project_id) for u in usage] == [(1.25, kind, 1)]
+    assert key.daily_cost_used_usd == pytest.approx(1.25)        # not the 4 that were held
     if kind == "speech":    # the client's `unknown` state is read from this message
         assert job.error_message == "speech_outcome_unknown"
     else:
-        assert job.error_message.startswith(f"{kind} outcome resolved: billed")
+        assert job.error_message == f"{kind} outcome resolved: billed (INV 2026/77: 1.25 USD)"
+    [row] = await _closings()
+    assert (row.actor, row.action, row.target) == ("tg:42", "hold.charge", "inv 2026/77")
+    meta = row.metadata_
+    assert (meta["hold"], meta["amount_usd"], meta["currency"], meta["reference"],
+            meta["operator"]) == (ref, "1.25", "USD", "INV 2026/77", 42)
+    assert Decimal(meta["held_usd"]) == 4
     assert await list_holds() == []
-    with pytest.raises(HoldRefused):
-        await close_hold(ref, "charge")
-    with pytest.raises(HoldRefused):
-        await close_hold(ref, "refund")
 
 
 @pytest.mark.parametrize("kind", ["image", "speech", "video"])
 async def test_refund_releases_the_hold_and_books_nothing(kind):
     ref = await seed_hold(1, kind, error="speech_outcome_unknown" if kind == "speech" else "x")
 
-    await close_hold(ref, "refund")
+    await close(ref, "refund", reference="ticket-9")
 
     hold, _receipt, job, usage = await _rows(ref, 1)
     async with get_session() as s:
@@ -110,40 +136,129 @@ async def test_refund_releases_the_hold_and_books_nothing(kind):
     assert (hold.state, usage, key.daily_cost_used_usd) == ("released", [], 0)
     if kind == "speech":
         assert job.error_message == "speech_outcome_unknown"
+    else:
+        assert job.error_message.endswith("(ticket-9: 0 USD)")
+    [row] = await _closings()
+    assert (row.action, row.target, row.metadata_["amount_usd"]) == ("hold.refund", "ticket-9", "0")
     assert await list_holds() == []
+
+
+@pytest.mark.parametrize(("action", "bad", "words"), [
+    ("charge", {"currency": ""}, "currency"), ("charge", {"currency": "EUR"}, "currency"),
+    ("charge", {"currency": "usd"}, "currency"), ("charge", {"amount": ""}, "amount"),
+    ("charge", {"amount": "-1"}, "amount"), ("charge", {"amount": "1e3"}, "amount"),
+    ("charge", {"amount": "1,5"}, "amount"), ("charge", {"amount": "NaN"}, "amount"),
+    ("charge", {"amount": "0.00"}, "above 0"), ("refund", {"amount": "0.01"}, "confirmed amount 0"),
+    ("refund", {"amount": ""}, "amount"), ("charge", {"reference": ""}, "invoice or ticket"),
+    ("refund", {"reference": "  x "}, "invoice or ticket"),
+    ("refund", {"reference": "x" * 101}, "invoice or ticket"),
+    ("charge", {"operator": 0}, "user id"), ("refund", {"operator": None}, "user id"),
+])
+async def test_bad_or_missing_operator_input_changes_nothing(action, bad, words):
+    ref = await seed_hold(1, "image")
+
+    with pytest.raises(HoldRefused, match=words):
+        await close(ref, action, **bad)
+
+    await _untouched(ref)
+
+
+async def test_a_repeated_submit_and_a_second_operator_book_once():
+    ref = await seed_hold(1, "image")
+
+    results = await asyncio.gather(
+        close(ref, "charge"), close(ref, "charge"),
+        close(ref, "charge", operator=43, reference="INV-200"), return_exceptions=True)
+
+    assert sum(not isinstance(r, Exception) for r in results) == 1
+    assert all(isinstance(r, HoldRefused) for r in results if isinstance(r, Exception))
+    assert len((await _rows(ref, 1))[3]) == 1 and len(await _closings()) == 1
     with pytest.raises(HoldRefused):
-        await close_hold(ref, "charge")
+        await close(ref, "refund", reference="INV-300")
 
 
-async def test_a_video_with_a_provider_receipt_is_reconciled_not_released():
-    ref = await seed_hold(1, "video", phase="submitted", provider_id="vid-1",
-                          error=RECONCILIATION_REQUIRED)
+@pytest.mark.parametrize("kind", ["image", "speech"])
+@pytest.mark.parametrize(("first", "second"), [
+    ("charge", "charge"), ("charge", "refund"), ("refund", "charge"), ("refund", "refund")])
+async def test_a_stale_page_cannot_close_a_hold_again(monkeypatch, kind, first, second):
+    ref = await seed_hold(1, kind)
+    stale = await list_holds()
+    await close(ref, first, reference="INV-1")
+
+    async def old_list():
+        return stale
+
+    monkeypatch.setattr(actions, "list_holds", old_list)
+    for reference in ("INV-1", "INV-2"):       # the same input again, and another operator's
+        with pytest.raises(HoldRefused):
+            await close(ref, second, reference=reference, operator=43)
+
+    assert len((await _rows(ref, 1))[3]) == (first == "charge")
+    assert len(await _closings()) == 1
+
+
+@pytest.mark.parametrize("second", ["charge", "refund"])
+@pytest.mark.parametrize("early_check", [True, False])
+async def test_one_reference_closes_one_hold(monkeypatch, second, early_check):
+    one, two = await seed_hold(1, "image"), await seed_hold(2, "image")
+    await close(one, "charge", reference="Inv  55")
+    if not early_check:     # two operators at once: only the check in the transaction is left
+        async def passes(_confirmed):
+            return None
+
+        monkeypatch.setattr(actions, "check_reference_free", passes)
+
+    with pytest.raises(HoldRefused, match="already closed another hold"):
+        await close(two, second, reference=" inv 55 ")
+
+    hold, receipt, job, usage = await _rows(two, 2)
+    async with get_session() as s:
+        key = await s.get(ApiKeyRow, 1)
+    assert (hold.state, receipt.phase, job.error_message) == ("held", "unknown", "outcome unknown")
+    assert len(usage) == 1 and len(await _closings()) == 1
+    assert key.daily_cost_used_usd == pytest.approx(1.5 + 4)
+
+
+@pytest.mark.parametrize("age_h", [1, 100, 24 * 400])
+@pytest.mark.parametrize(("status", "error"), [
+    ("error", RECONCILIATION_REQUIRED), ("done", "x"), ("error", "gave up")])
+async def test_a_provider_reference_is_never_charged_or_released(age_h, status, error):
+    ref = await seed_hold(1, "video", phase="submitted", provider_id="vid-1", age_h=age_h,
+                          status=status, error=error)
 
     [hold] = await list_holds()
-    assert hold.provider_ref == "vid-1" and not hold.aged
-    for action, words in (("refund", "must be reconciled"), ("charge", "Reconcile it instead")):
-        with pytest.raises(HoldRefused, match=words):
-            await close_hold(ref, action)
+    assert hold.provider_ref == "vid-1" and hold.aged == (age_h >= 72)
+    for action in ("charge", "refund"):
+        with pytest.raises(HoldRefused, match="reconcile it first"):
+            await close(ref, action)
     assert (await _rows(ref, 1))[0].state == "held"
+    assert await _closings() == []
 
 
-async def test_an_aged_video_receipt_can_be_charged_but_never_released():
-    ref = await seed_hold(1, "video", phase="submitted", provider_id="vid-1", age_h=100,
-                          error=RECONCILIATION_REQUIRED)
-    with pytest.raises(HoldRefused):
-        await close_hold(ref, "refund")
+async def test_a_receipt_stored_after_the_page_loaded_still_blocks(monkeypatch):
+    ref = await seed_hold(1, "video")
+    stale = await list_holds()
+    async with get_session() as s:
+        (await s.get(MediaDispatchRow, 1)).provider_id = "vid-late"
 
-    await close_hold(ref, "charge")
+    async def old_list():
+        return stale
 
-    hold, receipt, job, _usage = await _rows(ref, 1)
-    assert (hold.state, receipt.phase) == ("settled", "settled")
-    assert job.error_message != RECONCILIATION_REQUIRED      # no later reconciliation pass
+    monkeypatch.setattr(actions, "list_holds", old_list)
+    for action in ("charge", "refund"):
+        with pytest.raises(HoldRefused, match="reconcile it first"):
+            await close(ref, action)
+    await _untouched(ref)
 
 
-async def test_a_kept_accepted_response_blocks_the_refund():
-    await seed_hold(1, "video", meta={"provider_responses": [{"method": "POST", "status": 200}]})
-    [hold] = await list_holds()
-    assert hold.charge_blocked is None and "accepted" in hold.refund_blocked[0]
+@pytest.mark.parametrize("age_h", [1, 100])
+async def test_a_kept_accepted_response_blocks_both_actions(age_h):
+    ref = await seed_hold(1, "video", age_h=age_h,
+                          meta={"provider_responses": [{"method": "POST", "status": 200}]})
+    for action in ("charge", "refund"):
+        with pytest.raises(HoldRefused, match="accepted"):
+            await close(ref, action)
+    await _untouched(ref)
 
 
 async def test_holds_of_running_jobs_and_deleted_keys():
@@ -157,10 +272,12 @@ async def test_holds_of_running_jobs_and_deleted_keys():
     assert hold.ref == ref and hold.charge_blocked and hold.refund_blocked
 
 
-async def test_an_old_hold_is_aged_still_limited_and_logged_once(writable_audit_log):
+async def test_an_old_hold_is_only_labelled_still_limited_and_logged_once():
     fresh = await seed_hold(1, "image", amount="1")
     old = await seed_hold(2, "image", amount="8", age_h=24 * 40)   # an earlier day and month
-    assert {h.ref: h.aged for h in await list_holds()} == {fresh: False, old: True}
+    holds = {h.ref: h for h in await list_holds()}
+    assert {r: h.aged for r, h in holds.items()} == {fresh: False, old: True}
+    assert holds[fresh].charge_blocked == holds[old].charge_blocked       # age decides nothing
     async with get_session() as s:
         key, project = await s.get(ApiKeyRow, 1), await s.get(ProjectRow, 1)
 
@@ -177,61 +294,102 @@ async def test_an_old_hold_is_aged_still_limited_and_logged_once(writable_audit_
         await admit_ordinary(key, project, 2)
 
 
-@pytest.mark.parametrize("state", ["unknown", "submitting"])
-@pytest.mark.parametrize("action", ["charge", "refund"])
-async def test_a_vivix_hold_closes_through_its_own_ledger(action, state):
+async def _seed_vivix(job_id: str = "7", **body) -> None:
     async with get_session() as s:
-        s.add(ApiKeyRow(id=3, provider="vivix", label="v", tier="paid", token_encrypted="x",
-                        account_id="acc", scopes=["llm:video"], is_active=True, is_alive=True))
-        s.add(VivixJobRow(id="7", project_id="1", account_id="acc", api_key_id=3, version=0,
+        if await s.get(ApiKeyRow, 3) is None:
+            s.add(ApiKeyRow(id=3, provider="vivix", label="v", tier="paid", token_encrypted="x",
+                            account_id="acc", scopes=["llm:video"], is_active=True,
+                            is_alive=True))
+        s.add(VivixJobRow(id=job_id, project_id="1", account_id="acc", api_key_id=3, version=0,
                           reserved_usd=Decimal("2"), settled_usd=Decimal(0),
-                          body={"state": state, "model": "v1", "broker_key_id": 3,
-                                "ceiling_usd": "2"}))
+                          body={"model": "v1", "broker_key_id": 3, "ceiling_usd": "2", **body}))
+
+
+@pytest.mark.parametrize("state", ["unknown", "submitting"])
+@pytest.mark.parametrize(("action", "booked"), [("charge", 1.5), ("refund", 0.0)])
+async def test_a_vivix_hold_closes_through_its_own_ledger(action, booked, state):
+    await _seed_vivix(state=state)
     [hold] = await list_holds()
     assert (hold.ref, hold.kind, hold.amount) == ("vivix-7", "vivix", Decimal("2"))
 
-    await close_hold("vivix-7", action)
+    await close("vivix-7", action)
 
     async with get_session() as s:
         row = await s.get(VivixJobRow, "7")
         usage = (await s.scalars(select(UsageLogRow))).all()
-    expected = 2.0 if action == "charge" else 0.0
     assert (row.body["state"], float(row.reserved_usd), float(row.settled_usd)) == (
-        "settled", 0.0, expected)
-    assert [u.cost_usd for u in usage] == [expected]
+        "settled", 0.0, booked)
+    assert [u.cost_usd for u in usage] == [booked]
+    assert row.body["billing_evidence"].startswith("INV-100: ")
+    assert [Decimal(r.metadata_["amount_usd"]) for r in await _closings()] == [Decimal(str(booked))]
     assert await list_holds() == []
+    with pytest.raises(HoldRefused):
+        await close("vivix-7", action)
+
+
+async def test_vivix_keeps_the_reference_and_receipt_rules(monkeypatch):
+    await _seed_vivix(state="unknown")
+    await _seed_vivix("8", state="unknown")
+    await _seed_vivix("9", state="unknown", task_id="task-9")
+    for action in ("charge", "refund"):
+        with pytest.raises(HoldRefused, match="reconcile it first"):
+            await close("vivix-9", action)
+    await close("vivix-7", "charge")
+
+    async def passes(_confirmed):
+        return None
+
+    monkeypatch.setattr(actions, "check_reference_free", passes)
+    with pytest.raises(HoldRefused, match="already closed another hold"):
+        await close("vivix-8", "charge")
+
+    async with get_session() as s:
+        row = await s.get(VivixJobRow, "8")
+        usage = (await s.scalars(select(UsageLogRow))).all()
+    assert (row.body["state"], float(row.reserved_usd), len(usage)) == ("unknown", 2.0, 1)
 
 
 def _client(**kw) -> httpx.AsyncClient:
     return httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="https://test", **kw)
 
 
-async def test_the_dashboard_lists_holds_and_audits_both_outcomes(writable_audit_log):
+async def test_the_dashboard_requires_the_operator_and_their_figures():
     blocked = await seed_hold(1, "video", phase="submitted", provider_id="vid-9", age_h=100,
                               status="done")
     open_ = await seed_hold(2, "image")
     own = {"Origin": f"https://{get_settings().PUBLIC_HOST}"}
+    admin_key = {"X-Admin-Key": get_settings().ADMIN_KEY}
+    form = {"amount": "2.5", "currency": "USD", "reference": "INV-7"}
+    url = f"/dashboard/holds/{open_}/charge"
     async with _client(cookies=ds.cookies()) as c:
         page = await c.get("/dashboard/holds")
         overview = await c.get("/dashboard")
-        foreign = await c.post(f"/dashboard/holds/{open_}/charge",
-                               headers={"Origin": "https://evil.example"})
-        refused = await c.post(f"/dashboard/holds/{blocked}/refund", headers=own)
-        charged = await c.post(f"/dashboard/holds/{open_}/charge", headers=own)
+        foreign = await c.post(url, data=form, headers={"Origin": "https://evil.example"})
+        bare = await c.post(url, headers=own)
+        refused = await c.post(f"/dashboard/holds/{blocked}/refund",
+                               data={**form, "amount": "0"}, headers=own)
+        charged = await c.post(url, data=form, headers=own)
     async with _client() as anonymous:
         login = await anonymous.get("/dashboard/holds")
+        keyed = await anonymous.post(url, data=form, headers=admin_key)
 
     assert page.status_code == 200
     for text in ("holds-project", "vid-9", MODELS["image"], "estimate / not reconciled",
-                 f"/dashboard/holds/{open_}/refund", "must be reconciled"):
+                 url, 'name="reference"', 'name="currency"', "reconcile it first"):
         assert text in page.text
+    assert f"/dashboard/holds/{blocked}/" not in page.text      # no form for a referenced hold
     assert "money holds with unknown outcome" in overview.text
     assert (login.status_code, foreign.status_code) == (303, 403)
-    assert refused.status_code == 303 and "flash=%21" in refused.headers["location"]
-    assert charged.status_code == 303 and "charged" in charged.headers["location"]
+    for response in (bare, refused, keyed):
+        assert response.status_code == 303 and "flash=%21" in response.headers["location"]
+    assert "user+id" in keyed.headers["location"]
+    assert charged.status_code == 303 and "2.5+USD" in charged.headers["location"]
+    assert [u.cost_usd for u in (await _rows(open_, 2))[3]] == [2.5]
     async with get_session() as s:
         rows = (await s.execute(select(AuditLogRow.actor, AuditLogRow.action,
                                        AuditLogRow.target))).all()
     actor = f"tg:{get_settings().OWNER_TELEGRAM_ID}"
+    assert (actor, "hold.charge_refused", open_) in rows
     assert (actor, "hold.refund_refused", blocked) in rows
-    assert (actor, "hold.charge", open_) in rows
+    assert ("admin", "hold.charge_refused", open_) in rows
+    assert (actor, "hold.charge", "inv-7") in rows

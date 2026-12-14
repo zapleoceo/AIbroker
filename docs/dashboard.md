@@ -24,7 +24,7 @@ templates; `build_env` builds the Jinja environment; formatters live in web/form
 | Providers | `/dashboard/providers` (`providers_page`) | **Keys and Models merged into one page.** Toolbar: search (model id or provider), capability filter chips (`capability_filters`, derived from the registry: Chat, Structured, Vision, Voice (transcription and speech), Embeddings, Decisions), "Only with live keys", "Add key". Then one card per provider (`build_providers`; live keys first, then registry rank): free/paid badge, status dot, "N of M keys alive", paused / dead / disabled counts, aggregate quota-burn bar (`_quota_burn`), errors in the last hour. Two Alpine tabs per card, last tab (and collapsed state) remembered per provider in localStorage: **Models** (capability chips, copy-able pin id, price per token / per minute / free from `catalog.price_info`, 7-day p50 and success, `rotation` / `unrouted` hints, "N keys cooling") and **Keys** (status chip, cooldown countdown, a `model cooling` line per running `api_key_model_cooldowns` row, quota meters, last success/error; Test / Edit / Enable-Disable / Delete). Search or a capability filter shows only matching models and opens the Models tab; filters seed from `?q=&cap=&live=1`. Providers with no keys and no routed model fold under "Inactive providers". `/dashboard/keys` (`keys_page_moved`) and `/dashboard/models` (`models_page_moved`) answer 301 to it (query string kept, the old `provider` filter becomes `q`) |
 | Add/edit key drawer | `/dashboard/keys/new` (`key_new_form`), `/dashboard/keys/{id}/edit` (`key_edit_form`) | advanced quota overrides collapsed |
 | Audit log | `/dashboard/audit` | `audit_log`, actor/action filters, keyset paging |
-| Unknown holds | `/dashboard/holds` (`holds_page`, `dashboard_holds.py`; nav key `holds`, in the "More" sheet on phones) | paid calls whose provider outcome is unknown and whose money is still held: amount, project, kind, provider reference, job link, and an "estimate / not reconciled" chip once aged past 72 h. **Charge** and **Refund** buttons per hold; a disabled button shows why. Rules and ageing: [budget-reservations.md](budget-reservations.md#unknown-outcome-holds). Nothing is closed automatically |
+| Unknown holds | `/dashboard/holds` (`holds_page`, `dashboard_holds.py`; nav key `holds`, in the "More" sheet on phones) | paid calls whose provider outcome is unknown and whose money is still held: amount, project, kind, provider reference, job link, and an "estimate / not reconciled" chip once aged past 72 h. Per hold, a **Charge** and a **Refund** form (amount, currency `USD`, invoice or ticket reference), or a disabled button with the reason when that action is blocked. A provider reference blocks both at any age. Rules and ageing: [budget-reservations.md](budget-reservations.md#unknown-outcome-holds). Nothing is closed automatically |
 | Settings | `/dashboard/settings` (`settings_page`) | version, caps, links to `/docs` and `/v1/health`, language, logout |
 
 The header range picker (today / 7d / 30d / all / custom from-to) is one `DateRange`
@@ -44,13 +44,17 @@ path, else ignored) to land back on the page they came from.
 
 Unknown holds (`dashboard_holds.py`): `POST /dashboard/holds/{ref}/charge` and
 `POST /dashboard/holds/{ref}/refund`, where `ref` is the reservation id or `vivix-<job id>`.
-Same auth (owner session or `X-Admin-Key`) and same-origin (CSRF) check as the other dashboard
-POSTs; both are in the CSRF test's unsafe list. Each answers `303` back to `/dashboard/holds`
+Owner session only: a request with `X-Admin-Key` is refused, since the operator must be identified
+(`tg:<id>`). Same-origin (CSRF) check as the other dashboard POSTs; both are in the CSRF test's
+unsafe list. Form fields: `amount`, `currency` (only `USD`), `reference`; all validated server-side. Each answers `303` back to `/dashboard/holds`
 with a flash message. The hold is looked up fresh, so a stale page cannot close a hold that is
 already settled. Audit rows, actor `tg:<telegram id>` for the owner session or `admin` for the key:
 
-- `hold.charge` / `hold.refund`: on success; metadata `project_id`, `job_id`, `kind`, `amount_usd`.
-- `hold.charge_refused` / `hold.refund_refused`: on refusal; metadata `reason`.
+- `hold.charge` / `hold.refund`: on success, written in the same transaction as the money; target =
+  the reference (lower-cased); metadata holds the hold ref, job, project, amounts, currency,
+  reference and operator.
+- `hold.charge_refused` / `hold.refund_refused`: on refusal; metadata `reason`, plus the submitted
+  amount, currency and reference.
 
 The refusal rules and what each action does are in
 [budget-reservations.md](budget-reservations.md#unknown-outcome-holds).

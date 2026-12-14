@@ -115,7 +115,7 @@ Admin trail; rows are never updated, only deleted by retention (14 days for `cap
 | `metadata` | JSONB |
 | `ip` | best-effort, from `X-Forwarded-For` or `client.host` |
 
-Rows are never updated. Retention (`purge_old_logs`, `services/job_queue.py`) deletes `cap_block` rows after 14 days and every other row after 365 days; `usage_log` rows are deleted after 120 days.
+Rows are never updated. Retention (`purge_old_logs`, `services/job_queue.py`) deletes `cap_block` rows after 14 days and every other row after 365 days, except `hold.charge` and `hold.refund` rows, which are kept forever; `usage_log` rows are deleted after 120 days.
 
 ### `deep_jobs`
 

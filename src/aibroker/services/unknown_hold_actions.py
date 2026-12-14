@@ -1,9 +1,12 @@
 """An operator closes an unknown-outcome hold after checking the provider's invoice:
-charge = the held estimate becomes spend, refund = it is released. Never called
-automatically."""
+charge = the amount they confirm becomes spend, refund = the hold is released. Either way
+the hold, the job and the evidence change in one transaction under the budget lock. Never
+called automatically."""
 from __future__ import annotations
 
-from typing import Literal
+from datetime import UTC, datetime
+from decimal import Decimal
+from typing import Any
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -12,105 +15,136 @@ from aibroker.db.engine import get_session
 from aibroker.db.media_models import MediaDispatchRow
 from aibroker.db.models import ApiKeyRow, DeepJobRow
 from aibroker.providers.gemini_video import VideoRejected
-from aibroker.routing.cost_guard import release_cost
+from aibroker.routing.budget_ledger import lock_budget, refund_debit
 from aibroker.routing.selector import record_usage
-from aibroker.services.image_unknown import resolve_unknown_billed
-from aibroker.services.media_dispatch import MediaUnknown, resolve_unknown_without_submission
-from aibroker.services.unknown_holds import Hold, Reason, list_holds
+from aibroker.services.media_dispatch import RESOLVED_NO_SUBMISSION, MediaUnknown
+from aibroker.services.unknown_hold_confirmation import (
+    NOT_OPEN,
+    Action,
+    Confirmation,
+    HoldRefused,
+    check_reference_free,
+    confirm,
+    record,
+    replayed,
+)
+from aibroker.services.unknown_holds import Hold, list_holds, media_block
 from aibroker.services.vivix_billing import BrokerVivixStore
 from aibroker.services.vivix_service import VivixService
+from aibroker.services.vivix_store import Snapshot
 from aibroker.telemetry.request_context import job_request_id
 
-Action = Literal["charge", "refund"]
-EVIDENCE = "operator checked the provider invoice"
-NOT_OPEN: Reason = (
-    "This hold is already closed, or its job is still running.",
-    "Этот холд уже закрыт, или его задача ещё выполняется.")
 
-
-class HoldRefused(Exception):
-    def __init__(self, reason: Reason, hold: Hold | None = None) -> None:
-        super().__init__(reason[0])
-        self.hold = hold
+async def _open_receipt(s: AsyncSession, hold: Hold) -> tuple[MediaDispatchRow, DeepJobRow | None]:
+    """Re-read under the budget lock: the list the operator acted on may be stale."""
+    receipt = await s.get(MediaDispatchRow, hold.job_id)
+    job = await s.get(DeepJobRow, hold.job_id, with_for_update=True)
+    if (receipt is None or receipt.reservation_id != hold.ref or receipt.phase != "unknown"
+            or (job is not None and job.status in ("pending", "running"))):
+        raise HoldRefused(NOT_OPEN, hold)
+    if blocked := media_block(receipt, job, hold.kind):
+        raise HoldRefused(blocked, hold)
+    return receipt, job
 
 
 class _Charged:
-    """record_usage's dispatch hook: receipt and job change in the booking transaction."""
+    """record_usage's dispatch hook: receipt, job and evidence in the booking transaction."""
 
-    def __init__(self, hold: Hold, phase: str) -> None:
-        self.hold, self.phase = hold, phase
+    def __init__(self, hold: Hold, confirmed: Confirmation) -> None:
+        self.hold, self.confirmed = hold, confirmed
 
     async def finalize(self, s: AsyncSession, usage_id: int) -> None:
         receipt = await s.get(MediaDispatchRow, self.hold.job_id)
-        if receipt.phase == "settled" and receipt.usage_id == usage_id:
-            return    # a replay after a lost commit acknowledgement
-        if receipt.phase != self.phase or receipt.reservation_id != self.hold.ref:
-            raise MediaUnknown("hold already resolved")
+        if receipt.phase == "settled":
+            if receipt.usage_id == usage_id and await replayed(s, self.confirmed):
+                return
+            raise HoldRefused(NOT_OPEN, self.hold)
+        receipt, job = await _open_receipt(s, self.hold)
+        await record(s, self.hold, self.confirmed)
         receipt.phase, receipt.usage_id = "settled", usage_id
-        job = await s.get(DeepJobRow, self.hold.job_id, with_for_update=True)
-        if job is None:
-            return
-        if job.status in ("pending", "running"):    # a reconciliation pass took it meanwhile
-            raise MediaUnknown("the job is running again")
-        if job.capability != "speech":    # speech clients read the unknown state from the message
-            job.error_message = f"{job.capability} outcome resolved: billed ({EVIDENCE})"
+        # speech clients read the unknown state from the job's message
+        if job is not None and job.capability != "speech":
+            job.error_message = (f"{job.capability} outcome resolved: billed "
+                                 f"({self.confirmed.evidence})")
 
 
-async def _charge(hold: Hold) -> None:
-    if hold.kind == "image" and not hold.provider_ref:
-        await resolve_unknown_billed(hold.job_id, hold.project_id, EVIDENCE)
-        return
+async def _charge(hold: Hold, confirmed: Confirmation) -> None:
     async with get_session() as s:
-        receipt = await s.get(MediaDispatchRow, hold.job_id)
         job = await s.get(DeepJobRow, hold.job_id)
         key = await s.get(ApiKeyRow, hold.key_id)
     await record_usage(
         api_key_id=key.id, project_id=hold.project_id, lease_id=None, provider=key.provider,
         model=hold.model, capability=hold.kind,
         workflow=job.request.get("workflow") if job else None,
-        tokens_in=0, tokens_out=0, cost_usd=float(hold.amount), latency_ms=None, status="error",
-        error_kind="HoldCharged", http_status=None, request_id=job_request_id(hold.job_id),
-        reservation_id=hold.ref, media_dispatch=_Charged(hold, receipt.phase))
+        tokens_in=0, tokens_out=0, cost_usd=float(confirmed.amount), latency_ms=None,
+        status="error", error_kind="HoldCharged", http_status=None,
+        request_id=job_request_id(hold.job_id), reservation_id=hold.ref,
+        media_dispatch=_Charged(hold, confirmed))
 
 
-async def _refund(hold: Hold) -> None:
-    if hold.kind != "speech":
-        await resolve_unknown_without_submission(hold.job_id, hold.project_id, EVIDENCE)
-        return
-    # The job keeps `speech_outcome_unknown`: clients read its state from that message.
+async def _refund(hold: Hold, confirmed: Confirmation) -> None:
     async with get_session() as s:
-        key = await s.get(ApiKeyRow, hold.key_id)
-    await release_cost(api_key=key, reservation_id=hold.ref)
-    async with get_session() as s:
-        if (await s.get(BudgetReservationRow, hold.ref)).state != "released":
-            raise MediaUnknown("hold already settled")
+        await lock_budget(s)
+        row = await s.get(BudgetReservationRow, hold.ref)
+        if row is None or row.state != "held":
+            raise HoldRefused(NOT_OPEN, hold)
+        _receipt, job = await _open_receipt(s, hold)
+        await record(s, hold, confirmed)
+        await refund_debit(s, row)
+        row.state = "released"
+        if job is not None and job.capability != "speech":
+            job.error_message = f"{RESOLVED_NO_SUBMISSION} ({confirmed.evidence})"
+            job.completed_at = job.completed_at or datetime.now(UTC).replace(tzinfo=None)
 
 
-async def _close_vivix(hold: Hold, action: Action) -> None:
-    service = VivixService(BrokerVivixStore(), None)    # ledger only: no provider call
+class _ConfirmedVivixStore(BrokerVivixStore):
+    """Writes the evidence inside the ledger's settlement transaction."""
+
+    def __init__(self, hold: Hold, confirmed: Confirmation) -> None:
+        self.hold, self.confirmed, self.settled = hold, confirmed, False
+
+    async def after_settle(self, session: AsyncSession, old: Snapshot,
+                           body: dict[str, Any], amount: Decimal) -> None:
+        await record(session, self.hold, self.confirmed)
+        await super().after_settle(session, old, body, amount)
+        self.settled = True
+
+
+async def _close_vivix(hold: Hold, confirmed: Confirmation) -> None:
+    store = _ConfirmedVivixStore(hold, confirmed)
+    service = VivixService(store, None)    # ledger only: no provider call
     ids = {"job_id": str(hold.job_id), "project_id": str(hold.project_id)}
-    snapshot = await service.store.load(**ids)
+    snapshot = await store.load(**ids)
+    if snapshot.body.get("task_id"):
+        raise HoldRefused(NOT_OPEN, hold)
     if snapshot.body["state"] == "submitting":
-        await service.recover_submission(**ids, evidence=EVIDENCE)
-    await service.reconcile(**ids, evidence=EVIDENCE,
-                            actual_usd=str(hold.amount) if action == "charge" else "0")
+        await service.recover_submission(**ids, evidence=confirmed.evidence)
+    await service.reconcile(**ids, evidence=confirmed.evidence, actual_usd=str(confirmed.amount))
+    if not store.settled:    # settled earlier by someone else with the same figures
+        raise HoldRefused(NOT_OPEN, hold)
 
 
-async def close_hold(ref: str, action: Action) -> Hold:
-    """Charge or refund one listed hold; HoldRefused says why not."""
+async def close_hold(ref: str, action: Action, *, operator: int | None, amount: str,
+                     currency: str, reference: str,
+                     ip: str | None = None) -> tuple[Hold, Confirmation]:
+    """Charge or refund one listed hold on the operator's confirmation; HoldRefused says
+    why not. Nothing changes on a refusal."""
+    confirmed = confirm(action, operator=operator, amount=amount, currency=currency,
+                        reference=reference, ip=ip)
     hold = next((h for h in await list_holds() if h.ref == ref), None)
     if hold is None:
         raise HoldRefused(NOT_OPEN)
     blocked = hold.charge_blocked if action == "charge" else hold.refund_blocked
     if blocked:
         raise HoldRefused(blocked, hold)
+    await check_reference_free(confirmed)
     try:
         if hold.kind == "vivix":
-            await _close_vivix(hold, action)
+            await _close_vivix(hold, confirmed)
         elif action == "charge":
-            await _charge(hold)
+            await _charge(hold, confirmed)
         else:
-            await _refund(hold)
+            await _refund(hold, confirmed)
     except (MediaUnknown, VideoRejected, ValueError) as exc:
         raise HoldRefused((str(exc), str(exc)), hold) from exc
-    return hold
+    return hold, confirmed

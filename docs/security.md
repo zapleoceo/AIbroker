@@ -44,7 +44,8 @@ Audit rows with actor `signup` come from the removed public registration and are
 `audit_log` rows are never updated. They are deleted only by retention:
 `purge_old_logs` (`services/job_queue.py`) drops `cap_block` rows after 14 days
 (`AUDIT_CAPBLOCK_RETENTION_DAYS`) and every other row after 365 days
-(`AUDIT_RETENTION_DAYS`); `usage_log` rows go after 120 days
+(`AUDIT_RETENTION_DAYS`), except `hold.charge` and `hold.refund` rows: the closing evidence of an
+unknown-outcome hold is kept forever; `usage_log` rows go after 120 days
 (`USAGE_RETENTION_DAYS`).
 
 ## Key leak response runbook

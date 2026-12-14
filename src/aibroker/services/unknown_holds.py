@@ -1,9 +1,10 @@
 """Money holds whose provider outcome is unknown: the list and its ageing.
 
 Such a hold stays `held`, so every cap keeps counting it, until an operator charges or
-refunds it (unknown_hold_actions). Nothing here moves money. Ageing is derived, not stored:
-AGE_AFTER after the call a hold reads "estimate / not reconciled", and that transition is
-written to audit_log once. docs/budget-reservations.md.
+refunds it (unknown_hold_actions). Nothing here moves money. Ageing is a label only, derived
+and not stored: AGE_AFTER after the call a hold reads "estimate / not reconciled", and that
+transition is written to audit_log once. It never changes what may be done with the hold.
+docs/budget-reservations.md.
 """
 from __future__ import annotations
 
@@ -21,7 +22,6 @@ from aibroker.db.models import ApiKeyRow, AuditLogRow, DeepJobRow, ProjectRow
 from aibroker.db.vivix_models import VivixJobRow
 from aibroker.providers.registry import model_spec
 from aibroker.services.media_dispatch import (
-    RECONCILIATION_REQUIRED,
     _provider_may_have_accepted,
     job_allows_resolution,
 )
@@ -49,19 +49,15 @@ JOB_NOT_FAILED: Reason = (
     "The job did not end in error, so the resolution path refuses it.",
     "Задача не завершилась ошибкой, поэтому закрытие отклоняется.")
 ACCEPTED: Reason = (
-    "A kept provider response shows the submission was accepted: releasing would drop a "
-    "billed generation. Reconcile with the provider, or charge it.",
-    "Сохранённый ответ провайдера показывает, что запрос принят: возврат потерял бы "
-    "оплаченную генерацию. Сверьте с провайдером или спишите.")
+    "A kept provider response shows the submission was accepted: reconcile with the "
+    "provider first. It cannot be charged or refunded here.",
+    "Сохранённый ответ провайдера показывает, что запрос принят: сначала сверка с "
+    "провайдером. Списать или вернуть здесь нельзя.")
 HAS_RECEIPT: Reason = (
-    "The provider accepted this submission (it has a reference): it must be reconciled, "
-    "not released.",
-    "Провайдер принял запрос (есть его идентификатор): нужна сверка, а не возврат.")
-RECONCILE_FIRST: Reason = (
-    "Reconcile it instead (POST /admin/media/jobs/{id}/reconcile): that fetches the result "
-    "and books the real cost. Charging opens up 72 h after the call.",
-    "Сначала сверка (POST /admin/media/jobs/{id}/reconcile): она заберёт результат и запишет "
-    "фактическую цену. Списание откроется через 72 ч после вызова.")
+    "The provider accepted this call (there is a provider reference): reconcile it first "
+    "(POST /admin/media/jobs/<job id>/reconcile). It cannot be charged or refunded here.",
+    "Провайдер принял запрос (есть его идентификатор): сначала сверка "
+    "(POST /admin/media/jobs/<job id>/reconcile). Списать или вернуть здесь нельзя.")
 
 
 @dataclass(frozen=True)
@@ -92,29 +88,19 @@ def _media_kind(receipt: MediaDispatchRow, job: DeepJobRow | None) -> str:
     return next((k for k in _KINDS if spec and k in spec.capabilities), "unknown")
 
 
-def _media_blocks(receipt: MediaDispatchRow, job: DeepJobRow | None, kind: str, *,
-                  has_key: bool, has_project: bool,
-                  aged: bool) -> tuple[Reason | None, Reason | None]:
-    """(why not charge, why not refund); None = allowed."""
+def media_block(receipt: MediaDispatchRow, job: DeepJobRow | None,
+                kind: str) -> Reason | None:
+    """Why this media hold can be neither charged nor refunded; None = it can. A provider
+    reference always blocks: such a call is reconciled, whatever its age."""
     if kind not in _KINDS:
-        return UNIDENTIFIED, UNIDENTIFIED
-    if not has_key:
-        return NO_KEY, NO_KEY
-    charge = None if has_project else NO_PROJECT
+        return UNIDENTIFIED
     if receipt.provider_id:
-        reconcilable = (job is not None and job.status == "error"
-                        and job.error_message == RECONCILIATION_REQUIRED)
-        return charge or (RECONCILE_FIRST if reconcilable and not aged else None), HAS_RECEIPT
-    if kind == "speech":
-        return charge, None
-    refund = None
-    if not job_allows_resolution(job, receipt, kind):
-        refund = JOB_NOT_FAILED
-        if kind == "image":          # image charge goes through the same job check
-            charge = charge or JOB_NOT_FAILED
-    elif job is not None and _provider_may_have_accepted(job.result_meta):
-        refund = ACCEPTED
-    return charge, refund
+        return HAS_RECEIPT
+    if job is not None and _provider_may_have_accepted(job.result_meta):
+        return ACCEPTED
+    if kind != "speech" and not job_allows_resolution(job, receipt, kind):
+        return JOB_NOT_FAILED
+    return None
 
 
 async def _media_holds(names: dict[int, str], keys: set[int]) -> list[Hold]:
@@ -133,15 +119,13 @@ async def _media_holds(names: dict[int, str], keys: set[int]) -> list[Hold]:
         since = receipt.claim
         if since is None or since.date() > hold.day:
             since = datetime.combine(hold.day, time.min)
-        aged = _is_aged(since)
-        charge, refund = _media_blocks(
-            receipt, job, kind, has_key=receipt.key_id in keys,
-            has_project=receipt.project_id in names, aged=aged)
+        refund = media_block(receipt, job, kind) if receipt.key_id in keys else NO_KEY
+        charge = refund or (None if receipt.project_id in names else NO_PROJECT)
         out.append(Hold(
             ref=hold.id, job_id=receipt.job_id, project_id=receipt.project_id,
             project=names.get(receipt.project_id, f"#{receipt.project_id}"), kind=kind,
             model=receipt.model, amount=hold.amount, since=since,
-            provider_ref=receipt.provider_id, aged=aged, key_id=receipt.key_id,
+            provider_ref=receipt.provider_id, aged=_is_aged(since), key_id=receipt.key_id,
             charge_blocked=charge, refund_blocked=refund))
     return out
 
@@ -163,7 +147,9 @@ async def _vivix_holds(names: dict[int, str], keys: set[int]) -> list[Hold]:
             continue
         pid = int(r.project_id)
         since = (job.started_at or job.created_at) if job is not None else None
-        blocked = NO_KEY if r.api_key_id not in keys else None if pid in names else NO_PROJECT
+        blocked = (HAS_RECEIPT if r.body.get("task_id") else
+                   NO_KEY if r.api_key_id not in keys else
+                   None if pid in names else NO_PROJECT)
         out.append(Hold(
             ref=f"vivix-{r.id}", job_id=int(r.id), project_id=pid,
             project=names.get(pid, f"#{pid}"), kind="vivix", model=r.body.get("model"),
