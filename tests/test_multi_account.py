@@ -450,10 +450,10 @@ def test_policy_keeps_the_listed_account_order(monkeypatch):
 # --- /v1/jobs -----------------------------------------------------------------------------------
 
 
-def _submit(plain: str):
+def _submit(plain: str, content: str = "hi"):
     return TestClient(app).post(
         "/v1/jobs?capability=chat:fast", headers={"X-Project-Key": plain},
-        json={"model": f"claude-sub/{MODEL}", "messages": [{"role": "user", "content": "hi"}]})
+        json={"model": f"claude-sub/{MODEL}", "messages": [{"role": "user", "content": content}]})
 
 
 async def _account_of(job_id: int) -> str:
@@ -484,10 +484,33 @@ async def test_jobs_submit_follows_policy_order_then_skips_a_paused_account(monk
     first_id = first.json()["job_id"]
     assert await _account_of(first_id) == "owner"
     await park_for_quota(first_id, _now() + timedelta(hours=2))
-    second = _submit(plain)
+    assert _submit(plain).json()["job_id"] == first_id   # the same request is already queued
+    second = _submit(plain, "another request")
     assert second.status_code == 202, second.text
     assert await _account_of(second.json()["job_id"]) == "claude-2"
     assert await _account_of(first_id) == "owner"     # the parked run never moves
+
+
+async def test_jobs_resubmit_is_one_run_whichever_account_the_broker_picks(monkeypatch, _jobs_env):
+    pid, plain = await _project()
+    _policy(monkeypatch, ["owner", "claude-2"])
+    monkeypatch.setattr(proxy, "pick_account", AsyncMock(side_effect=["owner", "claude-2", "claude-2"]))
+    first_id = _submit(plain).json()["job_id"]
+    again = _submit(plain)
+    assert again.status_code == 202, again.text
+    assert again.json()["job_id"] == first_id
+    assert await _account_of(first_id) == "owner"
+    assert _submit(plain, "another request").json()["job_id"] != first_id
+    async with get_session() as s:
+        stored = (await s.execute(select(DeepJobRow.id).where(DeepJobRow.project_id == pid))).all()
+    assert len(stored) == 2
+
+
+async def test_an_account_the_client_names_stays_part_of_the_dedup():
+    pid, _ = await _project()
+    first = await _run(pid, "owner")
+    assert await _run(pid, "owner") == first
+    assert await _run(pid, "claude-2") != first
 
 
 async def test_jobs_submit_refuses_when_every_candidate_is_excluded(monkeypatch, _jobs_env):

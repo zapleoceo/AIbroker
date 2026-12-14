@@ -424,6 +424,13 @@ Best-effort, not a uniqueness constraint (two truly simultaneous identical
 submits can still both insert). Client contract: resubmitting is harmless —
 you'll get back the in-flight `job_id`; just poll it. A request that carries an
 `Idempotency-Key` (below) opts OUT of this dedup.
+For subscription pins (`claude-sub/…`, `codex-sub/…`) the dedup compares the client's request, not the
+account the broker picks: an identical resubmit within the window returns the in-flight `job_id` whatever
+account the broker would choose now, including a job parked waiting for quota on its account. A keyless
+submit can also return an identical job that was submitted with an `Idempotency-Key`.
+Rollout: keyless subscription jobs stored before the deploy carry the old hash (which included the picked
+account). They never cause a `409`; an identical resubmit of one still in flight at deploy time can create
+one extra run, only within the 30-minute window after deploy. Stored keyed jobs are unaffected.
 
 #### Subscription-first projects (2026-11-26)
 
@@ -481,7 +488,8 @@ The canonical payload is the stored request: `model`, capability, `messages`, `m
 headers and timestamps are excluded, so re-sending with another trace id is still a replay (the stored job
 keeps its original trace). Two simultaneous submits with one key race on the unique index; the loser gets
 the winner's job (`200` replay) or the `409`. For subscription pins (`claude-sub/…`, `codex-sub/…`) the
-payload compared is the client's request, so the account the broker picks never causes a `409`.
+payload compared is the client's request, so the account the broker picks never causes a `409` (the keyless
+in-flight dedup compares it the same way, see the in-flight dedup paragraph above).
 Equivalent requests hash equally: omitted fields and their explicit defaults (`max_tokens`, `temperature`, `model: null`)
 and `null`-valued message keys (`tool_calls: null`) are the same payload. A known key is answered right after the
 scope and project checks, **before** pin validation and the subscription availability/verification checks, so a
