@@ -283,7 +283,17 @@ broker finishes its fallback chain). See `docs/api.md`.
   `UPDATE … WHERE id IN (SELECT … FOR UPDATE SKIP LOCKED) RETURNING <explicit
   column list>` (`_JOB_COLUMNS`, guarded by a test against the model), so the
   workers never double-claim — flips them to `running`, and runs each through
-  the SAME `run_chat` the sync path uses. On success → `done`; the client's
+  the SAME `run_chat` the sync path uses. Before running a claimed job the dispatcher checks that its project
+  is still active (`services/project_gate.py`); a deactivated or deleted project ends the job
+  `project_disabled` with no provider call, and `run_attempt` re-checks before each provider attempt of a
+  queued job. The check is `project_enabled` (the live `is_active` flag; a missing project counts as disabled).
+  `queued_job()` marks the attempts made for a queued job, and `check_queued_attempt`, called by `run_attempt`,
+  raises `ProjectDisabled` for such an attempt. The dispatcher returns the request-cap unit through
+  `return_request` (in `services/request_cap.py`) when the job never reached a provider. A job whose call went
+  out is never reported as `project_disabled` (see [budget-reservations.md](budget-reservations.md));
+  `is_disabled` and `QueuedJob` / `note_call_sent` in the same module carry that state, and
+  `SENT_CALL_NOT_RETRIED` names the failed-sent case. The LLM dispatcher's `fail_disabled_project_runs`
+  (`agent/runs.py`) ends pending agent runs of disabled projects. On success → `done`; the client's
   next `GET /v1/jobs/{id}` poll reads the result row from Postgres (works on
   whichever worker answers).
   *Slot refill:* every in-flight job task carries a done-callback that sets the
@@ -312,12 +322,12 @@ broker finishes its fallback chain). See `docs/api.md`.
     (`job_queue._max_worker_deaths`, counted in `deep_jobs.worker_deaths`): video and image use
     `VIDEO_MAX_RETRIES` and `IMAGE_MAX_RETRIES` (2), transcription `_TRANSCRIPTION_MAX_WORKER_DEATHS`
     (2), and everything else `JOB_MAX_RETRIES` (8). Capacity waits and failed attempts do not
-    count. A graceful shutdown counts only when it interrupts a paid provider call (paid-tier key,
+    count. A paid image call that times out (`ImagePaidTimeout`) is not counted here: it ends in `error` with `IMAGE_UNKNOWN` and is never re-run (see api.md, image section). A graceful shutdown counts only when it interrupts a paid provider call (paid-tier key,
     or a free key on a paid OpenRouter model) that was still in flight, or had answered without its
     result being stored: past the cap the job ends in `error` ("gave up after repeated interruptions
     of a paid call"), and a job with `cancel_requested` is not ended this way. Free-key calls, jobs
     that never reached a provider and paid calls that had already failed with an error are not
-    counted; video calls under the media_dispatch fence follow the receipt rules. The flag is `PaidCall.sent` (dataclass in `services/attempt.py`): `run_attempt` sets it when a paid call goes out and resets it if the call ends in an error; `release_claimed_jobs()` reads it at shutdown. A stale reclaim still bumps `retry_count`, so the failed-attempt caps
+    counted (a timed-out paid image call ends with a held budget instead, see above); video calls under the media_dispatch fence follow the receipt rules. The flag is `PaidCall.sent` (dataclass in `services/attempt.py`): `run_attempt` sets it when a paid call goes out and resets it if the call ends in an error, unless the error has `may_still_bill` (a timed-out image call: no answer, but the provider may charge); `release_claimed_jobs()` reads it at shutdown. A stale reclaim still bumps `retry_count`, so the failed-attempt caps
     and the final paid-tier retry are unchanged. A video job with a known provider receipt past
     the video cap is parked for manual reconciliation, not reclaimed.
   - *Maintenance sweeps are isolated.* Stale requeue, job retention, speech audio purge and log

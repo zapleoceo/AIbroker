@@ -110,6 +110,29 @@ def schema_violation(tools: list[dict[str, Any]], name: str, arguments: Any) -> 
     return "; ".join(parts)
 
 
+async def next_call_id(run_id: int, fences: tuple[Lease, ...] = ()) -> str:
+    """The next Broker call id `call_claude_<run>_<n>`, unique over ALL attempts of the run: n is
+    kept on the job, because the CLI turn starts again after a quota wait. A call rejected for its
+    arguments uses up its id too."""
+    prefix = f"call_claude_{run_id}_"
+    async with get_session() as s:
+        for lease in fences:
+            await check_fence(s, lease)
+        job = (await s.execute(select(DeepJobRow).where(DeepJobRow.id == run_id)
+                               .with_for_update())).scalar_one_or_none()
+        if job is None or job.status != "running":
+            raise ClientToolConflict("job is not running")
+        meta = dict(job.result_meta or {})
+        # the history also covers a run that was parked before the counter existed
+        used = [int(item["call_id"].removeprefix(prefix))
+                for item in meta.get("client_tool_history") or []
+                if item["call_id"].startswith(prefix)]
+        number = max([meta.get("client_tool_seq", 0), *used]) + 1
+        meta["client_tool_seq"] = number
+        job.result_meta = meta
+    return f"{prefix}{number}"
+
+
 async def publish_call(run_id: int, call_id: str, name: str, arguments: Any,
                        fences: tuple[Lease, ...] = ()) -> None:
     """Expose a validated App Server callback only on this running subscription job."""
