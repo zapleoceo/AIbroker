@@ -326,6 +326,11 @@ class AgentRunRow(Base):
     The queue row owns status/result/retention; this row owns what only an
     agent run has (see docs/agent-runs.md)."""
     __tablename__ = "agent_runs"
+    __table_args__ = (     # migration 017
+        Index("ux_agent_runs_idem", "project_id", "idempotency_key", unique=True,
+              postgresql_where=text("idempotency_key IS NOT NULL"),
+              sqlite_where=text("idempotency_key IS NOT NULL")),
+    )
 
     run_id: Mapped[int] = mapped_column(
         BigInteger().with_variant(Integer, "sqlite"),

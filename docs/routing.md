@@ -1109,6 +1109,11 @@ returns the scope the **project** must hold and the **key** must carry.
 > for the process, and submits fall back to plain (duplicate-tolerant)
 > inserts — no 500s.
 >
+> **Atomic on PostgreSQL (same release).** The lock-free look above is only a fast path. The
+> insert transaction then takes `pg_advisory_xact_lock(0x5B5D, hashtext(payload_hash))`, looks
+> again, and inserts only if no identical in-flight job appeared. Simultaneous identical submits
+> therefore yield one job. SQLite (tests) has no such lock.
+>
 > **cloudflare tried in `vision`, then pulled the SAME DAY (2026-07-04).**
 > Confirmed live (real token + account ID, 200 OK) against a garbage-bytes
 > probe — but that only proved auth+connectivity. A follow-up test with a
