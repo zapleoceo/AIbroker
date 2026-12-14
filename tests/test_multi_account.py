@@ -580,7 +580,7 @@ async def _submit_twice_at_once(plain: str) -> list[int]:
     return [r.json()["job_id"] for r in replies]
 
 
-@pytest.mark.skipif(not ON_POSTGRES, reason="needs a Postgres advisory lock")
+@pytest.mark.skipif(not ON_POSTGRES, reason="needs a Postgres row lock")
 async def test_concurrent_resubmits_create_one_run(monkeypatch, _jobs_env):
     pid, plain = await _project()
     _policy(monkeypatch, ["owner", "claude-2"])

@@ -8,7 +8,7 @@ from __future__ import annotations
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
-from sqlalchemy import select, text
+from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import defer
@@ -40,7 +40,6 @@ from aibroker.services.request_cap import admit_keyed_request
 from aibroker.services.subscription_primary import revert_to_api, without_fallback_request
 
 IN_FLIGHT = ("pending", "running")
-_DEDUP_LOCK_NS = 0x5B5D   # two-int advisory lock: (namespace, project id)
 
 
 class RunConflict(Exception):
@@ -100,10 +99,10 @@ async def _find_inflight_by_account_hash(s: AsyncSession, project_id: int, capab
 
 
 async def _lock_dedup(s: AsyncSession, project_id: int) -> None:
-    """Make the project's keyless "look, then insert" atomic until this transaction ends."""
-    if s.bind.dialect.name == "postgresql":   # pragma: no cover — Postgres-only lock
-        await s.execute(text("SELECT pg_advisory_xact_lock(:ns, :k)"),
-                        {"ns": _DEDUP_LOCK_NS, "k": project_id})
+    """Make the project's keyless "look, then insert" atomic: FOR NO KEY UPDATE on the project
+    row until this transaction ends (safe under transaction pooling; a no-op on SQLite)."""
+    await s.execute(select(ProjectRow.id).where(ProjectRow.id == project_id)
+                    .with_for_update(key_share=True))
 
 
 async def _find_duplicate(s: AsyncSession, project_id: int, capability: str, phash: str,
