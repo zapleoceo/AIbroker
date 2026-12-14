@@ -143,6 +143,8 @@ deletes old rows from the broker database:
 because the monthly caps add up the current month's `usage_log` rows. Deleting a `deep_jobs` row
 cascades to `agent_runs`, their events and `deep_job_files`.
 
+Unknown media outcomes do not stop this. The script deletes an unknown image or video job's row like any other finished job, because `media_dispatch` has no foreign key to `deep_jobs`. The receipt and its budget hold survive and are resolved from the admin routes without the job row (`job_allows_resolution`, see api.md); the operator needs the job id and project id, from the server log warning, the audit log or the `media_dispatch` table.
+
 Consequence: `GET /v1/usage` and the dashboard show no history older than the retention window.
 Caps are unaffected: they read the current day and month and the request counter.
 
@@ -183,6 +185,13 @@ The script vacuums with `PARALLEL 0`: parallel vacuum workers do not fit the con
 The older host cron job that prunes `done`/`error` `deep_jobs` after 7 days (see "Job retention")
 is separate. This script does not replace it.
 
+### Host cron jobs
+
+The host runs a few jobs outside docker compose (job pruning, log retention, CLI transcript expiry).
+They are set up by hand on the server.
+A deploy does not install them.
+The file `infra/host/cron-jobs.example` is a disabled, comment-only example.
+
 ## Graceful shutdown returns in-flight jobs (2026-10-13)
 
 A deploy recreates `aibroker-api`. Before this, a job it was executing stayed
@@ -205,7 +214,7 @@ stored, the release also increments `worker_deaths` (the counter of the stale re
 035). Past the per-capability cap (video, image and transcription 2, others `JOB_MAX_RETRIES`) the job
 ends in `error` with "gave up after repeated interruptions of a paid call" instead of being released;
 a job with `cancel_requested` is not ended this way. A job that never reached a provider, a free-key
-call and a paid call that had already failed with an error are not counted. Video calls under the
+call and a paid call that had already failed with an error are not counted, except a timed-out paid image call (`ImagePaidTimeout`): it may still have been billed, so a shutdown that cancels before the job is closed counts it (the job then ends `unknown`, see api.md). Video calls under the
 media_dispatch fence follow the receipt rules unchanged.
 
 Shutdown budget (SIGKILL arrives `stop_grace_period` after SIGTERM, so the whole
@@ -687,7 +696,7 @@ Capacity: the codex lane is shared, with concurrency `AGENT_CONCURRENCY_CODEX` (
 
 Lane share: `max_concurrent` (default 2) caps how many of a project's subscription-first runs may be queued or running in the codex lane. At the cap the job goes straight to the API walk and the log says `lane share full`. vera (project 2) uses the default 2 of the 10 slots. The other projects' observed 7-day peak was 8 concurrent codex runs (project 21 up to 8, project 7 at 1), so vera takes the remaining 2 slots, which the others never used even at their peak. Two slots at about 4 runs/min each is about 8 jobs/min (about 480/h), against vera's roughly 50/h average; bursts of up to about 64/min overflow straight to Gemini.
 
-Slot wait: `queue_timeout_s` (default 20) is how long a handed-off run may stay `pending` without a codex worker slot before `expire_overdue()` times it out and the job goes back to the API walk. `expire_overdue()` runs every 5 s in the LLM dispatcher loop (`_sweep_subscription_first`), works with no agent worker alive, does no query while `SUBSCRIPTION_PRIMARY` is empty, and only reads pending `agent:codex` rows of the configured projects. Worst case before the Gemini fallback starts: about `queue_timeout_s` + up to ~10 s (sweep every 5 s, dispatcher idle up to ~5 s), i.e. about 20-30 s with the default 20 s.
+Slot wait: `queue_timeout_s` (default 20) is how long a handed-off run may stay `pending` without a codex worker slot before `expire_overdue()` times it out and the job goes back to the API walk. `expire_overdue()` runs every 5 s in the LLM dispatcher loop (`_sweep_subscription_first`), works with no agent worker alive, runs even while `SUBSCRIPTION_PRIMARY` is empty, and acts only on pending subscription-first `agent:codex` rows of any project. A job whose project was removed from `SUBSCRIPTION_PRIMARY` uses the default 20 s. Worst case before the Gemini fallback starts: about `queue_timeout_s` + up to ~10 s (sweep every 5 s, dispatcher idle up to ~5 s), i.e. about 20-30 s with the default 20 s. A pending run of an inactive or missing project is not sent back: it ends with `project_disabled` instead.
 
 Baseline before vera's Sol traffic (2026-11-19 to 2026-11-26 16:16 UTC): codex queue wait for project 21 p50 22.7 s, p95 133.3 s; project 7 p50 0.0 s, p95 0.1 s; projects 11, 12 and 13 had no codex runs.
 
@@ -701,7 +710,7 @@ Activation for vera (project 2) on prod, all chat lanes (owner decision 2026-11-
 4. Set `AGENT_CODEX_PAID_CONTINUATION_VERIFIED_OFF=true` in the server `.env` (the same value the codex worker uses). `docker-compose.yml` passes it to the `api` service as well as `agent-worker-codex`; the `api` container must be recreated on deploy so it reads the value.
 5. Set `SUBSCRIPTION_PRIMARY={"2":{"model":"codex-sub/gpt-6.1-sol","capabilities":["chat:fast","chat:smart","chat:sales","chat:code","chat:edit","structured","prefilter","translate"],"max_concurrent":2,"queue_timeout_s":20}}` in the server `.env`, then recreate the services that read it, as for any `.env` change.
 
-Rollback: set `SUBSCRIPTION_PRIMARY={}` and recreate the same services. Jobs already handed off finish on their subscription run or fall back to the API walk, because the fallback is recorded on each job.
+Rollback: set `SUBSCRIPTION_PRIMARY={}` and recreate the same services. A handed-off run that a codex worker has claimed finishes there, or falls back to the API walk if it fails. One still `pending` after the default 20 s goes back to the API walk, unless its project is inactive or missing: then it ends with `project_disabled`. The fallback is recorded on each job.
 
 ## Subscription live-test evidence (2026-10-13)
 

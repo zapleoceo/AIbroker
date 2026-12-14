@@ -106,6 +106,12 @@ async def advance(session_id: int, expect: tuple[str, ...], **values: object) ->
     return await _swap(session_id, expect, **values)
 
 
+async def is_over(session_id: int) -> bool:
+    """True when the session was cancelled, replaced or already finished."""
+    row = await get_login(session_id)
+    return row is None or row.state not in ACTIVE
+
+
 async def take_code(session_id: int) -> str | None:
     """The sealed code, removed from the row in the same swap that hands it over."""
     row = await get_login(session_id)

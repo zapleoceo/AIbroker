@@ -19,7 +19,7 @@ There is no public registration. The owner creates every project key, in the das
 The owner sets the limits on each key:
 
 - **Cost caps.** `daily_cost_cap_usd = 0` means *free providers only*: a paid-tier key is refused unless the model is registry-known free (an unpriced model counts as paid). Free-tier and `trial` keys are unaffected. `0` is not "unlimited"; `NULL` is.
-- **Lifetime request cap.** `total_request_cap` is a lifetime count of **client requests**, however many providers the broker tries behind each one. Synchronous calls (`/v1/embed`, `/v1/decisions`, `/v1/speech`, `/v1/transcribe`, and the speech stream and live routes) count once admitted, even if the provider then fails. Queued submits (`/v1/jobs`, including subscription model pins, `/v1/deep`, `/v1/transcribe/jobs`, `/v1/speech/jobs`, `/v1/video/jobs` including Vivix, and `/v1/images/jobs`) count only when the submit creates a new job, charged in the same transaction as the job insert. A refused submit (400, 403, 409 including `idempotency_key_conflict`, 429) creates nothing and returns its error. `Idempotency-Key` replays and deduplicated resubmits of an identical in-flight job are free and return the existing job even when the cap is spent. Polling (`GET /v1/jobs/{id}`), `/v1/models` and requests rejected for scope or body errors are free. `NULL` = unlimited. Once the cap is spent, later counted calls get `429` with the body `{"error": "request_cap_exhausted", "limit": 100, "used": 100, "message": "..."}`. A raised cap takes effect on the next request.
+- **Lifetime request cap.** `total_request_cap` is a lifetime count of **client requests**, however many providers the broker tries behind each one. Synchronous calls (`/v1/embed`, `/v1/decisions`, `/v1/speech`, `/v1/transcribe`, and the speech stream and live routes) count once admitted, even if the provider then fails. Queued submits (`/v1/jobs`, including subscription model pins, `/v1/deep`, `/v1/transcribe/jobs`, `/v1/speech/jobs`, `/v1/video/jobs` including Vivix, and `/v1/images/jobs`) count only when the submit creates a new job, charged in the same transaction as the job insert. A refused submit (400, 403, 409 including `idempotency_key_conflict`, 429) creates nothing and returns its error. `Idempotency-Key` replays and deduplicated resubmits of an identical in-flight job are free and return the existing job even when the cap is spent. Polling (`GET /v1/jobs/{id}`), `/v1/models` and requests rejected for scope or body errors are free. `NULL` = unlimited. Once the cap is spent, later counted calls get `429` with the body `{"error": "request_cap_exhausted", "limit": 100, "used": 100, "message": "..."}`. A raised cap takes effect on the next request. A queued job that ends `project_disabled` (see the `project_disabled` error code below) gives its unit back only if no provider was ever tried: not requeued, no worker death, no subscription attempt, nothing submitted, and for an agent run that never started. Otherwise the unit is kept. The job row does not record whether it was charged, so a cap first set after the submit is credited too.
 
 Projects created through the former public registration keep working with their stored caps and are otherwise ordinary projects.
 
@@ -420,10 +420,16 @@ body) submitted within **30 minutes** while the prior job is still
 `pending` or `running` returns the SAME `job_id` — the client's resubmit
 storm collapses onto one job it just keeps polling. A `done`/`error`/`cancelled` job
 never dedups: after a failure a resubmit legitimately means "retry".
-Best-effort, not a uniqueness constraint (two truly simultaneous identical
-submits can still both insert). Client contract: resubmitting is harmless —
+For plain jobs this is best-effort, not a uniqueness constraint (two truly simultaneous identical
+submits can still both insert). Subscription pins (`claude-sub/...`, `codex-sub/...`) are atomic on PostgreSQL. Client contract: resubmitting is harmless —
 you'll get back the in-flight `job_id`; just poll it. A request that carries an
 `Idempotency-Key` (below) opts OUT of this dedup.
+For subscription pins (`claude-sub/…`, `codex-sub/…`) the dedup compares the client's request, not the
+account the broker picks: an identical resubmit within the window returns the in-flight `job_id` whatever
+account the broker would choose now, including a job parked waiting for quota on its account. A keyless
+submit can also return an identical job that was submitted with an `Idempotency-Key`.
+Keyless subscription jobs stored before this change carry a hash that included the account the broker picked.
+When the new comparison finds no in-flight job, the broker also rebuilds that old hash with each in-flight job's own account and returns the matching `job_id`, so a request accepted before the deploy and resubmitted after it does not run a second time (within the usual 30-minute in-flight window). This fallback is permanent, not a temporary rollout switch, and it applies only to keyless subscription pins.
 
 #### Subscription-first projects (2026-11-26)
 
@@ -481,7 +487,8 @@ The canonical payload is the stored request: `model`, capability, `messages`, `m
 headers and timestamps are excluded, so re-sending with another trace id is still a replay (the stored job
 keeps its original trace). Two simultaneous submits with one key race on the unique index; the loser gets
 the winner's job (`200` replay) or the `409`. For subscription pins (`claude-sub/…`, `codex-sub/…`) the
-payload compared is the client's request, so the account the broker picks never causes a `409`.
+payload compared is the client's request, so the account the broker picks never causes a `409` (the keyless
+in-flight dedup compares it the same way, see the in-flight dedup paragraph above).
 Equivalent requests hash equally: omitted fields and their explicit defaults (`max_tokens`, `temperature`, `model: null`)
 and `null`-valued message keys (`tool_calls: null`) are the same payload. A known key is answered right after the
 scope and project checks, **before** pin validation and the subscription availability/verification checks, so a
@@ -542,13 +549,33 @@ lacks `llm:agent`. No new scope or key is needed — the ordinary `X-Project-Key
 | `subscription_disabled` | the provider account's organisation disabled subscription access (owner action needed) |
 | `auth_refresh_failed` | the CLI could not refresh its login token (transient; retry) |
 | `quota_exhausted` | usage limit hit and the reset is past the job's deadline |
+| `project_disabled` | the project is inactive or missing; a pending subscription-first run ends here instead of going back to the API walk |
 | `tool_call_expired` | no tool result arrived within `AGENT_TOOL_WAIT_S` |
 | `tool_not_called` | `tool_choice` required a tool, the model answered without one (after the reminders) |
 | `worker_restarted` | the worker died mid-run (found stale after wall timeout + grace) |
 | `capacity_busy` | the run could not start (session / auth-gate lease) after its requeue cap |
+| `project_disabled` | the project was deactivated or deleted after the submit, before any provider call was sent (see below) |
+| `sent_call_not_retried` | the project was disabled after a provider call went out and that call failed (or the worker died mid-run): it may be billed; not retried, request unit kept (`SENT_CALL_NOT_RETRIED`) |
 | `cancelled` | cancelled by the client |
 | `internal_error` | an unclassified failure |
 | any other | the run's own error class as is, e.g. `cli_error`, `route_disabled`, `model_unavailable`, `invalid_json`, `client_tool_protocol` |
+
+**Queued jobs of a disabled project (2026-12-14).** A queued job of a project with `is_active` false, or of a deleted project, no longer executes. Request auth
+checks the flag only at submit; the job dispatcher checks it at claim (chat and the other lanes, transcription,
+image, video, speech, Vivix, requeued jobs and the subscription-first handoff), before every provider attempt
+of a queued job, and the agent executor checks it before the CLI starts. Synchronous routes are unchanged.
+
+A job stopped before any provider call ends `status: "error"` with `error: "project_disabled"` and
+`error_code: "project_disabled"`. An agent run ends with `project_disabled: ...` from a `run.failed` event. A
+failed subscription-first run is reverted to the API walk as before, and the dispatcher then ends it
+`project_disabled`; a run refused with `project_disabled` is not reverted.
+
+A call already in flight at a provider is **not** interrupted: its answer is delivered and booked. A sent call
+that fails afterwards is not retried and ends `sent_call_not_retried`. Sent video and speech jobs keep their
+reconciliation states, and a sent Vivix job ends with the error text `Vivix submission requires reconciliation`
+(`VIVIX_UNRESOLVED`; its `error_code` is `internal_error`) and its hold kept. Holds and the request-cap unit are described in
+[budget-reservations.md](budget-reservations.md#holds-of-a-disabled-projects-queued-job) and under the lifetime
+request cap above.
 
 `poll_after_s` is the broker's suggested wait before the next poll: 2 only in
 the submit response, then 5 s for a job under 30 s old, 10 s under 2 min, 20 s
@@ -1004,9 +1031,10 @@ Poll `GET /v1/jobs/{id}`. A finished image job has `text: null` and carries `ima
 
 - **Paid keys only.** `run_image` rotates gemini keys with `tier='paid'` that hold scope `llm:image`. The key and the project both need the scope. A free key is never picked. With no such key the job is requeued like any job with no capacity.
 - **Caps apply.** The spend goes through the usual reservation (`estimate_image_cost`) and is booked with `image_cost` after the call. A spent project or global cap ends the job with the normal budget message. On Nano Banana 3, the broker reserves estimated spend including headroom for extra output; the Google endpoint does not accept a caller-set `maxOutputTokens` for this model. If candidate usage is missing but an image was returned, the broker counts the preset's output tokens (1,120 at 1K; 1,680 at 2K) plus any reported thinking tokens.
-- **Refusals and retries.** `ImageRejected` (HTTP 400, a prompt blocked through `promptFeedback.blockReason`, or a reply with no image) ends the job in `error` at once, with no other key and no retry. A `200` reply with no image that reports `usageMetadata` books the tokens Google counted (same prices as a returned image); the size-table fallback is not used for it, and without reported tokens it books `$0`. A bad or expired key is also HTTP 400 at Google. It is an auth failure only when the JSON body's `error.details[].reason` is `API_KEY_INVALID` (Google sends it for expired keys too); then a plain error is raised, the key is marked dead (`auth`) and the job tries the next paid key. Any other 400, including a non-JSON body or free text such as "API key expired", stays `ImageRejected`. Other failures are retried at most `IMAGE_MAX_RETRIES` (2) times (`job_queue._max_retries_for`, the same cap as video), because every finished image is billed. `ImageFailed` is the outcome when every key failed.
-- **No media fence.** The generation is one synchronous Google call with no remote job id to resume. A worker that dies after Google has answered runs the call again and pays for one more image; the worker-death cap (2) bounds that.
-- **Timeout.** `GEMINI_IMAGE_TIMEOUT_S` (default 180 s). Running out of time raises a plain `RuntimeError`, not `TimeoutError`, so the paid key is not cooled.
+- **Refusals and retries.** `ImageRejected` (HTTP 400, a prompt blocked through `promptFeedback.blockReason`, or a reply with no image) ends the job in `error` at once, with no other key and no retry. A `200` reply with no image that reports `usageMetadata` books the tokens Google counted (same prices as a returned image); the size-table fallback is not used for it, and without reported tokens it books `$0`. A bad or expired key is also HTTP 400 at Google. It is an auth failure only when the JSON body's `error.details[].reason` is `API_KEY_INVALID` (Google sends it for expired keys too); then a plain error is raised, the key is marked dead (`auth`) and the job tries the next paid key. Any other 400, including a non-JSON body or free text such as "API key expired", stays `ImageRejected`. Other failures are retried at most `IMAGE_MAX_RETRIES` (2) times (`job_queue._max_retries_for`, the same cap as video), because every finished image is billed. `ImageFailed` is the outcome when every key failed. A paid call that times out (`ImagePaidTimeout`, a plain `Exception`, not an `ImageFailed`) is never re-run and no other key is tried: the render may still be billed, so the job ends in `error` with `IMAGE_UNKNOWN` (see Unknown outcome below). Other errors, a 429, an auth failure or a timeout on a key that cannot be billed rotate to the next key and retry as before.
+- **No media fence.** The generation is one synchronous Google call with no remote job id to resume. A worker that dies after Google has answered runs the call again and pays for one more image; the worker-death cap (2) bounds that. A read or write timeout is different: that job is not re-run at all.
+- **Timeout.** `GEMINI_IMAGE_TIMEOUT_S` (default 180 s). A read or write timeout raises `ImageTimedOut` (a `RuntimeError`, not `TimeoutError`), so the paid key is not cooled. Its `may_still_bill` flag is set: Google may still render and charge. The usage row books $0, but the budget hold is not settled: it stays `held` until an operator resolves it (see Unknown outcome below). The key is not penalised. A connect or pool timeout means the request never left: it is an ordinary `gemini-image unreachable` error and rotates keys as before.
+- **Unknown outcome.** A read or write timeout of a billable image call ends the job in `error` with `IMAGE_UNKNOWN` (`image outcome unknown: the paid call timed out and may be billed; it is not re-run and its budget hold is kept`), written by `end_unknown_image` (`services/image_unknown.py`). There is no re-run: one POST, no other key, no key penalty. The job's `image` payload (prompt, references) is removed. The in-app purge skips the job, but the nightly retention script (`infra/aibroker-retention.sh`, see deploy-ops.md) deletes finished job rows past `RETENTION_DAYS`, unknown ones included; the receipt and the hold survive, because `media_dispatch` has no foreign key to the job. Both resolutions then work from the receipt and the hold alone (`job_allows_resolution`: the receipt's model says what kind of job it was). Kept provider responses are lost with the row, so for video the accepted-submission refusal cannot be applied. The operator needs the job id and project id (from the server log warning, the audit log or the `media_dispatch` table). The usage row books $0 but does not settle the hold: the reservation stays `held`, tied to the job by a `media_dispatch` row in phase `unknown`. A held hold never expires and counts against the key, the project (daily and monthly) and the global caps until an operator resolves it. Two admin routes (`X-Admin-Key`; body `{project_id, evidence}`, `evidence` 3 to 200 characters; `409` if refused): `POST /admin/media/jobs/{job_id}/resolve-no-submission` (`resolve_unknown_without_submission`, shared with video) when Google did not bill, which releases the hold; `POST /admin/media/jobs/{job_id}/resolve-billed` (`resolve_media_billed`, `MediaBilledRequest`, `resolve_unknown_billed`) when Google billed, which settles the held estimate as spend (usage row booked on the day of resolution) and sets the job's `error_message` to `image outcome resolved: billed (evidence)` (`RESOLVED_BILLED`). Gemini gives no per-call receipt, so the operator decides from the Google invoice or usage; the job id is in the server log warning with the hold id. Free-key timeouts, connect or pool timeouts, 429, auth and other errors behave as before.
 - **Errors.** `403` without `llm:image`; `422` invalid body (blank prompt, unknown `aspect_ratio` or `image_size`, more than 8 references); `400` bad reference or a pinned model that does not serve `image`. Generation failures show on the job, not at submit.
 
 ### `/v1/live` — real-time voice call (2026-11-13)
@@ -1065,7 +1093,7 @@ Errors: `{"type": "error", "code": ..., "detail": "..."}` then close with `4000 
 
 - **Paid keys only.** The lane rotates gemini keys with `tier='paid'` and scope `llm:live` (`run_live`). A free key is never picked.
 - **Session ceiling.** `LIVE_MAX_SESSION_S` (default 540 s / 9 min). Google's Live socket closes with `goAway` after ~10 min; we enforce a hard wall-clock timeout at the session ceiling. Reservation covers the full ceiling.
-- **Key rotation only while connecting.** Once the session is set up (`ready` sent), the caller's audio has committed to that key. An upstream failure later ends the call (booked with usage so far) instead of silently rotating to another key. If sending `ready` or the greeting fails, the upstream session is closed.
+- **Key rotation only while connecting.** Once the session is set up (`ready` sent), the caller's audio has committed to that key. An upstream failure later ends the call (booked with usage so far) instead of silently rotating to another key. If sending the greeting upstream fails, the upstream session is closed and the next paid key is tried. If sending `ready` to the caller fails (the caller hung up first), the call ends with `end_reason` `caller_hung_up`: the key is not penalised, no other key is tried, the greeting is not sent, the upstream session is closed, and the usage row is booked as an ok call with whatever usage the session reports (zero, as nothing was sent). If closing the upstream session itself fails on either of these two early exits, the close failure is only logged and does not change the outcome.
 - **Costs split by modality.** Text tokens in/out are billed at the text rate; audio tokens in/out at the audio rate. See [pricing.md](pricing.md).
 - **Billing covers what was sent and received.** Audio is counted from PCM bytes as well as Google's usage frames, so `tokens_in`, `tokens_out` and `cost_usd` in `done` and in usage_log can exceed what Google reported (e.g. a turn cut off by hang-up or the time limit, or trailing silence after the last frame). Per direction, booked audio is the larger of Google-reported audio tokens plus uncovered local estimate and the local estimate for the whole session; the exact rule is in [pricing.md](pricing.md). The counting is deliberately conservative; the WebSocket protocol is unchanged.
 - **Connect timeout.** `LIVE_CONNECT_TIMEOUT_S` (default 15 s) per key attempt (socket open + setup).
