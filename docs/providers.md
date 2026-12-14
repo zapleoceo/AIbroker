@@ -22,8 +22,8 @@ through; cohere's real value is `chat`, which now works.
 ## Anthropic on Sonnet 5 (2026-07-02)
 
 `chat:smart`, `chat:code`, `vision`, and **`chat:edit`** on anthropic moved
-sonnet-4-6 → `claude-sonnet-5` (anthropic's `ProviderSpec.defaults`). Same $3/$15
-sticker ($2/$10 intro through 2026-08-31); near-Opus coding/agentic quality.
+sonnet-4-6 → `claude-sonnet-5` (anthropic's `ProviderSpec.defaults`). The broker uses the permanent
+$2/$10 rate per million input/output tokens (see [pricing](pricing.md)).
 Verified live: the key reaches `claude-sonnet-5`, and `litellm.drop_params`
 (above) strips the broker's `temperature=0.7` that Sonnet 5 otherwise rejects.
 `chat:fast`/`structured` stay on `claude-haiku-4-5` (fast tier, untouched).
