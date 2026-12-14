@@ -423,6 +423,25 @@ async def test_a_failing_close_after_the_caller_left_still_does_not_blame_the_ke
     assert session.closes == 1 and session.texts == []
 
 
+@pytest.mark.parametrize("close_fails", [False, True], ids=["closes", "close-fails"])
+async def test_a_call_cancelled_at_ready_is_one_attempt_without_blaming_the_key(
+        monkeypatch, close_fails):
+    class Cancelled(FakeCaller):
+        async def send_event(self, event: dict) -> None:
+            raise asyncio.CancelledError
+
+    session = FakeSession(close_fails=close_fails)
+    opener = AsyncMock(return_value=session)
+    calls = _wire(monkeypatch, picks=[_paid_key(1), _paid_key(2)], opener=opener)
+    penalize = AsyncMock(return_value="error")
+    monkeypatch.setattr("aibroker.services.attempt._penalize", penalize)
+    with pytest.raises(asyncio.CancelledError):      # the cancel wins over a failing close
+        await svc.run_live(project=PROJECT, req=_req(greeting="hi"), client=Cancelled())
+    assert opener.await_count == 1 and len(calls["pick"]) == 1
+    penalize.assert_not_awaited()
+    assert session.closes == 1 and session.texts == []
+
+
 # ─── relay ──────────────────────────────────────────────────────────────
 
 
