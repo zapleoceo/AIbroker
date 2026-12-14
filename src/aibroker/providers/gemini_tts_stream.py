@@ -122,7 +122,7 @@ async def _read_stream(url: str, api_key: str, body: dict[str, Any], timeout: fl
         httpx.AsyncClient(timeout=timeout) as client,
         client.stream("POST", url, json=body, headers={"x-goog-api-key": api_key}) as response,
     ):
-        if response.status_code >= 400:
+        if not 200 <= response.status_code < 300:
             text = (await response.aread()).decode(errors="replace")
             raise RuntimeError(error_text(response.status_code, text))
         async for line in response.aiter_lines():

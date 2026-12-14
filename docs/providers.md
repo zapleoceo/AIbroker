@@ -296,6 +296,8 @@ Upstream facts worth knowing:
 
 One registry entry — see [how-to-add-provider.md](how-to-add-provider.md).
 
+Raw HTTP transports (decisions, Gemini ASR, image, speech and speech stream, video create) read a response body only from a 2xx answer. A redirect or any other status is an error, whatever its body says, so the body is never parsed as a result.
+
 ## Health probes
 
 The monitor container sweeps every `MONITOR_INTERVAL_S` (600s), but the
