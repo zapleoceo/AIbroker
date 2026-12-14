@@ -19,7 +19,7 @@ There is no public registration. The owner creates every project key, in the das
 The owner sets the limits on each key:
 
 - **Cost caps.** `daily_cost_cap_usd = 0` means *free providers only*: a paid-tier key is refused unless the model is registry-known free (an unpriced model counts as paid). Free-tier and `trial` keys are unaffected. `0` is not "unlimited"; `NULL` is.
-- **Lifetime request cap.** `total_request_cap` is a lifetime count of **client requests**, however many providers the broker tries behind each one. Synchronous calls (`/v1/embed`, `/v1/decisions`, `/v1/speech`, `/v1/transcribe`, and the speech stream and live routes) count once admitted, even if the provider then fails. Queued submits (`/v1/jobs`, including subscription model pins, `/v1/deep`, `/v1/transcribe/jobs`, `/v1/speech/jobs`, `/v1/video/jobs` including Vivix, and `/v1/images/jobs`) count only when the submit creates a new job, charged in the same transaction as the job insert. A refused submit (400, 403, 409 including `idempotency_key_conflict`, 429) creates nothing and returns its error. `Idempotency-Key` replays and deduplicated resubmits of an identical in-flight job are free and return the existing job even when the cap is spent. Polling (`GET /v1/jobs/{id}`), `/v1/models` and requests rejected for scope or body errors are free. `NULL` = unlimited. Once the cap is spent, later counted calls get `429` with the body `{"error": "request_cap_exhausted", "limit": 100, "used": 100, "message": "..."}`. A raised cap takes effect on the next request.
+- **Lifetime request cap.** `total_request_cap` is a lifetime count of **client requests**, however many providers the broker tries behind each one. Synchronous calls (`/v1/embed`, `/v1/decisions`, `/v1/speech`, `/v1/transcribe`, and the speech stream and live routes) count once admitted, even if the provider then fails. Queued submits (`/v1/jobs`, including subscription model pins, `/v1/deep`, `/v1/transcribe/jobs`, `/v1/speech/jobs`, `/v1/video/jobs` including Vivix, and `/v1/images/jobs`) count only when the submit creates a new job, charged in the same transaction as the job insert. A refused submit (400, 403, 409 including `idempotency_key_conflict`, 429) creates nothing and returns its error. `Idempotency-Key` replays and deduplicated resubmits of an identical in-flight job are free and return the existing job even when the cap is spent. Polling (`GET /v1/jobs/{id}`), `/v1/models` and requests rejected for scope or body errors are free. `NULL` = unlimited. Once the cap is spent, later counted calls get `429` with the body `{"error": "request_cap_exhausted", "limit": 100, "used": 100, "message": "..."}`. A raised cap takes effect on the next request. A queued job that ends `project_disabled` (see the `project_disabled` error code below) gives its unit back only if no provider was ever tried: not requeued, no worker death, no subscription attempt, nothing submitted, and for an agent run that never started. Otherwise the unit is kept. The job row does not record whether it was charged, so a cap first set after the submit is credited too.
 
 Projects created through the former public registration keep working with their stored caps and are otherwise ordinary projects.
 
@@ -546,9 +546,22 @@ lacks `llm:agent`. No new scope or key is needed — the ordinary `X-Project-Key
 | `tool_not_called` | `tool_choice` required a tool, the model answered without one (after the reminders) |
 | `worker_restarted` | the worker died mid-run (found stale after wall timeout + grace) |
 | `capacity_busy` | the run could not start (session / auth-gate lease) after its requeue cap |
+| `project_disabled` | the project was deactivated or deleted after the submit; the job never reached a provider again (see below) |
 | `cancelled` | cancelled by the client |
 | `internal_error` | an unclassified failure |
 | any other | the run's own error class as is, e.g. `cli_error`, `route_disabled`, `model_unavailable`, `invalid_json`, `client_tool_protocol` |
+
+**Queued jobs of a disabled project (2026-12-14).** A queued job of a project with `is_active` false, or of a deleted project, no longer executes. Request auth
+checks the flag only at submit; the job dispatcher checks it at claim (chat and the other lanes, transcription,
+image, video, speech, Vivix, requeued jobs and the subscription-first handoff), before every provider attempt
+of a queued job, and the agent executor checks it before the CLI starts. Synchronous routes are unchanged.
+
+The job ends `status: "error"` with `error: "project_disabled"` and `error_code: "project_disabled"`. An agent
+run ends with `project_disabled: ...` from a `run.failed` event. A failed subscription-first run is reverted to
+the API walk as before, and the dispatcher then ends it `project_disabled`; a run refused with
+`project_disabled` is not reverted. A call already in flight at a provider is **not** interrupted. Holds and
+the request-cap unit are handled as described in [budget-reservations.md](budget-reservations.md#holds-of-a-disabled-projects-queued-job)
+and under the lifetime request cap above.
 
 `poll_after_s` is the broker's suggested wait before the next poll: 2 only in
 the submit response, then 5 s for a job under 30 s old, 10 s under 2 min, 20 s

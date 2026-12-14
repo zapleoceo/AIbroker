@@ -283,7 +283,13 @@ broker finishes its fallback chain). See `docs/api.md`.
   `UPDATE … WHERE id IN (SELECT … FOR UPDATE SKIP LOCKED) RETURNING <explicit
   column list>` (`_JOB_COLUMNS`, guarded by a test against the model), so the
   workers never double-claim — flips them to `running`, and runs each through
-  the SAME `run_chat` the sync path uses. On success → `done`; the client's
+  the SAME `run_chat` the sync path uses. Before running a claimed job the dispatcher checks that its project
+  is still active (`services/project_gate.py`); a deactivated or deleted project ends the job
+  `project_disabled` with no provider call, and `run_attempt` re-checks before each provider attempt of a
+  queued job. The check is `project_enabled` (the live `is_active` flag; a missing project counts as disabled).
+  `queued_job()` marks the attempts made for a queued job, and `check_queued_attempt`, called by `run_attempt`,
+  raises `ProjectDisabled` for such an attempt. The dispatcher returns the request-cap unit through
+  `return_request` (in `services/request_cap.py`) when the job never reached a provider. On success → `done`; the client's
   next `GET /v1/jobs/{id}` poll reads the result row from Postgres (works on
   whichever worker answers).
   *Slot refill:* every in-flight job task carries a done-callback that sets the

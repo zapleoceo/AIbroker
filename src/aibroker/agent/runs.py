@@ -35,6 +35,7 @@ from aibroker.services.deep_jobs import (
     payload_hash,
     replayed_job_id,
 )
+from aibroker.services.project_gate import PROJECT_DISABLED
 from aibroker.services.request_cap import admit_keyed_request
 from aibroker.services.subscription_primary import revert_to_api, without_fallback_request
 
@@ -341,6 +342,8 @@ async def append_event(run_id: int, event: AnyEvent, lease: Lease | None = None,
             # run hands the SAME job back to the API walk instead of ending it.
             if (job is not None and client_job and event.type in ("run.failed", "run.timed_out")
                     and not run.cancel_requested
+                    # a disabled project's job ends here: the API walk may not run it either
+                    and getattr(event, "error_class", "") != PROJECT_DISABLED
                     and revert_to_api(job, client_job, OUTCOME_BY_TYPE[event.type],
                                       redact(getattr(event, "error_class", "")
                                              + ": " + getattr(event, "message", ""))

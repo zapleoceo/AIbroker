@@ -148,6 +148,24 @@ need a separately approved maintenance execution with evidence before merge, or
 a reviewed deploy-orchestration change. This local preparation changes neither
 the production script nor CI and does not authorize production actions.
 
+## Holds of a disabled project's queued job
+
+A queued job whose project is deactivated or deleted before its call is sent ends `project_disabled`
+(see [api.md](api.md)). Its holds follow the send fence:
+
+- A prepared speech hold is released. A prepared, never submitted Vivix ledger hold is released by
+  `release_unsent` (`services/vivix_jobs.py`), which returns True when nothing was sent.
+- A hold for a call already sent is kept. A sent speech call ends `speech_outcome_unknown`. A sent Vivix job
+  ends `project_disabled` with its hold kept.
+- A sent video generation keeps its existing reconciliation state instead of `project_disabled`. With no
+  receipt the media outcome is unknown; with a known receipt it is `reconciliation_required`, resumable by an
+  admin after the project is re-enabled.
+
+A call already in flight at a provider is not interrupted by the deactivation. The
+`ProjectDisabled` exception (raised by `check_queued_attempt` in `services/project_gate.py`, which `run_attempt`
+calls before the hold) ends the attempt walk of such a job without a provider call. Request-cap units are
+returned by `return_request` (`services/request_cap.py`) only for jobs that never reached a provider.
+
 ## Conservative pre-call holds
 
 `CONSERVATIVE_RESERVATIONS` (default `true`; `false` restores the earlier holds)

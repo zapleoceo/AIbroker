@@ -73,13 +73,15 @@ from aibroker.services.media_dispatch import (
     media_quarantine,
     media_wait,
 )
+from aibroker.services.project_gate import PROJECT_DISABLED, ProjectDisabled, queued_job
+from aibroker.services.request_cap import return_request
 from aibroker.services.video_service import (
     VIDEO_FIELD,
     VIDEO_MAX_RETRIES,
     run_video,
     video_request_from_job,
 )
-from aibroker.services.vivix_jobs import VIVIX_FIELD
+from aibroker.services.vivix_jobs import VIVIX_FIELD, release_unsent
 from aibroker.services.vivix_jobs import execute as execute_vivix
 from aibroker.telemetry.notifier import alert
 from aibroker.telemetry.request_context import job_request_id, request_scope
@@ -491,11 +493,44 @@ def _max_worker_deaths(capability: str) -> int:
     return _MAX_RETRIES if cap is None else cap
 
 
+async def _end_disabled(row: DeepJobRow, *, attempted: bool = False) -> None:
+    """End a claimed job of a deactivated project without a provider call. A hold of a call
+    that was never sent is released, one of a sent call is kept (a sent media generation also
+    keeps its reconciliation state instead of `project_disabled`). The request-cap unit comes
+    back only for a job no provider was ever tried for."""
+    log.info("job %d (%s): project %s is disabled", row.id, row.capability, row.project_id)
+    untouched = not (attempted or row.retry_count or row.worker_deaths
+                     or "subscription_tried" in row.request)
+    if row.capability == "speech":   # releases a prepared hold, keeps a sent one
+        if await speech_jobs._stop_claim(row.id, row.started_at, PROJECT_DISABLED) and untouched:
+            async with get_session() as s:
+                receipt = await s.get(MediaDispatchRow, row.id)
+            if receipt is None or receipt.phase == "prepared":
+                await return_request(row.project_id)
+        return
+    if row.capability == "video" and VIVIX_FIELD in row.request:
+        untouched = await release_unsent(row.id, row.project_id) and untouched
+    elif row.capability == "video" and (
+            await media_quarantine(row.id, row.started_at)
+            or await media_wait(row.id, row.started_at, force=True)):
+        return
+    ended = await _finish(row.id, status="error", error_message=PROJECT_DISABLED,
+                          result_meta={"error_class": PROJECT_DISABLED},
+                          expect_started_at=row.started_at)
+    if ended and untouched:
+        await return_request(row.project_id)
+
+
 async def _execute(row: DeepJobRow) -> None:  # pragma: no cover
     """Run one claimed job to a terminal state (done) or re-queue/fail it.
     Reached only from a real claimed row → Postgres-only via drain_once tests
     (skipif ON_SQLITE); the paid-only escalation branch is also driven directly
     on SQLite (test_execute_final_attempt_escalates_to_paid_only)."""
+    async with get_session() as s:
+        project = await s.get(ProjectRow, row.project_id)
+    if project is None or not project.is_active:
+        await _end_disabled(row)
+        return
     if row.capability == "speech":
         with request_scope(job_request_id(row.id)):
             try:
@@ -506,12 +541,6 @@ async def _execute(row: DeepJobRow) -> None:  # pragma: no cover
         return
     req = row.request
     tag = log_tag(row.trace_id, row.labels)
-    async with get_session() as s:
-        project = await s.get(ProjectRow, row.project_id)
-    if project is None:
-        await _finish(row.id, status="error", error_message="project no longer exists",
-                       expect_started_at=row.started_at)
-        return
     if row.capability == "video" and VIVIX_FIELD in req:
         await execute_vivix(row, project)
         return
@@ -551,7 +580,7 @@ async def _execute(row: DeepJobRow) -> None:  # pragma: no cover
     try:
         # One request id for every dispatcher retry of this job (job-<id>), so the
         # whole fallback + retry trail groups under the id the client was given.
-        with request_scope(job_request_id(row.id)):
+        with request_scope(job_request_id(row.id)), queued_job():
             if row.capability == "transcription":
                 outcome = await _run_transcription_job(
                     project, req, last_attempt=row.retry_count >= _MAX_RETRIES)
@@ -571,6 +600,9 @@ async def _execute(row: DeepJobRow) -> None:  # pragma: no cover
                     should_stop=lambda: cancel_flag(row.id),
                     key_tier=key_tier,
                 )
+    except ProjectDisabled:
+        await _end_disabled(row, attempted=True)
+        return
     except MediaUnknown as e:
         if not await media_quarantine(row.id, row.started_at):
             await _requeue_or_fail(row.id, row.retry_count, str(e),

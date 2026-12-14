@@ -66,6 +66,19 @@ async def _key(snapshot: Snapshot) -> str:
         return decrypt(key.token_encrypted)
 
 
+async def release_unsent(job_id: int, project_id: int) -> bool:
+    """Release the ledger hold of a Vivix job that was never submitted -> True when nothing
+    was sent. A submitting/submitted/terminal/unknown job keeps its hold."""
+    async with get_session() as session:
+        if await session.get(VivixJobRow, str(job_id)) is None:
+            return True
+    store = BrokerVivixStore()
+    snapshot = await store.load(str(job_id), str(project_id))
+    if snapshot.body["state"] == "prepared":
+        return await store.save(snapshot, {**snapshot.body, "state": "cancelled"}, reserved="0")
+    return snapshot.body["state"] in {"cancelled", "expired"}
+
+
 async def _pending(row: DeepJobRow, state: str) -> None:
     async with get_session() as session:
         await session.execute(update(DeepJobRow).where(

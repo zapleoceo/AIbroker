@@ -91,7 +91,10 @@ load, every project is refused, including env-listed projects. After loading:
 A refused `/v1/agent/runs` request (create, get, events, cancel) gets 403
 `{"error": "agent_project_not_allowed"}` (`AgentProjectNotAllowed`) after the scope check.
 The worker re-checks before starting a queued run; refusal is `run.failed project_not_allowed`,
-with no CLI start or `billing.attested`. Compose passes the legacy env settings to API and workers.
+with no CLI start or `billing.attested`. The worker also checks the project's `is_active` flag before the CLI
+starts, and again after an auth-gate wait: a deactivated or deleted project gets `run.failed project_disabled`
+(error code `project_disabled`), with no CLI start or `billing.attested`. A run that never started gives its
+request-cap unit back; a run refused this way is not reverted to the API walk (see [api.md](api.md)). Compose passes the legacy env settings to API and workers.
 
 **Dashboard account selection (migration 026).** The Settings tab's "Agent runs" card
 (`agent_view` in `routes/dashboard_agent_access.py`) now offers subscription accounts, not model

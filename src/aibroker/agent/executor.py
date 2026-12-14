@@ -49,6 +49,8 @@ from aibroker.providers.subscriptions import (
     subscription_tools_accepted,
 )
 from aibroker.services.job_meta import log_tag
+from aibroker.services.project_gate import PROJECT_DISABLED, project_enabled
+from aibroker.services.request_cap import return_request
 
 log = logging.getLogger(__name__)
 
@@ -130,6 +132,20 @@ def _access_problem(run: AgentRunRow) -> tuple[str, str] | None:
     return None
 
 
+async def _end_disabled(run: AgentRunRow, job: DeepJobRow, lease: Lease | None = None) -> str:
+    """The project was deactivated: end the run before its CLI starts. A run that was never
+    started gets its request-cap unit back."""
+    untouched = not (run.last_seq or run.quota_waits or job.retry_count)
+    try:
+        await append_event(run.run_id, ev.RunFailed(
+            error_class=PROJECT_DISABLED, message="the project is disabled"), lease)
+    except RunConflict:      # closed under us: the first terminal event wins
+        return "failed"
+    if untouched:
+        await return_request(run.project_id)
+    return "failed"
+
+
 async def execute_run(run_id: int, cfg: ExecConfig) -> str | None:
     """Run one claimed run -> its outcome, or None when it was put back in the queue
     (resume session busy)."""
@@ -140,6 +156,8 @@ async def execute_run(run_id: int, cfg: ExecConfig) -> str | None:
         return None
     if run.outcome is not None:
         return run.outcome
+    if not await project_enabled(run.project_id):
+        return await _end_disabled(run, job)
     if run.capability == "agent:codex" and not get_settings().AGENT_SUBSCRIPTION_CODEX_ENABLED:
         return await _finish(run_id, ev.RunFailed(
             error_class="route_disabled", message="codex subscription route is not enabled"), {})
@@ -400,12 +418,15 @@ async def _drive_held_gate(run: AgentRunRow, job: DeepJobRow, adapter: AgentCLI,
             return await _finish(run_id, refusal, totals, mode, lease)
         async with get_session() as s:
             project = await s.get(ProjectRow, run.project_id)
+        # again: the auth-gate wait may have outlived the check in execute_run
+        if project is None or not project.is_active:
+            return await _end_disabled(run, job, lease)
         await append_event(run_id, ev.BillingAttested(
             auth_method=auth.auth_method, api_provider=auth.api_provider,
             paid_continuation_verified_off=verified_off,
             fallback="none",       # this path never falls back to API billing; recorded per run
             account_id=run.account_id,
-            project_daily_cap_usd=(None if project is None or project.daily_cost_cap_usd is None
+            project_daily_cap_usd=(None if project.daily_cost_cap_usd is None
                                    else float(project.daily_cost_cap_usd))), lease)
         bad_model = await _check_model(adapter, run.model)
         if bad_model is not None:

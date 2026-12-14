@@ -51,6 +51,7 @@ from aibroker.routing import (
 )
 from aibroker.routing.model_cooldown import mark_model_cooldown
 from aibroker.routing.selector import mark_cooldown, mark_dead, record_usage
+from aibroker.services.project_gate import check_queued_attempt
 from aibroker.telemetry import audit
 from aibroker.telemetry.request_context import current_request_id
 
@@ -391,6 +392,7 @@ async def _record_rejection(a: Attempt, rej: Rejection, meta: dict[str, Any]) ->
 
 async def run_attempt(a: Attempt) -> AttemptResult:
     """Run one key attempt to a verdict (see module docstring)."""
+    await check_queued_attempt(a.project.id)   # before the hold and the provider call
     a.reservation_id = a.recovered_reservation
     if a.reserve:
         if (a.key.tier == "paid" and get_settings().REFUSE_UNPRICED_PAID_CALLS
