@@ -26,7 +26,6 @@ from aibroker.services.unknown_hold_confirmation import (
     check_reference_free,
     confirm,
     record,
-    replayed,
 )
 from aibroker.services.unknown_holds import Hold, list_holds, media_block
 from aibroker.services.vivix_billing import BrokerVivixStore
@@ -52,16 +51,18 @@ class _Charged:
 
     def __init__(self, hold: Hold, confirmed: Confirmation) -> None:
         self.hold, self.confirmed = hold, confirmed
+        self.usage_id: int | None = None    # the row this request tried to commit
 
     async def finalize(self, s: AsyncSession, usage_id: int) -> None:
         receipt = await s.get(MediaDispatchRow, self.hold.job_id)
         if receipt.phase == "settled":
-            if receipt.usage_id == usage_id and await replayed(s, self.confirmed):
-                return
+            if receipt.usage_id == usage_id == self.usage_id:
+                return    # a replay after a lost commit acknowledgement
             raise HoldRefused(NOT_OPEN, self.hold)
         receipt, job = await _open_receipt(s, self.hold)
         await record(s, self.hold, self.confirmed)
         receipt.phase, receipt.usage_id = "settled", usage_id
+        self.usage_id = usage_id
         # The tenant reads this message, so it names the outcome only; the operator's figures
         # stay in the audit row. Speech clients read the unknown state from it: left as is.
         if job is not None and job.capability != "speech":
@@ -125,12 +126,11 @@ async def _close_vivix(hold: Hold, confirmed: Confirmation) -> None:
 
 
 async def close_hold(ref: str, action: Action, *, operator: int | None, amount: str,
-                     currency: str, reference: str,
-                     ip: str | None = None) -> tuple[Hold, Confirmation]:
+                     currency: str, reference: str) -> tuple[Hold, Confirmation]:
     """Charge or refund one listed hold on the operator's confirmation; HoldRefused says
     why not. Nothing changes on a refusal."""
     confirmed = confirm(action, operator=operator, amount=amount, currency=currency,
-                        reference=reference, ip=ip)
+                        reference=reference)
     hold = next((h for h in await list_holds() if h.ref == ref), None)
     if hold is None:
         raise HoldRefused(NOT_OPEN)

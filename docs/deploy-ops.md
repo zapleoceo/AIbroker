@@ -902,9 +902,7 @@ healthchecks (so only `monitor` is still checked as merely `running`).
 `services/job_queue.py`, run by the dispatcher next to `purge_finished_jobs`.
 Windows (env-overridable): `USAGE_RETENTION_DAYS=120`,
 `AUDIT_CAPBLOCK_RETENTION_DAYS=14` (99.98% of audit rows were `cap_block`
-breadcrumbs, useful for weeks, weight for months), `AUDIT_RETENTION_DAYS=365`. Audit rows
-`hold.charge` and `hold.refund` (closed unknown-outcome holds and their evidence) are excluded
-from that purge and kept forever.
+breadcrumbs, useful for weeks, weight for months), `AUDIT_RETENTION_DAYS=365`.
 Batched like the jobs sweep, so the first pass over the 1.9M-row backlog cannot
 hold a lock; it catches up over several ticks. Before this the only retention
 in the codebase was the one written for `deep_jobs` after it reached 1.6GB.

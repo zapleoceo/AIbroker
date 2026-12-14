@@ -20,8 +20,14 @@
         <td data-label="Status">
           {% if h.aged %}<span class="chip bad">{{ t("estimate / not reconciled", "оценка / не сверено") }}</span>
           {% else %}<span class="chip warn">{{ t("held", "удержано") }}</span>{% endif %}
+          {% if h.undetermined %}<span class="chip bad">{{ t("undetermined", "не определён") }}</span>{% endif %}
         </td>
         <td data-label="Action" class="full">
+          {% if h.charge_blocked and h.charge_blocked == h.refund_blocked %}
+          <div class="row"><button class="btn btn-sm" type="button" disabled>{{ t("Charge", "Списать") }}</button>
+            <button class="btn btn-sm" type="button" disabled>{{ t("Refund", "Вернуть") }}</button></div>
+          <div class="muted small">{{ t(h.charge_blocked[0], h.charge_blocked[1]) }}</div>
+          {% else %}
           {% for action, blocked, en, ru in [("charge", h.charge_blocked, "Charge", "Списать"), ("refund", h.refund_blocked, "Refund", "Вернуть")] %}
           {% if blocked %}
           <div class="row"><button class="btn btn-sm" type="button" disabled>{{ t(en, ru) }}</button>
@@ -31,11 +37,12 @@
                 data-confirm="{% if action == 'charge' %}Book the amount you entered as spend of {{ h.project }} (job {{ h.job_id }})?{% else %}Release the ${{ '%.4f'|format(h.amount) }} held for {{ h.project }} (job {{ h.job_id }})?{% endif %} This cannot be undone.">
             <input name="amount" type="text" inputmode="decimal" required maxlength="20" {% if action == "charge" %}{{ ph("charged amount", "списанная сумма") }}{% else %}{{ ph("charged: 0", "списано: 0") }}{% endif %}>
             <select name="currency" required><option value="">{{ "currency" }}</option><option value="USD">USD</option></select>
-            <input name="reference" type="text" required minlength="3" maxlength="100" {{ ph("invoice / ticket no.", "номер счёта / тикета") }}>
+            <input name="reference" type="text" required minlength="3" maxlength="40" {{ ph("invoice / ticket no.", "номер счёта / тикета") }}>
             <button class="btn btn-sm" type="submit">{{ t(en, ru) }}</button>
           </form>
           {% endif %}
           {% endfor %}
+          {% endif %}
         </td>
       </tr>
       {% endfor %}

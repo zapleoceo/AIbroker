@@ -29,6 +29,7 @@ src/aibroker/
     image_unknown.py   end_unknown_image, IMAGE_UNKNOWN, RESOLVED_BILLED, resolve_unknown_billed (a timed-out image call: job ends unknown, hold kept)
     media_dispatch.py  media receipts: resolve_unknown_without_submission, job_allows_resolution (resolves an unknown receipt with or without its job row)
     unknown_holds.py   list_holds, Hold, AGE_AFTER, mark_aged, media_block (why a media hold cannot be closed): money holds with an unknown provider outcome (read-only list; 72 h ageing derived, logged once by the monitor)
+    unknown_hold_references.py  reference_state, reconcile_next, undetermined: a hold with a provider reference stays held; the panel names the reconcile path, or why the hold is undetermined and the last step (read-only, no provider call)
     unknown_hold_confirmation.py  confirm, Confirmation, HoldRefused, check_reference_free (early duplicate-reference refusal), record: operator input validation (identified operator, USD, amount, reference) and the hold.charge/hold.refund evidence row
     unknown_hold_actions.py  close_hold: charge or refund one listed hold on a confirmation, in one transaction under the budget lock; operator-triggered only, never automatic
     speech_stream.py   run_speech_stream — the /v1/speech/stream key walk (rotation only before the first audio part), SpeechStreamOutcome, SpeechStreamFailed (reason = category: rate_limited / budget / cut_after_audio / provider_error)

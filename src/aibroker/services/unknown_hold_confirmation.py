@@ -1,15 +1,15 @@
 """What an operator must state to close an unknown-outcome hold, and the record of it.
 
 The record is the audit row `hold.charge` / `hold.refund`, written in the same transaction as
-the money, under the budget lock. Its target is the reconciliation reference, so one
-reference closes one hold. Log retention keeps these rows."""
+the money, under the budget lock. It holds identifiers and figures only, never free text. Its
+target is the reconciliation number, so one number closes one hold for as long as the row is
+kept (the ordinary audit retention)."""
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from decimal import Decimal
 from typing import Literal
-from uuid import uuid4
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -21,7 +21,12 @@ from aibroker.services.unknown_holds import Hold, Reason
 Action = Literal["charge", "refund"]
 CLOSE_ACTIONS = ("hold.charge", "hold.refund")
 _AMOUNT = re.compile(r"[0-9]{1,9}(\.[0-9]{1,8})?")
-_REFERENCE = re.compile(r"[A-Za-z0-9][A-Za-z0-9 ._/#:-]{2,99}")
+# A number, not text: no spaces, 3-40 characters with a digit, never more than 8 letters in a
+# row, and after a separator every part carries a digit (only a leading prefix may be letters).
+_REFERENCE = re.compile(
+    r"(?=.{3,40}\Z)(?=[^0-9]*[0-9])(?!.*[A-Za-z]{9})"
+    r"(?:[A-Za-z]{1,8}|[A-Za-z0-9]*[0-9][A-Za-z0-9]*)"
+    r"(?:[-_./#][A-Za-z0-9]*[0-9][A-Za-z0-9]*)*")
 
 NOT_OPEN: Reason = (
     "This hold is already closed, or its job is still running.",
@@ -41,13 +46,15 @@ REFUND_NONZERO: Reason = (
     "A refund needs the confirmed amount 0: the provider charged nothing.",
     "Для возврата подтверждённая сумма должна быть 0: провайдер ничего не списал.")
 BAD_REFERENCE: Reason = (
-    "Enter the invoice or ticket number: 3-100 Latin letters, digits, spaces or . _ / # : -",
-    "Введите номер счёта или тикета: 3-100 латинских букв, цифр, пробелов или . _ / # : -")
+    "Enter only the invoice or ticket number, without words or spaces, for example "
+    "INV-2026-0042 (3-40 characters).",
+    "Введите только номер счёта или тикета, без слов и пробелов, например INV-2026-0042 "
+    "(3-40 символов).")
 REFERENCE_USED: Reason = (
-    "This reference already closed another hold. If one invoice covers several calls, "
-    "add the invoice line.",
+    "This number already closed another hold. If one invoice covers several calls, "
+    "add the line number, for example INV-2026-0042-L2.",
     "Этим номером уже закрыт другой холд. Если в одном счёте несколько вызовов, "
-    "добавьте строку счёта.")
+    "добавьте номер строки, например INV-2026-0042-L2.")
 
 
 class HoldRefused(Exception):
@@ -62,9 +69,6 @@ class Confirmation:
     operator: int
     amount: Decimal
     reference: str
-    ip: str | None = None
-    # tells a replay of this very booking from a second submit of the same input
-    attempt: str = field(default_factory=lambda: uuid4().hex)
 
     @property
     def evidence(self) -> str:
@@ -72,7 +76,7 @@ class Confirmation:
 
 
 def confirm(action: Action, *, operator: int | None, amount: str, currency: str,
-            reference: str, ip: str | None = None) -> Confirmation:
+            reference: str) -> Confirmation:
     """Validate the operator's input; HoldRefused says what is wrong."""
     if not operator:
         raise HoldRefused(NO_OPERATOR)
@@ -85,10 +89,10 @@ def confirm(action: Action, *, operator: int | None, amount: str, currency: str,
         raise HoldRefused(CHARGE_ZERO)
     if action == "refund" and value != 0:
         raise HoldRefused(REFUND_NONZERO)
-    reference = " ".join(reference.split())
+    reference = reference.strip()
     if not _REFERENCE.fullmatch(reference):
         raise HoldRefused(BAD_REFERENCE)
-    return Confirmation(action, operator, value, reference, ip)
+    return Confirmation(action, operator, value, reference)
 
 
 async def _closing_row(s: AsyncSession, confirmed: Confirmation) -> AuditLogRow | None:
@@ -104,24 +108,16 @@ async def check_reference_free(confirmed: Confirmation) -> None:
             raise HoldRefused(REFERENCE_USED)
 
 
-async def replayed(s: AsyncSession, confirmed: Confirmation) -> bool:
-    """True when this very attempt already committed (its acknowledgement was lost)."""
-    row = await _closing_row(s, confirmed)
-    return row is not None and row.metadata_.get("attempt") == confirmed.attempt
-
-
 async def record(s: AsyncSession, hold: Hold, confirmed: Confirmation) -> None:
-    """Claim the reference and write the evidence. The caller holds the budget lock and moves
+    """Claim the number and write the evidence. The caller holds the budget lock and moves
     the money in this same transaction: a refusal here rolls everything back."""
     if await _closing_row(s, confirmed) is not None:
         raise HoldRefused(REFERENCE_USED, hold)
     s.add(AuditLogRow(
         actor=f"tg:{confirmed.operator}", action=f"hold.{confirmed.action}",
-        target=confirmed.reference.lower(), ip=confirmed.ip and confirmed.ip[:45],
+        target=confirmed.reference.lower(),
         metadata_={
             "hold": hold.ref, "job_id": hold.job_id, "project_id": hold.project_id,
-            "kind": hold.kind, "model": hold.model, "held_usd": str(hold.amount),
-            "amount_usd": f"{confirmed.amount:f}", "currency": "USD",
-            "reference": confirmed.reference, "operator": confirmed.operator,
-            "attempt": confirmed.attempt}))
+            "kind": hold.kind, "amount_usd": f"{confirmed.amount:f}", "currency": "USD",
+            "reference": confirmed.reference, "operator": confirmed.operator}))
     await s.flush()

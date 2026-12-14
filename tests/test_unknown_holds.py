@@ -3,6 +3,7 @@ Real SQLite accounting; no provider is ever called."""
 from __future__ import annotations
 
 import asyncio
+import hashlib
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 
@@ -24,12 +25,15 @@ from aibroker.db.models import (
 )
 from aibroker.db.vivix_models import VivixJobRow
 from aibroker.main import app
+from aibroker.routes import dashboard_holds
 from aibroker.routing.budget_admission import admit_ordinary
 from aibroker.routing.cost_guard import CostGuardError
 from aibroker.services import unknown_hold_actions as actions
 from aibroker.services.media_dispatch import (
     RECONCILIATION_REQUIRED,
     RESOLVED_NO_SUBMISSION,
+    claim_media_resume,
+    media_fingerprint,
 )
 from aibroker.services.unknown_hold_actions import close_hold
 from aibroker.services.unknown_hold_confirmation import HoldRefused
@@ -107,7 +111,7 @@ async def _untouched(ref: str, job_id: int = 1) -> None:
 async def test_charge_books_the_confirmed_amount_with_its_evidence(kind):
     ref = await seed_hold(1, kind, error="speech_outcome_unknown" if kind == "speech" else "x")
 
-    await close(ref, "charge", amount="1.25", reference="INV 2026/77")
+    await close(ref, "charge", amount="1.25", reference="INV-2026/77")
 
     hold, receipt, job, usage = await _rows(ref, 1)
     async with get_session() as s:
@@ -120,11 +124,12 @@ async def test_charge_books_the_confirmed_amount_with_its_evidence(kind):
     else:
         assert job.error_message == f"{kind} outcome resolved: billed"
     [row] = await _closings()
-    assert (row.actor, row.action, row.target) == ("tg:42", "hold.charge", "inv 2026/77")
+    assert (row.actor, row.action, row.target) == ("tg:42", "hold.charge", "inv-2026/77")
     meta = row.metadata_
-    assert (meta["hold"], meta["amount_usd"], meta["currency"], meta["reference"],
-            meta["operator"]) == (ref, "1.25", "USD", "INV 2026/77", 42)
-    assert Decimal(meta["held_usd"]) == 4
+    assert meta == {"hold": ref, "job_id": 1, "project_id": 1, "kind": kind,
+                    "amount_usd": "1.25", "currency": "USD", "reference": "INV-2026/77",
+                    "operator": 42}       # identifiers and figures, nothing else
+    assert row.ip is None
     assert await list_holds() == []
 
 
@@ -160,7 +165,7 @@ async def test_the_tenant_sees_the_outcome_but_none_of_the_operators_figures(
         project.allowed_scopes = ["llm:chat", "llm:image", "llm:video", "llm:speech"]
         (await s.get(DeepJobRow, 1)).labels = {"run": "r1"}
 
-    await close(ref, action, amount=amount, reference="SECRETREF-77", operator=987654321)
+    await close(ref, action, amount=amount, reference="SECREF-77", operator=987654321)
 
     auth = {"X-Project-Key": key}
     async with _client() as c:
@@ -172,12 +177,12 @@ async def test_the_tenant_sees_the_outcome_but_none_of_the_operators_figures(
     assert [v.status_code for v in views] == [200] * len(views)
     seen = " ".join(f"{v.text} {dict(v.headers)}" for v in views)
     assert ("speech_outcome_unknown" if kind == "speech" else outcome) in seen
-    for private in ("SECRETREF", "secretref", "1.337", "987654321", "USD"):
+    for private in ("SECREF", "secref", "1.337", "987654321", "USD"):
         assert private not in seen
     [row] = await _closings()                    # ...all of which the audit row keeps
     meta = row.metadata_
     assert (meta["reference"], meta["amount_usd"], meta["operator"]) == (
-        "SECRETREF-77", amount, 987654321)
+        "SECREF-77", amount, 987654321)
 
 
 @pytest.mark.parametrize(("action", "bad", "words"), [
@@ -188,7 +193,14 @@ async def test_the_tenant_sees_the_outcome_but_none_of_the_operators_figures(
     ("charge", {"amount": "0.00"}, "above 0"), ("refund", {"amount": "0.01"}, "confirmed amount 0"),
     ("refund", {"amount": ""}, "amount"), ("charge", {"reference": ""}, "invoice or ticket"),
     ("refund", {"reference": "  x "}, "invoice or ticket"),
-    ("refund", {"reference": "x" * 101}, "invoice or ticket"),
+    ("refund", {"reference": "INV-" + "1" * 37}, "invoice or ticket"),
+    ("charge", {"reference": "INV 100"}, "invoice or ticket"),
+    ("charge", {"reference": "Dear John, your card was charged 5"}, "invoice or ticket"),
+    ("charge", {"reference": "your-card-was-charged-5"}, "invoice or ticket"),
+    ("charge", {"reference": "yourcardending1234"}, "invoice or ticket"),
+    ("refund", {"reference": "no-digits"}, "invoice or ticket"),
+    ("refund", {"reference": "\u0441\u0447\u0451\u0442-5"}, "invoice or ticket"),
+    ("refund", {"reference": "INV-5\nJohn"}, "invoice or ticket"),
     ("charge", {"operator": 0}, "user id"), ("refund", {"operator": None}, "user id"),
 ])
 async def test_bad_or_missing_operator_input_changes_nothing(action, bad, words):
@@ -238,7 +250,7 @@ async def test_a_stale_page_cannot_close_a_hold_again(monkeypatch, kind, first, 
 @pytest.mark.parametrize("early_check", [True, False])
 async def test_one_reference_closes_one_hold(monkeypatch, second, early_check):
     one, two = await seed_hold(1, "image"), await seed_hold(2, "image")
-    await close(one, "charge", reference="Inv  55")
+    await close(one, "charge", reference="Inv-55")
     if not early_check:     # two operators at once: only the check in the transaction is left
         async def passes(_confirmed):
             return None
@@ -246,7 +258,7 @@ async def test_one_reference_closes_one_hold(monkeypatch, second, early_check):
         monkeypatch.setattr(actions, "check_reference_free", passes)
 
     with pytest.raises(HoldRefused, match="already closed another hold"):
-        await close(two, second, reference=" inv 55 ")
+        await close(two, second, reference=" inv-55 ")
 
     hold, receipt, job, usage = await _rows(two, 2)
     async with get_session() as s:
@@ -266,7 +278,7 @@ async def test_a_provider_reference_is_never_charged_or_released(age_h, status, 
     [hold] = await list_holds()
     assert hold.provider_ref == "vid-1" and hold.aged == (age_h >= 72)
     for action in ("charge", "refund"):
-        with pytest.raises(HoldRefused, match="reconcile it first"):
+        with pytest.raises(HoldRefused, match="Cannot be charged or refunded here"):
             await close(ref, action)
     assert (await _rows(ref, 1))[0].state == "held"
     assert await _closings() == []
@@ -283,7 +295,7 @@ async def test_a_receipt_stored_after_the_page_loaded_still_blocks(monkeypatch):
 
     monkeypatch.setattr(actions, "list_holds", old_list)
     for action in ("charge", "refund"):
-        with pytest.raises(HoldRefused, match="reconcile it first"):
+        with pytest.raises(HoldRefused, match="Cannot be charged or refunded here"):
             await close(ref, action)
     await _untouched(ref)
 
@@ -369,7 +381,7 @@ async def test_vivix_keeps_the_reference_and_receipt_rules(monkeypatch):
     await _seed_vivix("8", state="unknown")
     await _seed_vivix("9", state="unknown", task_id="task-9")
     for action in ("charge", "refund"):
-        with pytest.raises(HoldRefused, match="reconcile it first"):
+        with pytest.raises(HoldRefused, match="Cannot be charged or refunded here"):
             await close("vivix-9", action)
     await close("vivix-7", "charge")
 
@@ -386,11 +398,127 @@ async def test_vivix_keeps_the_reference_and_receipt_rules(monkeypatch):
     assert (row.body["state"], float(row.reserved_usd), len(usage)) == ("unknown", 2.0, 1)
 
 
+_REQUEST = {"video": {"provider": "gemini", "prompt": "p"}}
+
+
+async def _seed_reconcilable() -> str:
+    ref = await seed_hold(1, "video", phase="submitted", provider_id="vid-1",
+                          error=RECONCILIATION_REQUIRED)
+    async with get_session() as s:
+        key, project = await s.get(ApiKeyRow, 1), await s.get(ProjectRow, 1)
+        key.account_id, key.scopes = "acc", ["llm:video"]
+        project.allowed_scopes = ["llm:video"]
+        (await s.get(DeepJobRow, 1)).request = _REQUEST
+        receipt = await s.get(MediaDispatchRow, 1)
+        receipt.fingerprint = media_fingerprint(1, _REQUEST)
+        receipt.account_id = "acc"
+        receipt.key_fingerprint = hashlib.sha256(b"x").hexdigest()
+    return ref
+
+
+async def test_a_reconcilable_hold_names_the_step_and_that_step_works():
+    await _seed_reconcilable()
+
+    [hold] = await list_holds()
+
+    assert not hold.undetermined and hold.charge_blocked == hold.refund_blocked
+    assert "POST /admin/media/jobs/1/reconcile" in hold.refund_blocked[0]
+    async with get_session() as s:
+        claim = (await s.get(DeepJobRow, 1)).started_at
+    assert (await claim_media_resume(1, 1, claim)).status == "running"
+
+
+@pytest.mark.parametrize(("broken", "why", "step"), [
+    ("job_gone", "job row is gone", "ask the provider"),
+    ("not_waiting", "not waiting for reconciliation", "ask the provider"),
+    ("fingerprint", "does not match", "ask the provider"),
+    ("project", "project is disabled", "re-enable it"),
+    ("key_off", "original provider key", "restore that key"),
+    ("key_gone", "original provider key", "restore that key"),
+])
+async def test_a_referenced_hold_without_a_working_path_stays_held_and_says_why(
+        broken, why, step):
+    ref = await _seed_reconcilable()
+    async with get_session() as s:
+        job, key = await s.get(DeepJobRow, 1), await s.get(ApiKeyRow, 1)
+        if broken == "job_gone":
+            await s.delete(job)
+        elif broken == "not_waiting":
+            job.error_message = "gave up"
+        elif broken == "fingerprint":
+            (await s.get(MediaDispatchRow, 1)).fingerprint = "other"
+        elif broken == "project":
+            (await s.get(ProjectRow, 1)).is_active = False
+        elif broken == "key_off":
+            key.is_active = False
+        else:
+            await s.delete(key)
+
+    [hold] = await list_holds()
+
+    assert hold.undetermined and hold.charge_blocked == hold.refund_blocked
+    message = hold.refund_blocked[0]
+    assert "Undetermined: " in message and why in message and "Next step: " in message
+    assert step in message
+    for action in ("charge", "refund"):
+        with pytest.raises(HoldRefused, match=why):
+            await close(ref, action)
+    async with get_session() as s:
+        assert (await s.get(BudgetReservationRow, ref)).state == "held"
+
+
+async def test_an_accepted_call_without_an_id_and_a_vivix_task_are_undetermined():
+    await seed_hold(1, "video", meta={"provider_responses": [{"method": "POST", "status": 200}]})
+    await _seed_vivix("9", state="unknown", task_id="task-9")
+
+    holds = {h.kind: h for h in await list_holds()}
+
+    assert all(h.undetermined for h in holds.values())
+    assert "no id was stored" in holds["video"].charge_blocked[0]
+    assert "no operator reconciliation for Vivix" in holds["vivix"].charge_blocked[0]
+    assert all("Next step: " in h.refund_blocked[0] for h in holds.values())
+
+
+async def test_a_replay_after_a_lost_acknowledgement_books_once(monkeypatch):
+    ref = await seed_hold(1, "image")
+    real = actions.record_usage
+
+    async def twice(**kw):
+        first = await real(**kw)
+        assert await real(**kw) == first
+        return first
+
+    monkeypatch.setattr(actions, "record_usage", twice)
+
+    await close(ref, "charge")
+
+    assert len((await _rows(ref, 1))[3]) == 1 and len(await _closings()) == 1
+
+
+@pytest.mark.parametrize("number", [
+    "INV-2026-0042", "INV-2026/77", "5123456789", "TICKET#4821", "in_1NXk2bAb", "INV-55-L2"])
+async def test_ordinary_invoice_and_ticket_numbers_are_accepted(number):
+    ref = await seed_hold(1, "image")
+
+    await close(ref, "refund", reference=f"  {number} ")
+
+    [row] = await _closings()
+    assert (row.target, row.metadata_["reference"]) == (number.lower(), number)
+
+
 def _client(**kw) -> httpx.AsyncClient:
     return httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="https://test", **kw)
 
 
-async def test_the_dashboard_requires_the_operator_and_their_figures():
+async def test_the_dashboard_requires_the_operator_and_their_figures(monkeypatch):
+    refusals: list[dict] = []
+    real = dashboard_holds.audit
+
+    async def spy(**kw):      # SQLite cannot read back audit()'s JSONB cast
+        refusals.append(kw)
+        await real(**kw)
+
+    monkeypatch.setattr(dashboard_holds, "audit", spy)
     blocked = await seed_hold(1, "video", phase="submitted", provider_id="vid-9", age_h=100,
                               status="done")
     open_ = await seed_hold(2, "image")
@@ -405,6 +533,7 @@ async def test_the_dashboard_requires_the_operator_and_their_figures():
         bare = await c.post(url, headers=own)
         refused = await c.post(f"/dashboard/holds/{blocked}/refund",
                                data={**form, "amount": "0"}, headers=own)
+        typed = await c.post(url, data={**form, "reference": "Dear John, card 4242"}, headers=own)
         charged = await c.post(url, data=form, headers=own)
     async with _client() as anonymous:
         login = await anonymous.get("/dashboard/holds")
@@ -412,12 +541,13 @@ async def test_the_dashboard_requires_the_operator_and_their_figures():
 
     assert page.status_code == 200
     for text in ("holds-project", "vid-9", MODELS["image"], "estimate / not reconciled",
-                 url, 'name="reference"', 'name="currency"', "reconcile it first"):
+                 url, 'name="reference"', 'name="currency"', "Cannot be charged or refunded here",
+                 "undetermined", "Next step:"):
         assert text in page.text
     assert f"/dashboard/holds/{blocked}/" not in page.text      # no form for a referenced hold
     assert "money holds with unknown outcome" in overview.text
     assert (login.status_code, foreign.status_code) == (303, 403)
-    for response in (bare, refused, keyed):
+    for response in (bare, refused, keyed, typed):
         assert response.status_code == 303 and "flash=%21" in response.headers["location"]
     assert "user+id" in keyed.headers["location"]
     assert charged.status_code == 303 and "2.5+USD" in charged.headers["location"]
@@ -425,6 +555,8 @@ async def test_the_dashboard_requires_the_operator_and_their_figures():
     async with get_session() as s:
         rows = (await s.execute(select(AuditLogRow.actor, AuditLogRow.action,
                                        AuditLogRow.target))).all()
+    assert len(refusals) == 4 and all(set(r["metadata"]) == {"reason"} for r in refusals)
+    assert "John" not in str(refusals) and "4242" not in str(refusals)
     actor = f"tg:{get_settings().OWNER_TELEGRAM_ID}"
     assert (actor, "hold.charge_refused", open_) in rows
     assert (actor, "hold.refund_refused", blocked) in rows

@@ -836,9 +836,7 @@ async def purge_old_logs() -> dict[str, int]:  # pragma: no cover — Postgres-o
          _AUDIT_CAPBLOCK_RETENTION_DAYS),
         ("audit_log",
          "DELETE FROM audit_log WHERE id IN (SELECT id FROM audit_log "
-         # a closed money hold keeps its evidence, and its reference stays used
-         " WHERE action NOT IN ('hold.charge', 'hold.refund') "
-         "   AND created_at < now() - make_interval(days => :days) LIMIT :batch)",
+         " WHERE created_at < now() - make_interval(days => :days) LIMIT :batch)",
          _AUDIT_RETENTION_DAYS),
     )
     deleted: dict[str, int] = {}

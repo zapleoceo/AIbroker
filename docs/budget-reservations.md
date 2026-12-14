@@ -218,8 +218,10 @@ still exceed them.
 ## Unknown-outcome holds
 
 Dashboard page `/dashboard/holds` (see [dashboard.md](dashboard.md)). Code:
-`services/unknown_holds.py` (list, ageing), `services/unknown_hold_actions.py`
-(charge, refund), `routes/dashboard_holds.py`, `web/templates/holds.html`. No schema
+`services/unknown_holds.py` (list, ageing), `services/unknown_hold_references.py` (reconcile
+path or "undetermined" for a referenced hold), `services/unknown_hold_confirmation.py` (input
+rules, audit row), `services/unknown_hold_actions.py` (charge, refund),
+`routes/dashboard_holds.py`, `web/templates/holds.html`. No schema
 change. Nothing on this page calls a provider, and nothing is charged or refunded
 automatically. Every action is an operator click.
 
@@ -282,12 +284,18 @@ before the hold is looked up:
 - Currency: `USD` only, chosen explicitly.
 - Amount: a plain decimal, at most 9 integer and 8 fractional digits. Charge: above 0.
   Refund: exactly 0 (the provider charged nothing).
-- Reference: the invoice or ticket number, 3 to 100 characters of Latin letters, digits,
-  spaces and `. _ / # : -`. Whitespace is collapsed; the stored target is lower-cased.
+- Reference: the reconciliation number (invoice, ticket or line), matched by `_REFERENCE` in
+  `unknown_hold_confirmation.py`: 3 to 40 characters, at least one digit, no spaces, no more
+  than 8 letters in a row. Separators are `- _ . / #`; only the leading part may be letters
+  only, and every later part needs a digit. So it cannot carry prose from a letter or invoice.
+  The stored target is lower-cased.
 
 One reference closes one hold. A reference already used by a `hold.charge` or `hold.refund`
-row is refused, so a repeated or second submit books nothing. A lost acknowledgement of the
-same attempt is recognised by its attempt id and is not booked twice.
+row is refused, checked early and again under the budget lock, so a repeated or second submit
+books nothing. A repeat of the same committed request after a lost acknowledgement is
+recognised by the usage row it wrote and is not booked twice. Uniqueness lasts only as long
+as those audit rows are kept (`AUDIT_RETENTION_DAYS`, default 365). After that purge the same
+number would be accepted again.
 
 The admin routes `POST /admin/media/jobs/{job_id}/resolve-no-submission` and
 `resolve-billed` are unchanged and do not apply these rules (see [api.md](api.md)).
@@ -316,10 +324,15 @@ unless noted:
 - Kind unknown: no job row and the model does not name a kind.
 - Key deleted: the hold can only be settled by hand.
 - Project deleted: charge only, since spend cannot be booked to it.
-- A provider reference: a media receipt with a provider id, or a Vivix `task_id`. Both actions
-  are refused at any age: reconcile first (`POST /admin/media/jobs/<job id>/reconcile` for media).
-- A kept provider response shows acceptance (a `video_id=` in the body, or a 2xx POST): both
-  actions are refused at any age.
+- A provider reference: a media receipt with a provider id, a Vivix `task_id`, or a kept provider
+  response showing acceptance (`video_id=` in the body, or a 2xx POST). The hold stays held at
+  any age and neither action is offered; the panel shows why and the next step
+  (`unknown_hold_references.py`). If the reconcile route would work, it names
+  `GET` then `POST /admin/media/jobs/<job id>/reconcile` (`reconcile_next`). Otherwise the hold
+  is shown as **undetermined** (`undetermined`) with the reason and the last step left:
+  job row gone, job not waiting for reconciliation, receipt mismatch, project disabled or
+  without video scope, original key gone, changed or disabled, accepted call with no stored
+  id, or a Vivix task id. Nothing closes such a hold from the panel.
 - Non-speech media whose job row is not `error` (or not in the receipt's project or capability):
   "The job did not end in error, so the resolution path refuses it." Speech is exempt.
 - An error raised while moving the money (`MediaUnknown`, `VideoRejected`, `ValueError`) is
@@ -327,7 +340,7 @@ unless noted:
 - A reference already used by a closing row (see Operator input).
 
 Each refusal is audited as `hold.charge_refused` / `hold.refund_refused`: target = the hold
-ref, metadata `reason`, and the submitted amount, currency and reference.
+ref, metadata `reason` only. The submitted input is never recorded, since it may be anything.
 
 ### Refund
 
@@ -341,8 +354,9 @@ actual 0. The `hold.refund` audit row is written in the same transaction.
 ### Audit record
 
 A success writes `hold.charge` / `hold.refund` in the same transaction as the money, under the
-budget lock. Its target is the reference (lower-cased, spaces collapsed); its metadata holds
-the hold ref, job, project, kind, model, held amount, confirmed amount, currency, reference,
-operator and attempt id; its `ip` column holds the client IP. Retention keeps these rows
-forever (see [deploy-ops.md](deploy-ops.md)). Actor is `tg:<telegram id>`; the admin key cannot
-close a hold. See [dashboard.md](dashboard.md) for the POST contract.
+budget lock. The row's `action` and `actor` (`tg:<telegram id>`; the admin key cannot close a
+hold) are columns. Its target is the reference, lower-cased. Its metadata holds only: `hold`
+(hold ref), `job_id`, `project_id`, `kind`, `amount_usd` (the confirmed amount), `currency`,
+`reference`, `operator`. No model, held amount, client IP or attempt id. These rows follow
+ordinary audit retention (`AUDIT_RETENTION_DAYS`, see [deploy-ops.md](deploy-ops.md)). See
+[dashboard.md](dashboard.md) for the POST contract.

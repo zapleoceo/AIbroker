@@ -46,15 +46,15 @@ Unknown holds (`dashboard_holds.py`): `POST /dashboard/holds/{ref}/charge` and
 `POST /dashboard/holds/{ref}/refund`, where `ref` is the reservation id or `vivix-<job id>`.
 Owner session only: a request with `X-Admin-Key` is refused, since the operator must be identified
 (`tg:<id>`). Same-origin (CSRF) check as the other dashboard POSTs; both are in the CSRF test's
-unsafe list. Form fields: `amount`, `currency` (only `USD`), `reference`; all validated server-side. Each answers `303` back to `/dashboard/holds`
-with a flash message. The hold is looked up fresh, so a stale page cannot close a hold that is
-already settled. Audit rows, actor `tg:<telegram id>` for the owner session or `admin` for the key:
+unsafe list. Form fields: `amount`, `currency` (only `USD`), `reference`; all validated server-side.
+Each answers `303` back to `/dashboard/holds` with a flash message. The hold is looked up fresh, so
+a stale page cannot close a hold that is already settled. Audit rows, actor `tg:<telegram id>`:
 
 - `hold.charge` / `hold.refund`: on success, written in the same transaction as the money; target =
-  the reference (lower-cased); metadata holds the hold ref, job, project, amounts, currency,
-  reference and operator.
-- `hold.charge_refused` / `hold.refund_refused`: on refusal; metadata `reason`, plus the submitted
-  amount, currency and reference.
+  the reference (lower-cased); metadata holds the hold ref, job, project, kind, `amount_usd`,
+  currency, reference and operator. Nothing else (no model, held amount, IP or attempt id).
+- `hold.charge_refused` / `hold.refund_refused`: on refusal; target = the hold ref; metadata
+  `reason` only. The submitted input is not recorded.
 
 The refusal rules and what each action does are in
 [budget-reservations.md](budget-reservations.md#unknown-outcome-holds).
