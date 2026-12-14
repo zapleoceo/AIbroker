@@ -9,6 +9,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 import pytest
+from sqlalchemy import select
 from sqlalchemy.exc import SQLAlchemyError
 
 from aibroker.agent.events import RunCompleted, RunFailed, RunTimedOut
@@ -21,6 +22,7 @@ from aibroker.db.models import (
     ApiKeyRow,
     DeepJobRow,
     ProjectRow,
+    UsageLogRow,
 )
 from aibroker.services import attempt, job_queue, llm_service, subscription_primary
 
@@ -524,9 +526,7 @@ async def test_a_returned_job_of_a_deleted_project_is_refused_without_a_key(api_
     assert api_walk.picks == api_walk.sent == []
 
 
-@pytest.mark.parametrize("rules", [{}, {"is_active": False},
-                                   {"is_active": False, "daily_cost_cap_usd": 0}],
-                         ids=["active", "deactivated", "deactivated-capped"])
+@pytest.mark.parametrize("rules", [{}, {"daily_cost_cap_usd": 0}], ids=["uncapped", "capped"])
 async def test_a_returned_job_is_walked_exactly_like_a_queued_one(api_walk, monkeypatch, rules):
     await _add_keys(api_walk, *_PAID, ("sambanova", "free"))
     await _returned_job(990934, monkeypatch, **rules)
@@ -538,3 +538,41 @@ async def test_a_returned_job_is_walked_exactly_like_a_queued_one(api_walk, monk
     queued = await _dispatch_claimed(990935)
     assert (api_walk.picks, api_walk.sent) == walked
     assert (queued.status, queued.error_message) == (returned.status, returned.error_message)
+
+
+@pytest.mark.parametrize("emptied", [True, False], ids=["emptied", "still-configured"])
+async def test_a_disabled_projects_handoff_ends_instead_of_reaching_the_api(api_walk, monkeypatch,
+                                                                              emptied):
+    await _add_keys(api_walk, *_PAID, ("gemini", "free"))
+    project = await _project(["llm:chat", "llm:agent"])
+    assert await subscription_primary.hand_off(await _running_job(990936), project, dict(_REQ))
+    async with get_session() as s:
+        (await s.get(ProjectRow, PID)).is_active = False
+        handed = (await s.get(DeepJobRow, 990936)).run_after
+    if emptied:
+        monkeypatch.setattr(get_settings(), "SUBSCRIPTION_PRIMARY", "{}")
+    late = handed + timedelta(seconds=subscription_primary.DEFAULT_QUEUE_TIMEOUT_S + 1)
+    assert await subscription_primary.expire_overdue(now=late) == 1
+    async with get_session() as s:
+        job = await s.get(DeepJobRow, 990936)
+        run = await s.get(AgentRunRow, 990936)
+        usage = (await s.scalars(select(UsageLogRow))).all()
+    assert (job.capability, job.status) == ("agent:codex", "error")
+    assert job.error_message == job.result_meta["error_class"] == "project_disabled"
+    assert "fallback_request" not in job.request["client_job"] and run.outcome == "failed"
+    assert usage == [] and api_walk.picks == api_walk.sent == []
+    assert await subscription_primary.expire_overdue(now=late) == 0
+
+
+async def test_a_missing_projects_handoff_is_not_returned_to_the_api(primary_on):
+    project = await _project(["llm:chat", "llm:agent"])
+    assert await subscription_primary.hand_off(await _running_job(990937), project, dict(_REQ))
+    async with get_session() as s:
+        handed = (await s.get(DeepJobRow, 990937)).run_after
+    async with get_session() as s:
+        await s.delete(await s.get(ProjectRow, PID))   # Postgres also cascades the job away
+    late = handed + timedelta(seconds=subscription_primary.DEFAULT_QUEUE_TIMEOUT_S + 1)
+    await subscription_primary.expire_overdue(now=late)
+    async with get_session() as s:
+        job = await s.get(DeepJobRow, 990937)
+    assert job is None or (job.capability, job.status) == ("agent:codex", "error")

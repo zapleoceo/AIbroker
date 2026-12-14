@@ -14,7 +14,8 @@ Flow for a matching job (same job id throughout, the client's poll never changes
    `revert_to_api` (called from agent/runs.py) puts the original chat request back,
    marks it `subscription_tried`, and re-queues the job; the dispatcher then runs the
    project's NORMAL API walk for that lane, unchanged (free keys first, then the paid tail
-   as configured). A cancelled run stays cancelled.
+   as configured). A cancelled run stays cancelled. The sweep does not send the job of an
+   inactive or missing project back: it ends it with `project_disabled` (`expire_overdue`).
 
 The account must also be able to serve right now (`_account_block`): the billing gate passes, the
 login is not reported logged out and no quota / account-down pause is running. Otherwise, or when
@@ -67,6 +68,7 @@ DEFAULT_MAX_CONCURRENT = 2
 DEFAULT_QUEUE_TIMEOUT_S = 20
 _LOCK_NAMESPACE = 0x5B5C   # two-int advisory lock: (namespace, project id)
 _ACCOUNT = "owner"         # Codex has a single login
+PROJECT_DISABLED = "project_disabled"   # a handoff of an inactive or missing project ends so
 
 # Lanes a subscription may serve first (chat:deep stays on its long-context lane).
 PRIMARY_CAPABILITIES = frozenset({"chat:fast", "chat:smart", "chat:sales", "chat:code",
@@ -263,19 +265,22 @@ async def expire_overdue(now: datetime | None = None) -> int:
     worker alive, and each timeout reverts the job to the API walk through the normal terminal
     path. It does not depend on SUBSCRIPTION_PRIMARY: a job handed off before the setting was
     emptied (or its project removed) still comes back, after the default queue timeout.
-    Returns how many were timed out."""
-    from aibroker.agent.events import RunTimedOut
+    A run of an inactive or missing project does not go back: it ends with `project_disabled`,
+    with no key pick. Returns how many were timed out or ended."""
+    from aibroker.agent.events import RunFailed, RunTimedOut
     from aibroker.agent.runs import RunConflict, append_event
 
     now = now or datetime.now(UTC).replace(tzinfo=None)
     async with get_session() as s:
         rows = (await s.execute(
             select(DeepJobRow.id, DeepJobRow.project_id, DeepJobRow.created_at,
-                   DeepJobRow.run_after, DeepJobRow.request["client_job"]["subscription_first"])
+                   DeepJobRow.run_after, DeepJobRow.request["client_job"]["subscription_first"],
+                   ProjectRow.is_active)
+            .outerjoin(ProjectRow, ProjectRow.id == DeepJobRow.project_id)
             .where(DeepJobRow.capability == "agent:codex",
                    DeepJobRow.status == "pending"))).all()
-    expired = 0
-    for job_id, project_id, created_at, handed_at, first in rows:
+    expired = disabled = 0
+    for job_id, project_id, created_at, handed_at, first, active in rows:
         if first not in (True, "true"):
             continue
         waited_out = handed_at is not None and (
@@ -283,15 +288,26 @@ async def expire_overdue(now: datetime | None = None) -> int:
         overdue = (now - created_at).total_seconds() > PRIMARY_DEADLINE_S
         if not (waited_out or overdue):
             continue
+        event = RunTimedOut(limit="deadline") if active else RunFailed(
+            error_class=PROJECT_DISABLED, message="the project is disabled")
         try:
-            await append_event(job_id, RunTimedOut(limit="deadline"), only_if_pending=True)
-            expired += 1
+            await append_event(job_id, event, only_if_pending=True)
         except RunConflict:
             continue                     # claimed or closed meanwhile
+        if active:
+            expired += 1
+            continue
+        disabled += 1
+        async with get_session() as s:   # the bare code, not the run's "class: message" form
+            await s.execute(update(DeepJobRow)
+                            .where(DeepJobRow.id == job_id, DeepJobRow.status == "error")
+                            .values(error_message=PROJECT_DISABLED))
     if expired:
         log.warning("subscription-first: %d pending run(s) got no codex slot in time - back to "
                     "the API walk", expired)
-    return expired
+    if disabled:
+        log.warning("subscription-first: %d pending run(s) of a disabled project ended", disabled)
+    return expired + disabled
 
 
 def without_fallback_request(job: DeepJobRow, client_job: dict[str, Any]) -> None:
@@ -307,12 +323,14 @@ def revert_to_api(job: DeepJobRow, client_job: dict[str, Any], outcome: str,
                   error: str | None, now: datetime) -> bool:
     """Called inside agent/runs.py's terminal-event transaction for a failed / timed-out
     subscription-first run: restore the original chat job and re-queue it for the API walk.
-    False when this job is not a subscription-first job (the run then ends as usual)."""
+    False when this job is not a subscription-first job, was cancelled or belongs to a disabled
+    project (the run then ends as usual)."""
     original = client_job.get("fallback_request")
     lane = client_job.get("fallback_capability")
     if (not client_job.get("subscription_first") or not isinstance(original, dict) or not lane
-            or job.cancel_requested):
-        return False                  # a cancel stays a cancel: the run ends as usual
+            or job.cancel_requested      # a cancel stays a cancel
+            or (error or "").startswith(PROJECT_DISABLED + ":")):
+        return False                  # the run ends as usual
     job.capability = lane
     job.request = {**original, "subscription_tried": {"model": client_job.get("model"),
                                                      "outcome": outcome,
