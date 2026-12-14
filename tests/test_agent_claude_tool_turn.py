@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import itertools
 import json
 from dataclasses import replace
 
@@ -139,6 +140,10 @@ async def _drive(monkeypatch, tmp_path, react, *, publish=None, results=(("ok", 
     async def default_publish(_run, call_id, name, arguments, _fences):
         published.append((call_id, name, arguments))
     pending = list(results)
+    numbers = itertools.count(1)
+
+    async def next_id(run_id, _fences):
+        return f"call_claude_{run_id}_{next(numbers)}"
 
     async def take(*_a):
         content, ok, *terminal = pending.pop(0)
@@ -150,6 +155,7 @@ async def _drive(monkeypatch, tmp_path, react, *, publish=None, results=(("ok", 
     monkeypatch.setattr("aibroker.agent.claude_tool_turn.publish_call",
                         publish or default_publish)
     monkeypatch.setattr("aibroker.agent.claude_tool_turn.take_result", take)
+    monkeypatch.setattr("aibroker.agent.claude_tool_turn.next_call_id", next_id)
     events = [item async for item in run_tool_turn(_Adapter(), run or _run(tmp_path))]
     return events, process.stdin.sent, published, spawned
 
@@ -598,3 +604,86 @@ async def test_terminal_stop_accepts_only_the_clis_own_interrupt_diagnostics(
     assert (events[-1] == ev.RunCompleted(final_text="")) is done
     assert "terminal_reason=aborted_tools" in caplog.text
     assert "overloaded" not in caplog.text and "ede_diagnostic" not in caplog.text
+
+
+async def _running_tool_job():
+    from types import SimpleNamespace
+
+    from aibroker.agent.runs import create_run
+    from aibroker.db import get_session
+    from aibroker.db.models import DeepJobRow
+    rid, _ = await create_run(
+        project=SimpleNamespace(id=77), capability="agent:claude", prompt="p", task_id="jobs",
+        account_id="owner", session_id=None, idempotency_key=None, wall_timeout_s=30,
+        idle_timeout_s=30, allowed_tools=[], model="claude-sonnet-5-5",
+        client_job={"capability": "chat:fast", "provider": "claude-sub",
+                    "model": "claude-sub/claude-sonnet-5-5", "tools": [TOOL],
+                    "tool_choice": "auto"})
+    async with get_session() as s:
+        (await s.get(DeepJobRow, rid)).status = "running"
+    return rid
+
+
+async def test_call_ids_stay_unique_when_the_run_resumes_after_a_quota_wait(monkeypatch,
+                                                                            tmp_path):
+    from datetime import datetime
+
+    from aibroker.agent.client_tools import publish_call, submit_result
+    from aibroker.agent.runs import park_for_quota
+    from aibroker.db import get_session
+    from aibroker.db.models import DeepJobRow
+    rid = await _running_tool_job()
+
+    async def publish_and_answer(run_id, call_id, name, arguments, fences):
+        await publish_call(run_id, call_id, name, arguments, fences)
+        assert await submit_result(run_id, 77, call_id, True, "seven") is True
+
+    def call(req_id, value):
+        return _mcp(req_id, "tools/call", {"name": "lookup", "arguments": {"id": value}})
+
+    def attempt(*values):
+        lines = [call(f"c{i}", value) for i, value in enumerate(values)]
+
+        def react(m):
+            if m.get("type") == "user":
+                return [_INIT, lines[0]]
+            if m.get("type") == "control_response":
+                done = int(m["response"]["request_id"][1:]) + 1
+                return [lines[done]] if done < len(lines) else [_result()]
+            return []
+        return react
+
+    async def drive(react):
+        process = _Process(react)
+
+        async def spawn(*_argv, **_kwargs):
+            return process
+        monkeypatch.setattr("aibroker.agent.claude_tool_turn.asyncio.create_subprocess_exec",
+                            spawn)
+        monkeypatch.setattr("aibroker.agent.claude_tool_turn.publish_call", publish_and_answer)
+        spec = replace(_run(tmp_path), run_id=rid, tool_choice="auto")
+        return [e async for e in run_tool_turn(_Adapter(), spec)]
+
+    # the second call of the first attempt breaks the schema: its id is used up too
+    first = await drive(attempt(1, "bad"))
+    await park_for_quota(rid, datetime(2000, 1, 1))
+    async with get_session() as s:
+        (await s.get(DeepJobRow, rid)).status = "running"
+    second = await drive(attempt(2))
+
+    assert [e.type for e in (first[-1], second[-1])] == ["run.completed", "run.completed"]
+    ids = [e.call_id for e in first + second if e.type == "tool.result"]
+    assert ids == [f"call_claude_{rid}_{n}" for n in (1, 2, 3)]
+
+
+async def test_call_numbering_continues_from_history_saved_without_a_counter():
+    from aibroker.agent.client_tools import next_call_id
+    from aibroker.db import get_session
+    from aibroker.db.models import DeepJobRow
+    rid = await _running_tool_job()
+    async with get_session() as s:
+        (await s.get(DeepJobRow, rid)).result_meta = {"client_tool_history": [
+            {"call_id": f"call_claude_{rid}_3", "digest": "d"}]}
+
+    assert await next_call_id(rid) == f"call_claude_{rid}_4"
+    assert await next_call_id(rid) == f"call_claude_{rid}_5"
