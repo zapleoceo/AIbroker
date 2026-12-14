@@ -40,6 +40,14 @@ client = TestClient(app, headers=ds.same_origin())
 EMAIL = "zaporozec_d@itstep.org"
 
 
+@pytest.fixture(autouse=True)
+def _claude_state(monkeypatch, tmp_path):
+    """A Claude sign-in needs a config dir: never the one of whoever runs the tests."""
+    home = tmp_path / "claude-state"
+    home.mkdir()
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(home))
+
+
 # ─── identity parsing ────────────────────────────────────────────────────────
 
 
@@ -402,6 +410,8 @@ _CLAUDE_LOGIN = ("import sys\n"
                  "code = sys.stdin.readline().strip()\n"
                  "if code != 'good-code':\n"
                  "    print('Invalid code ' + code); sys.exit(1)\n"
+                 "import os, pathlib\n"
+                 "(pathlib.Path(os.environ['CLAUDE_CONFIG_DIR']) / '.credentials.json').write_text('{}')\n"
                  "print('Login successful')\n")
 
 

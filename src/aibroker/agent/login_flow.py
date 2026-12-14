@@ -7,15 +7,14 @@ the owner's browser is sent there after sign-in, cannot reach it, and the owner 
 address, which the worker replays locally. The pasted line arrives sealed to a key pair made
 for this one login (login_seal.py).
 
-Codex signs in to a STAGING home and its auth.json replaces the live one only after a
-successful sign-in. Running `codex login` straight in the live CODEX_HOME deleted the working
-login the moment the sign-in started (prod 2026-11-11 16:48: a cancelled re-login left the
-worker logged out).
+Both sign in to a STAGING home inside the login's volume; only a successful sign-in replaces
+the live files, atomically (login_install.py), so a cancel, a failure or a killed worker leaves
+the working login whole. Running `codex login` straight in the live CODEX_HOME deleted the
+working login the moment the sign-in started (prod 2026-11-11 16:48: a cancelled re-login left
+the worker logged out).
 
-The credentials are only written while no run of the lane is in flight (login_gate.py): a
-running CLI could otherwise write the old ones back over the new login. A cancelled session or
-a lost hold stops before the write; Claude's own write is rolled back unless the sign-in
-succeeded.
+The live files are swapped only while no run of the lane is in flight (login_gate.py): a running
+CLI could otherwise write the old credentials back over the new ones.
 """
 from __future__ import annotations
 
@@ -23,15 +22,15 @@ import asyncio
 import logging
 import os
 import shutil
-import tempfile
 from collections.abc import Callable
 from pathlib import Path
 
 import httpx
 
 from aibroker.agent import login_sessions as ls
-from aibroker.agent.login_gate import Hold, runs_held_back
+from aibroker.agent.login_gate import runs_held_back
 from aibroker.agent.login_identity import LoginReport, codex_callback, parse_login_url, strip_ansi
+from aibroker.agent.login_install import install_claude, sync
 from aibroker.agent.login_probe import codex_env, codex_overrides, kill_group, probe
 from aibroker.agent.login_seal import new_key, public_pem, unseal
 from aibroker.agent.login_status import record_status
@@ -87,31 +86,22 @@ class _Output:
         self._task.cancel()
 
 
-async def _interrupted(session_id: int, hold: Hold | None) -> str | None:
-    """Why to stop: 'cancelled', or (runs held back) the lost hold."""
-    if hold is not None:
-        return await hold.problem()
-    return "cancelled" if await ls.is_over(session_id) else None
-
-
-async def _wait_exit(out: _Output, session_id: int, timeout: float,
-                     hold: Hold | None = None) -> str | None:
-    """None once the CLI exited; else why the wait stopped ('expired' on timeout)."""
+async def _wait_exit(out: _Output, session_id: int, timeout: float) -> str | None:
+    """None once the CLI exited; else 'cancelled' or 'expired'."""
     loop = asyncio.get_running_loop()
     deadline = loop.time() + timeout
     while loop.time() < deadline:
         if out.proc.returncode is not None:
             return None
-        if stopped := await _interrupted(session_id, hold):
-            return stopped
+        if await ls.is_over(session_id):
+            return "cancelled"
         await asyncio.sleep(POLL_S)
     return "expired"
 
 
-async def _await_paste(session_id: int, provider: str, url: str,
-                       hold: Hold | None = None) -> tuple[str | None, str | None]:
+async def _await_paste(session_id: int, provider: str, url: str) -> tuple[str | None, str | None]:
     """Publish the link and a one-time public key, then wait for the owner's pasted line.
-    -> (secret, None) or (None, why the wait stopped)."""
+    -> (secret, None) or (None, 'cancelled' | 'expired')."""
     key = new_key()
     if not await ls.advance(session_id, (ls.STARTING,), state=ls.AWAITING, verify_url=url,
                             public_key=public_pem(key), message=_STEPS[provider]):
@@ -119,82 +109,55 @@ async def _await_paste(session_id: int, provider: str, url: str,
     loop = asyncio.get_running_loop()
     deadline = loop.time() + get_settings().AGENT_LOGIN_CODE_WAIT_S
     while loop.time() < deadline:
-        if stopped := await _interrupted(session_id, hold):
-            return None, stopped
+        if await ls.is_over(session_id):
+            return None, "cancelled"
         if sealed := await ls.take_code(session_id):
             return unseal(key, sealed), None
         await asyncio.sleep(POLL_S)
     return None, "expired"
 
 
-async def _claude(session_id: int, email: str | None, hold: Hold) -> str | None:
-    """-> None when the CLI finished, else why it stopped. stdin is not a terminal, so the
+def _staging(live: Path, session_id: int) -> Path:
+    staging = live / f".login-{session_id}"
+    shutil.rmtree(staging, ignore_errors=True)
+    staging.mkdir(mode=0o700, parents=True)
+    return staging
+
+
+async def _claude(session_id: int, email: str | None) -> str | None:
+    """-> None when the new login is in place, else why it is not. HOME moves to the staging
+    directory too: in the worker image it IS the live config dir. stdin is not a terminal, so the
     code is never echoed into the output; it is scrubbed from the reported tail anyway."""
+    home = os.environ.get("CLAUDE_CONFIG_DIR", "")
+    if not home:
+        return "CLAUDE_CONFIG_DIR is not set on this worker"
+    live = Path(home)
+    staging = _staging(live, session_id)
     argv = ["claude", "auth", "login", "--claudeai"] + (["--email", email] if email else [])
     proc = await asyncio.create_subprocess_exec(
         *argv, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.STDOUT, env=cli_env(), start_new_session=True)
+        stderr=asyncio.subprocess.STDOUT, start_new_session=True, cwd=str(staging),
+        env={**cli_env(), "CLAUDE_CONFIG_DIR": str(staging), "HOME": str(staging)})
     out = _Output(proc)
     try:
         if not await out.until(parse_login_url, LINK_WAIT_S):
             return f"the CLI printed no sign-in link: {out.tail()}"
-        code, stopped = await _await_paste(session_id, "claude-sub",
-                                           parse_login_url(out.text) or "", hold)
+        code, stopped = await _await_paste(session_id, "claude-sub", parse_login_url(out.text) or "")
         if code is None:
-            return stopped
-        if stopped := await hold.problem():     # with the code the CLI writes the live file
             return stopped
         assert proc.stdin is not None
         proc.stdin.write((code + "\n").encode())
         await proc.stdin.drain()
         proc.stdin.close()
-        if stopped := await _wait_exit(out, session_id, EXIT_WAIT_S, hold):
+        if stopped := await _wait_exit(out, session_id, EXIT_WAIT_S):
             return stopped
         if proc.returncode != 0:
             return f"the CLI refused the code: {out.tail(code)}"
-        return await hold.problem()
+        async with runs_held_back("agent:claude", session_id) as hold:
+            return await hold.problem() or install_claude(staging, live)
     finally:
         await out.stop()
-
-
-def _read_live(path: Path) -> bytes | None:
-    try:
-        return path.read_bytes()
-    except FileNotFoundError:
-        return None
-
-
-def _put_back(path: Path, before: bytes | None) -> None:
-    """Atomically restore the credential file. Its bytes are never parsed or logged."""
-    if before is None:
-        path.unlink(missing_ok=True)
-    elif _read_live(path) != before:
-        fd, spare = tempfile.mkstemp(dir=path.parent, prefix=".restore-")     # mode 600
-        try:
-            with os.fdopen(fd, "wb") as fh:
-                fh.write(before)
-            os.replace(spare, path)
-        finally:
-            Path(spare).unlink(missing_ok=True)
-
-
-async def _claude_or_roll_back(session_id: int, email: str | None, hold: Hold) -> str | None:
-    """`claude auth login` writes the live file itself (and may be killed half-way), so anything
-    but success puts the previous one back. It is kept in this process's memory only."""
-    home = os.environ.get("CLAUDE_CONFIG_DIR", "")
-    live = Path(home) / ".credentials.json" if home else None
-    before = _read_live(live) if live else None
-    stopped: str | None = "interrupted"
-    try:
-        stopped = await _claude(session_id, email, hold)
-    finally:
-        if live and stopped is not None:
-            if await hold.may_roll_back():
-                _put_back(live, before)
-            else:
-                log.error("login session %s not rolled back: a run already uses the login",
-                          session_id)
-    return stopped
+        shutil.rmtree(staging, ignore_errors=True)
 
 
 async def _replay_callback(url: str) -> str | None:
@@ -242,7 +205,9 @@ def _install(staging: Path, live: Path) -> str | None:
     if not new.is_file():
         return "the CLI finished but wrote no credentials"
     os.chmod(new, 0o600)
+    sync(new)
     os.replace(new, live / "auth.json")
+    sync(live)
     return None
 
 
@@ -251,9 +216,7 @@ async def _codex(session_id: int) -> str | None:
     if not home:
         return "CODEX_HOME is not set on this worker"
     live = Path(home)
-    staging = live / f".login-{session_id}"
-    shutil.rmtree(staging, ignore_errors=True)
-    staging.mkdir(mode=0o700, parents=True)
+    staging = _staging(live, session_id)
     proc = await asyncio.create_subprocess_exec(
         "codex", "login", *codex_overrides(), stdin=asyncio.subprocess.DEVNULL,
         stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT,
@@ -290,13 +253,8 @@ async def run_login(provider: str, account_id: str, session_id: int,
                     email: str | None) -> LoginReport:
     """Carry one session to a terminal state; the login is always re-probed afterwards."""
     try:
-        if provider == "claude-sub":
-            # `claude auth login` writes the live credentials itself: hold runs back around it all
-            async with runs_held_back("agent:claude", session_id) as hold:
-                stopped = (await hold.problem()
-                           or await _claude_or_roll_back(session_id, email, hold))
-        else:
-            stopped = await _codex(session_id)
+        stopped = await (_claude(session_id, email) if provider == "claude-sub"
+                         else _codex(session_id))
     except Exception as exc:  # noqa: BLE001 - any failure must still end the session
         log.exception("login session %s failed", session_id)
         stopped = f"the worker failed: {exc.__class__.__name__}"

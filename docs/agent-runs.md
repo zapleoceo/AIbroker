@@ -348,8 +348,7 @@ writes files into the workspace.
 - `fail_stale_agent_runs`: a `running` run past `started_at + wall_timeout + 300 s` becomes `run.failed worker_lost`, but only when no executor holds a live ownership lease on that attempt: the sweep takes the lease first (atomically) and writes the terminal event while holding it. A live lease leaves the run untouched; a run with no lease row is ended by the deadline as before.
   It is **never re-run** (a CLI run has side effects).
   The scan selects only `id`, `started_at` and `request->wall_timeout_s`, never whole rows.
-- **Re-login hold.** While a dashboard re-login of this worker's login is pending or writing credentials
-  (lease `__login__` / `<capability>:<AGENT_ACCOUNT_ID>` in `agent_session_leases`, see
+- **Re-login hold.** While a dashboard re-login of this worker's login is waiting to swap its credentials in or is swapping them (both apps; the sign-in itself holds nothing back) (lease `__login__` / `<capability>:<AGENT_ACCOUNT_ID>` in `agent_session_leases`, see
   [subscription-logins](subscription-logins.md)), `claim_agent_runs` returns `[]` for that capability (`login_pending()`,
   `lock.lease_live()`). Queued runs stay `pending` with no events and no retry count. A claim that
   committed just before the lease appeared is undone (`_unclaim`).

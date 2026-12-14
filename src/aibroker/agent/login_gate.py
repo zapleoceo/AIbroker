@@ -62,15 +62,6 @@ class Hold:
             return "cancelled" if await ls.is_over(self.session_id) else LOST
         return "cancelled" if await ls.is_over(self.session_id) else None
 
-    async def may_roll_back(self) -> bool:
-        """Undoing a CLI's own write is a write too: without the hold only while no run is alive."""
-        if await self._ours():
-            return True
-        try:
-            return not await _running(self.capability)
-        except Exception:  # noqa: BLE001 - without a database nothing can be claimed either
-            return True
-
 
 def _key(capability: str) -> tuple[str, str]:
     return LEASE_ACCOUNT, f"{capability}:{get_settings().AGENT_ACCOUNT_ID.strip()}"

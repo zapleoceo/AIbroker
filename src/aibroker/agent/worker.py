@@ -40,7 +40,7 @@ def _now() -> datetime:
 WORKER_MARKER = "/etc/aibroker-agent-worker"
 
 
-_REQUIRED_HOME = {"agent:claude": "CLAUDE_CONFIG_DIR", "agent:codex": "CODEX_HOME"}
+REQUIRED_HOME = {"agent:claude": "CLAUDE_CONFIG_DIR", "agent:codex": "CODEX_HOME"}
 
 
 def worker_capabilities() -> tuple[str, ...]:
@@ -60,7 +60,7 @@ def worker_image_problem(env: Mapping[str, str] | None = None, marker: str = WOR
     if account_id is not None and "agent:claude" in capabilities and not account_id.strip():
         return "AGENT_ACCOUNT_ID is not set (a Claude worker must name its account)"
     for cap in capabilities:
-        home = _REQUIRED_HOME.get(cap)
+        home = REQUIRED_HOME.get(cap)
         if home and not e.get(home):
             return f"{home} is not set"
     if not Path(marker).exists():

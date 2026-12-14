@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
 
 import pytest
 
@@ -31,21 +32,24 @@ from tests.test_subscription_logins import _codex_env, _fake_exec
 LOSSES = ("expired", "taken_over", "unreachable")
 EVENTS = ("cancelled", *LOSSES)
 
-# Fake `claude auth login`: writes HALF a credential file after the code, then either hangs or
-# (once `go` appears) finishes it and exits 0.
+# Fake `claude auth login`: writes HALF of each file into the config dir it was given, then hangs
+# or (once `go` appears) finishes them and exits 0.
 _CLAUDE_WRITES = """
 import os, sys, time, pathlib
 print('visit: https://claude.com/cai/oauth/authorize?code=true', flush=True)
 sys.stdin.readline()
-home = pathlib.Path(os.environ['CLAUDE_CONFIG_DIR'])
-(home / '.credentials.json').write_text('{"ne')
-(home / 'code-received').write_text('1')
+cfg, marks = pathlib.Path(os.environ['CLAUDE_CONFIG_DIR']), pathlib.Path(MARKS)
+(cfg / '.credentials.json').write_text('{"ne')
+(cfg / '.claude.json').write_text('{"oau')
+(marks / 'code-received').write_text('1')
 for _ in range(600):
-    if (home / 'go').exists():
-        (home / '.credentials.json').write_text('{"new": true}')
+    if (marks / 'go').exists():
+        (cfg / '.credentials.json').write_text('{"new": true}')
+        (cfg / '.claude.json').write_text('{"oauthAccount": "new"}')
         sys.exit(0)
     time.sleep(0.05)
 """
+OLD_STATE = '{"oauthAccount": "old", "projects": {}}'
 
 
 @pytest.fixture
@@ -87,20 +91,28 @@ async def _assert_outcome(how: str, sid: int, capability: str) -> None:
     assert await login_gate.login_pending(capability) is (how == "taken_over")
 
 
-def _claude_home(monkeypatch, tmp_path, account: str = "claude-2", script: str = _CLAUDE_WRITES):
+def _claude_home(monkeypatch, tmp_path, account: str = "claude-2"):
     monkeypatch.setattr(get_settings(), "AGENT_ACCOUNT_ID", account)
-    home = tmp_path / account
+    home, marks = tmp_path / account, tmp_path / f"marks-{account}"
     home.mkdir()
+    marks.mkdir()
     (home / ".credentials.json").write_text(OLD)
+    (home / ".claude.json").write_text(OLD_STATE)
     monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(home))
-    seen = _fake_exec(monkeypatch, login_flow, script)
+    _fake_exec(monkeypatch, login_flow, _CLAUDE_WRITES.replace("MARKS", repr(str(marks))))
     monkeypatch.setattr(login_flow, "POLL_S", 0.02)
 
     async def ok_probe(provider: str) -> LoginReport:      # the old login still works
         return LoginReport(True, "a@b.c")
 
     monkeypatch.setattr(login_flow, "probe", ok_probe)
-    return home, seen
+    return home, marks
+
+
+def _untouched(home) -> None:
+    assert (home / ".credentials.json").read_text() == OLD
+    assert (home / ".claude.json").read_text() == OLD_STATE
+    assert sorted(p.name for p in home.iterdir()) == [".claude.json", ".credentials.json"]
 
 
 async def _start_claude() -> tuple[int, asyncio.Task]:
@@ -113,6 +125,17 @@ async def _state(sid: int, state: str) -> None:
     async def reached() -> bool:
         return (await ls.get_login(sid)).state == state
     await _until(reached)
+
+
+async def _sign_in(marks, *, finish: bool = True) -> tuple[int, asyncio.Task]:
+    """A Claude sign-in with the code fed; the CLI has half-written its (staging) files."""
+    sid, login = await _start_claude()
+    await _state(sid, ls.AWAITING)
+    assert await ls.submit_code(sid, "good-code") is None
+    await _file(marks / "code-received")
+    if finish:
+        (marks / "go").write_text("1")
+    return sid, login
 
 
 async def _file(path) -> None:
@@ -196,132 +219,80 @@ def test_codex_failed_swap_keeps_the_old_login(monkeypatch, tmp_path) -> None:
     assert not list(live.glob(".login-*"))
 
 
-# ─── Claude (the CLI itself writes the live file) ───────────────────────────
+# ─── Claude ─────────────────────────────────────────────────────────────────
 
 
 @pytest.mark.parametrize("how", EVENTS)
 def test_claude_interrupted_while_waiting(monkeypatch, tmp_path, leases, how) -> None:
-    home, seen = _claude_home(monkeypatch, tmp_path)
+    home, marks = _claude_home(monkeypatch, tmp_path)
 
     async def go() -> None:
         running = await _queued_run(9810, "agent:claude", "claude-2")
         assert await claim_agent_runs("agent:claude", 1) == [running]
-        sid, login = await _start_claude()
+        sid, login = await _sign_in(marks)
         await _waiting(sid)
         await _strike(how, sid, leases)
         await asyncio.wait_for(login, 15)
         await _assert_outcome(how, sid, "agent:claude")
 
     ds.run(go())
-    assert seen == [] and (home / ".credentials.json").read_text() == OLD
+    _untouched(home)
 
 
 @pytest.mark.parametrize("how", EVENTS)
-def test_claude_interrupted_before_the_code_is_fed(monkeypatch, tmp_path, leases, how) -> None:
-    home, _ = _claude_home(monkeypatch, tmp_path)
-    real = ls.take_code
+def test_claude_interrupted_before_the_write(monkeypatch, tmp_path, leases, how) -> None:
+    home, marks = _claude_home(monkeypatch, tmp_path)
+    real = login_gate._running
+    struck: list[int] = []
 
     async def go() -> None:
-        async def take_then_strike(session_id: int):
-            sealed = await real(session_id)
-            if sealed:
-                await _strike(how, session_id, leases)
-            return sealed
+        sid_box: list[int] = []
 
-        monkeypatch.setattr(ls, "take_code", take_then_strike)
-        sid, login = await _start_claude()
-        await _state(sid, ls.AWAITING)
-        assert await ls.submit_code(sid, "good-code") is None
+        async def idle_then_struck(capability: str) -> int:
+            count = await real(capability)
+            if not count and not struck:
+                struck.append(1)
+                await _strike(how, sid_box[0], leases)
+            return count
+
+        monkeypatch.setattr(login_gate, "_running", idle_then_struck)
+        sid, login = await _sign_in(marks, finish=False)
+        sid_box.append(sid)
+        (marks / "go").write_text("1")
         await asyncio.wait_for(login, 15)
+        assert struck
         await _assert_outcome(how, sid, "agent:claude")
 
     ds.run(go())
-    assert not (home / "code-received").exists()           # the CLI never got to write
-    assert (home / ".credentials.json").read_text() == OLD
+    _untouched(home)
 
 
-@pytest.mark.parametrize("how", EVENTS)
-def test_claude_interrupted_while_writing(monkeypatch, tmp_path, leases, how) -> None:
-    home, _ = _claude_home(monkeypatch, tmp_path)
+def test_claude_cancelled_while_the_cli_is_writing(monkeypatch, tmp_path) -> None:
+    home, marks = _claude_home(monkeypatch, tmp_path)
 
     async def go() -> None:
-        sid, login = await _start_claude()
-        await _state(sid, ls.AWAITING)
-        assert await ls.submit_code(sid, "good-code") is None
-        await _file(home / "code-received")                # half a file is on disk now
-        await _strike(how, sid, leases)
+        sid, login = await _sign_in(marks, finish=False)    # half a file in the staging dir
+        assert not await login_gate.login_pending("agent:claude")
+        assert await ls.cancel_session(sid)
         await asyncio.wait_for(login, 20)
-        await _assert_outcome(how, sid, "agent:claude")
+        assert (await ls.get_login(sid)).state == ls.CANCELLED
 
     ds.run(go())
-    assert (home / ".credentials.json").read_text() == OLD
-    assert sorted(p.name for p in home.iterdir()) == [".credentials.json", "code-received"]
+    _untouched(home)
 
 
-def test_claude_lease_lost_as_the_cli_finishes(monkeypatch, tmp_path, leases) -> None:
-    home, _ = _claude_home(monkeypatch, tmp_path)
-    real = login_flow._wait_exit
+def test_claude_success_replaces_only_the_login(monkeypatch, tmp_path) -> None:
+    home, marks = _claude_home(monkeypatch, tmp_path)
 
     async def go() -> None:
-        async def finished_then_struck(*args):
-            stopped = await real(*args)
-            await _strike("expired", args[1], leases)
-            return stopped
-
-        monkeypatch.setattr(login_flow, "_wait_exit", finished_then_struck)
-        sid, login = await _start_claude()
-        await _state(sid, ls.AWAITING)
-        assert await ls.submit_code(sid, "good-code") is None
-        await _file(home / "code-received")
-        (home / "go").write_text("1")
-        await asyncio.wait_for(login, 20)
-        await _assert_outcome("expired", sid, "agent:claude")
-
-    ds.run(go())
-    assert (home / ".credentials.json").read_text() == OLD
-
-
-def test_claude_success_keeps_the_new_login(monkeypatch, tmp_path) -> None:
-    home, _ = _claude_home(monkeypatch, tmp_path)
-
-    async def go() -> None:
-        sid, login = await _start_claude()
-        await _state(sid, ls.AWAITING)
-        assert await ls.submit_code(sid, "good-code") is None
-        await _file(home / "code-received")
-        (home / "go").write_text("1")
+        sid, login = await _sign_in(marks)
         await asyncio.wait_for(login, 20)
         assert (await ls.get_login(sid)).state == ls.DONE
 
     ds.run(go())
     assert (home / ".credentials.json").read_text() == NEW
-
-
-def test_a_lost_lease_never_rolls_back_over_a_running_job(monkeypatch, tmp_path, leases) -> None:
-    """Once the hold is gone and a job runs again, the file is the job's: nothing writes it."""
-    home, _ = _claude_home(monkeypatch, tmp_path)
-
-    async def go() -> None:
-        sid, login = await _start_claude()
-        await _state(sid, ls.AWAITING)
-        queued = await _queued_run(9820, "agent:claude", "claude-2")
-        await _set_status(queued, "running")
-        await _strike("expired", sid, leases)
-        await asyncio.wait_for(login, 15)
-        await _assert_outcome("expired", sid, "agent:claude")
-
-    (home / "marker").write_text("1")
-    real = login_flow._claude
-
-    async def a_job_rewrites(*args, **kw):
-        try:
-            return await real(*args, **kw)
-        finally:
-            (home / ".credentials.json").write_text('{"refreshed": true}')
-
-    monkeypatch.setattr(login_flow, "_claude", a_job_rewrites)
-    ds.run(go())
-    assert (home / ".credentials.json").read_text() == '{"refreshed": true}'
+    assert json.loads((home / ".claude.json").read_text()) == {"oauthAccount": "new", "projects": {}}
+    assert sorted(p.name for p in home.iterdir()) == [".claude.json", ".credentials.json"]
 
 
 # ─── the neighbouring account and lane ──────────────────────────────────────
@@ -332,19 +303,20 @@ def test_a_relogin_neither_pauses_nor_touches_the_other_account(monkeypatch, tmp
     other.mkdir()
     (other / ".credentials.json").write_text(OLD)
     before = (other / ".credentials.json").stat().st_mtime_ns
-    home, _ = _claude_home(monkeypatch, tmp_path)           # the claude-2 worker
+    home, marks = _claude_home(monkeypatch, tmp_path)       # the claude-2 worker
 
     def as_worker(account: str) -> None:
         monkeypatch.setattr(get_settings(), "AGENT_ACCOUNT_ID", account)
 
     async def go() -> None:
-        # jobs of the neighbours are running: they do not delay this re-login
+        # jobs of the neighbours run all along: they do not delay this re-login
         busy_owner = await _queued_run(9830, "agent:claude", "owner")
         busy_codex = await _queued_run(9831)
-        for run_id in (busy_owner, busy_codex):
+        own = await _queued_run(9835, "agent:claude", "claude-2")
+        for run_id in (busy_owner, busy_codex, own):
             await _set_status(run_id, "running")
-        sid, login = await _start_claude()
-        await _state(sid, ls.AWAITING)
+        sid, login = await _sign_in(marks)
+        await _waiting(sid)                                 # only for its own job
 
         mine = await _queued_run(9832, "agent:claude", "claude-2")
         assert await claim_agent_runs("agent:claude", 5) == []
@@ -357,13 +329,12 @@ def test_a_relogin_neither_pauses_nor_touches_the_other_account(monkeypatch, tmp
         assert (await _job(mine)).status == "pending"
 
         as_worker("claude-2")
-        assert await ls.submit_code(sid, "good-code") is None
-        await _file(home / "code-received")
-        (home / "go").write_text("1")
+        await _set_status(own, "done")
         await asyncio.wait_for(login, 20)
         assert (await ls.get_login(sid)).state == ls.DONE
 
     ds.run(go())
+    assert (home / ".credentials.json").read_text() == NEW
     assert (other / ".credentials.json").read_text() == OLD
     assert (other / ".credentials.json").stat().st_mtime_ns == before
     assert sorted(p.name for p in other.iterdir()) == [".credentials.json"]

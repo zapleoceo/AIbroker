@@ -205,17 +205,22 @@ def test_a_login_that_stops_waiting_keeps_the_old_credentials(monkeypatch, tmp_p
     assert not list(live.glob(".login-*"))
 
 
-def test_the_claude_cli_does_not_start_while_a_run_is_in_flight(monkeypatch) -> None:
-    """`claude auth login` writes the live credentials itself, so all of it waits."""
+def test_the_claude_swap_waits_for_runs_in_flight(monkeypatch, tmp_path) -> None:
+    """The CLI signs in aside; the live file changes only once nothing runs."""
     monkeypatch.setattr(get_settings(), "AGENT_ACCOUNT_ID", "claude-2")
-    seen = _fake_exec(monkeypatch, login_flow, _CLAUDE_LOGIN)
+    live = tmp_path / "claude-state"
+    live.mkdir()
+    (live / ".credentials.json").write_text(OLD)
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(live))
+    _fake_exec(monkeypatch, login_flow, _CLAUDE_LOGIN)
     monkeypatch.setattr(login_flow, "POLL_S", 0.02)
     running = iter([1, 1, 0])
-    started_at_check: list[int] = []
+    seen_at_check: list[tuple[str, bool]] = []
 
     async def fake_running(capability: str) -> int:
         assert capability == "agent:claude"
-        started_at_check.append(len(seen))
+        seen_at_check.append(((live / ".credentials.json").read_text(),
+                              await login_gate.login_pending(capability)))
         return next(running)
 
     async def ok_probe(provider: str) -> LoginReport:
@@ -232,14 +237,15 @@ def test_the_claude_cli_does_not_start_while_a_run_is_in_flight(monkeypatch) -> 
         async def awaiting() -> bool:
             return (await ls.get_login(sid)).state == ls.AWAITING
         await _until(awaiting)
-        assert await login_gate.login_pending("agent:claude")   # held back during the sign-in
+        assert not await login_gate.login_pending("agent:claude")   # runs go on during the sign-in
         assert await ls.submit_code(sid, "good-code") is None
         await asyncio.wait_for(login, 30)
         assert (await ls.get_login(sid)).state == ls.DONE
         assert not await login_gate.login_pending("agent:claude")
 
     ds.run(go())
-    assert started_at_check == [0, 0, 0] and len(seen) == 1
+    assert seen_at_check == [(OLD, True)] * 3
+    assert (live / ".credentials.json").read_text() == "{}"
 
 
 def test_a_lease_left_by_a_stopped_worker_is_waited_out(tmp_path) -> None:
