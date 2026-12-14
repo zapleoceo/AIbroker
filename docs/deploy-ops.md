@@ -205,7 +205,7 @@ stored, the release also increments `worker_deaths` (the counter of the stale re
 035). Past the per-capability cap (video, image and transcription 2, others `JOB_MAX_RETRIES`) the job
 ends in `error` with "gave up after repeated interruptions of a paid call" instead of being released;
 a job with `cancel_requested` is not ended this way. A job that never reached a provider, a free-key
-call and a paid call that had already failed with an error are not counted, except a timed-out paid image call (`ImagePaidTimeout`): it may still have been billed, so a shutdown right after it counts. Video calls under the
+call and a paid call that had already failed with an error are not counted, except a timed-out paid image call (`ImagePaidTimeout`): it may still have been billed, so a shutdown that cancels before the job is closed counts it (the job then ends `unknown`, see api.md). Video calls under the
 media_dispatch fence follow the receipt rules unchanged.
 
 Shutdown budget (SIGKILL arrives `stop_grace_period` after SIGTERM, so the whole

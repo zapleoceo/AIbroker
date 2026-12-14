@@ -2192,7 +2192,7 @@ Fixes from the project review; each is pinned by a regression test.
   400) when the model's provider prefix differs from `?provider=`, as chat does.
 - **Hard timeouts**: `EMBED_TIMEOUT_S`, `TRANSCRIBE_TIMEOUT_S`,
   `GEMINI_ASR_TIMEOUT_S` (`asyncio.wait_for` on embed, whisper, chat
-  transcription and gemini ASR), and `GEMINI_TTS_TIMEOUT_S` (60 s default) for the gemini TTS call. `GEMINI_VIDEO_TIMEOUT_S` (420 s default) is one ceiling over a whole gemini video generation (create, polling, hosted file, download), and `GEMINI_VIDEO_POLL_S` (5 s) is its poll interval. `GEMINI_IMAGE_TIMEOUT_S` (180 s default) is the one ceiling over a gemini image call (`GeminiImageTransport`); a read or write timeout raises `ImageTimedOut` (a `RuntimeError`) and does not cool the key; a timed-out paid call stops the walk and counts toward the paid-repeat cap (see api.md, image section).
+  transcription and gemini ASR), and `GEMINI_TTS_TIMEOUT_S` (60 s default) for the gemini TTS call. `GEMINI_VIDEO_TIMEOUT_S` (420 s default) is one ceiling over a whole gemini video generation (create, polling, hosted file, download), and `GEMINI_VIDEO_POLL_S` (5 s) is its poll interval. `GEMINI_IMAGE_TIMEOUT_S` (180 s default) is the one ceiling over a gemini image call (`GeminiImageTransport`); a read or write timeout raises `ImageTimedOut` (a `RuntimeError`) and does not cool the key; a timed-out paid call is never re-run and its hold stays until an operator resolves it (`ImagePaidTimeout`, see api.md, image section).
 - **Response cache key** includes `response_format`, `tools`, `tool_choice`.
 - **Reservations** settle atomically with usage, including zero-cost errors.
   Cancellation uses the shielded `_release_reservation`; failures retain a

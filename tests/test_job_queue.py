@@ -1073,77 +1073,7 @@ async def test_paid_interruption_past_cap_leaves_a_cancelled_job_to_be_cancelled
     assert (row.status, row.worker_deaths) == ("pending", 3)
 
 
-# ─── a paid call that ran out of time counts against the paid-repeat limit ───
-
-
-async def _image_run(job_id: int, error: Exception, *, deaths: int = 0,
-                     cancel_requested: bool = False, claimed_at: datetime | None = None):
-    """Drive _execute on a running image job whose walk raises `error`."""
-    from aibroker.providers.gemini_image import ImageRequest
-    from aibroker.services.image_service import image_job_payload
-
-    pid = await _make_project(["llm:image"])
-    started = datetime(2026, 10, 13, 11, 0, 0, job_id % 1_000_000)
-    request = {"image": image_job_payload(ImageRequest(prompt="p"))}
-    async with get_session() as s:
-        s.add(DeepJobRow(id=job_id, project_id=pid, capability="image", status="running",
-                         retry_count=0, worker_deaths=deaths, started_at=started,
-                         cancel_requested=cancel_requested, request=request))
-    claimed = DeepJobRow(id=job_id, project_id=pid, capability="image", retry_count=0,
-                         started_at=claimed_at or started, cancel_requested=False,
-                         request=request)
-    with patch.object(job_queue, "run_image", AsyncMock(side_effect=error)), \
-         patch.object(job_queue, "_requeue_or_fail", AsyncMock()) as requeue:
-        await job_queue._execute(claimed)
-    return await _row(job_id), requeue
-
-
-@pytest.mark.parametrize(("job_id", "deaths"), [(972001, 0), (972002, 1)])
-async def test_a_paid_timeout_is_requeued_as_one_paid_repeat(job_id, deaths):
-    from aibroker.services.image_service import IMAGE_MAX_RETRIES, ImagePaidTimeout
-
-    row, requeue = await _image_run(job_id, ImagePaidTimeout("gave up after 180s"), deaths=deaths)
-    assert row.worker_deaths == deaths + 1
-    requeue.assert_awaited_once()
-    assert requeue.await_args.args[:2] == (job_id, 0)
-    assert requeue.await_args.kwargs == {"expect_started_at": row.started_at,
-                                         "max_retries": IMAGE_MAX_RETRIES}
-
-
-async def test_a_paid_timeout_past_the_limit_ends_the_job():
-    from aibroker.services.image_service import ImagePaidTimeout
-
-    row, requeue = await _image_run(972003, ImagePaidTimeout("gave up after 180s"), deaths=2)
-    assert (row.status, row.worker_deaths) == ("error", 3)
-    assert "gave up after 180s" in row.error_message
-    assert "repeated timeouts of a paid call" in row.error_message
-    requeue.assert_not_awaited()
-
-
-async def test_a_paid_timeout_past_the_limit_leaves_a_cancelled_job_to_be_cancelled():
-    from aibroker.services.image_service import ImagePaidTimeout
-
-    row, requeue = await _image_run(972004, ImagePaidTimeout("slow"), deaths=2,
-                                    cancel_requested=True)
-    assert row.status == "running"
-    requeue.assert_awaited_once()             # which ends it as cancelled
-
-
-async def test_a_paid_timeout_of_a_lost_claim_changes_nothing():
-    from aibroker.services.image_service import ImagePaidTimeout
-
-    row, requeue = await _image_run(972005, ImagePaidTimeout("slow"), deaths=2,
-                                    claimed_at=datetime(2026, 10, 13, 8, 0, 0))
-    assert (row.status, row.worker_deaths) == ("running", 2)
-    requeue.assert_not_awaited()
-
-
-async def test_an_ordinary_image_failure_is_not_a_paid_repeat():
-    from aibroker.services.image_service import ImageFailed
-
-    row, requeue = await _image_run(972006, ImageFailed("gemini-image HTTP 429"), deaths=2)
-    assert (row.status, row.worker_deaths) == ("running", 2)
-    requeue.assert_awaited_once()
+# ─── a timed-out call keeps the paid mark ───
 
 
 async def _timed_out_call(_plain):
@@ -1161,19 +1091,3 @@ async def test_shutdown_after_a_timed_out_call_counts_it_if_it_was_paid(no_ledge
         await _hang()
 
     assert (await _interrupt(job_id, run)).worker_deaths == deaths
-
-
-async def test_shutdown_after_a_timeout_was_counted_does_not_count_it_twice(no_ledger):
-    async def run(reached):
-        await _attempt(_timed_out_call)
-
-        async def stuck(*_a, **_kw):
-            reached.set()
-            await _hang()
-
-        with patch.object(job_queue, "_requeue_or_fail", stuck):
-            row = await _row(972012)
-            await job_queue._requeue_paid_timeout(row, "run failed: slow")
-
-    row = await _interrupt(972012, run)
-    assert (row.status, row.worker_deaths) == ("pending", 1)

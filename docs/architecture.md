@@ -312,12 +312,12 @@ broker finishes its fallback chain). See `docs/api.md`.
     (`job_queue._max_worker_deaths`, counted in `deep_jobs.worker_deaths`): video and image use
     `VIDEO_MAX_RETRIES` and `IMAGE_MAX_RETRIES` (2), transcription `_TRANSCRIPTION_MAX_WORKER_DEATHS`
     (2), and everything else `JOB_MAX_RETRIES` (8). Capacity waits and failed attempts do not
-    count, except a paid image call that timed out (`ImagePaidTimeout`, `_requeue_paid_timeout`: it may still have been billed). A graceful shutdown counts only when it interrupts a paid provider call (paid-tier key,
+    count. A paid image call that times out (`ImagePaidTimeout`) is not counted here: it ends in `error` with `IMAGE_UNKNOWN` and is never re-run (see api.md, image section). A graceful shutdown counts only when it interrupts a paid provider call (paid-tier key,
     or a free key on a paid OpenRouter model) that was still in flight, or had answered without its
     result being stored: past the cap the job ends in `error` ("gave up after repeated interruptions
     of a paid call"), and a job with `cancel_requested` is not ended this way. Free-key calls, jobs
     that never reached a provider and paid calls that had already failed with an error are not
-    counted (a timed-out paid image call is, see above); video calls under the media_dispatch fence follow the receipt rules. The flag is `PaidCall.sent` (dataclass in `services/attempt.py`): `run_attempt` sets it when a paid call goes out and resets it if the call ends in an error, unless the error has `may_still_bill` (a timed-out image call: no answer, but the provider may charge); `release_claimed_jobs()` reads it at shutdown. A stale reclaim still bumps `retry_count`, so the failed-attempt caps
+    counted (a timed-out paid image call ends with a held budget instead, see above); video calls under the media_dispatch fence follow the receipt rules. The flag is `PaidCall.sent` (dataclass in `services/attempt.py`): `run_attempt` sets it when a paid call goes out and resets it if the call ends in an error, unless the error has `may_still_bill` (a timed-out image call: no answer, but the provider may charge); `release_claimed_jobs()` reads it at shutdown. A stale reclaim still bumps `retry_count`, so the failed-attempt caps
     and the final paid-tier retry are unchanged. A video job with a known provider receipt past
     the video cap is parked for manual reconciliation, not reclaimed.
   - *Maintenance sweeps are isolated.* Stale requeue, job retention, speech audio purge and log

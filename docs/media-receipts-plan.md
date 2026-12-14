@@ -370,10 +370,10 @@ provider receipt, the operator first confirms read-only on the provider side tha
 such video exists, then calls `POST /admin/media/jobs/{job_id}/resolve-no-submission`
 (`resolve_media_no_submission`, body `MediaNoSubmissionRequest`: `project_id`, and
 `evidence` of 3 to 200 characters). `resolve_unknown_without_submission()` accepts only
-a video job in status `error` whose media_dispatch phase is `unknown` and that has no
+a video or image job in status `error` whose media_dispatch phase is `unknown` and that has no
 `provider_id` and no usage booking. It releases the hold through the ordinary idempotent refund
 (`release_cost`), sets the error to `media outcome resolved: provider confirms no
-submission (<evidence>)` and writes the audit row `media.resolve_no_submission`. A job
+submission (<evidence>)` and writes the audit row `media.resolve_no_submission`. An image job never has a provider receipt, so its evidence is that Google did not bill the call; the billed case is `POST /admin/media/jobs/{job_id}/resolve-billed` (see api.md). A job
 with a provider receipt is refused with 409; use the reconcile route above for it.
 It also refuses with 409 and writes the audit row `media.resolve_no_submission_refused`
 when a kept provider response shows an accepted submission (a `video_id`, or a 2xx `POST`),

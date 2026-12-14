@@ -55,6 +55,7 @@ from aibroker.services.image_service import (
     image_request_from_job,
     run_image,
 )
+from aibroker.services.image_unknown import end_unknown_image
 from aibroker.services.job_control import cancel_flag
 from aibroker.services.job_meta import log_tag
 from aibroker.services.llm_service import (
@@ -368,30 +369,6 @@ async def _requeue_or_fail(job_id: int, retry_count: int, reason: str,
         )
 
 
-async def _requeue_paid_timeout(row: DeepJobRow, reason: str) -> None:
-    """A paid call ran out of time and may be billed: the re-run is counted in
-    worker_deaths, the paid-repeat limit shared with dead workers and interrupted paid
-    calls. Past the limit the job ends here; the usual retry budget applies too."""
-    async with get_session() as s:
-        repeats = await s.scalar(
-            update(DeepJobRow)
-            .where(DeepJobRow.id == row.id, DeepJobRow.status == "running",
-                   DeepJobRow.started_at == row.started_at)
-            .values(worker_deaths=DeepJobRow.worker_deaths + 1)
-            .returning(DeepJobRow.worker_deaths))
-    if repeats is None:    # the claim is no longer ours
-        return
-    if (mark := paid_call.get()) is not None:
-        mark.sent = False    # counted: a shutdown from here on must not count it again
-    if repeats > _max_worker_deaths(row.capability) and not await cancel_flag(row.id):
-        await _finish(row.id, status="error",
-                      error_message=f"{reason} (gave up after repeated timeouts of a paid call)",
-                      expect_started_at=row.started_at)
-        return
-    await _requeue_or_fail(row.id, row.retry_count, reason, expect_started_at=row.started_at,
-                           max_retries=_max_retries_for(row.capability))
-
-
 async def _release_claim(job_id: int, started_at: datetime | None,
                          paid_sent: bool = False) -> bool:
     """Hand a job this process claimed back to the queue, eligible immediately.
@@ -496,8 +473,8 @@ async def _run_video_job(project: ProjectRow, req: dict[str, Any], dispatch: Med
 async def _run_image_job(project: ProjectRow, req: dict[str, Any]):
     """Async image: rebuild the queued request and walk the paid image keys. An
     ImageRejected (ValueError) ends the job at once; ImageFailed is retried at most
-    IMAGE_MAX_RETRIES times, because every finished image is billed; ImagePaidTimeout
-    also counts as a paid repeat (_requeue_paid_timeout)."""
+    IMAGE_MAX_RETRIES times, because every finished image is billed; after
+    ImagePaidTimeout the job is never run again."""
     return await run_image(
         project=project, request=image_request_from_job(req[IMAGE_FIELD]),
         model=req.get("model"), workflow=req.get("workflow"),
@@ -603,8 +580,15 @@ async def _execute(row: DeepJobRow) -> None:  # pragma: no cover
                                    expect_started_at=row.started_at, max_retries=VIDEO_MAX_RETRIES)
         return
     except ImagePaidTimeout as e:
-        log.warning("job %d (%s) paid call timed out: %s%s", row.id, row.capability, e, tag)
-        await _requeue_paid_timeout(row, f"run failed: {e}")
+        log.warning("job %d (%s) paid call timed out, outcome unknown, hold %s kept: %s%s",
+                    row.id, row.capability, e.reservation_id, e, tag)
+        # A shutdown waits for this write: the released claim must not be run again.
+        write = asyncio.ensure_future(end_unknown_image(row.id, row.started_at, e))
+        try:
+            await asyncio.shield(write)
+        except asyncio.CancelledError:
+            await write
+            raise
         return
     except UnknownModel as e:
         # The pin is not in the catalog (queued before a registry change): no retry

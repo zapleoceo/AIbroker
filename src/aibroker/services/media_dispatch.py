@@ -89,7 +89,9 @@ async def resolve_unknown_without_submission(job_id: int, project_id: int,
     """Close an `unknown` media job once the provider confirms NO submission exists (no
     receipt was ever stored, and the provider's own list shows no such video): the job
     keeps status error with RESOLVED_NO_SUBMISSION, and its budget hold is released through
-    the ordinary idempotent refund. Refuses anything that has a provider receipt."""
+    the ordinary idempotent refund. Refuses anything that has a provider receipt. Serves video
+    and image jobs; for an image (no receipt exists at all, services/image_unknown) the
+    operator's evidence is that Google did not bill the call."""
     from aibroker.routing.cost_guard import release_cost
 
     async def eligible(session: AsyncSession) -> tuple[DeepJobRow, MediaDispatchRow]:
@@ -97,7 +99,8 @@ async def resolve_unknown_without_submission(job_id: int, project_id: int,
             DeepJobRow.id == job_id).with_for_update())).one_or_none()
         receipt = (await session.scalars(select(MediaDispatchRow).where(
             MediaDispatchRow.job_id == job_id).with_for_update())).one_or_none()
-        if (job is None or job.project_id != project_id or job.capability != "video"
+        if (job is None or job.project_id != project_id
+                or job.capability not in ("video", "image")
                 or job.status != "error" or receipt is None
                 or receipt.project_id != project_id or receipt.phase != "unknown"
                 or receipt.provider_id or receipt.usage_id is not None):

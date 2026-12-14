@@ -9,8 +9,8 @@ Always asynchronous: the route only enqueues a job and the dispatcher
 (services/job_queue.py) runs `run_image`. One generateContent call has no remote
 job id to resume, so a worker that dies after Google answered re-runs the call
 (one more image billed); IMAGE_MAX_RETRIES bounds that and every other retry.
-A paid call that runs out of time may be billed as well: the walk stops there
-(ImagePaidTimeout) and the re-run counts against that same limit.
+A paid call that runs out of time may be billed as well: the walk stops there, its
+budget hold stays and the job is never re-run (ImagePaidTimeout, services/image_unknown).
 """
 from __future__ import annotations
 
@@ -66,9 +66,14 @@ class ImageFailed(Exception):
     """Every paid key failed (the job is retried, then ends in error)."""
 
 
-class ImagePaidTimeout(ImageFailed):
-    """A paid call ran out of time and may be billed: no other key was asked, and the job
-    counts the re-run as a paid repeat."""
+class ImagePaidTimeout(Exception):
+    """A paid call ran out of time and may be billed: no other key was asked, the hold is
+    still held, and the job must not run again."""
+
+    def __init__(self, message: str, *, key_id: int, model: str,
+                 reservation_id: str | None) -> None:
+        super().__init__(message)
+        self.key_id, self.model, self.reservation_id = key_id, model, reservation_id
 
 
 def _generate_call(model: str, request: ImageRequest):
@@ -126,13 +131,14 @@ async def run_image(
         if key is None:
             break
         any_key_seen = True
-        res = await run_attempt(Attempt(
+        attempt = Attempt(
             key=key, project=project, provider=provider, model=use_model,
             capability=CAPABILITY, workflow=workflow,
             estimated_cost=estimate_image_cost(use_model, request),
             call=_generate_call(use_model, request),
             cap_flow=Flow.NEXT_KEY, pinned_model=model, note_affinity=False,
-        ))
+        )
+        res = await run_attempt(attempt)
         if res.flow is Flow.SUCCESS:
             meta = res.meta
             return ImageOutcome(
@@ -150,7 +156,8 @@ async def run_image(
             return _exhausted_for(res.error)
         last_error = _failure_text(res)
         if isinstance(res.error, ImageTimedOut) and may_be_billed(key, use_model):
-            raise ImagePaidTimeout(last_error)
+            raise ImagePaidTimeout(last_error, key_id=key.id, model=use_model,
+                                   reservation_id=attempt.reservation_id)
     if not any_key_seen:
         return None
     raise ImageFailed(last_error or "all keys failed")
