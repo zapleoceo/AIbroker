@@ -199,8 +199,9 @@ never writes the live files, and runs are held back only for the swap itself, fo
   staged `.claude.json`; the rest of the live `.claude.json` is kept. Both are written aside in
   the staging directory and fsynced, one directory rename to `.login-ready` commits the pair, and
   then both are moved into the live directory.
-- It fails closed, with the old login kept, when the CLI wrote no `.credentials.json` or
-  unreadable files, or when the live `.claude.json` is not a JSON object.
+- It fails closed, with the old login kept, when the CLI wrote no `.credentials.json`, when the staged
+  `.claude.json` is missing or has no `oauthAccount` key, when files are unreadable, or when the live
+  `.claude.json` is not a JSON object.
 - `recover()` runs at worker start through `run_worker.recover_logins()`, before anything is
   claimed, for each capability's home: it finishes a committed `.login-ready` pair and removes
   unfinished `.login-*` staging directories.

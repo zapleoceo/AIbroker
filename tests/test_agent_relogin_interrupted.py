@@ -27,6 +27,8 @@ from tests.test_agent_relogin_race import (
     _until,
     _waiting,
 )
+
+__all__ = ["_setup"]    # re-exported: pytest picks the fixture up by name
 from tests.test_subscription_logins import _codex_env, _fake_exec
 
 LOSSES = ("expired", "taken_over", "unreachable")

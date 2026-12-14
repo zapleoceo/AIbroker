@@ -412,6 +412,7 @@ _CLAUDE_LOGIN = ("import sys\n"
                  "    print('Invalid code ' + code); sys.exit(1)\n"
                  "import os, pathlib\n"
                  "(pathlib.Path(os.environ['CLAUDE_CONFIG_DIR']) / '.credentials.json').write_text('{}')\n"
+                 "(pathlib.Path(os.environ['CLAUDE_CONFIG_DIR']) / '.claude.json').write_text('{\"oauthAccount\": {}}')\n"
                  "print('Login successful')\n")
 
 

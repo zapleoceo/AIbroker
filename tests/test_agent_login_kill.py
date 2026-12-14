@@ -227,11 +227,19 @@ def test_an_install_that_failed_after_its_commit_is_finished_first(tmp_path, mon
     assert _pair(live) == (NEW_CREDENTIALS, MERGED_STATE)
 
 
-def test_install_without_an_account_part_or_a_live_state(tmp_path) -> None:
+@pytest.mark.parametrize("missing", ["account-key", "state-file"])
+def test_a_sign_in_without_the_account_file_keeps_the_old_pair(tmp_path, missing) -> None:
     live = _live(tmp_path)
-    assert login_install.install_claude(_staged(live, state={"x": 1}), live) is None
-    assert _pair(live) == (NEW_CREDENTIALS, json.loads(OLD_STATE))       # state left as it was
-    login_install.recover(str(live))
+    staging = _staged(live, state={"x": 1})
+    if missing == "state-file":
+        (staging / ".claude.json").unlink()
+    assert "no account details" in login_install.install_claude(staging, live)
+    assert _pair(live) == (OLD_CREDENTIALS, json.loads(OLD_STATE))
+    assert not (live / login_install.READY).exists()
+
+
+def test_install_without_a_live_state(tmp_path) -> None:
+    live = _live(tmp_path)
     (live / ".claude.json").unlink()
     assert login_install.install_claude(_staged(live), live) is None
     assert _pair(live)[1] == {"oauthAccount": NEW_ACCOUNT, "firstStartTime": "x"}
@@ -240,13 +248,13 @@ def test_install_without_an_account_part_or_a_live_state(tmp_path) -> None:
 async def test_the_worker_recovers_before_it_claims(monkeypatch, tmp_path) -> None:
     order: list[str] = []
 
-    async def nothing(*args, **kw):
+    async def nothing(*_args, **_kw):
         return None
 
-    async def login(*args, **kw):
+    async def login(*_args, **_kw):
         order.append("login")
 
-    async def claim(*args, **kw):
+    async def claim(*_args, **_kw):
         await asyncio.sleep(0)
         order.append("claim")
 

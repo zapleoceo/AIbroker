@@ -75,6 +75,8 @@ def install_claude(staging: Path, live: Path) -> str | None:
         return "the CLI finished but wrote no credentials"
     except ValueError:
         return "the CLI finished but wrote unreadable files"
+    if staged is None or ACCOUNT_KEY not in staged:        # half a pair: keep the old pair whole
+        return "the CLI finished but wrote no account details, the login was not replaced"
     try:
         current = _object(live / STATE)
     except ValueError:
@@ -82,9 +84,8 @@ def install_claude(staging: Path, live: Path) -> str | None:
     prepared = staging / "prepared"
     prepared.mkdir(mode=0o700)
     _write(prepared / CREDENTIALS, credentials)
-    if staged is not None and ACCOUNT_KEY in staged:
-        merged = {**(staged if current is None else current), ACCOUNT_KEY: staged[ACCOUNT_KEY]}
-        _write(prepared / STATE, json.dumps(merged, indent=2).encode())
+    merged = {**(staged if current is None else current), ACCOUNT_KEY: staged[ACCOUNT_KEY]}
+    _write(prepared / STATE, json.dumps(merged, indent=2).encode())
     sync(prepared)
     os.replace(prepared, live / READY)                     # the commit point
     sync(live)

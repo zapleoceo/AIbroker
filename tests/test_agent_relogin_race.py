@@ -34,6 +34,7 @@ OLD, NEW = '{"old": true}', '{"new": true}'
 
 @pytest.fixture(autouse=True)
 def _setup(monkeypatch, serialized_db):
+    del serialized_db  # requested for its effect
     monkeypatch.setattr(get_settings(), "AGENT_SUBSCRIPTION_CODEX_ENABLED", True)
     monkeypatch.setattr(get_settings(), "AGENT_ACCOUNT_ID", "")
     monkeypatch.setattr(login_gate, "POLL_S", 0.02)
