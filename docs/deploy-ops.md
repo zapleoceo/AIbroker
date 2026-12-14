@@ -183,6 +183,13 @@ The script vacuums with `PARALLEL 0`: parallel vacuum workers do not fit the con
 The older host cron job that prunes `done`/`error` `deep_jobs` after 7 days (see "Job retention")
 is separate. This script does not replace it.
 
+### Host cron jobs
+
+The host runs a few jobs outside docker compose (job pruning, log retention, CLI transcript expiry).
+They are set up by hand on the server.
+A deploy does not install them.
+The file `infra/host/cron-jobs.example` is a disabled, comment-only example.
+
 ## Graceful shutdown returns in-flight jobs (2026-10-13)
 
 A deploy recreates `aibroker-api`. Before this, a job it was executing stayed

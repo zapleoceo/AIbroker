@@ -1,0 +1,10 @@
+# EXAMPLE ONLY - DISABLED. Nothing in this repository installs, copies or runs this file,
+# and every line is a comment on purpose. The real entries are set up by hand on the server.
+#
+# Host jobs the broker relies on, outside docker compose:
+#   1. prune finished rows of the job table after a retention window;
+#   2. log retention - infra/aibroker-retention.sh (docs/deploy-ops.md "Retention");
+#   3. expire old CLI session transcripts of the Codex worker.
+#
+# Shape of a crontab line (placeholders, not values):
+#   <minute> <hour> * * * <user> <command> >> <log file> 2>&1
