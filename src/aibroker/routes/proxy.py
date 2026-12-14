@@ -941,7 +941,8 @@ class JobSubmitResponse(BaseModel):
 
 def _client_request(body: ChatRequest) -> dict[str, Any]:
     """The client payload as the plain path stores it (== the plain payload_hash input). Subscription
-    jobs hash THIS too for an Idempotency-Key, so the broker-picked account never causes a 409."""
+    jobs hash THIS too, with or without an Idempotency-Key: the broker-picked account must neither
+    cause a 409 nor let one request run twice past the in-flight dedup."""
     return build_request(
         messages=[m.model_dump(exclude_unset=True) for m in body.messages], model=body.model,
         max_tokens=body.max_tokens, temperature=body.temperature,
@@ -1117,10 +1118,10 @@ async def jobs_submit(
             check_token(idempotency_key, "Idempotency-Key")
     except ValueError as exc:
         raise HTTPException(422, str(exc)) from exc
-    client_hash = (payload_hash(ctx.project.id, capability, _client_request(body))
-                   if idempotency_key else None)
     priority = resolve_priority(body.priority, body.labels)
     subscription = subscription_model(body.model)
+    client_hash = (payload_hash(ctx.project.id, capability, _client_request(body))
+                   if idempotency_key or subscription else None)
     if body.no_shell and subscription is None:
         raise HTTPException(400, "unsupported_for_subscription_model: no_shell")
     # Subscription jobs validate their own attachments in subscription_messages.

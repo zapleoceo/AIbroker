@@ -420,10 +420,16 @@ body) submitted within **30 minutes** while the prior job is still
 `pending` or `running` returns the SAME `job_id` — the client's resubmit
 storm collapses onto one job it just keeps polling. A `done`/`error`/`cancelled` job
 never dedups: after a failure a resubmit legitimately means "retry".
-Best-effort, not a uniqueness constraint (two truly simultaneous identical
-submits can still both insert). Client contract: resubmitting is harmless —
+For plain jobs this is best-effort, not a uniqueness constraint (two truly simultaneous identical
+submits can still both insert). Subscription pins (`claude-sub/...`, `codex-sub/...`) are atomic on PostgreSQL. Client contract: resubmitting is harmless —
 you'll get back the in-flight `job_id`; just poll it. A request that carries an
 `Idempotency-Key` (below) opts OUT of this dedup.
+For subscription pins (`claude-sub/…`, `codex-sub/…`) the dedup compares the client's request, not the
+account the broker picks: an identical resubmit within the window returns the in-flight `job_id` whatever
+account the broker would choose now, including a job parked waiting for quota on its account. A keyless
+submit can also return an identical job that was submitted with an `Idempotency-Key`.
+Keyless subscription jobs stored before this change carry a hash that included the account the broker picked.
+When the new comparison finds no in-flight job, the broker also rebuilds that old hash with each in-flight job's own account and returns the matching `job_id`, so a request accepted before the deploy and resubmitted after it does not run a second time (within the usual 30-minute in-flight window). This fallback is permanent, not a temporary rollout switch, and it applies only to keyless subscription pins.
 
 #### Subscription-first projects (2026-11-26)
 
@@ -481,7 +487,8 @@ The canonical payload is the stored request: `model`, capability, `messages`, `m
 headers and timestamps are excluded, so re-sending with another trace id is still a replay (the stored job
 keeps its original trace). Two simultaneous submits with one key race on the unique index; the loser gets
 the winner's job (`200` replay) or the `409`. For subscription pins (`claude-sub/…`, `codex-sub/…`) the
-payload compared is the client's request, so the account the broker picks never causes a `409`.
+payload compared is the client's request, so the account the broker picks never causes a `409` (the keyless
+in-flight dedup compares it the same way, see the in-flight dedup paragraph above).
 Equivalent requests hash equally: omitted fields and their explicit defaults (`max_tokens`, `temperature`, `model: null`)
 and `null`-valued message keys (`tool_calls: null`) are the same payload. A known key is answered right after the
 scope and project checks, **before** pin validation and the subscription availability/verification checks, so a
