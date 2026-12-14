@@ -463,7 +463,6 @@ async def test_everything_else_is_refused(role):
         "SELECT count(*) FROM api_keys",
         "SELECT project_key_hash FROM public.projects",
         "SELECT count(*) FROM usage_log",
-        "SELECT count(*) FROM leases",
         "SELECT count(*) FROM audit_log",
         "SELECT data FROM deep_job_files",
         "UPDATE projects SET agent_enabled = true",

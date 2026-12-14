@@ -17,7 +17,6 @@ from __future__ import annotations
 from typing import NamedTuple
 
 SOURCE = "https://artificialanalysis.ai/leaderboards/models"
-SNAPSHOT = "Orchestra infra/benchmarks/aa_snapshot_2026-10-03.yaml (Intelligence Index v4.3)"
 CAPTURED_ON = "2026-10-03"
 ATTRIBUTION = "Benchmarks: Artificial Analysis (https://artificialanalysis.ai/)"
 
