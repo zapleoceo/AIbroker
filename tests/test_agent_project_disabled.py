@@ -12,7 +12,7 @@ from aibroker.agent import events as ev
 from aibroker.agent import executor, worker
 from aibroker.agent.fake import FakeAgentCLI
 from aibroker.agent.registry import register_adapter
-from aibroker.agent.runs import append_event
+from aibroker.agent.runs import append_event, end_disabled_run
 from aibroker.db import get_session
 from aibroker.db.budget_models import BudgetReservationRow
 from aibroker.db.media_models import MediaDispatchRow
@@ -24,7 +24,12 @@ from aibroker.services import job_queue, llm_service, speech_jobs, subscription_
 from aibroker.services.attempt import Attempt, run_attempt
 from aibroker.services.deep_jobs import AUDIO_FIELD
 from aibroker.services.media_dispatch import RECONCILIATION_REQUIRED, UNKNOWN_OUTCOME
-from aibroker.services.project_gate import ProjectDisabled, queued_job
+from aibroker.services.project_gate import (
+    ProjectDisabled,
+    is_disabled,
+    project_enabled,
+    queued_job,
+)
 from tests.test_agent_worker import _adapters, _row, _run, _types, cfg  # noqa: F401 - fixtures
 from tests.test_media_dispatch import media_job as _media_job
 from tests.test_speech_jobs import speech_job as _speech_job
@@ -105,21 +110,22 @@ async def test_dispatcher_ends_a_disabled_projects_job_without_a_call(monkeypatc
     assert await _used() == 2          # never attempted: the request-cap unit comes back
 
 
-@pytest.mark.parametrize("over", [{"retry_count": 1}, {"worker_deaths": 1}])
-async def test_a_requeued_job_ends_but_keeps_its_request_cap_unit(monkeypatch, over):
+async def test_a_requeued_job_ends_but_keeps_its_request_cap_unit(monkeypatch):
     await _project()
     walks = _walks(monkeypatch)
-    await job_queue._execute(await _job("chat:fast", **over))
+    await job_queue._execute(await _job("chat:fast", retry_count=1))
     _assert_disabled(await _stored())
     assert all(not m.await_count for m in walks)
     assert await _used() == 3
 
 
-async def test_a_job_of_a_deleted_project_ends_disabled(monkeypatch):
-    walks = _walks(monkeypatch)
-    await job_queue._execute(await _job("chat:fast"))
-    _assert_disabled(await _stored())
-    assert all(not m.await_count for m in walks)
+async def test_only_a_gone_or_switched_off_project_is_refused():
+    """A deleted project takes its jobs with it (FK cascade); the check refuses it anyway.
+    NULL is what the agent workers' masked view returns: unknown, not refused."""
+    assert is_disabled(None) and is_disabled(ProjectRow(is_active=False))
+    assert not is_disabled(ProjectRow(is_active=True))
+    assert not is_disabled(ProjectRow(is_active=None))
+    assert not await project_enabled(PID)
 
 
 async def test_a_stale_claim_returns_no_request_cap_unit():
@@ -142,7 +148,7 @@ async def test_an_active_project_is_unaffected(monkeypatch):
     assert await _used() == 3
 
 
-async def test_disabling_mid_walk_stops_before_the_next_attempt(monkeypatch):
+async def test_the_walk_checks_again_before_an_attempt(monkeypatch):
     await _project(active=True)
     call = AsyncMock()
 
@@ -157,7 +163,7 @@ async def test_disabling_mid_walk_stops_before_the_next_attempt(monkeypatch):
     await job_queue._execute(await _job("chat:fast"))
     _assert_disabled(await _stored())
     call.assert_not_awaited()
-    assert await _used() == 3
+    assert await _used() == 2
 
 
 async def test_the_attempt_check_is_for_queued_jobs_only():
@@ -294,7 +300,11 @@ async def test_vivix_hold_is_released_only_when_never_submitted(monkeypatch, sta
                           body={"state": state}))
     walks = _walks(monkeypatch)
     await job_queue._execute(await _job("video", request={**_CHAT, "vivix": {}}))
-    _assert_disabled(await _stored())
+    job = await _stored()
+    if state == "prepared":
+        _assert_disabled(job)
+    else:
+        assert job.error_message == "Vivix submission requires reconciliation"
     async with get_session() as s:
         held = await s.get(VivixJobRow, "1")
     assert (held.body["state"], held.reserved_usd) == (new_state, reserved)
@@ -362,6 +372,39 @@ async def test_disabled_while_the_run_starts_is_caught_before_the_cli(cfg, monke
     assert (await _types(rid))[-1] == "run.failed"
     assert (await _row(rid))[1].error_message.startswith("project_disabled")
     assert spy.started == 0
+
+
+async def test_the_dispatcher_sweep_ends_pending_runs_a_worker_cannot_judge(cfg):  # noqa: F811
+    queued, running, parked, live = await _run(), await _run(), await _run(), await _run()
+    pids = {}
+    for rid, status in ((queued, "pending"), (running, "running"), (parked, "pending"),
+                        (live, "pending")):
+        async with get_session() as s:
+            job = await s.get(DeepJobRow, rid)
+            job.status, job.retry_count = status, int(rid == parked)
+        pids[rid] = (await _row(rid))[0].project_id
+        await _cap(pids[rid])
+    for rid in (queued, running, parked):
+        await _switch_off(pids[rid])
+    await job_queue._sweep_disabled_agent_runs()
+    for rid in (queued, parked):
+        assert (await _row(rid))[1].error_message.startswith("project_disabled")
+    assert (await _row(running))[1].status == "running"       # claimed: not the sweep's
+    assert (await _row(live))[1].status == "pending"
+    assert [await _used(pids[r]) for r in (queued, running, parked, live)] == [2, 3, 3, 3]
+
+
+async def test_a_failing_sweep_never_breaks_the_dispatcher(monkeypatch):
+    monkeypatch.setattr(job_queue, "fail_disabled_project_runs",
+                        AsyncMock(side_effect=RuntimeError("db down")))
+    await job_queue._sweep_disabled_agent_runs()
+
+
+async def test_a_run_claimed_under_the_sweep_is_left_to_the_worker():
+    rid = await _run()                                        # already running
+    run, _ = await _row(rid)
+    assert not await end_disabled_run(rid, run.project_id, never_started=True,
+                                      only_if_pending=True)
 
 
 async def test_agent_run_of_an_active_project_is_unaffected(cfg):  # noqa: F811

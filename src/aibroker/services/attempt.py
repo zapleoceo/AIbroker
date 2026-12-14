@@ -51,7 +51,7 @@ from aibroker.routing import (
 )
 from aibroker.routing.model_cooldown import mark_model_cooldown
 from aibroker.routing.selector import mark_cooldown, mark_dead, record_usage
-from aibroker.services.project_gate import check_queued_attempt
+from aibroker.services.project_gate import check_queued_attempt, note_call_sent
 from aibroker.telemetry import audit
 from aibroker.telemetry.request_context import current_request_id
 
@@ -415,6 +415,7 @@ async def run_attempt(a: Attempt) -> AttemptResult:
         plain = decrypt(a.key.token_encrypted)
         if a.media_dispatch is None and (a.key.tier != "free" or bills_on_free_key(a.model)):
             mark.sent = True
+        note_call_sent()
         payload, meta = await a.call(plain)
         meta["cost_usd"] = _billed_cost(a.key, meta, model=a.model)
     except BaseException as e:  # noqa: BLE001 — classify, cool the key, try next

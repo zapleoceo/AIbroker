@@ -546,7 +546,8 @@ lacks `llm:agent`. No new scope or key is needed — the ordinary `X-Project-Key
 | `tool_not_called` | `tool_choice` required a tool, the model answered without one (after the reminders) |
 | `worker_restarted` | the worker died mid-run (found stale after wall timeout + grace) |
 | `capacity_busy` | the run could not start (session / auth-gate lease) after its requeue cap |
-| `project_disabled` | the project was deactivated or deleted after the submit; the job never reached a provider again (see below) |
+| `project_disabled` | the project was deactivated or deleted after the submit, before any provider call was sent (see below) |
+| `sent_call_not_retried` | the project was disabled after a provider call went out and that call failed (or the worker died mid-run): it may be billed; not retried, request unit kept (`SENT_CALL_NOT_RETRIED`) |
 | `cancelled` | cancelled by the client |
 | `internal_error` | an unclassified failure |
 | any other | the run's own error class as is, e.g. `cli_error`, `route_disabled`, `model_unavailable`, `invalid_json`, `client_tool_protocol` |
@@ -556,12 +557,17 @@ checks the flag only at submit; the job dispatcher checks it at claim (chat and 
 image, video, speech, Vivix, requeued jobs and the subscription-first handoff), before every provider attempt
 of a queued job, and the agent executor checks it before the CLI starts. Synchronous routes are unchanged.
 
-The job ends `status: "error"` with `error: "project_disabled"` and `error_code: "project_disabled"`. An agent
-run ends with `project_disabled: ...` from a `run.failed` event. A failed subscription-first run is reverted to
-the API walk as before, and the dispatcher then ends it `project_disabled`; a run refused with
-`project_disabled` is not reverted. A call already in flight at a provider is **not** interrupted. Holds and
-the request-cap unit are handled as described in [budget-reservations.md](budget-reservations.md#holds-of-a-disabled-projects-queued-job)
-and under the lifetime request cap above.
+A job stopped before any provider call ends `status: "error"` with `error: "project_disabled"` and
+`error_code: "project_disabled"`. An agent run ends with `project_disabled: ...` from a `run.failed` event. A
+failed subscription-first run is reverted to the API walk as before, and the dispatcher then ends it
+`project_disabled`; a run refused with `project_disabled` is not reverted.
+
+A call already in flight at a provider is **not** interrupted: its answer is delivered and booked. A sent call
+that fails afterwards is not retried and ends `sent_call_not_retried`. Sent video and speech jobs keep their
+reconciliation states, and a sent Vivix job ends with the error text `Vivix submission requires reconciliation`
+(`VIVIX_UNRESOLVED`; its `error_code` is `internal_error`) and its hold kept. Holds and the request-cap unit are described in
+[budget-reservations.md](budget-reservations.md#holds-of-a-disabled-projects-queued-job) and under the lifetime
+request cap above.
 
 `poll_after_s` is the broker's suggested wait before the next poll: 2 only in
 the submit response, then 5 s for a job under 30 s old, 10 s under 2 min, 20 s

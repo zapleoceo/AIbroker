@@ -94,7 +94,12 @@ The worker re-checks before starting a queued run; refusal is `run.failed projec
 with no CLI start or `billing.attested`. The worker also checks the project's `is_active` flag before the CLI
 starts, and again after an auth-gate wait: a deactivated or deleted project gets `run.failed project_disabled`
 (error code `project_disabled`), with no CLI start or `billing.attested`. A run that never started gives its
-request-cap unit back; a run refused this way is not reverted to the API walk (see [api.md](api.md)). Compose passes the legacy env settings to API and workers.
+request-cap unit back; a run refused this way is not reverted to the API walk (see [api.md](api.md)).
+Workers on the restricted `aibroker_agent` role see `projects.is_active` as NULL (`infra/agent-db-role/role.sql`).
+NULL means unknown, so such a worker refuses nothing. The LLM dispatcher instead ends PENDING runs of disabled
+projects every few seconds (`fail_disabled_project_runs` in `agent/runs.py`, through `end_disabled_run`). A
+restricted-role worker can still claim a run in the window between the switch-off and the next sweep (about
+5 s). Workers on the owner URL check the flag directly at claim and before the CLI starts. Compose passes the legacy env settings to API and workers.
 
 **Dashboard account selection (migration 026).** The Settings tab's "Agent runs" card
 (`agent_view` in `routes/dashboard_agent_access.py`) now offers subscription accounts, not model

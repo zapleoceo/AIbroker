@@ -36,6 +36,7 @@ from aibroker.agent.registry import make_adapter
 from aibroker.agent.runs import (
     RunConflict,
     append_event,
+    end_disabled_run,
     park_for_quota,
     record_usage,
     requeue_run,
@@ -49,8 +50,7 @@ from aibroker.providers.subscriptions import (
     subscription_tools_accepted,
 )
 from aibroker.services.job_meta import log_tag
-from aibroker.services.project_gate import PROJECT_DISABLED, project_enabled
-from aibroker.services.request_cap import return_request
+from aibroker.services.project_gate import is_disabled, project_enabled
 
 log = logging.getLogger(__name__)
 
@@ -133,16 +133,9 @@ def _access_problem(run: AgentRunRow) -> tuple[str, str] | None:
 
 
 async def _end_disabled(run: AgentRunRow, job: DeepJobRow, lease: Lease | None = None) -> str:
-    """The project was deactivated: end the run before its CLI starts. A run that was never
-    started gets its request-cap unit back."""
-    untouched = not (run.last_seq or run.quota_waits or job.retry_count)
-    try:
-        await append_event(run.run_id, ev.RunFailed(
-            error_class=PROJECT_DISABLED, message="the project is disabled"), lease)
-    except RunConflict:      # closed under us: the first terminal event wins
-        return "failed"
-    if untouched:
-        await return_request(run.project_id)
+    """The project was deactivated: end the claimed run before its CLI starts."""
+    await end_disabled_run(run.run_id, run.project_id, lease=lease,
+                           never_started=not (run.last_seq or run.quota_waits or job.retry_count))
     return "failed"
 
 
@@ -419,7 +412,7 @@ async def _drive_held_gate(run: AgentRunRow, job: DeepJobRow, adapter: AgentCLI,
         async with get_session() as s:
             project = await s.get(ProjectRow, run.project_id)
         # again: the auth-gate wait may have outlived the check in execute_run
-        if project is None or not project.is_active:
+        if is_disabled(project):
             return await _end_disabled(run, job, lease)
         await append_event(run_id, ev.BillingAttested(
             auth_method=auth.auth_method, api_provider=auth.api_provider,

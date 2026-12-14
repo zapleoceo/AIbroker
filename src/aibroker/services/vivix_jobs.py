@@ -21,11 +21,13 @@ from aibroker.services.deep_jobs import (
     replayed_job_id,
     submit_job_ex,
 )
+from aibroker.services.project_gate import PROJECT_DISABLED, ProjectDisabled, project_enabled
 from aibroker.services.vivix_billing import BrokerVivixStore
 from aibroker.services.vivix_service import VivixService
 from aibroker.services.vivix_store import Snapshot
 
 VIVIX_FIELD = "vivix"
+VIVIX_UNRESOLVED = "Vivix submission requires reconciliation"
 
 
 class VivixDisabled(VideoRejected):
@@ -123,6 +125,8 @@ async def execute(row: DeepJobRow, project: ProjectRow) -> None:
         if row.cancel_requested:
             snapshot = await service.cancel(job_id=snapshot.id, project_id=snapshot.project_id)
         if snapshot.body["state"] in {"prepared", "submitted"}:
+            if not await project_enabled(project.id):   # authorize/prepare may have been slow
+                raise ProjectDisabled(PROJECT_DISABLED)
             snapshot = await service.advance(job_id=snapshot.id, project_id=snapshot.project_id,
                                              account_id=snapshot.account_id, api_key=await _key(snapshot))
         if snapshot.body["state"] in {"terminal", "unknown"}:
@@ -132,16 +136,20 @@ async def execute(row: DeepJobRow, project: ProjectRow) -> None:
                                                     actual_usd=receipt.actual_usd,
                                                     evidence=receipt.evidence)
     except VideoRejected:
+        if not await project_enabled(project.id):
+            raise ProjectDisabled(PROJECT_DISABLED) from None
         await _finish(row.id, status="error", error_message="Vivix admission/binding refused",
                       expect_started_at=row.started_at)
         return
+    except ProjectDisabled:
+        raise                  # the dispatcher ends the job
     except Exception:
         # DB/lookup failure resumes through the ledger. Never use the generic retry/key walk.
         await _pending(row, "recovery_pending")
         return
     state = snapshot.body["state"]
     if state in {"submitting", "unknown"}:
-        await _finish(row.id, status="error", error_message="Vivix submission requires reconciliation",
+        await _finish(row.id, status="error", error_message=VIVIX_UNRESOLVED,
                       expect_started_at=row.started_at)
     elif state in {"cancelled", "expired"}:
         await _finish(row.id, status="cancelled" if state == "cancelled" else "error",

@@ -289,7 +289,11 @@ broker finishes its fallback chain). See `docs/api.md`.
   queued job. The check is `project_enabled` (the live `is_active` flag; a missing project counts as disabled).
   `queued_job()` marks the attempts made for a queued job, and `check_queued_attempt`, called by `run_attempt`,
   raises `ProjectDisabled` for such an attempt. The dispatcher returns the request-cap unit through
-  `return_request` (in `services/request_cap.py`) when the job never reached a provider. On success → `done`; the client's
+  `return_request` (in `services/request_cap.py`) when the job never reached a provider. A job whose call went
+  out is never reported as `project_disabled` (see [budget-reservations.md](budget-reservations.md));
+  `is_disabled` and `QueuedJob` / `note_call_sent` in the same module carry that state, and
+  `SENT_CALL_NOT_RETRIED` names the failed-sent case. The LLM dispatcher's `fail_disabled_project_runs`
+  (`agent/runs.py`) ends pending agent runs of disabled projects. On success → `done`; the client's
   next `GET /v1/jobs/{id}` poll reads the result row from Postgres (works on
   whichever worker answers).
   *Slot refill:* every in-flight job task carries a done-callback that sets the
