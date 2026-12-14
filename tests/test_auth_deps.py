@@ -1,4 +1,4 @@
-"""auth — FastAPI dependencies (require_project / require_admin / scope guards)."""
+"""auth — FastAPI dependencies (require_project / require_admin / project scopes)."""
 from __future__ import annotations
 
 import os
@@ -14,7 +14,6 @@ from aibroker.auth import (
     hash_project_key,
     require_admin,
     require_project,
-    require_scope,
 )
 from aibroker.auth_session import require_owner_session
 from aibroker.config import get_settings
@@ -100,12 +99,6 @@ def test_project_ctx_has_scope():
     assert ctx.has_scope("llm:embed")
     assert not ctx.has_scope("admin:write")
     assert not ctx.has_scope("nonexistent")
-
-
-def test_require_scope_factory_returns_callable():
-    """require_scope("X") returns a dep factory."""
-    dep = require_scope("llm:chat")
-    assert callable(dep)
 
 
 # ─── Non-ASCII credentials are a 401, never a TypeError ─────────────────────
