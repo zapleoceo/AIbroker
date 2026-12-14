@@ -394,8 +394,8 @@ async def _finish(
     result_meta: dict[str, Any] | None = None,
     error_message: str | None = None,
     expect_started_at: datetime | None = None,
-) -> None:
-    """One UPDATE, no row load. Claim guard: if the caller passes the started_at it
+) -> bool:
+    """One UPDATE, no row load -> whether it matched. Claim guard: if the caller passes the started_at it
     claimed the job with and the row now holds a different value, the job was
     re-queued (started_at→NULL) and re-claimed by another worker — this is a stale
     worker returning late; the WHERE then matches nothing and the live claim's
@@ -410,7 +410,7 @@ async def _finish(
     if expect_started_at is not None:
         stmt = stmt.where(DeepJobRow.started_at == expect_started_at)
     async with get_session() as s:
-        await s.execute(stmt.values(
+        res = await s.execute(stmt.values(
             status=status, result_text=result_text,
             # SQL NULL, not JSON 'null', when there is no meta (as the ORM path wrote it)
             result_meta=null() if result_meta is None else result_meta,
@@ -421,6 +421,7 @@ async def _finish(
     if status in ("done", "error", "cancelled"):
         from aibroker.services.job_wait import publish_terminal
         await publish_terminal(job_id)
+    return bool(res.rowcount)
 
 
 class JobView(NamedTuple):

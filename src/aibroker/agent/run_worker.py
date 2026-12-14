@@ -6,12 +6,14 @@ import asyncio
 import contextlib
 import ctypes
 import logging
+import os
 import signal
 
+from aibroker.agent.login_install import recover
 from aibroker.agent.login_worker import login_loop
 from aibroker.agent.project_access import access_refresh_loop, refresh_access
 from aibroker.agent.rpc import start_worker_rpc, stop_worker_rpc
-from aibroker.agent.worker import agent_worker_loop, worker_capabilities
+from aibroker.agent.worker import REQUIRED_HOME, agent_worker_loop, worker_capabilities
 from aibroker.config import get_settings
 from aibroker.db import close_engine, init_engine
 from aibroker.logging_setup import configure_logging
@@ -31,6 +33,15 @@ def set_non_dumpable(libc: object | None = None) -> bool:
         return False
 
 
+def recover_logins(capabilities: tuple[str, ...]) -> None:
+    """Before anything is claimed: finish or drop a sign-in a killed worker left behind."""
+    for capability in capabilities:
+        try:
+            recover(os.environ.get(REQUIRED_HOME.get(capability, ""), ""))
+        except OSError:
+            log.exception("could not tidy the %s sign-in left by a stopped worker", capability)
+
+
 async def run_worker() -> None:
     configure_logging()                  # first: otherwise INFO from the aibroker loggers is dropped
     if not set_non_dumpable():
@@ -42,6 +53,7 @@ async def run_worker() -> None:
         with contextlib.suppress(NotImplementedError):
             loop.add_signal_handler(sig, stop.set)
     caps = worker_capabilities()
+    recover_logins(caps)
     wake = asyncio.Event()
     rpc = None
     if len(caps) == 1:

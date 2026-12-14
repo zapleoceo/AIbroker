@@ -16,7 +16,11 @@ import aibroker.services.image_service as svc
 from aibroker.main import app
 from aibroker.providers import catalog
 from aibroker.providers import transport as t
-from aibroker.providers.provider_errors import billed_usage_of, classify_provider_error
+from aibroker.providers.provider_errors import (
+    billed_usage_of,
+    classify_provider_error,
+    is_timeout,
+)
 from aibroker.providers.registry import model_for, model_spec
 from aibroker.routes import images, proxy
 from aibroker.routing.chains import CAPABILITY_CHAINS, scope_for
@@ -412,6 +416,62 @@ async def test_spent_cap_is_reported_without_calling_the_provider(monkeypatch):
     _wire(monkeypatch, picks=[_paid_key()], gen=provider, reserve=blocked)
     assert isinstance(await _run(), _BudgetExhausted)
     provider.assert_not_awaited()
+
+
+# ─── a paid call that ran out of time may still be billed ────────────────
+
+
+@pytest.mark.parametrize("exc", [httpx.ReadTimeout("slow"), httpx.WriteTimeout("slow")],
+                         ids=["read", "write"])
+async def test_a_render_that_ran_out_of_time_may_still_be_billed(monkeypatch, exc):
+    _post_returns(monkeypatch, 0, exc=exc)
+    with pytest.raises(gi.ImageTimedOut, match="gave up") as e:
+        await gi.generate_via_gemini(model=MODEL, request=REQ, api_key="k")
+    assert e.value.may_still_bill
+    assert not is_timeout(e.value)      # a slow render never cools the key
+
+
+@pytest.mark.parametrize("exc", [httpx.ConnectTimeout("no route"), httpx.PoolTimeout("busy")],
+                         ids=["connect", "pool"])
+async def test_a_request_that_never_left_is_an_ordinary_error(monkeypatch, exc):
+    _post_returns(monkeypatch, 0, exc=exc)
+    with pytest.raises(RuntimeError, match="unreachable") as e:
+        await gi.generate_via_gemini(model=MODEL, request=REQ, api_key="k")
+    assert not isinstance(e.value, gi.ImageTimedOut)
+
+
+async def test_a_paid_timeout_asks_no_other_key(monkeypatch):
+    gen = AsyncMock(side_effect=[RuntimeError("gemini-image HTTP 429: quota"),
+                                 gi.ImageTimedOut("gemini-image gave up after 5s"),
+                                 (JPEG, _meta())])
+    calls = _wire(monkeypatch, picks=[_paid_key(1), _paid_key(2), _paid_key(3)], gen=gen)
+    with pytest.raises(svc.ImagePaidTimeout, match="provider gemini"):
+        await _run()
+    assert (gen.await_count, len(calls["pick"])) == (2, 2)
+
+
+async def test_a_timeout_on_a_free_key_keeps_rotating(monkeypatch):
+    free = _paid_key(1)
+    free.tier = "free"
+    gen = AsyncMock(side_effect=[gi.ImageTimedOut("gemini-image gave up after 5s"),
+                                 (JPEG, _meta())])
+    _wire(monkeypatch, picks=[free, _paid_key(2)], gen=gen)
+    assert (await _run()).key_label == "paid2"
+
+
+async def test_a_connect_timeout_on_a_paid_key_keeps_rotating(monkeypatch):
+    seen = []
+
+    async def fake(url, api_key, body, timeout):
+        seen.append(api_key)
+        if len(seen) == 1:
+            raise httpx.ConnectTimeout("no route")
+        return httpx.Response(200, json=_reply(), request=httpx.Request("POST", url))
+    monkeypatch.setattr(gi, "_post_gemini_image", fake)
+    _wire(monkeypatch, picks=[_paid_key(1), _paid_key(2)],
+          gen=gi.GeminiImageTransport().generate_image)
+    assert (await _run()).key_label == "paid2"
+    assert len(seen) == 2
 
 
 def test_job_payload_round_trips():

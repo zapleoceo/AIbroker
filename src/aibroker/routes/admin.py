@@ -108,6 +108,34 @@ async def resolve_media_no_submission(job_id: int, body: MediaNoSubmissionReques
     return result
 
 
+class MediaBilledRequest(BaseModel):
+    project_id: int
+    evidence: str = Field(min_length=3, max_length=200,
+                          description="Where the provider's charge for this call was seen")
+
+
+@router.post("/media/jobs/{job_id}/resolve-billed")
+async def resolve_media_billed(job_id: int, body: MediaBilledRequest, request: Request,
+                               _: AdminCtx = Depends(require_admin)) -> dict:
+    """Close an `unknown` image job the provider did bill: the held estimate becomes spend."""
+    from aibroker.services.image_unknown import resolve_unknown_billed
+    from aibroker.services.media_dispatch import MediaUnknown
+
+    try:
+        result = await resolve_unknown_billed(job_id, body.project_id, body.evidence)
+    except MediaUnknown as exc:
+        await audit(actor="admin", action="media.resolve_billed_refused", target=str(job_id),
+                    metadata={"project_id": body.project_id, "reason": str(exc)},
+                    ip=client_ip(request))
+        raise HTTPException(409, str(exc)) from exc
+    await audit(actor="admin", action="media.resolve_billed", target=str(job_id),
+                metadata={"project_id": body.project_id, "evidence": body.evidence,
+                          "reservation_id": result["reservation_id"],
+                          "cost_usd": result["cost_usd"]},
+                ip=client_ip(request))
+    return result
+
+
 # ─── Projects ───────────────────────────────────────────────────────────────
 
 

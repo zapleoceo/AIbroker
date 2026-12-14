@@ -1071,3 +1071,23 @@ async def test_paid_interruptions_stop_at_the_capability_cap(no_ledger, job_id, 
 async def test_paid_interruption_past_cap_leaves_a_cancelled_job_to_be_cancelled(no_ledger):
     row = await _interrupt(971015, _in_paid_call, deaths=2, cancel_requested=True)
     assert (row.status, row.worker_deaths) == ("pending", 3)
+
+
+# ─── a timed-out call keeps the paid mark ───
+
+
+async def _timed_out_call(_plain):
+    from aibroker.providers.gemini_image import ImageTimedOut
+
+    raise ImageTimedOut("gemini-image gave up after 180s")
+
+
+@pytest.mark.parametrize(("job_id", "tier", "deaths"), [(972010, "paid", 1), (972011, "free", 0)])
+async def test_shutdown_after_a_timed_out_call_counts_it_if_it_was_paid(no_ledger, job_id, tier,
+                                                                        deaths):
+    async def run(reached):
+        await _attempt(_timed_out_call, tier=tier)
+        reached.set()                          # interrupted before the requeue was written
+        await _hang()
+
+    assert (await _interrupt(job_id, run)).worker_deaths == deaths

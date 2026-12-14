@@ -127,6 +127,11 @@ Taken from `role.sql`. Nothing else in `public` is granted.
 
 The workers need no API key material and no project key hashes.
 
+`is_active` reads as NULL through this view, so a restricted-role worker never refuses a disabled project
+itself (NULL is "unknown", see [agent-runs.md](../agent-runs.md)). The LLM dispatcher ends pending runs of
+disabled projects every few seconds (`fail_disabled_project_runs`). A run can still be claimed in the
+roughly 5 s between a switch-off and that sweep. The grants are unchanged by this.
+
 ### Residual exposure
 
 One role serves all three workers, so it does not separate them. The role still:
