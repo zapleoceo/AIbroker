@@ -201,6 +201,12 @@ in-process MCP servers (wire format taken from `claude-agent-sdk`, MIT):
   `content` text with `isError` = not `success`. A schema-breaking call is
   answered with `isError: true` and the rule (never a value), within
   `AGENT_TOOL_ARG_RETRIES`; any other conflict fails the run closed.
+  `<n>` counts up across all attempts of one run: the number is kept on the job
+  (`result_meta.client_tool_seq`, set by `client_tools.next_call_id`), so a run
+  that resumes after a quota wait continues the numbering instead of starting at 1
+  again, which used to fail the resumed run on a repeated id. A call rejected for
+  its arguments also uses up its number, so ids can have gaps. A run parked before
+  this counter existed continues after the highest id in `client_tool_history`.
 - Any other control request (a permission prompt, another MCP server, a cancel
   of a request we have not answered) fails the run closed (`client_tool_protocol`);
   a cancel of an already answered request is ignored. A line that is not valid JSON
