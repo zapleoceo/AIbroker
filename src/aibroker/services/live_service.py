@@ -171,6 +171,26 @@ async def relay(session: Any, client: LiveClient, *, max_seconds: float) -> tupl
     return transcript, reason
 
 
+async def _greet(session: Any, client: LiveClient, ready: dict[str, Any],
+                 greeting: str | None) -> bool:
+    """`ready` to the caller, then the greeting upstream. False (session closed) when
+    the caller is already gone: the key did its job, so this must not reach the key
+    error path. An upstream failure raises, with the session closed."""
+    try:
+        try:
+            await client.send_event(ready)
+        except Exception as e:  # noqa: BLE001 — whatever the caller's socket raises
+            log.warning("live caller gone before ready: %s", type(e).__name__)
+            await session.close()
+            return False
+        if greeting and greeting.strip():
+            await session.send_text(greeting)
+    except BaseException:
+        await session.close()      # relay, which closes it, is never reached
+        raise
+    return True
+
+
 def _session_call(req: LiveRequest, model: str, client: LiveClient, max_seconds: float,
                   ) -> Callable[[str], Awaitable[tuple[Any, dict[str, Any]]]]:
     async def call(plain: str) -> tuple[Any, dict[str, Any]]:
@@ -178,18 +198,15 @@ def _session_call(req: LiveRequest, model: str, client: LiveClient, max_seconds:
                                   language=req.language, api_key=plain,
                                   timeout=get_settings().LIVE_CONNECT_TIMEOUT_S,
                                   tools=req.tools or None)
-        try:
-            await client.send_event({"type": "ready", "model": model, "voice": req.voice,
-                                     "input_rate_hz": INPUT_RATE_HZ,
-                                     "output_rate_hz": OUTPUT_RATE_HZ,
-                                     "max_seconds": max_seconds})
-            if req.greeting and req.greeting.strip():
-                await session.send_text(req.greeting)
-        except BaseException:
-            await session.close()      # relay, which closes it, was never reached
-            raise
+        ready = {"type": "ready", "model": model, "voice": req.voice,
+                 "input_rate_hz": INPUT_RATE_HZ, "output_rate_hz": OUTPUT_RATE_HZ,
+                 "max_seconds": max_seconds}
+        answered = await _greet(session, client, ready, req.greeting)
         t0 = time.monotonic()
-        transcript, reason = await relay(session, client, max_seconds=max_seconds)
+        if answered:
+            transcript, reason = await relay(session, client, max_seconds=max_seconds)
+        else:
+            transcript, reason = Transcript(), "caller_hung_up"
         duration = time.monotonic() - t0
         usage = session.billed_usage()
         return (transcript, reason), {

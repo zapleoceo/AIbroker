@@ -365,22 +365,41 @@ async def test_a_call_cut_by_the_time_limit_books_the_audio_heard(monkeypatch):
     assert record.await_args.kwargs["cost_usd"] == pytest.approx(gl.live_cost(MODEL, heard))
 
 
-@pytest.mark.parametrize("fails_on", ["ready", "greeting"])
-async def test_a_failure_before_the_relay_closes_the_upstream(monkeypatch, fails_on):
+@pytest.mark.parametrize("error", [WebSocketDisconnect(1006), RuntimeError("closed")],
+                         ids=["disconnect", "send-after-close"])
+async def test_a_caller_gone_before_ready_ends_the_call_without_blaming_the_key(monkeypatch, error):
+    class Gone(FakeCaller):
+        async def send_event(self, event: dict) -> None:
+            raise error
+
+    ws = FakeSocket([])
+    opener = AsyncMock(return_value=gl.GeminiLiveSession(ws, MODEL))
+    record = AsyncMock(return_value=91)
+    calls = _wire(monkeypatch, picks=[_paid_key(1), _paid_key(2)], opener=opener, record=record)
+    penalize = AsyncMock(return_value="error")
+    monkeypatch.setattr("aibroker.services.attempt._penalize", penalize)
+    out = await svc.run_live(project=PROJECT, req=_req(greeting="hi"), client=Gone())
+    assert (out.end_reason, out.cost_usd, out.transcript) == ("caller_hung_up", 0.0, [])
+    assert opener.await_count == 1 and len(calls["pick"]) == 1
+    penalize.assert_not_awaited()
+    assert record.await_args.kwargs["status"] == "ok"      # the hold is settled at $0
+    assert ws.closed and ws.sent == []                     # no greeting to a dead call
+
+
+async def test_an_upstream_failure_on_the_greeting_still_moves_to_the_next_key(monkeypatch):
     class Broken(FakeSession):
         async def send_text(self, text: str) -> None:
             raise RuntimeError("greeting failed")
 
-    class Gone(FakeCaller):
-        async def send_event(self, event: dict) -> None:
-            raise RuntimeError("caller gone")
-
-    session = (Broken if fails_on == "greeting" else FakeSession)(hang=True)
-    _wire(monkeypatch, picks=[_paid_key()], opener=AsyncMock(return_value=session))
+    sessions = [Broken(hang=True), Broken(hang=True)]
+    opener = AsyncMock(side_effect=sessions)
+    _wire(monkeypatch, picks=[_paid_key(1), _paid_key(2)], opener=opener)
+    penalize = AsyncMock(return_value="error")
+    monkeypatch.setattr("aibroker.services.attempt._penalize", penalize)
     with pytest.raises(svc.LiveFailed):
-        await svc.run_live(project=PROJECT, req=_req(greeting="hi"),
-                           client=(Gone if fails_on == "ready" else FakeCaller)())
-    assert session.closed
+        await svc.run_live(project=PROJECT, req=_req(greeting="hi"), client=FakeCaller())
+    assert opener.await_count == 2 and penalize.await_count == 2
+    assert all(session.closed for session in sessions)
 
 
 # ─── relay ──────────────────────────────────────────────────────────────
