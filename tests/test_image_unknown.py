@@ -177,3 +177,59 @@ async def test_the_admin_route_settles_a_billed_image(image_job):
         again = await client.post(url, json=body, headers=admin)
     assert (ok.status_code, ok.json()["reservation_state"]) == (200, "settled")
     assert again.status_code == 409
+
+
+# ─── retention may delete the job row: the receipt and the hold are enough ───
+
+
+async def _drop_job() -> None:
+    async with get_session() as s:
+        await s.delete(await s.get(DeepJobRow, 1))
+
+
+async def test_without_the_job_row_the_hold_can_still_be_released(image_job):
+    await job_queue._execute(image_job[0])
+    await _drop_job()
+    with pytest.raises(MediaUnknown):                        # another project
+        await resolve_unknown_without_submission(1, 2, "x")
+    result = await resolve_unknown_without_submission(1, 1, "not on the Google invoice")
+
+    assert result["reservation_state"] == "released"
+    _job, _receipt, hold, key, _usage = await _state()
+    assert hold.state == "released" and key.daily_cost_used_usd == pytest.approx(0)
+    with pytest.raises(MediaUnknown):
+        await resolve_unknown_billed(1, 1, "changed my mind")
+
+
+async def test_without_the_job_row_the_hold_can_still_be_settled(image_job):
+    await job_queue._execute(image_job[0])
+    await _drop_job()
+    with pytest.raises(MediaUnknown):                        # another project
+        await resolve_unknown_billed(1, 2, "x")
+    result = await resolve_unknown_billed(1, 1, "on the Google invoice")
+
+    job, receipt, hold, key, usage = await _state()
+    assert job is None
+    assert (result["reservation_state"], hold.state, receipt.phase) == ("settled", "settled",
+                                                                        "settled")
+    assert usage[-1].cost_usd == pytest.approx(float(hold.amount))
+    assert key.total_cost_usd == pytest.approx(float(hold.amount))
+    for again in (resolve_unknown_billed, resolve_unknown_without_submission):
+        with pytest.raises(MediaUnknown):
+            await again(1, 1, "twice")
+
+
+@pytest.mark.parametrize(("model", "resolve"), [
+    ("gemini/gemini-3.8-flash-tts", resolve_unknown_without_submission),   # speech: never
+    ("gemini/gemini-3.8-flash-tts", resolve_unknown_billed),
+    (None, resolve_unknown_without_submission),                            # nothing to tell
+])
+async def test_without_the_job_row_the_model_says_what_the_receipt_was(image_job, model,
+                                                                       resolve):
+    await job_queue._execute(image_job[0])
+    await _drop_job()
+    async with get_session() as s:
+        (await s.get(MediaDispatchRow, 1)).model = model
+    with pytest.raises(MediaUnknown):
+        await resolve(1, 1, "x")
+    assert (await _state())[2].state == "held"

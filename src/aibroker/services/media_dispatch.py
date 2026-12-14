@@ -14,6 +14,7 @@ from aibroker.db.engine import get_session
 from aibroker.db.media_models import MediaDispatchRow
 from aibroker.db.models import ApiKeyRow, DeepJobRow, ProjectRow, UsageLogRow
 from aibroker.providers.provider_specs.heygen import HEYGEN_SCOPE
+from aibroker.providers.registry import model_spec
 
 log = logging.getLogger(__name__)
 
@@ -84,6 +85,18 @@ def _provider_may_have_accepted(meta: dict | None) -> bool:
     return False
 
 
+def job_allows_resolution(job: DeepJobRow | None, receipt: MediaDispatchRow,
+                          *capabilities: str) -> bool:
+    """The job side of resolving an unknown receipt. Retention deletes finished job rows
+    (media_dispatch has no foreign key to them), so without one the receipt's model says
+    what the job was, and the receipt and its hold carry the rest."""
+    if job is None:
+        spec = model_spec(receipt.model) if receipt.model else None
+        return spec is not None and not spec.capabilities.isdisjoint(capabilities)
+    return (job.project_id == receipt.project_id and job.status == "error"
+            and job.capability in capabilities)
+
+
 async def resolve_unknown_without_submission(job_id: int, project_id: int,
                                              evidence: str) -> dict:
     """Close an `unknown` media job once the provider confirms NO submission exists (no
@@ -91,21 +104,20 @@ async def resolve_unknown_without_submission(job_id: int, project_id: int,
     keeps status error with RESOLVED_NO_SUBMISSION, and its budget hold is released through
     the ordinary idempotent refund. Refuses anything that has a provider receipt. Serves video
     and image jobs; for an image (no receipt exists at all, services/image_unknown) the
-    operator's evidence is that Google did not bill the call."""
+    operator's evidence is that Google did not bill the call. Works without the job row
+    (job_allows_resolution); kept provider responses are lost with it."""
     from aibroker.routing.cost_guard import release_cost
 
-    async def eligible(session: AsyncSession) -> tuple[DeepJobRow, MediaDispatchRow]:
+    async def eligible(session: AsyncSession) -> tuple[DeepJobRow | None, MediaDispatchRow]:
         job = (await session.scalars(select(DeepJobRow).where(
             DeepJobRow.id == job_id).with_for_update())).one_or_none()
         receipt = (await session.scalars(select(MediaDispatchRow).where(
             MediaDispatchRow.job_id == job_id).with_for_update())).one_or_none()
-        if (job is None or job.project_id != project_id
-                or job.capability not in ("video", "image")
-                or job.status != "error" or receipt is None
-                or receipt.project_id != project_id or receipt.phase != "unknown"
-                or receipt.provider_id or receipt.usage_id is not None):
+        if (receipt is None or receipt.project_id != project_id or receipt.phase != "unknown"
+                or receipt.provider_id or receipt.usage_id is not None
+                or not job_allows_resolution(job, receipt, "video", "image")):
             raise MediaUnknown("not an unknown media job without a provider receipt")
-        if _provider_may_have_accepted(job.result_meta):
+        if job is not None and _provider_may_have_accepted(job.result_meta):
             raise MediaUnknown("a kept provider response shows an accepted submission; "
                                "reconcile with the provider instead")
         return job, receipt
@@ -123,9 +135,10 @@ async def resolve_unknown_without_submission(job_id: int, project_id: int,
             raise MediaUnknown(str(exc)) from exc
     async with get_session() as session:
         job, _receipt = await eligible(session)   # still unknown, still no receipt
-        job.error_message = f"{RESOLVED_NO_SUBMISSION} ({evidence[:200]})"
-        job.completed_at = job.completed_at or datetime.now(UTC).replace(tzinfo=None)
-        reason = job.error_message
+        reason = f"{RESOLVED_NO_SUBMISSION} ({evidence[:200]})"
+        if job is not None:
+            job.error_message = reason
+            job.completed_at = job.completed_at or datetime.now(UTC).replace(tzinfo=None)
         hold = (await session.get(BudgetReservationRow, reservation_id)
                 if reservation_id else None)
         hold_state = hold.state if hold else None

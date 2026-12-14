@@ -27,6 +27,7 @@ src/aibroker/
     video_service.py   run_video (the video lane), VideoOutcome, VideoFailed, video_job_payload / video_request_from_job
     image_service.py   run_image (the image lane), ImageOutcome, ImageFailed, ImagePaidTimeout, image_job_payload / image_request_from_job
     image_unknown.py   end_unknown_image, IMAGE_UNKNOWN, RESOLVED_BILLED, resolve_unknown_billed (a timed-out image call: job ends unknown, hold kept)
+    media_dispatch.py  media receipts: resolve_unknown_without_submission, job_allows_resolution (resolves an unknown receipt with or without its job row)
     speech_stream.py   run_speech_stream — the /v1/speech/stream key walk (rotation only before the first audio part), SpeechStreamOutcome, SpeechStreamFailed (reason = category: rate_limited / budget / cut_after_audio / provider_error)
     attempt.py         the ONE key-attempt template (reserve→call→release→gate→record→affinity), may_be_billed (can a call on this key cost money: paid key, or free key on a charged model)
     job_queue.py       dispatcher_loop — claims + drains pending jobs

@@ -143,6 +143,8 @@ deletes old rows from the broker database:
 because the monthly caps add up the current month's `usage_log` rows. Deleting a `deep_jobs` row
 cascades to `agent_runs`, their events and `deep_job_files`.
 
+Unknown media outcomes do not stop this. The script deletes an unknown image or video job's row like any other finished job, because `media_dispatch` has no foreign key to `deep_jobs`. The receipt and its budget hold survive and are resolved from the admin routes without the job row (`job_allows_resolution`, see api.md); the operator needs the job id and project id, from the server log warning, the audit log or the `media_dispatch` table.
+
 Consequence: `GET /v1/usage` and the dashboard show no history older than the retention window.
 Caps are unaffected: they read the current day and month and the request counter.
 

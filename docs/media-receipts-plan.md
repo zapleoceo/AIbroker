@@ -234,7 +234,7 @@ Cancellation before dispatch remains safe to cancel/refund; after dispatch it
 cannot authorize another POST or erase an unsettled hold. Known-ID polling may
 still hit normal retry limits, leaving its receipt/hold for explicit reconciliation.
 Completed artifacts retain existing job-retention behavior. Unresolved media jobs
-are excluded from purge; submission tombstones have no cascading job foreign key.
+are excluded from the in-app purge (`purge_finished_jobs`); the nightly retention script can still delete their job row (see deploy-ops.md, Retention), and the receipt and hold survive because submission tombstones have no cascading job foreign key.
 
 ### Mandatory rollout/dependency gate
 
@@ -373,7 +373,7 @@ such video exists, then calls `POST /admin/media/jobs/{job_id}/resolve-no-submis
 a video or image job in status `error` whose media_dispatch phase is `unknown` and that has no
 `provider_id` and no usage booking. It releases the hold through the ordinary idempotent refund
 (`release_cost`), sets the error to `media outcome resolved: provider confirms no
-submission (<evidence>)` and writes the audit row `media.resolve_no_submission`. An image job never has a provider receipt, so its evidence is that Google did not bill the call; the billed case is `POST /admin/media/jobs/{job_id}/resolve-billed` (see api.md). A job
+submission (<evidence>)` and writes the audit row `media.resolve_no_submission`. An image job never has a provider receipt, so its evidence is that Google did not bill the call; the billed case is `POST /admin/media/jobs/{job_id}/resolve-billed` (see api.md). Without the job row (deleted by retention), both resolvers work from the receipt and the hold alone (`job_allows_resolution`): the receipt's model says what kind of job it was, and the operator's evidence is all there is, since kept provider responses are lost with the row. A job
 with a provider receipt is refused with 409; use the reconcile route above for it.
 It also refuses with 409 and writes the audit row `media.resolve_no_submission_refused`
 when a kept provider response shows an accepted submission (a `video_id`, or a 2xx `POST`),
