@@ -549,6 +549,7 @@ lacks `llm:agent`. No new scope or key is needed — the ordinary `X-Project-Key
 | `subscription_disabled` | the provider account's organisation disabled subscription access (owner action needed) |
 | `auth_refresh_failed` | the CLI could not refresh its login token (transient; retry) |
 | `quota_exhausted` | usage limit hit and the reset is past the job's deadline |
+| `project_disabled` | the project is inactive or missing; a pending subscription-first run ends here instead of going back to the API walk |
 | `tool_call_expired` | no tool result arrived within `AGENT_TOOL_WAIT_S` |
 | `tool_not_called` | `tool_choice` required a tool, the model answered without one (after the reminders) |
 | `worker_restarted` | the worker died mid-run (found stale after wall timeout + grace) |
