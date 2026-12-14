@@ -13,7 +13,7 @@ from sqlalchemy import insert, select
 
 from aibroker.agent import attachments as att
 from aibroker.agent import events as ev
-from aibroker.agent import real_cli, worker
+from aibroker.agent import executor, real_cli, worker
 from aibroker.agent.adapter import AgentRunSpec
 from aibroker.agent.constants import AGENT_SCOPE
 from aibroker.agent.executor import ExecConfig, execute_run
@@ -114,7 +114,9 @@ async def test_reported_reset_time_sets_not_before(cfg):
     assert (await list_events(rid))[-1].payload["reset_reported"] is True
 
 
-async def test_backoff_doubles_and_is_capped(cfg):
+async def test_backoff_doubles_and_is_capped(cfg, monkeypatch):
+    now = _now()    # one frozen clock: the wait is then exact, however slow the runner
+    monkeypatch.setattr(executor, "_now", lambda: now)
     waits = []
     for n in (0, 1, 2, 9):
         rid = await _run()
@@ -122,8 +124,8 @@ async def test_backoff_doubles_and_is_capped(cfg):
             (await s.get(AgentRunRow, rid)).quota_waits = n
         register_adapter("agent:claude", lambda: FakeAgentCLI([_quota()]))
         await execute_run(rid, cfg)
-        waits.append(round((await _row(rid))[1].run_after.timestamp() - _now().timestamp()))
-    assert [w // 10 for w in waits] == [6, 12, 24, 180]       # 60, 120, 240, capped 1800
+        waits.append(((await _row(rid))[1].run_after - now).total_seconds())
+    assert waits == [60, 120, 240, 1800]                      # doubles, then capped
 
 
 async def test_waiting_run_is_not_claimed_early_then_resumes_own_session(cfg, monkeypatch):
