@@ -4,11 +4,6 @@ If any cap would be exceeded by est_cost, raise CostGuardError.
 """
 from __future__ import annotations
 
-import time
-from datetime import UTC, datetime
-
-from sqlalchemy import text
-
 from aibroker.db import get_session
 from aibroker.db.models import ApiKeyRow, ProjectRow
 
@@ -28,37 +23,6 @@ class CostGuardError(Exception):
         super().__init__(
             f"{kind} cap exceeded: used ${used:.4f} + attempt ${attempted:.4f} > ${limit:.4f}"
         )
-
-
-# Legacy reporting helper only. Budget admission always reads live usage under lock.
-_global_cache: dict[str, float] = {"value": 0.0, "fetched_at": 0.0}
-_GLOBAL_TTL_S = 30
-
-
-async def _global_cost_today() -> float:
-    now = time.time()
-    if now - _global_cache["fetched_at"] < _GLOBAL_TTL_S:
-        return _global_cache["value"]
-    from datetime import timedelta as _td
-    day_start = datetime.now(UTC).replace(hour=0, minute=0, second=0, microsecond=0)
-    day_end = day_start + _td(days=1)
-    async with get_session() as s:
-        v = (
-            await s.execute(
-                text(
-                    "SELECT COALESCE(SUM(cost_usd), 0) FROM usage_log "
-                    "WHERE created_at >= :start AND created_at < :end"
-                ),
-                {"start": day_start.replace(tzinfo=None), "end": day_end.replace(tzinfo=None)},
-            )
-        ).scalar() or 0.0
-    _global_cache["value"] = float(v)
-    _global_cache["fetched_at"] = now
-    return float(v)
-
-
-def invalidate_global_cache() -> None:
-    _global_cache["fetched_at"] = 0.0
 
 
 async def reserve_cost(

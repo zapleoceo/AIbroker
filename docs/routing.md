@@ -378,9 +378,8 @@
 > (same cap resolution: manual > discovered > `PROVIDER_QUOTAS` seed); the
 > pick SQL loses the `toks_today`/`defaults` CTEs entirely and just pushes the
 > cached ids to the back of the ORDER BY — still a soft skip with the same
-> all-saturated fallback. In-process per uvicorn worker (the
-> `cost_guard._global_cache` pattern); `invalidate_saturation_cache()` for
-> tests/ops.
+> all-saturated fallback. In-process per uvicorn worker;
+> `invalidate_saturation_cache()` for tests/ops.
 > **2. Cache-affinity key selection.** Provider prompt caches (deepseek's
 > automatic prefix cache, gemini's implicit cache) are per ACCOUNT/key —
 > pure `random()` rotation fragmented a project's stable prompt prefix across
