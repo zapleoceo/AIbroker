@@ -37,6 +37,7 @@ from typing import Any
 import asyncpg
 from sqlalchemy import func, select, text, update
 
+from aibroker.agent.runs import fail_disabled_project_runs
 from aibroker.config import get_settings
 from aibroker.db import get_session
 from aibroker.db.media_models import MediaDispatchRow
@@ -75,13 +76,23 @@ from aibroker.services.media_dispatch import (
     media_quarantine,
     media_wait,
 )
+from aibroker.services.project_gate import (
+    PROJECT_DISABLED,
+    SENT_CALL_NOT_RETRIED,
+    ProjectDisabled,
+    QueuedJob,
+    is_disabled,
+    project_enabled,
+    queued_job,
+)
+from aibroker.services.request_cap import return_request
 from aibroker.services.video_service import (
     VIDEO_FIELD,
     VIDEO_MAX_RETRIES,
     run_video,
     video_request_from_job,
 )
-from aibroker.services.vivix_jobs import VIVIX_FIELD
+from aibroker.services.vivix_jobs import VIVIX_FIELD, VIVIX_UNRESOLVED, release_unsent
 from aibroker.services.vivix_jobs import execute as execute_vivix
 from aibroker.telemetry.notifier import alert
 from aibroker.telemetry.request_context import job_request_id, request_scope
@@ -260,6 +271,15 @@ async def _sweep_subscription_first() -> None:
         await subscription_primary.expire_overdue()
     except Exception as e:  # noqa: BLE001
         log.warning("subscription-first queue sweep failed: %s", e)
+
+
+async def _sweep_disabled_agent_runs() -> None:
+    """End queued agent runs of disabled projects: the agent workers' DB role cannot see the
+    flag (services/project_gate.py). Never breaks the dispatcher loop."""
+    try:
+        await fail_disabled_project_runs()
+    except Exception as e:  # noqa: BLE001
+        log.warning("disabled-project agent sweep failed: %s", e)
 
 
 async def _reconcile_stale_speech() -> None:
@@ -494,29 +514,78 @@ def _max_worker_deaths(capability: str) -> int:
     return _MAX_RETRIES if cap is None else cap
 
 
+async def _end_disabled(row: DeepJobRow, *, call_sent: bool = False) -> None:
+    """End a claimed job of a deactivated project; no provider call is made here.
+
+    Nothing sent: `project_disabled`, the unsent hold released, and the request-cap unit back
+    for a job no provider was ever tried for. A call that went out keeps what it booked or
+    holds, and the job never reads as `project_disabled` for it: a fenced one (speech, video,
+    Vivix) keeps its reconciliation state, any other ends `sent_call_not_retried`."""
+    log.info("job %d (%s): project %s is disabled", row.id, row.capability, row.project_id)
+    untouched = not (call_sent or row.retry_count or row.worker_deaths
+                     or "subscription_tried" in row.request)
+    error, meta = PROJECT_DISABLED, {"error_class": PROJECT_DISABLED}
+    if row.capability == "speech":   # releases a prepared hold, keeps a sent one
+        if await speech_jobs._stop_claim(row.id, row.started_at, PROJECT_DISABLED) and untouched:
+            async with get_session() as s:
+                receipt = await s.get(MediaDispatchRow, row.id)
+            if receipt is None or receipt.phase == "prepared":
+                await return_request(row.project_id)
+        return
+    if row.capability == "video" and VIVIX_FIELD in row.request:
+        if not await release_unsent(row.id, row.project_id):
+            error, meta, untouched = VIVIX_UNRESOLVED, None, False
+    elif row.capability == "video":   # the dispatch receipt says what was sent
+        if (await media_quarantine(row.id, row.started_at)
+                or await media_wait(row.id, row.started_at, force=True)):
+            return
+    elif call_sent or row.worker_deaths:   # a worker that died mid-run had likely sent it
+        error = (f"{SENT_CALL_NOT_RETRIED}: a provider call was already sent and may be "
+                 "billed; no retry, the project is disabled")
+        meta, untouched = {"error_class": SENT_CALL_NOT_RETRIED}, False
+    ended = await _finish(row.id, status="error", error_message=error, result_meta=meta,
+                          expect_started_at=row.started_at)
+    if ended and untouched:
+        await return_request(row.project_id)
+
+
+async def _ended_after_send(row: DeepJobRow, walk: QueuedJob) -> bool:
+    """Before a requeue: a call went out, failed, and the project is off by now. End the job
+    here, since the next claim could no longer tell it from one that never sent anything."""
+    if not walk.call_sent or await project_enabled(row.project_id):
+        return False
+    await _end_disabled(row, call_sent=True)
+    return True
+
+
 async def _execute(row: DeepJobRow) -> None:  # pragma: no cover
     """Run one claimed job to a terminal state (done) or re-queue/fail it.
     Reached only from a real claimed row → Postgres-only via drain_once tests
     (skipif ON_SQLITE); the paid-only escalation branch is also driven directly
     on SQLite (test_execute_final_attempt_escalates_to_paid_only)."""
+    async with get_session() as s:
+        project = await s.get(ProjectRow, row.project_id)
+    if is_disabled(project):
+        await _end_disabled(row)
+        return
     if row.capability == "speech":
         with request_scope(job_request_id(row.id)):
             try:
                 await speech_jobs._execute_queued_speech(row)
             except Exception:  # never expose the provider's text or retry this paid lane
                 log.warning("speech job %d did not return a durable result", row.id)
-                await speech_jobs._stop_claim(row.id, row.started_at)
+                if await project_enabled(row.project_id):
+                    await speech_jobs._stop_claim(row.id, row.started_at)
+                else:          # switched off before the send fence, or after it
+                    await _end_disabled(row)
         return
     req = row.request
     tag = log_tag(row.trace_id, row.labels)
-    async with get_session() as s:
-        project = await s.get(ProjectRow, row.project_id)
-    if project is None:
-        await _finish(row.id, status="error", error_message="project no longer exists",
-                       expect_started_at=row.started_at)
-        return
     if row.capability == "video" and VIVIX_FIELD in req:
-        await execute_vivix(row, project)
+        try:
+            await execute_vivix(row, project)
+        except ProjectDisabled:
+            await _end_disabled(row)
         return
     dispatch = None
     recovering_media = False
@@ -524,7 +593,13 @@ async def _execute(row: DeepJobRow) -> None:  # pragma: no cover
         dispatch = MediaDispatch(row.id, row.project_id, row.started_at)
         if await media_quarantine(row.id, row.started_at):
             return
-        media = await dispatch.load()
+        try:
+            media = await dispatch.load()
+        except MediaUnknown:
+            if await project_enabled(row.project_id):
+                raise
+            await _end_disabled(row)
+            return
         recovering_media = media["phase"] != "prepared"
     if row.cancel_requested and not recovering_media:   # no provider call before dispatch
         log.info("job %d (%s) cancelled before running%s", row.id, row.capability, tag)
@@ -554,7 +629,7 @@ async def _execute(row: DeepJobRow) -> None:  # pragma: no cover
     try:
         # One request id for every dispatcher retry of this job (job-<id>), so the
         # whole fallback + retry trail groups under the id the client was given.
-        with request_scope(job_request_id(row.id)):
+        with request_scope(job_request_id(row.id)), queued_job() as walk:
             if row.capability == "transcription":
                 outcome = await _run_transcription_job(
                     project, req, last_attempt=row.retry_count >= _MAX_RETRIES)
@@ -574,7 +649,13 @@ async def _execute(row: DeepJobRow) -> None:  # pragma: no cover
                     should_stop=lambda: cancel_flag(row.id),
                     key_tier=key_tier,
                 )
+    except ProjectDisabled:
+        await _end_disabled(row, call_sent=walk.call_sent)
+        return
     except MediaUnknown as e:
+        if not await project_enabled(row.project_id):
+            await _end_disabled(row)     # the receipt decides: unsent ends, sent waits
+            return
         if not await media_quarantine(row.id, row.started_at):
             await _requeue_or_fail(row.id, row.retry_count, str(e),
                                    expect_started_at=row.started_at, max_retries=VIDEO_MAX_RETRIES)
@@ -603,6 +684,8 @@ async def _execute(row: DeepJobRow) -> None:  # pragma: no cover
             await _finish(row.id, status="error",
                            error_message=f"invalid job ({type(e).__name__}): {e}",
                            expect_started_at=row.started_at)
+            return
+        if await _ended_after_send(row, walk):
             return
         await _requeue_or_fail(
             row.id, row.retry_count, f"run failed: {e}", expect_started_at=row.started_at,
@@ -634,6 +717,8 @@ async def _execute(row: DeepJobRow) -> None:  # pragma: no cover
                       error_message=f"provider {outcome.provider} rejected the request "
                                     f"(HTTP 400): {outcome.message}",
                       expect_started_at=row.started_at)
+        return
+    if (outcome is None or outcome is CONTENT_FAILED) and await _ended_after_send(row, walk):
         return
     if outcome is CONTENT_FAILED:
         await _requeue_or_fail(
@@ -775,6 +860,7 @@ async def drain_once(limit: int = _MAX_CONCURRENCY) -> int:  # pragma: no cover
     async submit→drain→poll integration tests (all skipif ON_SQLITE)."""
     await _requeue_stale_running()
     await _sweep_subscription_first()
+    await _sweep_disabled_agent_runs()
     claimed = await _claim_batch(limit)
     if claimed:
         await asyncio.gather(*(_execute(r) for r in claimed), return_exceptions=True)
@@ -935,6 +1021,7 @@ async def _dispatch(stop: asyncio.Event,
             last_requeue = time.monotonic() - (_REQUEUE_STALE_EVERY_S - wait if wait else 0.0)
         if time.monotonic() - last_sub_sweep >= _SUBSCRIPTION_SWEEP_EVERY_S:
             await _sweep_subscription_first()   # never raises
+            await _sweep_disabled_agent_runs()  # never raises
             last_sub_sweep = time.monotonic()
         if listener is not None:          # Postgres-only (make_interval)
             ticks_until_purge -= 1

@@ -51,6 +51,7 @@ from aibroker.routing import (
 )
 from aibroker.routing.model_cooldown import mark_model_cooldown
 from aibroker.routing.selector import mark_cooldown, mark_dead, record_usage
+from aibroker.services.project_gate import check_queued_attempt, note_call_sent
 from aibroker.telemetry import audit
 from aibroker.telemetry.request_context import current_request_id
 
@@ -410,6 +411,7 @@ async def _record_rejection(a: Attempt, rej: Rejection, meta: dict[str, Any]) ->
 
 async def run_attempt(a: Attempt) -> AttemptResult:
     """Run one key attempt to a verdict (see module docstring)."""
+    await check_queued_attempt(a.project.id)   # before the hold and the provider call
     a.reservation_id = a.recovered_reservation
     if a.reserve:
         if (a.key.tier == "paid" and get_settings().REFUSE_UNPRICED_PAID_CALLS
@@ -432,6 +434,7 @@ async def run_attempt(a: Attempt) -> AttemptResult:
         plain = decrypt(a.key.token_encrypted)
         if a.media_dispatch is None and may_be_billed(a.key, a.model):
             mark.sent = True
+        note_call_sent()
         payload, meta = await a.call(plain)
         meta["cost_usd"] = _billed_cost(a.key, meta, model=a.model)
     except BaseException as e:  # noqa: BLE001 — classify, cool the key, try next

@@ -150,6 +150,30 @@ need a separately approved maintenance execution with evidence before merge, or
 a reviewed deploy-orchestration change. This local preparation changes neither
 the production script nor CI and does not authorize production actions.
 
+## Holds of a disabled project's queued job
+
+A queued job of a deactivated or deleted project is stopped by the gate (`is_disabled` in
+`services/project_gate.py`: the project is gone, or its `is_active` is known to be false; a NULL flag is not
+a refusal). Its holds depend on whether a call was sent (see [api.md](api.md)):
+
+- Gate trips before anything was sent: the job ends `project_disabled`, a prepared speech hold is released,
+  and a prepared, never submitted Vivix ledger hold is released by `release_unsent` (`services/vivix_jobs.py`).
+- A call already sent is never reported as `project_disabled`. Its answer is delivered and booked as usual.
+  A failed sent call on the non-fenced lanes (and a job whose worker died mid-run) ends
+  `sent_call_not_retried`, is not requeued, and keeps its request unit; its hold and usage follow the ordinary
+  failed-attempt rule.
+- A sent speech call ends `speech_outcome_unknown`. A sent video generation keeps its existing reconciliation
+  state: with no receipt the media outcome is unknown; with a known receipt it is `reconciliation_required`,
+  resumable by an admin after the project is re-enabled. A sent Vivix job ends with the error
+  `VIVIX_UNRESOLVED` ("Vivix submission requires reconciliation") and its hold kept.
+- A call resolved while the project was still active and then requeued ends `project_disabled`; its booking stays.
+
+A call already in flight at a provider is not interrupted by the deactivation. `queued_job()` yields a
+`QueuedJob` for the attempts of a claimed job, `note_call_sent()` marks it when a call leaves, and
+`check_queued_attempt` (called by `run_attempt`) raises `ProjectDisabled` before the hold of a queued
+attempt whose project is off. Request-cap units are returned by `return_request` (`services/request_cap.py`)
+only for jobs that never reached a provider.
+
 ## Conservative pre-call holds
 
 `CONSERVATIVE_RESERVATIONS` (default `true`; `false` restores the earlier holds)

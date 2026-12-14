@@ -521,7 +521,8 @@ async def test_a_returned_job_of_a_deleted_project_is_refused_without_a_key(api_
     monkeypatch.setattr(job_queue, "_finish", finish)
     await job_queue._execute(row)
     finish.assert_awaited_once_with(990933, status="error",
-                                    error_message="project no longer exists",
+                                    error_message="project_disabled",
+                                    result_meta={"error_class": "project_disabled"},
                                     expect_started_at=row.started_at)
     assert api_walk.picks == api_walk.sent == []
 

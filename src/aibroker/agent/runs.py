@@ -20,6 +20,7 @@ from aibroker.agent.events import (
     TERMINAL_TYPES,
     AnyEvent,
     RunCancelled,
+    RunFailed,
     RunWaitingQuota,
 )
 from aibroker.agent.job_files import store_files
@@ -36,7 +37,8 @@ from aibroker.services.deep_jobs import (
     payload_hash,
     replayed_job_id,
 )
-from aibroker.services.request_cap import admit_keyed_request
+from aibroker.services.project_gate import PROJECT_DISABLED
+from aibroker.services.request_cap import admit_keyed_request, return_request
 from aibroker.services.subscription_primary import revert_to_api, without_fallback_request
 
 IN_FLIGHT = ("pending", "running")
@@ -342,7 +344,6 @@ async def append_event(run_id: int, event: AnyEvent, lease: Lease | None = None,
             problem = (output_problem(event.final_text, response_format)
                        or output_problem(final_text, response_format))
             if problem:
-                from aibroker.agent.events import RunFailed
                 event = RunFailed(error_class="invalid_json", message=problem)
         run.last_seq += 1
         run.last_event_at = now
@@ -388,6 +389,8 @@ async def append_event(run_id: int, event: AnyEvent, lease: Lease | None = None,
             # run hands the SAME job back to the API walk instead of ending it.
             if (job is not None and client_job and event.type in ("run.failed", "run.timed_out")
                     and not run.cancel_requested
+                    # a disabled project's job ends here: the API walk may not run it either
+                    and getattr(event, "error_class", "") != PROJECT_DISABLED
                     and revert_to_api(job, client_job, OUTCOME_BY_TYPE[event.type],
                                       redact(getattr(event, "error_class", "")
                                              + ": " + getattr(event, "message", ""))
@@ -453,6 +456,39 @@ async def append_event(run_id: int, event: AnyEvent, lease: Lease | None = None,
                 job.request = {**job.request,
                                "attachments": strip_attachment_data(job.request["attachments"])}
         return run.last_seq
+
+
+async def end_disabled_run(run_id: int, project_id: int, *, never_started: bool,
+                           lease: Lease | None = None, only_if_pending: bool = False) -> bool:
+    """End a run of a deactivated project before its CLI starts -> whether this call ended it.
+    A run that was never started gets its request-cap unit back."""
+    try:
+        await append_event(run_id, RunFailed(error_class=PROJECT_DISABLED,
+                                             message="the project is disabled"),
+                           lease, only_if_pending=only_if_pending)
+    except RunConflict:      # claimed or closed meanwhile: the first terminal event wins
+        return False
+    if never_started:
+        await return_request(project_id)
+    return True
+
+
+async def fail_disabled_project_runs() -> int:
+    """End the PENDING agent runs of deactivated projects. Run by the LLM dispatcher, whose DB
+    role can read `projects.is_active`; the agent workers' restricted role cannot."""
+    async with get_session() as s:
+        rows = (await s.execute(
+            select(DeepJobRow.id, DeepJobRow.project_id, DeepJobRow.retry_count,
+                   AgentRunRow.last_seq, AgentRunRow.quota_waits)
+            .join(AgentRunRow, AgentRunRow.run_id == DeepJobRow.id)
+            .join(ProjectRow, ProjectRow.id == DeepJobRow.project_id)
+            .where(DeepJobRow.status == "pending", DeepJobRow.capability.like("agent:%"),
+                   AgentRunRow.outcome.is_(None), ProjectRow.is_active.is_(False)))).all()
+    ended = 0
+    for run_id, project_id, retries, last_seq, quota_waits in rows:
+        ended += await end_disabled_run(run_id, project_id, only_if_pending=True,
+                                        never_started=not (retries or last_seq or quota_waits))
+    return ended
 
 
 async def cancel_run(run_id: int, project_id: int) -> tuple[AgentRunRow, DeepJobRow] | None:
