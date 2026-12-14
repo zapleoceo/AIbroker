@@ -4,15 +4,17 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
+import httpx
 import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import insert, select
 
-from aibroker.agent import accounts, worker
+from aibroker.agent import accounts, runs, worker
 from aibroker.agent import events as ev
 from aibroker.agent import policy as pol
 from aibroker.agent.accounts import QUOTA_LOOKBACK, _reset_of, pick_account, quota_resets
@@ -39,6 +41,7 @@ from aibroker.services.deep_jobs import payload_hash
 CAP = "agent:claude"
 MODEL = "claude-sonnet-5-5"
 _PID = [9500]
+ON_POSTGRES = "postgres" in os.environ.get("DATABASE_URL", "")
 
 
 def _now() -> datetime:
@@ -451,10 +454,13 @@ def test_policy_keeps_the_listed_account_order(monkeypatch):
 # --- /v1/jobs -----------------------------------------------------------------------------------
 
 
+def _body(content: str = "hi") -> dict:
+    return {"model": f"claude-sub/{MODEL}", "messages": [{"role": "user", "content": content}]}
+
+
 def _submit(plain: str, content: str = "hi"):
     return TestClient(app).post(
-        "/v1/jobs?capability=chat:fast", headers={"X-Project-Key": plain},
-        json={"model": f"claude-sub/{MODEL}", "messages": [{"role": "user", "content": content}]})
+        "/v1/jobs?capability=chat:fast", headers={"X-Project-Key": plain}, json=_body(content))
 
 
 async def _account_of(job_id: int) -> str:
@@ -540,6 +546,63 @@ async def test_an_old_run_is_matched_after_its_account_left_the_policy(monkeypat
     _policy(monkeypatch, ["owner"])
     monkeypatch.setattr(proxy, "pick_account", AsyncMock(return_value="owner"))
     assert _submit(plain).json()["job_id"] == old_id
+
+
+async def _runs_of(pid: int) -> list[int]:
+    async with get_session() as s:
+        return list((await s.execute(
+            select(DeepJobRow.id).where(DeepJobRow.project_id == pid))).scalars())
+
+
+def _race_the_lookups(monkeypatch) -> None:
+    """Both submits look for a duplicate before either writes, and a miss stays open long enough
+    for the other one to miss too, unless the lookup-then-insert makes them take turns."""
+    real, both_in, calls = runs._find_duplicate, asyncio.Barrier(2), []
+
+    async def raced(*args):
+        calls.append(1)
+        if len(calls) <= 2:
+            await both_in.wait()
+        found = await real(*args)
+        if found is None:
+            await asyncio.sleep(0.2)
+        return found
+
+    monkeypatch.setattr(runs, "_find_duplicate", raced)
+
+
+async def _submit_twice_at_once(plain: str) -> list[int]:
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as c:
+        replies = await asyncio.wait_for(asyncio.gather(*(c.post(
+            "/v1/jobs?capability=chat:fast", headers={"X-Project-Key": plain}, json=_body())
+            for _ in range(2))), timeout=30)
+    assert [r.status_code for r in replies] == [202, 202], [r.text for r in replies]
+    return [r.json()["job_id"] for r in replies]
+
+
+@pytest.mark.skipif(not ON_POSTGRES, reason="needs a Postgres advisory lock")
+async def test_concurrent_resubmits_create_one_run(monkeypatch, _jobs_env):
+    pid, plain = await _project()
+    _policy(monkeypatch, ["owner", "claude-2"])
+    monkeypatch.setattr(proxy, "pick_account", AsyncMock(side_effect=["owner", "claude-2"]))
+    _race_the_lookups(monkeypatch)
+    first, second = await _submit_twice_at_once(plain)
+    assert first == second
+    assert await _runs_of(pid) == [first]
+
+
+@pytest.mark.skipif(not ON_POSTGRES, reason="needs real concurrent Postgres sessions")
+async def test_concurrent_resubmits_of_a_run_stored_before_the_change_join_it(
+        monkeypatch, _jobs_env):
+    pid, plain = await _project()
+    _policy(monkeypatch, ["owner", "claude-2"])
+    monkeypatch.setattr(proxy, "pick_account", AsyncMock(return_value="owner"))
+    old_id = _submit(plain).json()["job_id"]
+    await _store_as_before(old_id)
+    monkeypatch.setattr(proxy, "pick_account", AsyncMock(side_effect=["claude-2", "owner"]))
+    _race_the_lookups(monkeypatch)
+    assert await _submit_twice_at_once(plain) == [old_id, old_id]
+    assert await _runs_of(pid) == [old_id]
 
 
 async def test_an_account_the_client_names_stays_part_of_the_dedup():

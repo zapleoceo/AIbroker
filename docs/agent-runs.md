@@ -260,7 +260,7 @@ Status: `pending|running|completed|failed|cancelled|timed_out`. Events items are
 
 Rules enforced at submit:
 - **Dedupe**: same `idempotency_key` -> same run (`deduplicated: true`); the same key with a
-  different payload -> 409. An identical payload still pending/running -> same run.
+  different payload -> 409. An identical payload still pending/running -> same run. Concurrent identical submits also yield one run (PostgreSQL, per-project advisory lock).
 - **Request cap**: the submit charges the project's `total_request_cap` in the same transaction that creates
   the run; over the cap -> 429 `request_cap_exhausted` and no run is created. Deduplicated repeats and
   `Idempotency-Key` replays are free and return the existing run even when the cap is spent. A refused

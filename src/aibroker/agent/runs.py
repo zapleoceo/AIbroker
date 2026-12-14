@@ -8,8 +8,9 @@ from __future__ import annotations
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
-from sqlalchemy import select
+from sqlalchemy import select, text
 from sqlalchemy.exc import IntegrityError
+from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import defer
 
 from aibroker.agent.attachments import strip_attachment_data
@@ -39,6 +40,7 @@ from aibroker.services.request_cap import admit_keyed_request
 from aibroker.services.subscription_primary import revert_to_api, without_fallback_request
 
 IN_FLIGHT = ("pending", "running")
+_DEDUP_LOCK_NS = 0x5B5D   # two-int advisory lock: (namespace, project id)
 
 
 class RunConflict(Exception):
@@ -69,27 +71,25 @@ def _inflight_where(project_id: int, capability: str) -> tuple[Any, ...]:
             DeepJobRow.status.in_(IN_FLIGHT), DeepJobRow.created_at > cutoff)
 
 
-async def _find_inflight(project_id: int, capability: str, phash: str) -> int | None:
-    async with get_session() as s:
-        return (await s.execute(
-            select(DeepJobRow.id)
-            .where(*_inflight_where(project_id, capability), DeepJobRow.payload_hash == phash)
-            .order_by(DeepJobRow.created_at.desc()).limit(1)
-        )).scalars().first()
+async def _find_inflight(s: AsyncSession, project_id: int, capability: str, phash: str) -> int | None:
+    return (await s.execute(
+        select(DeepJobRow.id)
+        .where(*_inflight_where(project_id, capability), DeepJobRow.payload_hash == phash)
+        .order_by(DeepJobRow.created_at.desc()).limit(1)
+    )).scalars().first()
 
 
-async def _find_inflight_by_account_hash(project_id: int, capability: str,
+async def _find_inflight_by_account_hash(s: AsyncSession, project_id: int, capability: str,
                                          request: dict[str, Any]) -> int | None:
     """A keyless /v1/jobs run stored while its dedup hash still held the broker-picked account.
     That hash is rebuilt with each in-flight run's OWN account, so neither today's pick nor a
     changed account list can miss it."""
-    async with get_session() as s:
-        rows = (await s.execute(
-            select(DeepJobRow.id, DeepJobRow.payload_hash, AgentRunRow.account_id)
-            .join(AgentRunRow, AgentRunRow.run_id == DeepJobRow.id)
-            .where(*_inflight_where(project_id, capability))
-            .order_by(DeepJobRow.created_at.desc())
-        )).all()
+    rows = (await s.execute(
+        select(DeepJobRow.id, DeepJobRow.payload_hash, AgentRunRow.account_id)
+        .join(AgentRunRow, AgentRunRow.run_id == DeepJobRow.id)
+        .where(*_inflight_where(project_id, capability))
+        .order_by(DeepJobRow.created_at.desc())
+    )).all()
     hashes: dict[str, str] = {}
     for run_id, stored, account in rows:
         if account not in hashes:
@@ -97,6 +97,22 @@ async def _find_inflight_by_account_hash(project_id: int, capability: str,
         if stored == hashes[account]:
             return run_id
     return None
+
+
+async def _lock_dedup(s: AsyncSession, project_id: int) -> None:
+    """Make the project's keyless "look, then insert" atomic until this transaction ends."""
+    if s.bind.dialect.name == "postgresql":   # pragma: no cover — Postgres-only lock
+        await s.execute(text("SELECT pg_advisory_xact_lock(:ns, :k)"),
+                        {"ns": _DEDUP_LOCK_NS, "k": project_id})
+
+
+async def _find_duplicate(s: AsyncSession, project_id: int, capability: str, phash: str,
+                          request: dict[str, Any], broker_picked: bool) -> int | None:
+    """The in-flight run an identical submit joins; `broker_picked` = a /v1/jobs account."""
+    existing = await _find_inflight(s, project_id, capability, phash)
+    if existing is None and broker_picked:
+        existing = await _find_inflight_by_account_hash(s, project_id, capability, request)
+    return existing
 
 
 async def _check_resume(project_id: int, capability: str, account_id: str, session_id: str) -> None:
@@ -156,15 +172,21 @@ async def create_run(
         if existing is not None:
             return existing, False
     else:
-        existing = await _find_inflight(project.id, capability, phash)
-        if existing is None and job_payload_hash:   # a broker-picked account (/v1/jobs)
-            existing = await _find_inflight_by_account_hash(project.id, capability, request)
+        async with get_session() as s:
+            existing = await _find_duplicate(s, project.id, capability, phash, request,
+                                             bool(job_payload_hash))
         if existing is not None:
             return existing, False
     if session_id:
         await _check_resume(project.id, capability, account_id, session_id)
     try:
         async with get_session() as s:
+            if not job_idempotency_key:   # two submits can both have missed above: look again
+                await _lock_dedup(s, project.id)
+                existing = await _find_duplicate(s, project.id, capability, phash, request,
+                                                 bool(job_payload_hash))
+                if existing is not None:
+                    return existing, False
             # in the insert's own transaction: a refused request must leave no run behind
             if charge_request and project.total_request_cap is not None:
                 await admit_keyed_request(s, project.id)

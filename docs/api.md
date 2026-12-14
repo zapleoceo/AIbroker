@@ -420,8 +420,8 @@ body) submitted within **30 minutes** while the prior job is still
 `pending` or `running` returns the SAME `job_id` — the client's resubmit
 storm collapses onto one job it just keeps polling. A `done`/`error`/`cancelled` job
 never dedups: after a failure a resubmit legitimately means "retry".
-Best-effort, not a uniqueness constraint (two truly simultaneous identical
-submits can still both insert). Client contract: resubmitting is harmless —
+For plain jobs this is best-effort, not a uniqueness constraint (two truly simultaneous identical
+submits can still both insert). Subscription pins (`claude-sub/...`, `codex-sub/...`) are atomic on PostgreSQL. Client contract: resubmitting is harmless —
 you'll get back the in-flight `job_id`; just poll it. A request that carries an
 `Idempotency-Key` (below) opts OUT of this dedup.
 For subscription pins (`claude-sub/…`, `codex-sub/…`) the dedup compares the client's request, not the
