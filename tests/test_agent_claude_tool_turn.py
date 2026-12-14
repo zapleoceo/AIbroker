@@ -611,7 +611,11 @@ async def _running_tool_job():
 
     from aibroker.agent.runs import create_run
     from aibroker.db import get_session
-    from aibroker.db.models import DeepJobRow
+    from aibroker.db.models import DeepJobRow, ProjectRow
+    async with get_session() as s:           # Postgres enforces the deep_jobs foreign key
+        if await s.get(ProjectRow, 77) is None:
+            s.add(ProjectRow(id=77, name="tool-ids", project_key_hash="tool-ids-h",
+                             project_key_prefix="pk_x", allowed_scopes=[]))
     rid, _ = await create_run(
         project=SimpleNamespace(id=77), capability="agent:claude", prompt="p", task_id="jobs",
         account_id="owner", session_id=None, idempotency_key=None, wall_timeout_s=30,
