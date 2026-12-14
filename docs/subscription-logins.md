@@ -116,9 +116,10 @@ race a code submit:
 | paste the Claude code | dashboard | `subscription_login_code()` → `submit_code()` |
 | hand the code over | worker | `take_code()` |
 | cancel | dashboard | `subscription_login_cancel()` → `cancel_session()` |
+| hold runs back while credentials are written | worker | `runs_held_back()` (`agent/login_gate.py`); `login_pending()` is what the claim checks |
 | result | worker | `finish()`, then a fresh probe and `record_status()` |
 
-Other helpers: `latest_session()`, `get_login()`, `advance()`, and `expire_orphans()`, which at
+Other helpers: `latest_session()`, `get_login()`, `advance()`, `is_over()`, and `expire_orphans()`, which at
 worker start-up expires sessions a previous process was running.
 
 **Claude** — `claude auth login --claudeai [--email <last known mailbox>]` prints a sign-in
@@ -154,6 +155,27 @@ Time limits: the link must appear within 45 s, the Claude code within
 `AGENT_LOGIN_CODE_WAIT_S` (600 s) for both apps, the CLI must exit
 within 120 s of receiving the code. Each outcome ends in a terminal state with a message;
 the CLI output tail is shown on failure with the code replaced by `***`.
+
+### Credentials are written only while no run is in flight
+
+A running CLI keeps the old credentials in memory and may write them back at a token refresh,
+over a new login. So a re-login does not write credentials while a run of the same login is
+in flight (`agent/login_gate.py`):
+
+- `runs_held_back()` takes a lease row in `agent_session_leases` (account `__login__`, session
+  `<capability>:<AGENT_ACCOUNT_ID>`) and waits until this worker's lane has no `running` run.
+  While that lease is live (`lock.lease_live()`), `claim_agent_runs` claims nothing; queued runs
+  stay `pending` with no events and no retry count. A claim is re-checked after it commits and
+  is undone if a re-login started in between (`login_pending()`).
+- **Codex:** the sign-in still runs in the staging home; only the final `auth.json` swap waits.
+- **Claude:** `claude auth login` writes the live credentials itself, so the whole sign-in, from
+  before the link appears until the CLI exits, holds runs back.
+- While waiting, the panel shows "waiting for running jobs to finish". Cancel works and keeps the
+  old login (`is_over()`). The wait is capped at 7800 s; then the session is `failed` with a
+  message and the old login is kept (for Codex the swap is skipped; for Claude the CLI is not started).
+- A lease left by a killed worker expires by itself (TTL about 120 s).
+- Not verified: whether the real CLIs actually write old credentials back. The broker only
+  no longer allows the overlap.
 
 ### Why the pasted line is sealed, not Fernet-encrypted
 

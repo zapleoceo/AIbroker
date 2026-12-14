@@ -132,6 +132,17 @@ async def release_lease(lease: Lease) -> None:
              **params})
 
 
+async def lease_live(account_id: str, session_id: str) -> bool:
+    """True while somebody holds this lease (it has not expired or been released)."""
+    async with get_session() as s:
+        now, _until, _past, params = _clock(s, 0)
+        row = (await s.execute(text(
+            "SELECT 1 FROM agent_session_leases "
+            f"WHERE account_id = :a AND session_id = :s AND lease_until >= {now}"),
+            {"a": account_id, "s": session_id, **params})).first()
+    return row is not None
+
+
 async def check_fence(session: AsyncSession, lease: Lease | None) -> None:
     """Inside the caller's write transaction: lock the lease row and require that `lease` is
     still the current holder (same run AND same fence token), else StaleLease. The row lock

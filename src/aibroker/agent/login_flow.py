@@ -11,6 +11,9 @@ Codex signs in to a STAGING home and its auth.json replaces the live one only af
 successful sign-in. Running `codex login` straight in the live CODEX_HOME deleted the working
 login the moment the sign-in started (prod 2026-11-11 16:48: a cancelled re-login left the
 worker logged out).
+
+The credentials are only written while no run of the lane is in flight (login_gate.py): a
+running CLI could otherwise write the old ones back over the new login.
 """
 from __future__ import annotations
 
@@ -24,6 +27,7 @@ from pathlib import Path
 import httpx
 
 from aibroker.agent import login_sessions as ls
+from aibroker.agent.login_gate import STILL_BUSY, runs_held_back
 from aibroker.agent.login_identity import LoginReport, codex_callback, parse_login_url, strip_ansi
 from aibroker.agent.login_probe import codex_env, codex_overrides, kill_group, probe
 from aibroker.agent.login_seal import new_key, public_pem, unseal
@@ -80,11 +84,6 @@ class _Output:
         self._task.cancel()
 
 
-async def _cancelled(session_id: int) -> bool:
-    row = await ls.get_login(session_id)
-    return row is None or row.state not in ls.ACTIVE
-
-
 async def _wait_exit(out: _Output, session_id: int, timeout: float) -> str | None:
     """None once the CLI exited; else 'cancelled' or 'expired'."""
     loop = asyncio.get_running_loop()
@@ -92,7 +91,7 @@ async def _wait_exit(out: _Output, session_id: int, timeout: float) -> str | Non
     while loop.time() < deadline:
         if out.proc.returncode is not None:
             return None
-        if await _cancelled(session_id):
+        if await ls.is_over(session_id):
             return "cancelled"
         await asyncio.sleep(POLL_S)
     return "expired"
@@ -108,7 +107,7 @@ async def _await_paste(session_id: int, provider: str, url: str) -> tuple[str | 
     loop = asyncio.get_running_loop()
     deadline = loop.time() + get_settings().AGENT_LOGIN_CODE_WAIT_S
     while loop.time() < deadline:
-        if await _cancelled(session_id):
+        if await ls.is_over(session_id):
             return None, "cancelled"
         if sealed := await ls.take_code(session_id):
             return unseal(key, sealed), None
@@ -175,7 +174,7 @@ async def _await_credentials(out: _Output, staging: Path, session_id: int) -> st
         if (staging / "auth.json").is_file():
             await asyncio.sleep(SETTLE_S)      # the 302 follows the completed write; be safe
             return None
-        if await _cancelled(session_id):
+        if await ls.is_over(session_id):
             return "cancelled"
         await asyncio.sleep(POLL_S)
     return f"the CLI did not finish after the sign-in: {out.tail()}"
@@ -223,7 +222,9 @@ async def _codex(session_id: int) -> str | None:
             return stopped
         if not (staging / "auth.json").is_file() and proc.returncode not in (None, 0):
             return f"sign-in did not complete: {out.tail(pasted)}"
-        return _install(staging, live)
+        # the sign-in went to the staging home, so runs are held back only for the swap
+        async with runs_held_back("agent:codex", session_id) as held:
+            return held or _install(staging, live)
     finally:
         await out.stop()
         shutil.rmtree(staging, ignore_errors=True)
@@ -233,8 +234,13 @@ async def run_login(provider: str, account_id: str, session_id: int,
                     email: str | None) -> LoginReport:
     """Carry one session to a terminal state; the login is always re-probed afterwards."""
     try:
-        stopped = await (_claude(session_id, email) if provider == "claude-sub"
-                         else _codex(session_id))
+        if provider == "claude-sub":
+            # `claude auth login` writes the live credentials itself: hold runs back around it all
+            async with runs_held_back("agent:claude", session_id) as stopped:
+                if stopped is None:
+                    stopped = await _claude(session_id, email)
+        else:
+            stopped = await _codex(session_id)
     except Exception as exc:  # noqa: BLE001 - any failure must still end the session
         log.exception("login session %s failed", session_id)
         stopped = f"the worker failed: {exc.__class__.__name__}"
@@ -244,6 +250,8 @@ async def run_login(provider: str, account_id: str, session_id: int,
         await ls.finish(session_id, ls.EXPIRED, "no sign-in within the time limit")
     elif stopped == "cancelled":
         await ls.finish(session_id, ls.CANCELLED, "cancelled")
+    elif stopped == STILL_BUSY:    # before the probe's verdict: the OLD login may still work
+        await ls.finish(session_id, ls.FAILED, stopped)
     elif report.logged_in:
         await ls.finish(session_id, ls.DONE, f"signed in as {report.email or 'unknown'}")
     elif stopped is None and report.failed:
