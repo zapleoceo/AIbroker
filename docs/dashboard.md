@@ -23,6 +23,7 @@ templates; `build_env` builds the Jinja environment; formatters live in web/form
 | Project detail | `/dashboard/projects/{id}?tab=usage\|models\|keys\|settings` (`project_detail`, `render_project_detail`; `render_projects` re-renders the list after create) | settings: edit (incl. **lifetime request cap**, blank = unlimited, with a used/limit progress bar), rotate token, delete |
 | Providers | `/dashboard/providers` (`providers_page`) | **Keys and Models merged into one page.** Toolbar: search (model id or provider), capability filter chips (`capability_filters`, derived from the registry: Chat, Structured, Vision, Voice (transcription and speech), Embeddings, Decisions), "Only with live keys", "Add key". Then one card per provider (`build_providers`; live keys first, then registry rank): free/paid badge, status dot, "N of M keys alive", paused / dead / disabled counts, aggregate quota-burn bar (`_quota_burn`), errors in the last hour. Two Alpine tabs per card, last tab (and collapsed state) remembered per provider in localStorage: **Models** (capability chips, copy-able pin id, price per token / per minute / free from `catalog.price_info`, 7-day p50 and success, `rotation` / `unrouted` hints, "N keys cooling") and **Keys** (status chip, cooldown countdown, a `model cooling` line per running `api_key_model_cooldowns` row, quota meters, last success/error; Test / Edit / Enable-Disable / Delete). Search or a capability filter shows only matching models and opens the Models tab; filters seed from `?q=&cap=&live=1`. Providers with no keys and no routed model fold under "Inactive providers". `/dashboard/keys` (`keys_page_moved`) and `/dashboard/models` (`models_page_moved`) answer 301 to it (query string kept, the old `provider` filter becomes `q`) |
 | Add/edit key drawer | `/dashboard/keys/new` (`key_new_form`), `/dashboard/keys/{id}/edit` (`key_edit_form`) | advanced quota overrides collapsed |
+| Unknown holds | `/dashboard/holds` (`holds_page`) | Read-only list of unresolved reservations, with reconciliation guidance |
 | Audit log | `/dashboard/audit` | `audit_log`, actor/action filters, keyset paging |
 | Settings | `/dashboard/settings` (`settings_page`) | version, caps, links to `/docs` and `/v1/health`, language, logout |
 
@@ -31,6 +32,20 @@ The header range picker (today / 7d / 30d / all / custom from-to) is one `DateRa
 Bounds are the viewer's calendar days (aib_tz cookie).
 
 Language is applied client-side: `data-i18n` elements (`t()`, `tn()`) carry `data-en`/`data-ru`, and the JS re-translates the whole document after every HTMX swap (drawers, load-more, the polled queue strip). A `<select>` option must use the `option` macro in `_macros.html` (i18n attributes on the option itself), since a span inside an option is dropped by the HTML parser.
+
+## Unknown holds
+
+The overview links to `GET /dashboard/holds` when a paid media, speech or Vivix
+request has an unresolved reservation. The page uses the usual dashboard access
+check. It shows the project, job, provider reference when available, reserved
+amount and next step. It excludes running and pending jobs. After 72 hours
+the label changes to “estimate / not reconciled”. A missing Vivix job date
+also gets this label. The reservation continues to count toward limits.
+
+This page only reads local data. It cannot submit a call, start reconciliation,
+charge or release funds. For a provider receipt it shows whether the existing
+reconciliation route is available. Otherwise it explains what prevents the
+check. The existing admin API and retention rules are unchanged.
 
 ## Actions (POST, owner session or X-Admin-Key; unchanged semantics)
 
