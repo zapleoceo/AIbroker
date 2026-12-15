@@ -543,10 +543,10 @@ async def test_the_dashboard_requires_the_operator_and_their_figures(monkeypatch
         keyed = await anonymous.post(url, data=form, headers=admin_key)
 
     assert page.status_code == 200
-    for text in ("holds-project", "vid-9", MODELS["image"], "estimate / not reconciled",
+    for fragment in ("holds-project", "vid-9", MODELS["image"], "estimate / not reconciled",
                  url, 'name="reference"', 'name="currency"', "Cannot be charged or refunded here",
                  "undetermined", "Next step:"):
-        assert text in page.text
+        assert fragment in page.text
     assert f"/dashboard/holds/{blocked}/" not in page.text      # no form for a referenced hold
     assert "money holds with unknown outcome" in overview.text
     assert (login.status_code, foreign.status_code) == (303, 403)
@@ -656,3 +656,24 @@ async def test_reference_migration_is_repeatable_and_preserves_normalized_audit_
                 hashlib.sha256(b"inv-55").hexdigest()]
         finally:
             await s.rollback()
+
+
+@pytest.mark.skipif(not os.environ.get("TEST_DATABASE_URL", "").startswith("postgres"),
+                    reason="Concurrent PostgreSQL transactions")
+async def test_racing_confirmations_share_one_key(monkeypatch):
+    first = await seed_hold(1, "image")
+    second = await seed_hold(2, "image")
+    barrier = asyncio.Barrier(2)
+
+    async def both_prechecked(_confirmed):
+        await asyncio.wait_for(barrier.wait(), timeout=10)
+
+    monkeypatch.setattr(actions, "check_reference_free", both_prechecked)
+    outcomes = await asyncio.gather(
+        close(first, "charge", reference="INV-81"),
+        close(second, "refund", reference=" inv-81 "), return_exceptions=True)
+    assert sum(isinstance(outcome, HoldRefused) for outcome in outcomes) == 1
+    assert sum(isinstance(outcome, tuple) for outcome in outcomes) == 1
+    assert len(await _closings()) == len(await list_holds()) == 1
+    _, _, _, usage = await _rows(first, 1)
+    assert len(usage) == int(isinstance(outcomes[0], tuple))
