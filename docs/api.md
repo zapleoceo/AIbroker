@@ -1241,7 +1241,8 @@ instead of grepping timestamps against provider/model/workflow.
 | `DELETE` | `/admin/keys/{id}` | Hard delete |
 | `GET` | `/admin/media/jobs/{job_id}/reconcile?project_id=<id>` | State of a video job: `{job_id, project_id, status, reason, expected_claim}`; `404` if the project has no such video job |
 | `POST` | `/admin/media/jobs/{job_id}/reconcile` | Body `{project_id, expected_claim}`: one manual, GET-only run of a job waiting in `reconciliation_required`; `409` otherwise. See [media-receipts-plan.md](media-receipts-plan.md) |
-| `POST` | `/admin/media/jobs/{job_id}/resolve-no-submission` | Body `{project_id, evidence}` (3-200 characters): close a video job with an unknown outcome and no provider receipt, releasing its budget hold; `409` otherwise |
+| `POST` | `/admin/media/jobs/{job_id}/resolve-no-submission` | Body `{project_id, evidence}` (3-200 characters): close an image or video job with an unknown outcome and no provider receipt, releasing its budget hold. Returns `409` on refusal |
+| `POST` | `/admin/media/jobs/{job_id}/resolve-billed` | Body `{project_id, evidence}` (3-200 characters). Settle the held estimate for an unknown image job confirmed billed. Returns `409` on refusal |
 
 `POST /admin/projects` and `POST /admin/keys` answer 422 and store nothing when a scope is not in the known list (`dashboard_scopes._PROJECT_SCOPES` for projects, `_KNOWN_SCOPES` for keys), or when `daily_cost_cap_usd` / `monthly_cost_cap_usd` is NaN, infinite or negative. `0`, omitted and `null` stay valid. An empty scope list is still accepted. Existing projects and keys are not changed. The check is `_reject_bad_grant` in `routes/admin.py`.
 
