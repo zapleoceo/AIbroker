@@ -35,7 +35,7 @@ def test_every_routable_model_has_a_price(model):
 
 
 def test_litellm_pin_matches_installed_version():
-    pin = re.search(r"litellm==([\w.]+)", pathlib.Path("pyproject.toml").read_text()).group(1)
+    pin = re.search(r"litellm==([\w.]+)", pathlib.Path("pyproject.toml").read_text(encoding="utf-8")).group(1)
     assert importlib.metadata.version("litellm") == pin
 
 
