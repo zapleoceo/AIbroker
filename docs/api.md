@@ -39,7 +39,7 @@ Projects created through the former public registration keep working with their 
 | `GET` | `/api/tg_login` | TG widget callback — accepts a payload only if `auth_date` is at most 5 minutes old and not yet used; sets HMAC cookie, redirects to `/dashboard`. A refused payload redirects to `/login` with an error. If the database errors or takes more than 3 s: `503` plain text, no session issued, payload not consumed |
 | `POST` | `/logout` | Clears session cookie, redirects to `/login`. A caller with a live session (or `X-Admin-Key`) also ends all sessions issued so far. If that revocation cannot be stored (database errors or takes more than 3 s): `503` plain text saying other sessions were NOT revoked; the local cookie is still cleared. Cross-origin requests get 403 (`require_same_origin`) |
 | `GET` | `/logout` | Does NOT log out (2026-10-02, so a stray `<img src=/logout>` cannot sign the owner out) — redirects to `/dashboard` |
-| `GET` | `/dashboard/assets.css`, `/dashboard/assets.js` | Dashboard CSS/JS, public, versioned by content hash (`?v=`), cached for a year |
+| `GET` | `/dashboard/static/{path}` | Dashboard and public-page CSS/JS and vendored libraries, public, versioned by content hash (`?v=`), cached for a year |
 ### `/v1/health` — content negotiation (2026-07-11)
 
 Same public endpoint, two representations, chosen by `Accept`:
@@ -73,15 +73,15 @@ adaptive cooldowns), so a CDN/browser must never cache a snapshot.
 |---|---|---|---|
 | `POST` | `/v1/chat?capability=<cap>` | — | **`410 Gone`** — sync chat removed 2026-07-10; use `/v1/jobs` |
 | `POST` | `/v1/jobs?capability=<cap>` | `ChatRequest` (+ `key_tier`) | `JobSubmitResponse` (async — `202` + `job_id`). **The way to do chat.** |
-| `GET` | `/v1/jobs/{job_id}` | — | `JobResponse` (poll: `pending`\|`done`\|`error`\|`cancelled`; also `trace_id`, `labels`) |
-| `GET` | `/v1/jobs/{job_id}?wait=<seconds>` | — | same `JobResponse` as the plain poll; long poll: returns as soon as the job is terminal, else the pending state after `wait` s (optional, number ≥ 0, clamped to 25; default 0 = immediate). See "Long-poll job results" |
+| `GET` | `/v1/jobs/{job_id}` | — | `DeepJobResponse` (poll: `pending`\|`done`\|`error`\|`cancelled`; also `trace_id`, `labels`) |
+| `GET` | `/v1/jobs/{job_id}?wait=<seconds>` | — | same `DeepJobResponse` as the plain poll; long poll: returns as soon as the job is terminal, else the pending state after `wait` s (optional, number ≥ 0, clamped to 25; default 0 = immediate). See "Long-poll job results" |
 | `POST` | `/v1/jobs/wait` | `{"ids": [int \| numeric string, 1..100], "wait": number ≥ 0 (default 25, clamped to 25)}` | `{done, pending, unknown, deferred}`: batch long poll, returns as soon as ANY listed job is terminal. See "Long-poll job results" |
 | `POST` | `/v1/jobs/{job_id}/cancel` | — | `{job_id, state, status}` — `state` is `cancelled`, `cancel_requested` or `already_terminal`; `404` for another project's job. See "Cancel" below |
 | `POST` | `/v1/jobs/cancel` | `{"trace_id": …}` **or** `{"labels": {…}}` | `{cancelled: [ids], cancel_requested: [ids], already_terminal: n}` — bulk cancel of this project's in-flight jobs |
 | `POST` | `/v1/jobs/{job_id}/tool-results` | `{call_id, success, content, terminal?}` (`terminal: true` requires `success: true` and a tool the job named in `terminal_tools`: the job then ends `done` with empty text instead of another model turn) | `202` with `{accepted: bool}` for the authenticated project's pending Codex subscription tool call; an accepted result is always delivered, while a call past its deadline (`AGENT_TOOL_WAIT_S`: 90 s in production, code default 300 s) without a result, or a still-waiting call withdrawn after lease loss, gets `409`; see [subscription tool loop](subscription-tool-loop.md) |
 | `POST` | `/v1/deep` | `DeepRequest` | `DeepSubmitResponse` — **alias** for `/v1/jobs?capability=chat:deep` (backward-compat); same image checks as `/v1/jobs` |
 | `POST` | `/v1/transcribe/jobs` | multipart `file` (+ `?key_tier=`) | `JobSubmitResponse` (async — `202` + `job_id`, poll `GET /v1/jobs/{id}`) |
-| `GET` | `/v1/deep/{job_id}` | — | `JobResponse` — alias for `/v1/jobs/{job_id}`; same agent re-authorization on every read |
+| `GET` | `/v1/deep/{job_id}` | — | `DeepJobResponse` — alias for `/v1/jobs/{job_id}`; same agent re-authorization on every read |
 | `POST`/`GET` | `/v1/agent/runs`, `/v1/agent/runs/{id}`, `/v1/agent/runs/{id}/events`, `/v1/agent/runs/{id}/cancel` | `AgentRunRequest` | Owner-only agent runs require `llm:agent` and the effective project gate/policy. Legacy mode uses `AGENT_ALLOWED_PROJECT_IDS` OR dashboard enable, with dashboard model/account policy overriding `AGENT_PROJECT_POLICY` when nonempty. Converted `accounts-v1` projects use only dashboard enable and provider-qualified account selection, admitting that provider's catalog candidates without env fallback. The request still uses a bare `account_id` with its capability. All projects fail closed before the first snapshot load. Reads re-check the effective policy against the stored model/account/capability (403 `agent_policy_missing`, `model_not_allowed`, `account_not_allowed`). See [agent-runs.md](agent-runs.md#legal--scope-note). |
 | `POST` | `/v1/embed?provider=<p>` | `EmbedRequest` | `EmbedResponse` (**sync — stays sync**, see below) |
 | `POST` | `/v1/transcribe` | multipart `file` (+ `?key_tier=`) | `TranscribeResponse` (**sync — stays sync**) |
@@ -321,7 +321,7 @@ below). Pass
 images as base64 data URLs — anthropic was removed from the vision chain because
 it 400s on fetch-gated image URLs.
 
-A completed chat `JobResponse` carries `cache_read_tokens` and `cache_write_tokens` from the saved job result
+A completed chat `DeepJobResponse` carries `cache_read_tokens` and `cache_write_tokens` from the saved job result
 (`null` for older jobs without the field; 0 when the provider reported no cache read — see
 [providers.md](providers.md#prompt-caching-2026-07-01-wired-end-to-end-2026-07-02))
 and `request_id` (the `usage_log` row id — match your own logs against the
@@ -609,7 +609,7 @@ its jobs) finishes. Both forms return the same job payloads as the plain poll. W
 - If the job is already terminal (`done` | `error` | `cancelled`) the response returns at once.
 - Otherwise it returns as soon as the job becomes terminal, or with the current pending state
   after `wait` seconds.
-- The body is exactly the plain poll body (`JobResponse`, including `poll_after_s` while pending).
+- The body is exactly the plain poll body (`DeepJobResponse`, including `poll_after_s` while pending).
 - `404` unknown or another project's job; `422` negative `wait`; `429` too many open long polls
   (see caps below).
 
@@ -954,10 +954,12 @@ binary, disable admission and drain or inspect outstanding speech jobs.
 
 ### `/v1/video/jobs` — prompt → video clip (2026-11-14)
 
-Asynchronous only: `202` with a `job_id` at once, then poll `GET /v1/jobs/{id}`. Gemini Omni Flash
-(`gemini/gemini-omni-1.2-flash`) through the raw Interactions endpoint. Submit is `video_submit`
-(`routes/proxy.py`); the job runs `run_video` (`services/video_service.py`). Chain: `gemini` only
-(`chains.CAPABILITY_CHAINS["video"]`). Scope `llm:video`. Veo is no longer served on the Gemini API;
+Asynchronous only: `202` with a `job_id` at once, then poll `GET /v1/jobs/{id}`. Submit is `video_submit`
+(`routes/proxy.py`); the job runs `run_video` (`services/video_service.py`). Chain: `gemini`, `heygen`
+(`chains.CAPABILITY_CHAINS["video"]`). The request's `provider` picks one of them; there is no fallback
+between them. The default is `gemini`: Gemini Omni Flash (`gemini/gemini-omni-1.2-flash`) through the raw
+Interactions endpoint. `heygen` also needs the `llm:video:heygen` project scope and an `Idempotency-Key`,
+see [heygen-video.md](heygen-video.md). Scope `llm:video`. Veo is no longer served on the Gemini API;
 see [history/provider-choices.md](history/provider-choices.md).
 
 ```json
@@ -967,12 +969,13 @@ POST /v1/video/jobs
 ```
 
 Body (`VideoJobRequest`):
+- `provider`: `gemini` (default) or `heygen`.
 - `prompt` (required): 1–4000 characters, not blank.
 - `duration_s`: whole seconds, 3–15; default `5`.
-- `aspect_ratio`: `9:16` (default) or `16:9`.
-- `resolution`: `720p` (default) or `360p`. 360p costs about a third of 720p.
+- `aspect_ratio`: `9:16` (default) or `16:9`; HeyGen also takes `1:1`.
+- `resolution`: gemini `720p` (default) or `360p` (360p costs about a third of 720p); HeyGen `768p` (default) or `480p`, with a duration of at least 5 s.
 - `image_base64` (optional): a reference image (first frame / subject), at most 4 MB decoded. `reference_image()` decodes and validates it; invalid base64, empty or oversize is `400`. `image_mime`: `image/jpeg` (default), `image/png` or `image/webp`.
-- `model` (optional): a pin, as for the other lanes. Only `gemini/gemini-omni-1.2-flash` serves video; a pin to a model that does not is `400`.
+- `model` (optional): a pin, as for the other lanes. It must be a video model of the chosen provider (`gemini/gemini-omni-1.2-flash` or `heygen/heygen-video-1`); any other pin is `400`.
 - `workflow` (optional): the usual tag.
 
 - `key_tier` (optional): `auto` (default) or `paid`; `free` is `422` because video runs on paid keys only. See [Key tier](#key-tier-2026-11-21).
@@ -990,7 +993,7 @@ the separate durable Vivix branch returns a settled `video_url` and
 `billing_status`, not `video_base64`; unknown billing stays null while pending.
 See [Vivix integration and remaining gates](vivix.md).
 
-- **Paid keys only.** `run_video` rotates gemini keys with `tier='paid'` and scope `llm:video`; a free key is never picked. With no such key the job is requeued like any job with no capacity.
+- **Paid keys only.** `run_video` rotates the chosen provider's keys with `tier='paid'` and scope `llm:video`; a free key is never picked. With no such key the job is requeued like any job with no capacity.
 - **Caps apply.** The reservation is `estimate_video_cost`, through `run_attempt`. A spent project or global cap ends the job with the normal budget message.
 - **Retries.** `VideoFailed` (every key failed) is retried at most `VIDEO_MAX_RETRIES` (2) times instead of the usual eight, because every finished generation is billed. A worker that dies mid-render is reclaimed at most 2 times (`worker_deaths`). A create with an unknown outcome, and any error after an accepted create, is never resubmitted automatically; see Rejected video below.
 - **Rejected video.** A create that Google answers directly with HTTP 400, 401, 402, 403, 404, 413, 422 or 429 is documented as unbilled, so the job books $0 and releases its hold. The ordinary key penalty applies (429 cools the key, 401/403 marks it dead, 400 is not penalised unless it is a bad-key error), and the dispatch fence is lifted so the job may POST again. A 400 ends the job in `error` at once (`gemini-video HTTP 400`): no other key, no retry. The other statuses try the next paid key; if all fail, the job is retried at most `VIDEO_MAX_RETRIES` (2) times.
@@ -1200,7 +1203,7 @@ different thing: the `usage_log.id` of the winning attempt's row (unchanged).
 
 ### `request_id` (body) — correlating a call across both sides
 
-A completed chat `JobResponse` and `EmbedResponse`/`TranscribeResponse`
+A completed chat `DeepJobResponse` and `EmbedResponse`/`TranscribeResponse`
 all carry `request_id` — the `usage_log.id` for that exact call. Log it on
 your side; if a call misbehaves, quote it back to us and we can
 look the row up directly (`/dashboard/projects/{id}` — the "Recent 50 calls"
@@ -1236,6 +1239,10 @@ instead of grepping timestamps against provider/model/workflow.
 | `GET` | `/admin/keys?provider=…` | List keys, optional provider filter |
 | `POST` | `/admin/keys/{id}/disable` | Soft-disable |
 | `DELETE` | `/admin/keys/{id}` | Hard delete |
+| `GET` | `/admin/media/jobs/{job_id}/reconcile?project_id=<id>` | State of a video job: `{job_id, project_id, status, reason, expected_claim}`; `404` if the project has no such video job |
+| `POST` | `/admin/media/jobs/{job_id}/reconcile` | Body `{project_id, expected_claim}`: one manual, GET-only run of a job waiting in `reconciliation_required`; `409` otherwise. See [media-receipts-plan.md](media-receipts-plan.md) |
+| `POST` | `/admin/media/jobs/{job_id}/resolve-no-submission` | Body `{project_id, evidence}` (3-200 characters): close an image or video job with an unknown outcome and no provider receipt, releasing its budget hold. Returns `409` on refusal |
+| `POST` | `/admin/media/jobs/{job_id}/resolve-billed` | Body `{project_id, evidence}` (3-200 characters). Settle the held estimate for an unknown image job confirmed billed. Returns `409` on refusal |
 
 `POST /admin/projects` and `POST /admin/keys` answer 422 and store nothing when a scope is not in the known list (`dashboard_scopes._PROJECT_SCOPES` for projects, `_KNOWN_SCOPES` for keys), or when `daily_cost_cap_usd` / `monthly_cost_cap_usd` is NaN, infinite or negative. `0`, omitted and `null` stay valid. An empty scope list is still accepted. Existing projects and keys are not changed. The check is `_reject_bad_grant` in `routes/admin.py`.
 
@@ -1572,11 +1579,30 @@ Vision results are also served from the in-process response cache for 24h:
 an identical payload (same bytes, same prompt, same params) returns the
 earlier description with `provider: "cache"` and no provider call.
 
-## Dashboard (cookie OR X-Admin-Key)
+## Video MCP (`Authorization: Bearer <project key>`)
 
 | Method | Path | Description |
 |---|---|---|
-| `GET` | `/dashboard?from=&to=` | Inventory + range-driven KPIs (spend/calls/tokens for the chosen date range), sortable tables with TOTAL footers, inline edit. `from`/`to` default to today. |
+| `POST` | `/mcp/video` | Stateless Streamable HTTP MCP for a private video-only project, see [video-mcp.md](video-mcp.md) |
+| `GET` | `/mcp/video/jobs/{job_id}/result` | The MP4 of a finished job submitted by this project over MCP |
+
+## Dashboard (cookie OR X-Admin-Key)
+
+Pages and their filters are described in [dashboard.md](dashboard.md) and
+[subscription-logins.md](subscription-logins.md).
+
+| Method | Path | Description |
+|---|---|---|
+| `GET` | `/dashboard?range=today\|7d\|30d\|all` (or `from=&to=`) | Overview page; the default range is `7d` |
+| `GET` | `/dashboard/requests`, `/dashboard/requests.csv`, `/dashboard/requests/queue`, `/dashboard/requests/{ref}` | Request list, its CSV export, the live queue strip and the request drawer |
+| `GET` | `/dashboard/projects`, `/dashboard/projects/new` | Project cards and the new-project form |
+| `GET` | `/dashboard/providers`, `/dashboard/keys/new`, `/dashboard/keys/{id}/edit` | Providers page and the add / edit key drawers |
+| `GET` | `/dashboard/audit`, `/dashboard/settings` | Audit log and settings |
+| `GET` | `/dashboard/keys`, `/dashboard/models`, `/dashboard/jobs` | Old addresses, `301` to the pages that replaced them |
+| `POST` | `/dashboard/projects/{id}/agent` | Save the project's agent access (models and accounts) |
+| `GET` | `/dashboard/subscriptions`, `/dashboard/subscriptions/{provider}/{account_id}/login` | Subscription logins page and the sign-in panel of one slot |
+| `POST` | `/dashboard/subscriptions/{provider}/{account_id}/login` | Start a sign-in in that slot's worker |
+| `POST` | `/dashboard/subscriptions/login/{session_id}/code`, `/dashboard/subscriptions/login/{session_id}/cancel` | Hand over the sign-in code, or cancel the sign-in |
 | `POST` | `/dashboard/keys/create` | HTML form: add or upsert key |
 | `POST` | `/dashboard/keys/{id}/edit` | HTML form: rename, change tier/scope/cap, rotate token |
 | `POST` | `/dashboard/keys/{id}/test` | probe one key, returns a status chip |
@@ -1587,5 +1613,5 @@ earlier description with `provider: "cache"` and no provider call.
 | `POST` | `/dashboard/projects/{id}/edit` | HTML form: rename, change scopes/cap/email |
 | `POST` | `/dashboard/projects/{id}/delete` | Hard delete a client project (confirm prompt; `dash_delete_project`, 2026-09-12). The key stops authenticating at once; usage history keeps its project_id. |
 | — | project page breakdown cards | Long workflow and model names are truncated with an ellipsis; hover shows the full name (2026-09-26 — `sinhrm.candidate_screening` pushed the workflow sparklines past the tile edge). Fixed table layout in `.brk-card-split` / `.brk-card-models`. |
-| `GET` | `/dashboard/projects/{id}?range=1h\|4h\|12h\|24h\|7d\|30d` | Drill-down — per-project KPI cards, breakdown by provider/capability/model/status, last 50 calls. Range pill swaps the window. |
+| `GET` | `/dashboard/projects/{id}` | Drill-down: one project's usage, models, keys and settings tabs |
 
