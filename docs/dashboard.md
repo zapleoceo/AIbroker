@@ -33,6 +33,43 @@ Bounds are the viewer's calendar days (aib_tz cookie).
 
 Language is applied client-side: `data-i18n` elements (`t()`, `tn()`) carry `data-en`/`data-ru`, and the JS re-translates the whole document after every HTMX swap (drawers, load-more, the polled queue strip). A `<select>` option must use the `option` macro in `_macros.html` (i18n attributes on the option itself), since a span inside an option is dropped by the HTML parser.
 
+## Owner usage
+
+`GET /dashboard/usage` returns an aggregate for the signed-in owner. It
+uses the same live session and revocation checks as the dashboard.
+`owner_usage_report` delegates to `owner_usage` in `services/owner_usage.py`.
+Only the console at `https://my.zapleo.com` can read a credentialed
+cross-origin response. The browser sends the Broker cookie only to Broker.
+The response is private and uncached. Project keys do not authorize this
+endpoint. `GET /v1/usage` still reports a single project.
+
+Use `from` and `to` as UTC dates. The end is exclusive, the default is
+month-to-date and the maximum is 366 days. The response contains `total`,
+`by_project`, `by_day` and `by_capability`. The fields have the following meanings.
+
+- `cost_usd`, `tokens_in`, `tokens_out`, `cache_read_tokens` and
+  `cache_hit_ratio` from API attempts on their actual days. `calls`
+  includes retries and failed attempts. Unattributed usage stays in
+  the total as `(unattributed)`.
+- `requests` counts each project and request id once across the window.
+  A job and its `job-<id>` attempts count once on the job creation day
+  and capability, or on the first visible attempt if the job is absent.
+  Direct calls use their first visible attempt. Each missing id counts
+  separately. Client reuse of an id within a project groups those attempts.
+- `jobs` and `jobs_done` count retained queue records and their successes,
+  including jobs without attempts. `subscription_runs` counts subscription
+  jobs and handoffs recorded in `agent_runs`. `subscription_done` counts
+  subscription successes only. A failed handoff followed by API success
+  is one successful job and one unsuccessful subscription run.
+  These measures overlap and must never be added together.
+
+`subscription_cost_usd` is null because the flat fee is unknown.
+`coverage` gives the first and last observed UTC timestamps in the retained
+API, job and subscription sources, independent of the filter. Empty sources
+have null bounds. Observations do not guarantee uninterrupted history.
+Retention can remove jobs before their attempts. No workflow, prompts,
+account details, tokens used for access, or per-request identifiers are returned.
+
 ## Unknown holds
 
 The overview links to `GET /dashboard/holds` when a paid media, speech or Vivix
