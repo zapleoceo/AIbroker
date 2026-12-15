@@ -17,3 +17,5 @@ dist/
 coverage.xml
 # server-side copies of the env file
 .env.bak*
+# crash dumps of MSYS / Git Bash tools
+*.stackdump

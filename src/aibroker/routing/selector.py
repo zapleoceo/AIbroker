@@ -106,9 +106,8 @@ _INF = "999999999999"
 # 95% of a DAILY quota once a day, not once a second. With the shared layer the
 # staleness compounds up to ~2×TTL (~30s): a worker whose local TTL just
 # expired can adopt a shared verdict another worker computed almost a full TTL
-# ago, then keep it for its own TTL. Same in-process pattern as
-# cost_guard._global_cache: per uvicorn worker, no Redis dependency, worst
-# case each worker recomputes once per TTL.
+# ago, then keep it for its own TTL. In-process: per uvicorn worker, no Redis
+# dependency, worst case each worker recomputes once per TTL.
 _SATURATION_TTL_S = 15.0
 _saturated: dict[str, Any] = {"ids": frozenset(), "fetched_at": float("-inf")}
 

@@ -71,6 +71,8 @@ vend operations, not requests.
 
 Indexed on `(project_id, leased_at)` (migration 007).
 
+The ORM (`src/aibroker/db/models.py`) has no model for this table. The table and the `usage_log.lease_id` foreign key exist only in the SQL schema (`infra/sql/init.sql`), so the test database built from the ORM does not contain it.
+
 ### `usage_log`
 
 Billing + analytics; rows are never updated, only deleted by retention (120 days).
@@ -132,7 +134,7 @@ continuity). Submit only enqueues (`pending`); a per-worker dispatcher
 | `capability` | Which async-job capability this runs (default `chat:deep`) |
 | `status` | `pending` / `running` / `done` / `error` / `cancelled` (client cancel, migration 020; terminal) |
 | `request` | Full request payload, JSONB |
-| `payload_hash` | md5 of `project:capability:canonical request JSON` (migration 010). Lets submit return an EXISTING in-flight job for an identical resubmit inside a 30-min window instead of enqueueing a duplicate — only `pending`/`running` jobs dedup; `done`/`error` never do (the client may legitimately retry after a failure). Nullable — rows predating the migration have none |
+| `payload_hash` | md5 of `project:capability:canonical request JSON` (migration 010). Lets submit return an EXISTING in-flight job for an identical resubmit inside a 30-min window instead of enqueueing a duplicate — only `pending`/`running` jobs dedup; `done`/`error` never do (the client may legitimately retry after a failure). Keyless submits take `pg_advisory_xact_lock(0x5B5D, hashtext(payload_hash))` on PostgreSQL, so simultaneous identical submits create one row. Nullable — rows predating the migration have none |
 | `result_text` / `result_meta` | Set on `done` |
 | `error_message` | Set on `error` |
 | `retry_count` | Queue state (migration 009): bumped each requeue (including a stale reclaim), errors past `JOB_MAX_RETRIES` |

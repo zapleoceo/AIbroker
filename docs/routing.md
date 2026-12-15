@@ -378,9 +378,8 @@
 > (same cap resolution: manual > discovered > `PROVIDER_QUOTAS` seed); the
 > pick SQL loses the `toks_today`/`defaults` CTEs entirely and just pushes the
 > cached ids to the back of the ORDER BY — still a soft skip with the same
-> all-saturated fallback. In-process per uvicorn worker (the
-> `cost_guard._global_cache` pattern); `invalidate_saturation_cache()` for
-> tests/ops.
+> all-saturated fallback. In-process per uvicorn worker;
+> `invalidate_saturation_cache()` for tests/ops.
 > **2. Cache-affinity key selection.** Provider prompt caches (deepseek's
 > automatic prefix cache, gemini's implicit cache) are per ACCOUNT/key —
 > pure `random()` rotation fragmented a project's stable prompt prefix across
@@ -1108,6 +1107,11 @@ returns the scope the **project** must hold and the **key** must carry.
 > migration 010, the dedup SELECT fails once, logs a warning, disables itself
 > for the process, and submits fall back to plain (duplicate-tolerant)
 > inserts — no 500s.
+>
+> **Atomic on PostgreSQL (same release).** The lock-free look above is only a fast path. The
+> insert transaction then takes `pg_advisory_xact_lock(0x5B5D, hashtext(payload_hash))`, looks
+> again, and inserts only if no identical in-flight job appeared. Simultaneous identical submits
+> therefore yield one job. SQLite (tests) has no such lock.
 >
 > **cloudflare tried in `vision`, then pulled the SAME DAY (2026-07-04).**
 > Confirmed live (real token + account ID, 200 OK) against a garbage-bytes

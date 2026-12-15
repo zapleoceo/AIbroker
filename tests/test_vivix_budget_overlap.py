@@ -6,7 +6,7 @@ from aibroker.config import get_settings
 from aibroker.db.engine import get_session
 from aibroker.db.models import ApiKeyRow, ProjectRow, UsageLogRow
 from aibroker.providers.gemini_video import VideoRejected
-from aibroker.routing.cost_guard import invalidate_global_cache, reserve_cost
+from aibroker.routing.cost_guard import reserve_cost
 from tests.test_vivix_billing import binding as _binding_fixture
 from tests.test_vivix_billing import prepared
 from tests.test_vivix_service import ledger as ledger
@@ -18,7 +18,6 @@ binding = _binding_fixture
 @pytest.mark.parametrize("window", ["project daily", "project monthly", "global daily"])
 async def test_inflight_ordinary_reservation_blocks_vivix_on_other_key(binding, monkeypatch, window):
     monkeypatch.setattr(get_settings(), "GLOBAL_DAILY_CAP_USD", 3 if window == "global daily" else 100)
-    invalidate_global_cache()
     async with get_session() as session:
         project = await session.get(ProjectRow, 1)
         if window == "project daily":

@@ -6,7 +6,7 @@
 src/aibroker/
   main.py              FastAPI app + lifespan
   config.py            Pydantic settings (env-driven, lru_cached)
-  auth.py              X-Project-Key + X-Admin-Key + scope guards
+  auth.py              X-Project-Key + X-Admin-Key (project scopes checked by routes via ProjectCtx.has_scope)
   auth_session.py      Telegram login + HMAC cookie
   session_store.py     used-login-payload and logout-cutoff state (audit_log rows, fail-closed on store outage)
   crypto.py            Fernet at-rest

@@ -98,5 +98,3 @@ class BrokerVivixStore(VivixStore):
         await session.flush()
         body = {**body, "usage_id": usage.id}
         await session.execute(update(VivixJobRow).where(VivixJobRow.id == old.id).values(body=body))
-        from aibroker.routing.cost_guard import invalidate_global_cache
-        invalidate_global_cache()
