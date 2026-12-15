@@ -1264,6 +1264,10 @@ shows `model_served` when present, with the routing name in the cell tooltip.
 
 ## `GET /v1/usage` — what this project spent (2026-11-13)
 
+For all projects, retained jobs and separate subscription counts see
+[owner usage](dashboard.md#owner-usage). The owner endpoint requires dashboard
+authorization. This project endpoint never grants cross-project access.
+
 Returns the broker's own spend numbers for the calling project, so a client can show them
 instead of re-counting. It reads the same `usage_log` rows the cost guard sums for the
 project's daily and monthly caps (`services/project_usage.py`, route `usage_endpoint` in
