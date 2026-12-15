@@ -6,7 +6,7 @@ import math
 from datetime import datetime
 
 from fastapi import APIRouter, Depends, HTTPException, Request
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from sqlalchemy import select
 
 from aibroker.auth import (
@@ -16,11 +16,15 @@ from aibroker.auth import (
     hash_project_key,
     require_admin,
 )
+from aibroker.auth_session import OwnerSession, require_named_owner
 from aibroker.crypto import encrypt
 from aibroker.db import get_session
 from aibroker.db.models import ApiKeyRow, ProjectRow
 from aibroker.providers.registry import get_spec, provider_names
 from aibroker.routes.dashboard_scopes import _KNOWN_SCOPES, _PROJECT_SCOPES
+from aibroker.services.unknown_hold_actions import close_hold
+from aibroker.services.unknown_hold_confirmation import Action, HoldRefused
+from aibroker.services.unknown_holds import list_holds
 from aibroker.telemetry import audit
 
 # include_in_schema=False (2026-10-02): keeps the public /openapi.json to the
@@ -79,61 +83,50 @@ async def reconcile_media(job_id: int, body: MediaResumeRequest, request: Reques
     return await media_reconciliation_state(job_id, body.project_id, _)
 
 
-class MediaNoSubmissionRequest(BaseModel):
+class MediaResolution(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
     project_id: int
-    evidence: str = Field(min_length=3, max_length=200,
-                          description="How the provider confirmed no submission exists")
+    amount: str
+    currency: str
+    reference: str
+
+
+async def _resolve(job_id: int, request: Request, operator: OwnerSession, action: Action) -> dict:
+    # A validation error must not echo old free-text evidence back to a caller.
+    try:
+        body = MediaResolution.model_validate_json(await request.body())
+    except ValidationError as exc:
+        raise HTTPException(422, "Provide project_id, amount, currency and reference") from exc
+    kinds = ("image",) if action == "charge" else ("image", "video")
+    hold = next((h for h in await list_holds() if h.job_id == job_id
+                 and h.project_id == body.project_id and h.kind in kinds), None)
+    if hold is None:
+        raise HTTPException(409, "No eligible media hold")
+    try:
+        _, confirmed = await close_hold(
+            hold.ref, action, operator=operator.user_id, amount=body.amount,
+            currency=body.currency, reference=body.reference)
+    except HoldRefused as exc:
+        await audit(actor=f"tg:{operator.user_id}", action=f"hold.{action}_refused",
+                    target=hold.ref, metadata={"reason": str(exc)})
+        raise HTTPException(409, str(exc)) from exc
+    result = {"job_id": job_id, "status": "error", "reservation_id": hold.ref}
+    if action == "charge":
+        return {**result, "reservation_state": "settled", "cost_usd": float(confirmed.amount)}
+    return {**result, "reservation_state": "released", "reason": "provider confirmed no submission"}
 
 
 @router.post("/media/jobs/{job_id}/resolve-no-submission")
-async def resolve_media_no_submission(job_id: int, body: MediaNoSubmissionRequest,
-                                      request: Request,
-                                      _: AdminCtx = Depends(require_admin)) -> dict:
-    """Close an `unknown` media job without a provider receipt once the provider confirms no
-    such submission exists; releases its budget hold. Refused for anything with a receipt."""
-    from aibroker.services.media_dispatch import MediaUnknown, resolve_unknown_without_submission
-
-    try:
-        result = await resolve_unknown_without_submission(job_id, body.project_id, body.evidence)
-    except MediaUnknown as exc:
-        await audit(actor="admin", action="media.resolve_no_submission_refused",
-                    target=str(job_id), metadata={"project_id": body.project_id,
-                                                  "reason": str(exc)}, ip=client_ip(request))
-        raise HTTPException(409, str(exc)) from exc
-    await audit(actor="admin", action="media.resolve_no_submission", target=str(job_id),
-                metadata={"project_id": body.project_id, "evidence": body.evidence,
-                          "reservation_id": result["reservation_id"],
-                          "reservation_state": result["reservation_state"]},
-                ip=client_ip(request))
-    return result
-
-
-class MediaBilledRequest(BaseModel):
-    project_id: int
-    evidence: str = Field(min_length=3, max_length=200,
-                          description="Where the provider's charge for this call was seen")
+async def resolve_media_no_submission(job_id: int, request: Request,
+                                      owner: OwnerSession = Depends(require_named_owner)) -> dict:
+    return await _resolve(job_id, request, owner, "refund")
 
 
 @router.post("/media/jobs/{job_id}/resolve-billed")
-async def resolve_media_billed(job_id: int, body: MediaBilledRequest, request: Request,
-                               _: AdminCtx = Depends(require_admin)) -> dict:
-    """Close an `unknown` image job the provider did bill: the held estimate becomes spend."""
-    from aibroker.services.image_unknown import resolve_unknown_billed
-    from aibroker.services.media_dispatch import MediaUnknown
-
-    try:
-        result = await resolve_unknown_billed(job_id, body.project_id, body.evidence)
-    except MediaUnknown as exc:
-        await audit(actor="admin", action="media.resolve_billed_refused", target=str(job_id),
-                    metadata={"project_id": body.project_id, "reason": str(exc)},
-                    ip=client_ip(request))
-        raise HTTPException(409, str(exc)) from exc
-    await audit(actor="admin", action="media.resolve_billed", target=str(job_id),
-                metadata={"project_id": body.project_id, "evidence": body.evidence,
-                          "reservation_id": result["reservation_id"],
-                          "cost_usd": result["cost_usd"]},
-                ip=client_ip(request))
-    return result
+async def resolve_media_billed(job_id: int, request: Request,
+                               owner: OwnerSession = Depends(require_named_owner)) -> dict:
+    return await _resolve(job_id, request, owner, "charge")
 
 
 # ─── Projects ───────────────────────────────────────────────────────────────

@@ -135,7 +135,7 @@ async def resolve_unknown_without_submission(job_id: int, project_id: int,
             raise MediaUnknown(str(exc)) from exc
     async with get_session() as session:
         job, _receipt = await eligible(session)   # still unknown, still no receipt
-        reason = f"{RESOLVED_NO_SUBMISSION} ({evidence[:200]})"
+        reason = RESOLVED_NO_SUBMISSION
         if job is not None:
             job.error_message = reason
             job.completed_at = job.completed_at or datetime.now(UTC).replace(tzinfo=None)

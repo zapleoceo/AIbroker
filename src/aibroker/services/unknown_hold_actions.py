@@ -36,10 +36,13 @@ from aibroker.telemetry.request_context import job_request_id
 
 async def _open_receipt(s: AsyncSession, hold: Hold) -> tuple[MediaDispatchRow, DeepJobRow | None]:
     """Re-read under the budget lock: the list the operator acted on may be stale."""
-    receipt = await s.get(MediaDispatchRow, hold.job_id)
+    receipt = await s.get(MediaDispatchRow, hold.job_id, with_for_update=True, populate_existing=True)
     job = await s.get(DeepJobRow, hold.job_id, with_for_update=True)
     if (receipt is None or receipt.reservation_id != hold.ref or receipt.phase != "unknown"
-            or (job is not None and job.status in ("pending", "running"))):
+            or receipt.project_id != hold.project_id or receipt.key_id != hold.key_id
+            or receipt.usage_id is not None or receipt.model != hold.model
+            or (job is not None and (job.status in ("pending", "running")
+                                     or job.project_id != hold.project_id or job.capability != hold.kind))):
         raise HoldRefused(NOT_OPEN, hold)
     if blocked := media_block(receipt, job, hold.kind):
         raise HoldRefused(blocked, hold)
@@ -87,7 +90,8 @@ async def _refund(hold: Hold, confirmed: Confirmation) -> None:
     async with get_session() as s:
         await lock_budget(s)
         row = await s.get(BudgetReservationRow, hold.ref)
-        if row is None or row.state != "held":
+        if (row is None or row.state != "held" or row.project_id != hold.project_id
+                or row.api_key_id != hold.key_id or row.usage_id is not None):
             raise HoldRefused(NOT_OPEN, hold)
         _receipt, job = await _open_receipt(s, hold)
         await record(s, hold, confirmed)

@@ -136,6 +136,10 @@ def require_same_origin(request: Request) -> None:
     never attached by a browser on its own: exempt."""
     if request.method in _SAFE_METHODS or _has_admin_key(request):
         return
+    _check_origin(request)
+
+
+def _check_origin(request: Request) -> None:
     origin = request.headers.get("origin")
     fetch_site = request.headers.get("sec-fetch-site")
     if origin is not None:
@@ -172,15 +176,20 @@ async def require_owner_session(request: Request) -> OwnerSession:
     """Accept either a live session cookie OR X-Admin-Key (for curl/CI). A cookie
     session may change state only from our own origin (require_same_origin), and is
     accepted only while the session store can be read (StoreUnavailable)."""
-    s = get_settings()
     # 1. Admin key fallback — for curl/ops without browser
     if _has_admin_key(request):
         return OwnerSession(user_id=0)  # 0 = admin-key actor
-    # 2. Cookie session
+    return await require_named_owner(request)
+
+
+async def require_named_owner(request: Request) -> OwnerSession:
+    """Require a signed, live owner cookie even when the admin key is present."""
+    s = get_settings()
     cookie = request.cookies.get(COOKIE_NAME)
     uid = verify_session_cookie(cookie)
     if uid is not None and uid == s.OWNER_TELEGRAM_ID:
-        require_same_origin(request)
+        if request.method not in _SAFE_METHODS:
+            _check_origin(request)
         cutoff = await session_store.revoked_before()
         if cutoff is None:
             raise StoreUnavailable

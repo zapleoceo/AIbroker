@@ -56,7 +56,7 @@ call is cancelled. If that row cannot be written, the hold is released instead, 
 carries billed usage: then the hold is kept. The Gemini image and speech transports attach the reported usage to the error with `with_billed_usage`, and `services/attempt.py` reads it with `billed_usage_of` (both in `providers/provider_errors.py`). Only a
 full database outage can still leave such a hold, with no automatic expiry.
 
-An image call that times out with a possible charge (`ImagePaidTimeout`, `services/image_unknown.py`) is the exception: its usage row books $0 but does not settle the hold. The reservation stays `held`, tied to the job by a `media_dispatch` row in phase `unknown`, and counts against the key, project (daily and monthly) and global caps until an operator resolves it: released when Google did not bill (`resolve_unknown_without_submission`), or settled at the held estimate as spend when it did (`resolve_unknown_billed`, usage booked on the day of resolution). A held hold never expires, and it outlives the job row: the nightly retention script can delete the job (see deploy-ops.md, Retention), but the receipt and the hold survive and resolve without it.
+An image call that times out with a possible charge (`ImagePaidTimeout`, `services/image_unknown.py`) is the exception: its usage row books $0 but does not settle the hold. The reservation stays `held`, tied to the job by a `media_dispatch` row in phase `unknown`, and counts against the key, project (daily and monthly) and global caps until an operator resolves it: released after confirmation of zero cost, or settled at the confirmed USD amount on the day of resolution. A held hold never expires, and it outlives the job row: the nightly retention script can delete the job (see deploy-ops.md, Retention), but the receipt and the hold survive and resolve without it.
 
 Queued speech (`/v1/speech/jobs`): after the send fence, a direct Google HTTP
 refusal of the generate call (400, 401, 402, 403, 404, 413, 422 or 429) books $0 and settles
@@ -80,7 +80,7 @@ Operational limits and review gates:
   leave durable obligations for explicit reconciliation. There is no new public
   reconciliation API or operator UI in this change (later: the dashboard page
   `/dashboard/holds` is the operator UI for unknown-outcome holds, see
-  [Unknown-outcome holds](#unknown-outcome-holds); the admin routes are unchanged). Do not purge held rows or
+  [Unknown-outcome holds](#unknown-outcome-holds)). Do not purge held rows or
   settled idempotency records as ordinary job/usage retention.
 - The singleton serializes budget mutations across projects. PostgreSQL load,
   contention and concurrency validation remain required before release; local
@@ -221,8 +221,8 @@ Dashboard page `/dashboard/holds` (see [dashboard.md](dashboard.md)). Code:
 `services/unknown_holds.py` (list, ageing), `services/unknown_hold_references.py` (reconcile
 path or "undetermined" for a referenced hold), `services/unknown_hold_confirmation.py` (input
 rules, audit row), `services/unknown_hold_actions.py` (charge, refund),
-`routes/dashboard_holds.py`, `web/templates/holds.html`. No schema
-change. Nothing on this page calls a provider, and nothing is charged or refunded
+`routes/dashboard_holds.py`, `web/templates/holds.html`. Apply migration 036 before enabling settlement.
+Nothing on this page calls a provider, and nothing is charged or refunded
 automatically. Every action is an operator click.
 
 ### What is listed
@@ -290,15 +290,26 @@ before the hold is looked up:
   only, and every later part needs a digit. So it cannot carry prose from a letter or invoice.
   The stored target is lower-cased.
 
-One reference closes one hold. A reference already used by a `hold.charge` or `hold.refund`
-row is refused, checked early and again under the budget lock, so a repeated or second submit
-books nothing. A repeat of the same committed request after a lost acknowledgement is
-recognised by the usage row it wrote and is not booked twice. Uniqueness lasts only as long
-as those audit rows are kept (`AUDIT_RETENTION_DAYS`, default 365). After that purge the same
-number would be accepted again.
+One reference closes one hold. `check_reference_free` checks a normalized key
+before processing. In the same transaction as settlement, `record` claims the
+unique `HoldReferenceKey` with an insert that must return one row. A collision
+rolls back the transaction, including any usage or refund. A replay after a
+lost acknowledgement is recognized by the usage row already written.
 
-The admin routes `POST /admin/media/jobs/{job_id}/resolve-no-submission` and
-`resolve-billed` are unchanged and do not apply these rules (see [api.md](api.md)).
+Apply migration `036_hold_reference_keys.sql` before deploying this change.
+It backfills any retained confirmation targets and can run twice. A key is
+the SHA-256 digest of the trimmed, lower-case ASCII reference. It contains no
+operator, amount, invoice text or job id. It survives normal audit retention.
+Preserve the table across rollbacks. Previously purged references cannot be
+recovered from the audit. An invoice covering multiple calls needs distinct
+line references.
+
+Both admin resolution routes now require the admin key and a live signed
+owner cookie verified by `require_named_owner`, including the same origin
+and logout checks as the dashboard. The JSON `MediaResolution` contract
+requires integer `project_id` and strings `amount`, `currency`, `reference`.
+Old evidence-only requests cannot authorize a settlement. The URL and
+success response fields remain stable. Upgrade callers before rollout.
 
 ### Charge
 

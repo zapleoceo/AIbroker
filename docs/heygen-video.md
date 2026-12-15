@@ -36,7 +36,7 @@ An `unknown` outcome keeps its
 budget hold until reconciliation; a job without a provider receipt is closed with
 `POST /admin/media/jobs/{job_id}/resolve-no-submission` only after the provider confirms
 that no video exists. See the media receipts plan for the full contract
-(`resolve_unknown_without_submission`, `MediaNoSubmissionRequest`).
+(`resolve_media_no_submission`, `MediaResolution`).
 
 HeyGen's error-code docs (https://developers.heygen.com/docs/error-codes, checked
 2026-12-13) do not document any HTTP status of `POST /v3/models/videos` as unbilled.

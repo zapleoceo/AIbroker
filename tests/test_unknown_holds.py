@@ -4,12 +4,15 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import os
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
+from pathlib import Path
+from uuid import uuid4
 
 import httpx
 import pytest
-from sqlalchemy import select
+from sqlalchemy import select, text
 
 from aibroker.auth import generate_project_key, hash_project_key
 from aibroker.config import get_settings
@@ -562,3 +565,94 @@ async def test_the_dashboard_requires_the_operator_and_their_figures(monkeypatch
     assert (actor, "hold.refund_refused", blocked) in rows
     assert ("admin", "hold.charge_refused", open_) in rows
     assert (actor, "hold.charge", "inv-7") in rows
+
+
+@pytest.mark.parametrize("first", ["charge", "refund"])
+@pytest.mark.parametrize("second", ["charge", "refund"])
+async def test_reference_survives_audit_expiry(first, second):
+    one = await seed_hold(1, "image")
+    two = await seed_hold(2, "image")
+    await close(one, first, reference="Inv-55")
+    async with get_session() as s:
+        row = (await s.scalars(select(AuditLogRow).where(
+            AuditLogRow.target == "inv-55"))).one()
+        await s.delete(row)
+    assert not await _closings()
+
+    with pytest.raises(HoldRefused, match="already closed another hold"):
+        await close(two, second, reference=" inv-55 ")
+    hold, receipt, _, usage = await _rows(two, 2)
+    assert (hold.state, receipt.phase, len(usage)) == ("held", "unknown", int(first == "charge"))
+    await close(two, second, reference="Inv-56")
+
+
+@pytest.mark.parametrize(("endpoint", "amount", "state"), [
+    ("resolve-billed", "0.75", "settled"), ("resolve-no-submission", "0", "released")])
+async def test_admin_resolution_requires_named_confirmation_and_shared_reference(endpoint, amount, state):
+    ref = await seed_hold(1, "image")
+    other = await seed_hold(2, "image")
+    url = f"/admin/media/jobs/1/{endpoint}"
+    admin = {"X-Admin-Key": get_settings().ADMIN_KEY}
+    own = {**admin, "Origin": f"https://{get_settings().PUBLIC_HOST}"}
+    data = {"project_id": 1, "amount": amount, "currency": "USD", "reference": "INV-740"}
+    async with _client() as client:
+        assert (await client.post(url, headers=own, json=data)).status_code == 401
+        client.cookies.update(ds.cookies())
+        assert (await client.post(url, json=data)).status_code == 401
+        assert (await client.post(url, headers=admin, json=data)).status_code == 403
+        old = await client.post(url, headers=own, json={"project_id": 1, "evidence": "private text"})
+        assert old.status_code == 422 and "private text" not in old.text
+        for invalid in ({"currency": "EUR"}, {"amount": "0" if amount != "0" else "1"},
+                        {"reference": "private text"}, {"project_id": 2}):
+            assert (await client.post(url, headers=own, json={**data, **invalid})).status_code == 409
+        await _untouched(ref)
+        ok = await client.post(url, headers=own, json=data)
+        assert ok.status_code == 200 and ok.json()["reservation_state"] == state
+        assert (await client.post(url, headers=own, json=data)).status_code == 409
+    hold, _, job, usage = await _rows(ref, 1)
+    assert hold.state == state and "INV-740" not in job.error_message
+    assert [u.cost_usd for u in usage] == ([0.75] if state == "settled" else [])
+    [audit] = await _closings()
+    assert audit.actor == f"tg:{get_settings().OWNER_TELEGRAM_ID}"
+    with pytest.raises(HoldRefused, match="already closed another hold"):
+        await close(other, "charge", reference=" inv-740 ")
+
+
+async def test_admin_keeps_video_and_receipt_restrictions():
+    ref = await seed_hold(1, "video")
+    blocked = await seed_hold(2, "video", provider_id="accepted")
+    headers = {"X-Admin-Key": get_settings().ADMIN_KEY,
+               "Origin": f"https://{get_settings().PUBLIC_HOST}"}
+    data = {"project_id": 1, "amount": "1", "currency": "USD", "reference": "INV-741"}
+    async with _client(cookies=ds.cookies(), headers=headers) as client:
+        assert (await client.post("/admin/media/jobs/1/resolve-billed", json=data)).status_code == 409
+        data["amount"] = "0"
+        assert (await client.post("/admin/media/jobs/2/resolve-no-submission", json=data)).status_code == 409
+        await _untouched(blocked, 2)
+        assert (await client.post("/admin/media/jobs/1/resolve-no-submission", json=data)).status_code == 200
+    assert (await _rows(ref, 1))[0].state == "released"
+
+
+@pytest.mark.skipif(not os.environ.get("TEST_DATABASE_URL", "").startswith("postgres"),
+                    reason="PostgreSQL migration")
+async def test_reference_migration_is_repeatable_and_preserves_normalized_audit_targets():
+    path = Path(__file__).resolve().parents[1] / "infra/sql/migrations/036_hold_reference_keys.sql"
+    sql = "\n".join(line for line in path.read_text(encoding="utf-8").splitlines()
+                    if not line.startswith("--"))
+    schema = "hold_upgrade_" + uuid4().hex
+    async with get_session() as s:
+        assert (await s.scalar(text("SELECT current_database()"))).endswith("_test")
+        try:
+            await s.execute(text(f'CREATE SCHEMA "{schema}"'))
+            await s.execute(text(f'SET LOCAL search_path TO "{schema}"'))
+            await s.execute(text("CREATE TABLE audit_log (action text, target text)"))
+            await s.execute(text("INSERT INTO audit_log VALUES ('hold.charge',' Inv-55 '),"
+                                 "('hold.refund','inv-55'), ('hold.charge_refused','inv-66')"))
+            for _ in range(2):
+                for statement in sql.split(";"):
+                    if statement.strip():
+                        await s.execute(text(statement))
+            assert (await s.scalars(text("SELECT digest FROM hold_reference_keys"))).all() == [
+                hashlib.sha256(b"inv-55").hexdigest()]
+        finally:
+            await s.rollback()

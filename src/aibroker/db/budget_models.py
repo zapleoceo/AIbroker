@@ -27,3 +27,9 @@ class BudgetReservationRow(Base):
     state: Mapped[str] = mapped_column(String(16), nullable=False, default="held", index=True)
     usage_id: Mapped[int | None] = mapped_column(BigInteger)
     fingerprint: Mapped[str | None] = mapped_column(String(64))
+
+
+class HoldReferenceKey(Base):
+    """One opaque deduplication key per successful reconciliation."""
+    __tablename__ = "hold_reference_keys"
+    digest: Mapped[str] = mapped_column(String(64), primary_key=True)

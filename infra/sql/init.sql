@@ -372,3 +372,7 @@ CREATE TABLE IF NOT EXISTS media_dispatch (
   usage_id BIGINT
 );
 CREATE INDEX IF NOT EXISTS ix_media_dispatch_project_id ON media_dispatch(project_id);
+
+CREATE TABLE IF NOT EXISTS hold_reference_keys (
+    digest VARCHAR(64) PRIMARY KEY
+);

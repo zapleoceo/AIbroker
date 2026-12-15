@@ -1,25 +1,22 @@
-"""What an operator must state to close an unknown-outcome hold, and the record of it.
-
-The record is the audit row `hold.charge` / `hold.refund`, written in the same transaction as
-the money, under the budget lock. It holds identifiers and figures only, never free text. Its
-target is the reconciliation number, so one number closes one hold for as long as the row is
-kept (the ordinary audit retention)."""
+"""Validate a confirmation and reserve its normalized number in the settlement transaction.
+The ordinary audit expires. Only a unique SHA-256 digest survives its retention period."""
 from __future__ import annotations
 
+import hashlib
 import re
 from dataclasses import dataclass
 from decimal import Decimal
 from typing import Literal
 
-from sqlalchemy import select
+from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from aibroker.db.budget_models import HoldReferenceKey
 from aibroker.db.engine import get_session
 from aibroker.db.models import AuditLogRow
 from aibroker.services.unknown_holds import Hold, Reason
 
 Action = Literal["charge", "refund"]
-CLOSE_ACTIONS = ("hold.charge", "hold.refund")
 _AMOUNT = re.compile(r"[0-9]{1,9}(\.[0-9]{1,8})?")
 # A number, not text: no spaces, 3-40 characters with a digit, never more than 8 letters in a
 # row, and after a separator every part carries a digit (only a leading prefix may be letters).
@@ -71,6 +68,10 @@ class Confirmation:
     reference: str
 
     @property
+    def digest(self) -> str:
+        return hashlib.sha256(self.reference.lower().encode("ascii")).hexdigest()
+
+    @property
     def evidence(self) -> str:
         return f"{self.reference}: {self.amount:f} USD"
 
@@ -95,23 +96,20 @@ def confirm(action: Action, *, operator: int | None, amount: str, currency: str,
     return Confirmation(action, operator, value, reference)
 
 
-async def _closing_row(s: AsyncSession, confirmed: Confirmation) -> AuditLogRow | None:
-    return (await s.scalars(select(AuditLogRow).where(
-        AuditLogRow.action.in_(CLOSE_ACTIONS),
-        AuditLogRow.target == confirmed.reference.lower()).limit(1))).first()
-
-
 async def check_reference_free(confirmed: Confirmation) -> None:
     """Early refusal, before any side effect; `record` is the authoritative check."""
     async with get_session() as s:
-        if await _closing_row(s, confirmed) is not None:
+        if await s.get(HoldReferenceKey, confirmed.digest) is not None:
             raise HoldRefused(REFERENCE_USED)
 
 
 async def record(s: AsyncSession, hold: Hold, confirmed: Confirmation) -> None:
     """Claim the number and write the evidence. The caller holds the budget lock and moves
     the money in this same transaction: a refusal here rolls everything back."""
-    if await _closing_row(s, confirmed) is not None:
+    claimed = await s.scalar(text(
+        "INSERT INTO hold_reference_keys (digest) VALUES (:digest) "
+        "ON CONFLICT (digest) DO NOTHING RETURNING digest"), {"digest": confirmed.digest})
+    if claimed is None:
         raise HoldRefused(REFERENCE_USED, hold)
     s.add(AuditLogRow(
         actor=f"tg:{confirmed.operator}", action=f"hold.{confirmed.action}",

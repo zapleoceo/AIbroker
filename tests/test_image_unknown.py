@@ -158,24 +158,31 @@ async def test_an_unknown_image_billed_settles_the_hold_as_spend(image_job):
     assert usage[-1].cost_usd == pytest.approx(amount)
     assert key.total_cost_usd == pytest.approx(amount)
     assert key.daily_cost_used_usd == pytest.approx(amount)  # counted once, not twice
-    assert job.error_message.startswith("image outcome resolved: billed (on the Google")
+    assert job.error_message == "image outcome resolved: billed"
     for again in (resolve_unknown_billed, resolve_unknown_without_submission):
         with pytest.raises(MediaUnknown):
             await again(1, 1, "twice")
 
 
-async def test_the_admin_route_settles_a_billed_image(image_job):
+async def test_the_admin_route_settles_a_billed_image(image_job, writable_audit_log):
+    from tests import dash_seed as ds
+
     await job_queue._execute(image_job[0])
     app = FastAPI()
     app.include_router(router, prefix="/admin")
     url, body = "/admin/media/jobs/1/resolve-billed", {"project_id": 1, "evidence": "invoice"}
-    admin = {"X-Admin-Key": get_settings().ADMIN_KEY}
+    admin = {"X-Admin-Key": get_settings().ADMIN_KEY, "Origin": f"https://{get_settings().PUBLIC_HOST}"}
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app),
                                  base_url="http://test") as client:
         assert (await client.post(url, json=body)).status_code in (401, 403, 422)
+        assert (await client.post(url, json=body, headers=admin)).status_code == 401
+        client.cookies.update(ds.cookies())
+        assert (await client.post(url, json=body, headers=admin)).status_code == 422
+        body = {"project_id": 1, "amount": "0.25", "currency": "USD", "reference": "Inv-2"}
         ok = await client.post(url, json=body, headers=admin)
         again = await client.post(url, json=body, headers=admin)
     assert (ok.status_code, ok.json()["reservation_state"]) == (200, "settled")
+    assert ok.json()["cost_usd"] == 0.25
     assert again.status_code == 409
 
 

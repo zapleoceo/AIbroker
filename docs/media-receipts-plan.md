@@ -368,15 +368,13 @@ The budget hold of an `unknown` media job is kept on purpose: the provider may h
 created and billed the video. Only reconciliation releases it. For the case without a
 provider receipt, the operator first confirms read-only on the provider side that no
 such video exists, then calls `POST /admin/media/jobs/{job_id}/resolve-no-submission`
-(`resolve_media_no_submission`, body `MediaNoSubmissionRequest`: `project_id`, and
-`evidence` of 3 to 200 characters). `resolve_unknown_without_submission()` accepts only
-a video or image job in status `error` whose media_dispatch phase is `unknown` and that has no
-`provider_id` and no usage booking. It releases the hold through the ordinary idempotent refund
-(`release_cost`), sets the error to `media outcome resolved: provider confirms no
-submission (<evidence>)` and writes the audit row `media.resolve_no_submission`. An image job never has a provider receipt, so its evidence is that Google did not bill the call; the billed case is `POST /admin/media/jobs/{job_id}/resolve-billed` (see api.md). Without the job row (deleted by retention), both resolvers work from the receipt and the hold alone (`job_allows_resolution`): the receipt's model says what kind of job it was, and the operator's evidence is all there is, since kept provider responses are lost with the row. A job
-with a provider receipt is refused with 409; use the reconcile route above for it.
-It also refuses with 409 and writes the audit row `media.resolve_no_submission_refused`
-when a kept provider response shows an accepted submission (a `video_id`, or a 2xx `POST`),
-when the hold's API key no longer exists, or when the hold is not bound to this job and
-key. It re-checks the job and the receipt under row locks both before and after releasing
-the hold.
+(`resolve_media_no_submission`) with [operator confirmation](budget-reservations.md#operator-input).
+The matching image-only charge path is `resolve_media_billed`.
+Both require the admin key, a live owner session, same-origin headers and a
+`MediaResolution` body with project id, amount, currency and line reference.
+The old free-text evidence body returns 422 for an authenticated operator.
+A missing or invalid credential returns 401, and a foreign origin returns 403.
+Ineligible holds, invalid amounts and reference reuse return 409.
+The receipt and the reservation survive job retention. The receipt model
+must still identify an eligible job. A stored provider reference or retained
+acceptance response blocks resolution. The job exposes only the outcome.
