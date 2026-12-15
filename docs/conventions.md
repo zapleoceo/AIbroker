@@ -64,7 +64,7 @@ src/aibroker/
     live.py            /v1/live (WebSocket) — live_endpoint
     jobs_control.py    GET /v1/jobs?label.k=v + /v1/jobs/{id}/cancel + /v1/jobs/cancel
     admin.py           /admin/* (X-Admin-Key)
-    dashboard*.py      /login + /dashboard + /dashboard/* (split: dashboard.py + dashboard_assets/data/render/scopes.py)
+    dashboard*.py      /login + /dashboard + /dashboard/* (templates and static files in web/)
     dashboard_holds.py /dashboard/holds page + POST /dashboard/holds/{ref}/charge and /refund: holds_page, charge_hold, refund_hold
   telemetry/
     audit.py           append-only audit_log writer
@@ -120,14 +120,14 @@ split.
 
 ## Dashboard timestamps
 
-- Every timestamp shown in the dashboard is rendered server-side as **UTC** inside
-  `_ts_span(dt, tf)` → `<span class="ts" data-utc="…Z" data-tf="…">UTC fallback</span>`.
-- The dashboard JS (`_DASHBOARD_JS`) rewrites each `span.ts[data-utc]` into the
-  **viewer's** local timezone (`toLocaleString`) on load, so the operator reads
-  times in their own zone, not the server's. No-JS falls back to the UTC text;
-  the raw UTC stays in the span's `title`.
+- Every timestamp shown in the dashboard is rendered server-side as **UTC** by
+  `time_tag(dt, fmt)` (`web/format.py`) as
+  `<time class="ts" datetime="…Z" data-tf="…">UTC fallback</time>`.
+- The dashboard JS (`web/static/js/app.js`) rewrites each `time.ts[datetime]` into the
+  **viewer's** local timezone on load, so the operator reads times in their own zone, not the
+  server's. No-JS falls back to the UTC text; the raw UTC stays in the element's `title`.
 - Naive-UTC datetimes (as stored) get a trailing `Z` so `new Date` parses them as
-  UTC, not local. `data-tf` (`hm`/`mdhm`/`mdhms`) mirrors the JS `F` format map.
+  UTC, not local. `data-tf` (`hm`/`mdhm`/`mdhms`/`full`) names the format.
 - Day-bucketed figures ("today", the selected range, per-key quota bars) also
   align to the **viewer's** calendar day: the JS sets an `aib_tz` cookie
   (`Intl…timeZone`) and reloads once on first visit; the server resolves it via
