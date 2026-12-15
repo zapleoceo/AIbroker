@@ -304,6 +304,16 @@ Preserve the table across rollbacks. Previously purged references cannot be
 recovered from the audit. An invoice covering multiple calls needs distinct
 line references.
 
+**Upgrade boundary.** The old `media.resolve_no_submission` and
+`media.resolve_billed` events used free-form evidence and a job id as target.
+Neither field is a canonical reference. Migration 036 only imports structured
+`hold.charge` and `hold.refund` targets. Before enabling settlement, the operator
+must identify any historical reconciliation numbers that remain eligible for
+reuse and reserve their normalized digests. Never derive them by parsing
+free text or copying a job id. If a number cannot be established, keep
+settlement disabled until the operator defines the eligible period.
+The read-only dashboard has no migration prerequisite.
+
 Both admin resolution routes now require the admin key and a live signed
 owner cookie verified by `require_named_owner`, including the same origin
 and logout checks as the dashboard. The JSON `MediaResolution` contract

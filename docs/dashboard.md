@@ -51,7 +51,7 @@ The overview and the detail page both call `list_holds` in
 The GET request reads only local data. Reconciliation and settlement are
 separate operations. See the operator requirements below.
 
-## Actions (POST, owner session or X-Admin-Key; unchanged semantics)
+## Actions (POST)
 
 `/dashboard/keys/create|{id}/edit|{id}/disable|{id}/delete`,
 `/dashboard/projects/create|{id}/edit|{id}/delete`. New: `/dashboard/keys/{id}/test`
