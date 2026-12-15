@@ -351,7 +351,9 @@ broker finishes its fallback chain). See `docs/api.md`.
   `Idempotency-Key` skips the in-flight dedup: an existing job for the same
   `(project, key)` is returned (`replayed`), a different payload raises
   `IdempotencyConflict` (409), and a lost insert race on the partial unique index
-  returns the winner. Cancel lives in `services/job_control.py`
+  returns the winner. Keyless submits (the in-flight dedup) are atomic on PostgreSQL too:
+  a transaction-level advisory lock on `payload_hash` serialises their look-and-insert.
+  Cancel lives in `services/job_control.py`
   (`POST /v1/jobs/{id}/cancel`, `POST /v1/jobs/cancel`): a `pending` row becomes the new
   terminal status `cancelled` under `SELECT … FOR UPDATE` (so it is either cancelled or
   claimed, never both); a `running` row only gets `cancel_requested`. `run_chat` takes a

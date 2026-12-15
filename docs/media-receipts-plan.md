@@ -13,7 +13,7 @@ API or a claim of provider-side exactly-once execution. Vivix remains disabled.
   bytes into the response; speech_service does not persist an artifact or receipt.
 - `routes/proxy.py:video_submit` accepts Idempotency-Key, but uses it only for the
   disabled Vivix branch. Gemini calls submit_job without forwarding that key.
-  In-flight payload dedup is best-effort, time-limited and not durable replay.
+  In-flight payload dedup is atomic on PostgreSQL (advisory lock on the payload hash), time-limited and not durable replay.
 - Known video job IDs can already be polled: `deep_jobs.get_job` filters by both
   job ID and project ID, and completed jobs expose stored video_base64. The gap
   is recovering a lost submit response by key, not absence of all video lookup.

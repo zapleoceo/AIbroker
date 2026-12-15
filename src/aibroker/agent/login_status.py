@@ -20,7 +20,6 @@ from aibroker.db.models import AgentLoginStatusRow, AgentRunEventRow, AgentRunRo
 
 # The worker probes every AGENT_LOGIN_PROBE_S (5 min); four missed probes = the worker is silent.
 STALE_AFTER = timedelta(minutes=20)
-PROVIDER_CAPABILITY = {provider: cap for cap, provider in CAPABILITY_PROVIDER.items()}
 
 OK, LOGGED_OUT, BROKEN, STALE, UNKNOWN = "ok", "logged_out", "broken", "stale", "unknown"
 DOWN_STATES = frozenset({LOGGED_OUT, BROKEN})
