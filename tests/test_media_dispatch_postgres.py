@@ -35,7 +35,7 @@ async def test_real_stale_reclaim_quarantines_pre_post_crash(media_job):
 
 
 async def test_migration_031_from_prior_schema_quarantines_only_legacy_gemini():
-    sql = (Path(__file__).resolve().parents[1] / "infra/sql/migrations/031_media_dispatch.sql").read_text()
+    sql = (Path(__file__).resolve().parents[1] / "infra/sql/migrations/031_media_dispatch.sql").read_text(encoding="utf-8")
     source = "\n".join(line for line in sql.splitlines() if not line.lstrip().startswith("--"))
     schema = "media_upgrade_" + uuid4().hex
     async with get_session() as session:

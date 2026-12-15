@@ -59,6 +59,9 @@ JOBS_CHANNEL = "aib_jobs"
 # pending/running jobs dedup — a done/error job never does: after a failure the
 # client may legitimately want a retry.
 _DEDUP_WINDOW_S = 30 * 60
+# Two-int advisory lock of the keyless dedup: (namespace, payload hash). subscription_primary
+# holds namespace 0x5B5C.
+_DEDUP_LOCK_NAMESPACE = 0x5B5D
 
 # Flips False the first time the dedup lookup hits a missing payload_hash
 # column (code deployed before migration 010 was applied) — degrade to plain
@@ -167,32 +170,36 @@ async def replayed_job_id(project_id: int, key: str, phash: str) -> int | None:
     return hit[0]
 
 
+async def _select_inflight(
+    s: AsyncSession, project_id: int, capability: str, phash: str
+) -> int | None:
+    """id of the newest identical pending/running job inside the dedup window, or None."""
+    cutoff = datetime.now(UTC).replace(tzinfo=None) - timedelta(seconds=_DEDUP_WINDOW_S)
+    return (await s.execute(
+        select(DeepJobRow.id)
+        .where(
+            DeepJobRow.project_id == project_id,
+            DeepJobRow.capability == capability,
+            DeepJobRow.payload_hash == phash,
+            DeepJobRow.status.in_(("pending", "running")),
+            DeepJobRow.created_at > cutoff,
+        )
+        .order_by(DeepJobRow.created_at.desc())
+        .limit(1)
+    )).scalars().first()
+
+
 async def _find_inflight_duplicate(
     project_id: int, capability: str, phash: str
 ) -> int | None:
-    """id of an identical pending/running job inside the dedup window, or None.
-
-    Best-effort, not a uniqueness constraint: two truly simultaneous identical
-    submits can still both insert — fine, the target is the serial resubmit
-    storm, not a race window of milliseconds."""
+    """The lock-free first look, which answers a serial resubmit without writing. A miss is
+    not final: `submit_job_ex` looks again under `_lock_identical_submits`."""
     global _dedup_available
     if not _dedup_available:
         return None
-    cutoff = datetime.now(UTC).replace(tzinfo=None) - timedelta(seconds=_DEDUP_WINDOW_S)
     try:
         async with get_session() as s:
-            return (await s.execute(
-                select(DeepJobRow.id)
-                .where(
-                    DeepJobRow.project_id == project_id,
-                    DeepJobRow.capability == capability,
-                    DeepJobRow.payload_hash == phash,
-                    DeepJobRow.status.in_(("pending", "running")),
-                    DeepJobRow.created_at > cutoff,
-                )
-                .order_by(DeepJobRow.created_at.desc())
-                .limit(1)
-            )).scalars().first()
+            return await _select_inflight(s, project_id, capability, phash)
     except (ProgrammingError, OperationalError) as e:
         # Missing column = migration 010 not applied yet. The deploy must not
         # 500 over that — disable dedup until the operator runs the migration.
@@ -203,6 +210,24 @@ async def _find_inflight_duplicate(
             "(dedup stays off until process restart)", e,
         )
         return None
+
+
+async def _lock_identical_submits(s: AsyncSession, phash: str) -> None:
+    """Make the keyless "look, then insert" atomic: identical submits (the hash covers project,
+    capability and payload) take turns until this transaction ends. A transaction-level advisory
+    lock is safe under transaction pooling. Taken before any row lock, so it cannot deadlock
+    with the writers of the project row. No-op on SQLite (tests only)."""
+    if s.bind.dialect.name == "postgresql":
+        await s.execute(text("SELECT pg_advisory_xact_lock(:ns, hashtext(:h))"),
+                        {"ns": _DEDUP_LOCK_NAMESPACE, "h": phash})
+
+
+def _joined(project_id: int, capability: str, job_id: int) -> SubmitOutcome:
+    """An identical request is already in flight: hand back its id, so the client's own
+    resubmit storm polls ONE job (no new row, no charge, no dispatcher wake-up)."""
+    log.info("dedup: project=%s %s resubmitted in-flight job %s — returning it",
+             project_id, capability, job_id)
+    return SubmitOutcome(job_id, False)
 
 
 async def _notify_dispatcher(s: AsyncSession) -> None:
@@ -267,7 +292,9 @@ async def submit_job_ex(
 
     `idempotency_key` (unique per project): the same key + payload returns the existing job
     (replayed=True), a different payload raises IdempotencyConflict, and the legacy in-flight
-    payload dedup is OFF for that request. `trace_id`/`labels` are stored on the row only.
+    payload dedup is OFF for that request. Without a key, identical submits inside the dedup
+    window get one job, concurrent ones included (PostgreSQL). `trace_id`/`labels` are stored
+    on the row only.
 
     `charge_request` (implied by `keyed_admission`) spends one unit of the project's
     lifetime request cap in the INSERT's transaction: a replay or deduplicated submit is
@@ -303,14 +330,15 @@ async def submit_job_ex(
     else:
         existing = await _find_inflight_duplicate(project.id, capability, phash)
         if existing is not None:
-            # Identical request already in flight — hand back its id (the client's
-            # own resubmit storm now polls ONE job) and don't wake the dispatcher.
-            log.info("dedup: project=%s %s resubmitted in-flight job %s — returning it",
-                     project.id, capability, existing)
-            return SubmitOutcome(existing, False)
+            return _joined(project.id, capability, existing)
     if _dedup_available or idempotency_key:
         try:
             async with get_session() as s:
+                if not idempotency_key:   # two submits can both have missed above: look again
+                    await _lock_identical_submits(s, phash)
+                    existing = await _select_inflight(s, project.id, capability, phash)
+                    if existing is not None:
+                        return _joined(project.id, capability, existing)
                 row = DeepJobRow(project_id=project.id, capability=capability,
                                   status="pending", request=request,
                                   payload_hash=phash, trace_id=trace_id, labels=labels,

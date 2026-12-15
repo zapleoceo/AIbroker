@@ -212,6 +212,8 @@ async def create_run(
         hit = await _find_by_idempotency(project.id, idempotency_key) if idempotency_key else None
         if hit is None:
             raise
+        if hit[1].payload_hash != phash:
+            raise RunConflict("idempotency_key already used with a different payload") from None
         return hit[0].run_id, False
     return run_id, True
 
