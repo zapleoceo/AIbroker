@@ -42,6 +42,12 @@ amount and next step. It excludes running and pending jobs. After 72 hours
 the label changes to “estimate / not reconciled”. A missing Vivix job date
 also gets this label. The reservation continues to count toward limits.
 
+The overview and the detail page both call `list_holds` in
+`services/unknown_holds.py`. For each `Hold` with a provider receipt,
+`reference_state` checks the saved job, project and key. It returns
+`reconcile_next` guidance when reconciliation is available or an
+`undetermined` explanation with the remaining options.
+
 This page only reads local data. It cannot submit a call, start reconciliation,
 charge or release funds. For a provider receipt it shows whether the existing
 reconciliation route is available. Otherwise it explains what prevents the
