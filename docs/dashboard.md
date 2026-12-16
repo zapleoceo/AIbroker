@@ -37,7 +37,8 @@ Language is applied client-side: `data-i18n` elements (`t()`, `tn()`) carry `dat
 
 The **Управление** view at `https://my.zapleo.com` embeds the same full owner pages.
 Sign in separately at AIbroker first. The console supplies section navigation. Inside
-the frame, the dashboard uses Russian without changing the standalone language.
+the frame, the dashboard uses Russian without changing the standalone language. On small
+phones the four project tabs use two rows so settings stay visible.
 Forms still post to AIbroker with its owner cookie, CSRF checks and audit. Only the
 fixed active navigation key is returned to the console on `aib:section?`. No project
 ID, URL, form value or credential crosses the message channel. See security.md for
