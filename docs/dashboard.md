@@ -14,6 +14,12 @@ templates; `build_env` builds the Jinja environment; formatters live in web/form
 
 ## Pages (left rail on desktop, bottom tab bar + "More" sheet on phones)
 
+The standalone project list opens the native limits editor at
+`https://my.zapleo.com/#broker-admin` through an explicit link. It sends no
+referrer or project details. The link stays hidden in an embedded page and
+while a newly generated key is visible. The existing forms and landing page
+remain available during migration.
+
 | Page | Route | Notes |
 |---|---|---|
 | Overview | `/dashboard` (`overview`) | KPI strip with sparklines and delta vs previous period, stacked usage-by-model chart (spend/calls), "needs attention" list, provider health grid, top projects, job queue summary whose tiles link to the filtered Requests page |
@@ -35,15 +41,12 @@ Language is applied client-side: `data-i18n` elements (`t()`, `tn()`) carry `dat
 
 ## Owner usage
 
-The **Управление** view at `https://my.zapleo.com` embeds the same full owner pages.
-Sign in separately at AIbroker first. The console supplies section navigation. Inside
-the frame, the dashboard uses Russian without changing the standalone language. On small
-phones the four project tabs use two rows so settings stay visible. Links to
-the API reference and public site open separately from the embedded dashboard.
-Forms still post to AIbroker with its owner cookie, CSRF checks and audit. Only the
-fixed active navigation key is returned to the console on `aib:section?`. No project
-ID, URL, form value or credential crosses the message channel. See security.md for
-the exact framing policy.
+The **Управление** view uses the owner's console session for project limits.
+The console server reads projects and sends confirmed limit changes through
+the scoped management API described in api.md. It never embeds the dashboard.
+Other operations still open the standalone owner pages, which retain their
+Broker session, CSRF checks and audit. The older frame protocol remains
+available for compatible clients under the restrictions in security.md.
 
 `GET /dashboard/usage` returns an aggregate for the signed-in owner. It
 uses the same live session and revocation checks as the dashboard.
