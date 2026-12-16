@@ -12,6 +12,7 @@ from markupsafe import Markup
 from aibroker import __version__
 from aibroker.web import format as fmt
 
+CONSOLE_ORIGIN = "https://my.zapleo.com"
 WEB_DIR = Path(__file__).parent
 TEMPLATE_DIR = WEB_DIR / "templates"
 STATIC_DIR = WEB_DIR / "static"
@@ -88,4 +89,8 @@ def render_html(name: str, **ctx: Any) -> str:
 
 
 def render(name: str, *, status_code: int = 200, **ctx: Any) -> HTMLResponse:
-    return HTMLResponse(render_html(name, **ctx), status_code=status_code, headers=NO_STORE)
+    headers = NO_STORE.copy()
+    if ctx.get("console_frame"):
+        headers["Content-Security-Policy"] = f"frame-ancestors {CONSOLE_ORIGIN}"
+        ctx["console_origin"] = CONSOLE_ORIGIN
+    return HTMLResponse(render_html(name, **ctx), status_code=status_code, headers=headers)

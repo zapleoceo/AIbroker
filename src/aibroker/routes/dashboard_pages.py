@@ -80,13 +80,20 @@ async def _guard(request: Request) -> Response | None:
     request gets HX-Redirect instead, so the login page is not swapped into a
     drawer."""
     try:
-        await require_owner_session(request)
+        owner = await require_owner_session(request)
     except StoreUnavailable:
         raise                   # 503 in plain text: a redirect to /login would hide why
     except HTTPException:
         if request.headers.get("hx-request"):
             return Response(status_code=204, headers={"HX-Redirect": "/login"})
         return RedirectResponse("/login", status_code=303)
+    # Fetch metadata selects presentation only. CSP verifies the entire ancestor chain.
+    # The admin-key fallback (actor 0) never opts in, even with browser-like headers.
+    request.state.console_frame = (
+        bool(owner.user_id)
+        and request.headers.get("sec-fetch-dest") == "iframe"
+        and request.headers.get("sec-fetch-site") in {"same-site", "same-origin"}
+    )
     return None
 
 
@@ -104,6 +111,7 @@ def _ctx(request: Request, active: str, title: tuple[str, str], *,
          **extra: Any) -> dict[str, Any]:
     flash = request.query_params.get("flash", "")
     ctx: dict[str, Any] = {
+        "console_frame": getattr(request.state, "console_frame", False),
         "active": active, "nav": NAV, "title": title, "version": __version__,
         "assets_version": ASSETS_VERSION,
         "flash": flash[1:] if flash.startswith("!") else flash,

@@ -78,6 +78,10 @@ img, svg { max-width: 100%; }
 .content { padding: 24px 28px 56px; width: 100%; max-width: 1400px; margin: 0 auto; display: grid; gap: 20px; }
 
 .tabbar { display: none; }
+/* The host supplies section navigation. Drawers and forms stay in this document. */
+[data-console] .app { grid-template-columns: minmax(0, 1fr); }
+[data-console] .rail, [data-console] .tabbar { display: none; }
+[data-console] .content { padding: 16px clamp(12px, 3vw, 28px) 28px; min-width: 0; }
 @media (max-width: 860px) {
   .app { grid-template-columns: minmax(0, 1fr); }
   .rail { display: none; }

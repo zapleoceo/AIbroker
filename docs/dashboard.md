@@ -35,6 +35,14 @@ Language is applied client-side: `data-i18n` elements (`t()`, `tn()`) carry `dat
 
 ## Owner usage
 
+The **Управление** view at `https://my.zapleo.com` embeds the same full owner pages.
+Sign in separately at AIbroker first. The console supplies section navigation. Inside
+the frame, the dashboard uses Russian without changing the standalone language.
+Forms still post to AIbroker with its owner cookie, CSRF checks and audit. Only the
+fixed active navigation key is returned to the console on `aib:section?`. No project
+ID, URL, form value or credential crosses the message channel. See security.md for
+the exact framing policy.
+
 `GET /dashboard/usage` returns an aggregate for the signed-in owner. It
 uses the same live session and revocation checks as the dashboard.
 `owner_usage_report` delegates to `owner_usage` in `services/owner_usage.py`.
