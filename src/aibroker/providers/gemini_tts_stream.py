@@ -51,13 +51,13 @@ def _field(value: Any) -> str:
     return "".join(ch for ch in str(value) if ch.isalnum() or ch in "-_.")[:FIELD_CHARS]
 
 
-def error_text(status: int, body: str) -> str:
-    """`gemini-tts error code <status>: STATUS reason=… quotaId=… limit=… retryDelay=…`.
+def error_text(status: int, body: str, what: str = "gemini-tts") -> str:
+    """`<what> error code <status>: STATUS reason=… quotaId=… limit=… retryDelay=…`.
 
     Identifiers only, never Google's message: the text reaches logs and usage rows. The
     reason of a bad credential (`API_KEY_INVALID`…) adds `invalid api key`, so the shared
     classifier sees an auth failure and the key is taken out as on every other lane."""
-    head = f"gemini-tts error code {int(status)}"
+    head = f"{what} error code {int(status)}"
     try:
         error = json.loads(body).get("error") or {}
     except (ValueError, AttributeError):

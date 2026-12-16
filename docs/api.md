@@ -88,6 +88,7 @@ adaptive cooldowns), so a CDN/browser must never cache a snapshot.
 | `POST` | `/v1/decisions` | `DecisionRequest` | `DecisionResponse` (**sync**, typed choice — see below) |
 | `POST` | `/v1/speech` | `SpeechRequest` (+ `key_tier`) | `SpeechResponse` (**sync**, text → WAV audio as base64 — see below) |
 | `POST` | `/v1/speech/stream` | `SpeechRequest` (+ `key_tier`) | raw PCM `audio/l16;rate=24000;channels=1` in chunks as generated (**streamed**, `X-Audio-Rate: 24000` — see below) |
+| `POST` | `/v1/voice/reply` | `VoiceReplyRequest` | `VoiceReplyResponse` (**sync**, one short spoken reply for a live call; paid gemini only, hard timeout — see below) |
 | `POST` | `/v1/video/jobs` | `VideoJobRequest` (+ `key_tier`) | `JobSubmitResponse` (**async** — `202` + `job_id`, poll `GET /v1/jobs/{id}`; clip as `video_base64`, see below) |
 | `POST` | `/v1/images/jobs` | `ImageJobRequest` (+ `key_tier`) | `202` `{job_id, status: "pending", poll_url, poll_after_s: 5, trace_id, labels}` (**async** — poll `GET /v1/jobs/{id}`; image as `image_base64`, see `/v1/images/jobs` below) |
 | `WebSocket` | `/v1/live` | `LiveStart` + audio/text frames | streaming audio + transcript — see below |
@@ -884,6 +885,48 @@ POST /v1/speech/stream
   stop the live calls and the other models the key carries. The free tier's per-minute quota still cools the
   whole key. Error texts carry only Google's status, reason, quota id, limit and retry delay
   (`gemini_tts_stream.error_text`), never its message.
+
+### `/v1/voice/reply` — the text of a spoken reply in a live call (2026-12-13)
+
+**Off by default: `VOICE_REPLY_ENABLED=false` answers `404 voice reply is not enabled` before anything is
+admitted, reserved or asked.** It is turned on only when SIM's cloned voice in calls is released.
+
+The narrow sync exception to the async chat lane (`services/voice_reply.py`, `routes/voice_reply.py`,
+`providers/gemini_voice_reply.py`). A phone call needs the text of her reply in about half a second:
+through `/v1/jobs` (litellm) `gemini-3.5-flash-lite` took 1.0-1.65 s on a 30k-char call system, the raw
+`generateContent` with the least thinking the model accepts (`thinking_level`: `minimal` up to 3.6, `low`
+from 3.7) 0.45-0.73 s (measured 2026-12-13).
+
+```json
+POST /v1/voice/reply
+{"system": "<persona + call rules>", "turns": [{"role": "user", "text": "Привет! Как дела?"}],
+ "model": "gemini-3.5-flash-lite", "max_tokens": 200, "workflow": "sim-call-reply"}
+```
+
+- **Body (`VoiceReplyRequest`):** `system` 1-60 000 chars; `turns` 1-60 of `{role: user|model, text}`
+  (`text` ≤ 2 000 chars); `model` a gemini chat model (`gemini-3.5-flash-lite` by default; another provider's
+  model is `400`); `max_tokens` 16-400 (default 200); `workflow`.
+- **Answer (`VoiceReplyResponse`):** `{text, model, tokens_in, tokens_out, cost_usd, latency_ms, request_id}`;
+  `text` without thought parts.
+- **Keys and money:** PAID gemini keys with scope `llm:chat` only, one attempt per key through
+  `services/attempt.py` (reservation, caps, usage row, key penalties as on every lane), no other provider,
+  `VOICE_REPLY_TIMEOUT_S` = 4 s per attempt and `VOICE_REPLY_TOTAL_S` = 5 s for the whole walk (every
+  attempt gets the time left of it, none starts with less than `MIN_ATTEMPT_S` = 0.5 s). Cost:
+  `estimate_llm_cost` on Google's usage (thoughts counted as output).
+- **Hang-up.** The walk runs in its own task, awaited shielded: a request cancelled because the caller hung
+  up (or a shutdown) does not cancel the attempt mid-call — it ends on its own deadline and books what Google
+  answered once, through `services/attempt.py`. The caller leaving is seen two ways: the request is cancelled, or —
+  under a real server, which does not cancel a non-streaming handler — the route's watcher gets the ASGI
+  `http.disconnect` after the body; both set the walk's `gone` event. Each attempt's call checks `gone` and
+  the time left RIGHT BEFORE it asks the provider (after the key pick and the reservation, which may both
+  take time): a caller gone or less than `MIN_ATTEMPT_S` left raises `Abandoned` (a BaseException), so
+  `run_attempt` releases the reservation, books nothing and penalizes no key; the walk ends with the
+  category `client_gone` (`GONE`) or `timeout` (`TIMED_OUT`). A failure of the attempt already in flight
+  is booked once and no other key is tried.
+- **Errors** carry a fixed text only, never Google's: `403` without `llm:chat`; `422` invalid body; `400` a
+  pin gemini does not serve; `503` no paid key for the model now; `502` `voice reply failed: <category>`
+  (`rate_limited`, `budget`, `provider_error`, `timeout`, `client_gone`; `VoiceReplyFailed.reason`). The caller (SIM) answers with
+  the live model's own voice on any failure, so failures are meant to be fast.
 
 ### `/v1/speech/jobs` — queued text to speech
 

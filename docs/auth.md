@@ -83,7 +83,7 @@ Defined in `projects.allowed_scopes` (JSON array of strings).
 
 | Scope | Meaning |
 |---|---|
-| `llm:chat` | `/v1/jobs?capability=chat:*` (+ `structured`/`prefilter`/`translate`) access |
+| `llm:chat` | `/v1/jobs?capability=chat:*` (+ `structured`/`prefilter`/`translate`) access; `/v1/voice/reply` (sync spoken reply of a live call) |
 | `llm:embed` | `/v1/embed` access — any provider |
 | `llm:vision` | `capability=vision` access; also required for any `image_url` block on `/v1/jobs` (any capability) or `/v1/deep`; also for `video_url` and video or PDF `file` blocks (2026-11-21) |
 | `llm:edit` | `capability=chat:edit` — reserved edit/coach lane |

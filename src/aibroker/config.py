@@ -82,6 +82,9 @@ class Settings(BaseSettings):
     GEMINI_ASR_TIMEOUT_S: float = 60.0
     # Gemini TTS (/v1/speech): a voice note of a few sentences renders in ~3-10 s.
     GEMINI_TTS_TIMEOUT_S: float = 60.0
+    # POST /v1/voice/reply (SIM's cloned voice in calls): off until it is released on purpose,
+    # so the route answers 404 and nothing is spent (Dot #9631).
+    VOICE_REPLY_ENABLED: bool = False
     ASYNC_SPEECH_ADMISSION_ENABLED: bool = False  # turn on only once all job workers understand speech
     # Gemini Omni video (/v1/video/jobs): ONE ceiling for the whole generation: the
     # create call, waiting for the hosted file to become ACTIVE, and the download.
