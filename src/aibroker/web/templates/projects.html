@@ -12,6 +12,9 @@
 <div class="section-title">
   <p>{{ t(cards|length ~ " project(s) · spend and activity for the selected period; the bar is today's spend against the daily cap.", "Проектов: " ~ cards|length ~ " · расходы и активность за период; полоса — сегодняшние расходы относительно дневного лимита.") }}</p>
   <div class="row">
+    {% if not console_frame and not new_key %}
+    <a class="btn" href="https://my.zapleo.com/#broker-admin" rel="noreferrer">{{ m.icon("link") }}{{ t("Limits in the console", "Лимиты в пульте") }}</a>
+    {% endif %}
     {% if n_signup %}
     {% if only_signup %}<a class="chip info plain" href="/dashboard/projects?{{ rng.qs }}" aria-pressed="true">{{ t("self-signup only", "только self-signup") }} ({{ n_signup }}) ×</a>
     {% else %}<a class="chip plain" href="/dashboard/projects?{{ rng.qs }}&amp;signup=1" aria-pressed="false">{{ t("filter: self-signup", "фильтр: self-signup") }} ({{ n_signup }})</a>{% endif %}

@@ -18,6 +18,15 @@ FRAME = {"Sec-Fetch-Dest": "iframe", "Sec-Fetch-Site": "same-site"}
 HOST = "https://my.zapleo.com"
 
 
+def test_projects_link_to_console_has_no_project_or_session_data():
+    link = f'href="{HOST}/#broker-admin" rel="noreferrer"'
+    path = "/dashboard/projects"
+    assert link in ds.get(client, path + "?range=all").text
+    assert link not in ds.get(client, path, headers=FRAME).text
+    assert link not in client.get(path, follow_redirects=False).text
+    assert link not in client.get("/").text
+
+
 def test_frame_is_owner_only_and_limited_to_full_pages():
     ds.seed(ds.project(name="Demo"))
     path = "/dashboard/projects"
