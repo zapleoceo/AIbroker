@@ -17,9 +17,9 @@
   <section class="card card-pad stack">
     <h2>{{ t("Links", "Ссылки") }}</h2>
     <div class="stack-sm">
-      <a class="btn" href="/docs">{{ m.icon("link") }}{{ t("API reference (Swagger)", "Справочник API (Swagger)") }}</a>
+      <a class="btn" href="/docs"{% if console_frame %} target="_blank" rel="noopener noreferrer"{% endif %}>{{ m.icon("link") }}{{ t("API reference (Swagger)", "Справочник API (Swagger)") }}</a>
       <a class="btn" href="/v1/health" target="_blank" rel="noopener">{{ m.icon("activity") }}{{ t("Provider health page", "Страница статуса провайдеров") }}</a>
-      <a class="btn" href="/">{{ m.icon("link") }}{{ t("Public landing page", "Публичная страница") }}</a>
+      <a class="btn" href="/"{% if console_frame %} target="_blank" rel="noopener noreferrer"{% endif %}>{{ m.icon("link") }}{{ t("Public landing page", "Публичная страница") }}</a>
       <a class="btn" href="/dashboard/audit">{{ m.icon("shield") }}{{ t("Audit log", "Журнал аудита") }}</a>
     </div>
   </section>

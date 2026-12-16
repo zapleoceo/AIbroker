@@ -33,6 +33,9 @@ def test_frame_is_owner_only_and_limited_to_full_pages():
     ):
         assert response.headers["content-security-policy"] == default
         assert "data-console=" not in response.text
+    settings = ds.get(client, "/dashboard/settings", headers=FRAME)
+    for link in ("/docs", "/"):
+        assert f'href="{link}" target="_blank" rel="noopener noreferrer"' in settings.text
     for url, site in ((path, "same-site"), (path + "/1?tab=settings", "same-origin")):
         page = ds.get(client, url, headers={**FRAME, "Sec-Fetch-Site": site})
         assert page.status_code == 200
