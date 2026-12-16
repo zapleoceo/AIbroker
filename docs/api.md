@@ -1619,3 +1619,25 @@ Pages and their filters are described in [dashboard.md](dashboard.md) and
 | — | project page breakdown cards | Long workflow and model names are truncated with an ellipsis; hover shows the full name (2026-09-26 — `sinhrm.candidate_screening` pushed the workflow sparklines past the tile edge). Fixed table layout in `.brk-card-split` / `.brk-card-models`. |
 | `GET` | `/dashboard/projects/{id}` | Drill-down: one project's usage, models, keys and settings tabs |
 
+## Owner console project management
+
+The server-only routes in `routes/management.py` are independent of dashboard cookies,
+project keys and admin access. `console_projects` serves `GET /management/projects` with
+`projects:read`. `management_projects` returns the project ID, name, active flag, daily
+and monthly USD caps, total request cap, used request count and a version. Responses
+are not cached. The counter can change while the user edits the limits.
+
+`console_limits` serves `PATCH /management/projects/{project_id}/limits` with
+`limits:write`. Send a `LimitsPatch` containing the last version and one or more
+of `daily_cost_cap_usd`, `monthly_cost_cap_usd` and `total_request_cap`.
+Only non-negative finite amounts and integer counts up to 2147483647 are accepted.
+Zero is a limit. Null removes a limit and requires `confirm_clear` set to true.
+Omitted fields and the used counter are preserved. `update_project_limits` locks
+the row, checks the version and commits each effective change with a single
+`project.edit` audit event. The response is the updated project.
+
+A missing configuration or failed transaction gives 503. Bad credentials give 401,
+missing scope 403, absent project 404, stale version 409 and invalid changes 422.
+After a conflict or uncertain response, reload before explicitly retrying.
+See the server-only setup in [deploy-ops](deploy-ops.md).
+

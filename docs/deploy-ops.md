@@ -1412,3 +1412,19 @@ including startup and the normal five-second loop; a hung attempt produces no fr
 
 This evidence does not guarantee instantaneous revocation. Verify the whole serving fleet
 (every API and worker process) before relying on account-only policy changes.
+
+## Optional console management
+
+Disabled by default. Only the API container receives `CONSOLE_MANAGEMENT_KEY_SHA256`
+and `CONSOLE_MANAGEMENT_SCOPES`. After a separate access grant, provision a dedicated
+32-byte random value encoded as 64 lowercase hex characters to the console server.
+Set the API digest to the lowercase SHA-256 hex of that ASCII string without a newline.
+The console sends the original string in `X-Console-Key` over HTTPS. Never use the
+project key or admin key, log this header or expose the credential to a browser.
+
+Set only the approved scopes as a comma-separated list. `projects:read` lists
+projects. `limits:write` allows edits. Empty or unrecognized scopes disable access.
+Verify an uncredentialed GET is rejected and check the list through the authorized
+console. Test changes on fixtures only. To disable, unset the digest and scopes,
+recreate the API container and verify GET returns 503. No schema migration or
+dashboard change is required. Never restore counters or limits from a deployment backup.
