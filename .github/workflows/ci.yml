@@ -38,7 +38,7 @@ jobs:
         group: [1, 2, 3]   # same 3-way split as deploy.yml; each leg has its own Postgres
     services:
       postgres:
-        image: postgres:16
+        image: mirror.gcr.io/library/postgres:16
         env:
           POSTGRES_USER: postgres
           POSTGRES_PASSWORD: postgres
