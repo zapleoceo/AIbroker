@@ -257,6 +257,9 @@ class Settings(BaseSettings):
     # understand both formats either way (docs/agent-runs.md, migration 025).
     AGENT_FILES_IN_TABLE: bool = False
 
+    # Production Compose enables the cutover. Local tools can exercise the rollback.
+    CONSOLE_ONLY_HTML: bool = False
+
     # Host
     PUBLIC_HOST: str = "aib.zapleo.com"
 

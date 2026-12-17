@@ -14,7 +14,7 @@ PAGE = "/dashboard/holds"
 
 @router.get(PAGE)
 async def holds_page(request: Request) -> Response:
-    if (r := await _guard(request)):
+    if (r := await _guard(request, console="usage")):
         return r
     holds = await list_holds()
     return render("holds.html", **_ctx(request, "holds", ("Unknown holds", "Неясные холды")),

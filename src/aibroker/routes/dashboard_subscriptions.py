@@ -58,7 +58,7 @@ def _back(flash: str, anchor: str = "") -> RedirectResponse:
 
 @router.get(PAGE)
 async def subscriptions_page(request: Request) -> Response:
-    if (r := await _guard(request)):
+    if (r := await _guard(request, console="pool")):
         return r
     now = datetime.now(UTC).replace(tzinfo=None)
     accounts = []
