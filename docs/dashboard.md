@@ -1,5 +1,23 @@
 # Admin dashboard (UI)
 
+## Production entry point
+
+Compose enables `CONSOLE_ONLY_HTML=1`. The owner UI lives at [the console](https://my.zapleo.com/#broker-admin).
+Old HTML bookmarks return a non-cacheable 303 to a fixed section, without forwarding filters,
+form data or identifiers. The descriptions of the standalone admin pages below apply to rollback.
+No new powers are granted to the console.
+
+* Project bookmarks open project limits. Models, pool, jobs and usage have their own targets.
+* The landing page, CSS, login, Telegram callback, logout, subscription authentication, write
+  endpoints, CSV export, management API and JSON usage report keep their original gates.
+* A pending one-time project credential is shown locally as a no-store text receipt after owner
+  authentication. It never goes to the console.
+
+For rollback, set `CONSOLE_ONLY_HTML=0` on the API service and recreate that service through the
+standard release process. Verify the old login redirect, JSON report authentication and public
+landing page. No migration, permission change or session reset is required.
+
+
 Server-rendered: Jinja2 templates (`src/aibroker/web/templates`), HTMX + Alpine.js and
 uPlot **vendored** under `src/aibroker/web/static/vendor` (htmx 2.0.4, alpinejs 3.14.9,
 uplot 1.6.32 — no third-party CDN at runtime; only the Telegram login widget loads from

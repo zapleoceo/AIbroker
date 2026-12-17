@@ -77,10 +77,11 @@ _LOGOUT_STORE_DOWN = (
 
 
 @router.get("/login", response_class=HTMLResponse)
-async def login_page(error: str | None = None) -> HTMLResponse:
+async def login_page(request: Request, error: str | None = None) -> HTMLResponse:
     s = get_settings()
     return render("login.html", bot=s.TELEGRAM_BOT_USERNAME or "telegram",
-                  host=s.PUBLIC_HOST, error=error)
+                  host=s.PUBLIC_HOST, error=error,
+                  can_sign_out=s.CONSOLE_ONLY_HTML and bool(request.cookies.get(COOKIE_NAME)))
 
 
 @router.get("/api/tg_login")
