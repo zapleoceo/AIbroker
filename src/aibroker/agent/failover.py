@@ -42,7 +42,8 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Literal
 
-from sqlalchemy import select
+from sqlalchemy import select, update
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from aibroker.agent.accounts import excluded_accounts, quota_resets, unfinished_runs
@@ -275,58 +276,75 @@ async def _move(job: DeepJobRow, run: AgentRunRow, target: str, account: str, re
     assert spec is not None
     to_cap = PROVIDERS[spec.provider]
     cli_model = target.split("/", 1)[1]
-    async with get_session() as s:
-        locked = (await s.execute(
-            select(DeepJobRow).where(DeepJobRow.id == job.id)
-            .with_for_update(skip_locked=True))).scalar_one_or_none()
-        row = (await s.execute(
-            select(AgentRunRow).where(AgentRunRow.run_id == job.id)
-            .with_for_update())).scalar_one_or_none() if locked is not None else None
-        problem = _changed(job, run, locked, row)
-        if problem is None:
+    try:
+        async with get_session() as s:
+            locked = (await s.execute(
+                select(DeepJobRow).where(DeepJobRow.id == job.id)
+                .with_for_update(skip_locked=True))).scalar_one_or_none()
+            row = (await s.execute(
+                select(AgentRunRow).where(AgentRunRow.run_id == job.id)
+                .with_for_update())).scalar_one_or_none() if locked is not None else None
+            problem = _changed(job, run, locked, row)
+            if problem is None:
+                assert locked is not None and row is not None
+                problem = strict_reason(locked, row)
+            if problem is None and await _did_work(s, job.id):
+                problem = "an earlier attempt did work"
+            if problem is not None:
+                log.info("job %d: quota failover aborted (%s)", job.id, problem)
+                await s.rollback()
+                return False
             assert locked is not None and row is not None
-            problem = strict_reason(locked, row)
-        if problem is None and await _did_work(s, job.id):
-            problem = "an earlier attempt did work"
-        if problem is not None:
-            log.info("job %d: quota failover aborted (%s)", job.id, problem)
-            await s.rollback()
-            return False
-        assert locked is not None and row is not None
-        req = dict(locked.request or {})
-        client = dict(req.get("client_job") or {})
-        prior = dict(req.get("failover") or {})
-        hop = {"from_capability": locked.capability, "from_provider": client.get("provider"),
-               "from_account_id": row.account_id, "from_model": client.get("model"),
-               "to_capability": to_cap, "to_provider": spec.provider, "to_account_id": account,
-               "to_model": target, "reason": reason, "at": now.isoformat() + "Z",
-               "paused_until": paused_until.isoformat() + "Z" if paused_until else None}
-        record = {**hop, "original_model": prior.get("original_model") or client.get("model"),
-                  "hops": [*(prior.get("hops") or []), hop]}
-        locked.request = {**req, "account_id": account, "model": cli_model, "session_id": None,
-                          "client_job": {**client, "provider": spec.provider, "model": target},
-                          "failover": record}
-        locked.result_meta = {
-            k: v for k, v in (locked.result_meta or {}).items()
-            if k not in ("model_observations", "observations_truncated", "pending_reason")}
-        locked.capability = to_cap
-        locked.run_after = now
-        from_cap, from_account = row.capability, row.account_id
-        row.capability = to_cap
-        row.account_id = account
-        row.model = cli_model
-        row.session_id = None
-        row.resume_session_id = None
-        row.quota_waits = 0
-        row.last_seq += 1
-        row.last_event_at = now
-        s.add(AgentRunEventRow(
-            run_id=job.id, seq=row.last_seq, ts=now, type="run.failover",
-            payload=RunFailover(
-                from_capability=from_cap, from_account_id=from_account,
-                from_model=str(client.get("model") or ""), to_capability=to_cap,
-                to_account_id=account, to_model=target, reason=reason,
-                paused_until=hop["paused_until"]).model_dump(mode="json")))
+            req = dict(locked.request or {})
+            client = dict(req.get("client_job") or {})
+            prior = dict(req.get("failover") or {})
+            hop = {"from_capability": locked.capability, "from_provider": client.get("provider"),
+                   "from_account_id": row.account_id, "from_model": client.get("model"),
+                   "to_capability": to_cap, "to_provider": spec.provider, "to_account_id": account,
+                   "to_model": target, "reason": reason, "at": now.isoformat() + "Z",
+                   "paused_until": paused_until.isoformat() + "Z" if paused_until else None}
+            record = {**hop, "original_model": prior.get("original_model") or client.get("model"),
+                      "hops": [*(prior.get("hops") or []), hop]}
+            from_cap, from_account, seq = row.capability, row.account_id, row.last_seq + 1
+            # Written as compare-and-set UPDATEs on the version just checked: on Postgres the row
+            # locks already make them unconditional, on a database without row locks (SQLite in
+            # tests) they are the arbiter; the (run_id, seq) key of the event is the last one.
+            job_set = await s.execute(
+                update(DeepJobRow)
+                .where(DeepJobRow.id == job.id, DeepJobRow.status == "pending",
+                       DeepJobRow.started_at.is_(None), DeepJobRow.capability == from_cap,
+                       DeepJobRow.retry_count == locked.retry_count,
+                       DeepJobRow.cancel_requested.is_(False))
+                .values(capability=to_cap, run_after=now,
+                        request={**req, "account_id": account, "model": cli_model, "session_id": None,
+                                 "client_job": {**client, "provider": spec.provider, "model": target},
+                                 "failover": record},
+                        result_meta={k: v for k, v in (locked.result_meta or {}).items()
+                                     if k not in ("model_observations", "observations_truncated",
+                                                  "pending_reason")})
+                .execution_options(synchronize_session=False))
+            run_set = await s.execute(
+                update(AgentRunRow)
+                .where(AgentRunRow.run_id == job.id, AgentRunRow.last_seq == seq - 1,
+                       AgentRunRow.capability == from_cap, AgentRunRow.account_id == from_account,
+                       AgentRunRow.outcome.is_(None), AgentRunRow.cancel_requested.is_(False))
+                .values(capability=to_cap, account_id=account, model=cli_model, session_id=None,
+                        resume_session_id=None, quota_waits=0, last_seq=seq, last_event_at=now)
+                .execution_options(synchronize_session=False))
+            if not getattr(job_set, "rowcount", 0) or not getattr(run_set, "rowcount", 0):
+                log.info("job %d: quota failover aborted (changed while moving)", job.id)
+                await s.rollback()
+                return False
+            s.add(AgentRunEventRow(
+                run_id=job.id, seq=seq, ts=now, type="run.failover",
+                payload=RunFailover(
+                    from_capability=from_cap, from_account_id=from_account,
+                    from_model=str(client.get("model") or ""), to_capability=to_cap,
+                    to_account_id=account, to_model=target, reason=reason,
+                    paused_until=hop["paused_until"]).model_dump(mode="json")))
+    except IntegrityError:          # another mover wrote this seq first: it won
+        log.info("job %d: quota failover aborted (moved concurrently)", job.id)
+        return False
     return True
 
 

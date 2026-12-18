@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 from datetime import UTC, datetime, timedelta
 from unittest.mock import AsyncMock
 
@@ -75,17 +76,37 @@ async def _job(job_id: int, capability: str = "agent:codex", account: str = "own
                          result_meta={"model_observations": [
                              {"model": cli, "kind": "thread_config", "source": "x"}]},
                          run_after=now + timedelta(minutes=30) if quota_wait else None))
+        await s.flush()                 # parent -> child: deep_jobs, agent_runs, then events
         events = (["run.started", "billing.attested", "session.assigned", "run.waiting_quota"]
                   if quota_wait else []) + list(extra_events)
         s.add(AgentRunRow(run_id=job_id, project_id=PID, capability=capability, task_id="jobs",
                           account_id=account, model=cli, session_id="thread-1" if quota_wait else None,
                           resume_session_id="thread-1" if quota_wait else None,
                           quota_waits=1 if quota_wait else 0, last_seq=len(events)))
+        await s.flush()
         for seq, kind in enumerate(events, 1):
             payload = ({"not_before": (now + timedelta(minutes=30)).isoformat(), "attempt": 1,
                         "reset_reported": False, "reason": "usage limit"}
                        if kind == "run.waiting_quota" else {})
             s.add(AgentRunEventRow(run_id=job_id, seq=seq, ts=now, type=kind, payload=payload))
+
+
+async def _other_run(rid: int, account: str, event: str, ts: datetime,
+                     payload: dict | None = None, capability: str = "agent:claude") -> None:
+    """A finished run of another job on `account` that left one `event` (parent rows first)."""
+    async with get_session() as s:
+        s.add(DeepJobRow(id=rid, project_id=PID, capability=capability, status="done",
+                         request={}))
+        await s.flush()
+        s.add(AgentRunRow(run_id=rid, project_id=PID, capability=capability, task_id="jobs",
+                          account_id=account, last_seq=1,
+                          outcome="completed" if event == "run.completed" else None))
+        await s.flush()
+        s.add(AgentRunEventRow(run_id=rid, seq=1, ts=ts, type=event, payload=payload or {}))
+
+
+def _waiting(hours: float) -> dict:
+    return {"not_before": (_now() + timedelta(hours=hours)).isoformat(), "attempt": 1}
 
 
 async def _rows(job_id: int) -> tuple[DeepJobRow, AgentRunRow]:
@@ -117,13 +138,8 @@ async def test_codex_out_of_quota_moves_to_a_free_claude_account(setup):
 
 async def test_claude_out_of_quota_moves_to_codex(setup):
     await _job(2, "agent:claude", "owner", model=HAIKU)
-    async with get_session() as s:     # the other Claude login is out of quota too
-        s.add(AgentRunRow(run_id=3, project_id=PID, capability="agent:claude", task_id="jobs",
-                          account_id="claude-2", model="claude-haiku-5-5", last_seq=1))
-        s.add(DeepJobRow(id=3, project_id=PID, capability="agent:claude", status="done",
-                         request={}))
-        s.add(AgentRunEventRow(run_id=3, seq=1, ts=_now(), type="run.waiting_quota", payload={
-            "not_before": (_now() + timedelta(hours=2)).isoformat(), "attempt": 1}))
+    # the other Claude login is out of quota too
+    await _other_run(3, "claude-2", "run.waiting_quota", _now(), _waiting(2))
     assert await failover.failover_waiting_runs() == 1
     job, run = await _rows(2)
     assert (job.capability, run.account_id, run.model) == ("agent:codex", "owner", "gpt-6.1-sol")
@@ -138,15 +154,8 @@ async def test_no_failover_while_the_primary_has_quota(setup):
 
 async def test_no_failover_when_the_other_side_has_no_quota_either(setup):
     await _job(5)
-    async with get_session() as s:
-        for rid, account in ((6, "owner"), (7, "claude-2")):
-            s.add(DeepJobRow(id=rid, project_id=PID, capability="agent:claude", status="done",
-                             request={}))
-            s.add(AgentRunRow(run_id=rid, project_id=PID, capability="agent:claude",
-                              task_id="jobs", account_id=account, last_seq=1))
-            s.add(AgentRunEventRow(run_id=rid, seq=1, ts=_now(), type="run.waiting_quota",
-                                   payload={"not_before": (_now() + timedelta(hours=1)).isoformat(),
-                                            "attempt": 1}))
+    for rid, account in ((6, "owner"), (7, "claude-2")):
+        await _other_run(rid, account, "run.waiting_quota", _now(), _waiting(1))
     assert await failover.failover_waiting_runs() == 0
     assert (await _rows(5))[0].capability == "agent:codex"
 
@@ -334,12 +343,70 @@ async def test_login_probes_off_needs_a_proven_target_pool(setup, monkeypatch):
     monkeypatch.setattr(get_settings(), "AGENT_LOGIN_ENABLED", False)
     await _job(23)
     assert await failover.failover_waiting_runs() == 0          # nothing proves Claude can serve
-    async with get_session() as s:
-        s.add(DeepJobRow(id=24, project_id=PID, capability="agent:claude", status="done",
-                         request={}))
-        s.add(AgentRunRow(run_id=24, project_id=PID, capability="agent:claude", task_id="jobs",
-                          account_id="claude-2", last_seq=1, outcome="completed"))
-        s.add(AgentRunEventRow(run_id=24, seq=1, ts=_now() - timedelta(hours=1),
-                               type="run.completed", payload={}))
+    await _other_run(24, "claude-2", "run.completed", _now() - timedelta(hours=1))
     assert await failover.failover_waiting_runs() == 1
     assert (await _rows(23))[1].account_id == "claude-2"
+
+
+# ---- real Postgres: row locks, two connections (the test engine opens one per session) ----
+
+ON_SQLITE = "sqlite" in os.environ.get("DATABASE_URL", "")
+
+
+@pytest.mark.skipif(ON_SQLITE, reason="needs real Postgres row locks")
+async def test_postgres_a_claim_holding_the_row_wins_and_the_move_backs_off(setup):
+    """A worker transaction has locked and claimed the row but not committed yet: the failover
+    (another connection) must skip it, never wait and overwrite it afterwards."""
+    from sqlalchemy.ext.asyncio import AsyncSession
+
+    import aibroker.db.engine as engine_mod
+    await _job(30)
+    async with get_session() as s:
+        (await s.get(DeepJobRow, 30)).run_after = _now() - timedelta(seconds=1)
+    maker = engine_mod._sessionmaker
+    assert maker is not None
+    claim: AsyncSession = maker()
+    try:
+        locked = (await claim.execute(select(DeepJobRow).where(DeepJobRow.id == 30)
+                                      .with_for_update())).scalar_one()
+        locked.status, locked.started_at = "running", _now()
+        await claim.flush()                                    # locked, not committed
+        assert await asyncio.wait_for(failover.failover_waiting_runs(), 10) == 0
+        await claim.commit()
+    finally:
+        await claim.close()
+    job, run = await _rows(30)
+    assert (job.capability, job.status, run.account_id) == ("agent:codex", "running", "owner")
+    assert "failover" not in job.request
+
+
+@pytest.mark.skipif(ON_SQLITE, reason="needs real Postgres row locks")
+async def test_postgres_claim_vs_move_exactly_one_winner_per_run(setup, monkeypatch):
+    """Many runs, a codex worker claim and the failover sweep started together on separate
+    connections: every run ends up either claimed by codex or moved to Claude, never both, and
+    no run gets two failover events."""
+    ids = list(range(40, 52))
+    for rid in ids:
+        await _job(rid)
+    async with get_session() as s:
+        for rid in ids:
+            (await s.get(DeepJobRow, rid)).run_after = _now() - timedelta(seconds=1)
+    monkeypatch.setattr(get_settings(), "AGENT_ACCOUNT_ID", "")
+    for _ in range(3):
+        claimed, moved = await asyncio.gather(
+            worker.claim_agent_runs("agent:codex", len(ids)), failover.failover_waiting_runs())
+        assert set(claimed).isdisjoint({rid for rid in ids
+                                        if (await _rows(rid))[0].capability == "agent:claude"})
+    await worker.claim_agent_runs("agent:codex", len(ids))    # whatever is left: the lane takes it
+    async with get_session() as s:
+        moves = (await s.execute(select(AgentRunEventRow.run_id).where(
+            AgentRunEventRow.run_id.in_(ids), AgentRunEventRow.type == "run.failover"))).all()
+    per_run = [m[0] for m in moves]
+    assert len(per_run) == len(set(per_run))
+    for rid in ids:
+        job, run = await _rows(rid)
+        if job.capability == "agent:claude":
+            assert job.status == "pending" and run.capability == "agent:claude"
+            assert rid in per_run
+        else:
+            assert job.status == "running" and rid not in per_run
