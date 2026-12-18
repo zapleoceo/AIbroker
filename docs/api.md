@@ -1483,7 +1483,7 @@ model that is not a subscription route, and (`... no_shell with tools`) together
 enters the Idempotency-Key payload hash only when `true`, so the hashes of requests without it do
 not change. It relies on the `NO_SHELL_FEATURES` list of `codex-cli` 0.162.1 (all eight names re-checked in 0.167.1) (the `--disable`
 feature names); recheck that list after every Codex CLI upgrade. Use it for image jobs: a model that skips the built-in image generation and draws
-with a script otherwise leaves a file it wrote itself.
+with a script otherwise leaves a file it wrote itself. A `no_shell` subscription job is never moved by quota failover to Claude.
 
 `POST /v1/jobs` request field `strict_provider` (boolean, default `false`): for a subscription model
 only. `true` pins the job to its provider: it is never moved by [quota failover](agent-runs.md#quota-failover).

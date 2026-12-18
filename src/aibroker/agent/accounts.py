@@ -76,25 +76,72 @@ def _reset_of(event_type: str, payload: dict[str, Any],
 async def quota_resets(accounts: list[str], capability: str,
                        now: datetime | None = None) -> dict[str, datetime]:
     """{account: when its CURRENT pause ends}; accounts without an active pause are absent.
-    One query: the run.waiting_quota / run.failed events of the last QUOTA_LOOKBACK for these
-    accounts. Every signal whose reset (`_reset_of`: quota reset, or account-down failure + pause)
-    is still in the future counts; the account stays paused until the latest of those resets."""
+    The run.waiting_quota / run.failed events of the last QUOTA_LOOKBACK count for the POOL
+    (account + capability) that emitted them, not for wherever the run row points now: a quota
+    failover (agent/failover.py) moves a queued run to another pool, and its earlier quota signals
+    stay with the pool that hit the limit (`_signal_pools`). Every signal whose reset (`_reset_of`:
+    quota reset, or account-down failure + pause) is still in the future counts; the account stays
+    paused until the latest of those resets."""
     now = now or _now()
+    since = now - QUOTA_LOOKBACK
+    kinds = ("run.waiting_quota", "run.failed")
     async with get_session() as s:
+        moved = select(AgentRunEventRow.run_id).where(
+            AgentRunEventRow.type == "run.failover", AgentRunEventRow.ts >= since)
         rows = (await s.execute(
-            select(AgentRunRow.account_id, AgentRunEventRow.type, AgentRunEventRow.payload,
+            select(AgentRunRow.run_id, AgentRunRow.account_id, AgentRunRow.capability,
+                   AgentRunEventRow.seq, AgentRunEventRow.type, AgentRunEventRow.payload,
                    AgentRunEventRow.ts)
             .join(AgentRunEventRow, AgentRunEventRow.run_id == AgentRunRow.run_id)
-            .where(AgentRunRow.account_id.in_(accounts), AgentRunRow.capability == capability,
-                   AgentRunEventRow.ts >= now - QUOTA_LOOKBACK,
-                   AgentRunEventRow.type.in_(("run.waiting_quota", "run.failed")))
+            .where(AgentRunEventRow.ts >= since, AgentRunEventRow.type.in_(kinds),
+                   ((AgentRunRow.account_id.in_(accounts))
+                    & (AgentRunRow.capability == capability))
+                   | AgentRunRow.run_id.in_(moved)
+                   | ((AgentRunEventRow.payload["pool_capability"].as_string() == capability)
+                      & AgentRunEventRow.payload["pool_account_id"].as_string().in_(accounts)))
         )).all()
+        hops = await _failover_hops(s, {r[0] for r in rows}, since) if rows else {}
     paused: dict[str, datetime] = {}
-    for account, event_type, payload, ts in rows:
+    wanted = set(accounts)
+    for run_id, row_account, row_cap, seq, event_type, payload, ts in rows:
+        account, cap = _signal_pools(payload or {}, seq, hops.get(run_id, ()),
+                                     row_account, row_cap)
+        if cap != capability or account not in wanted:
+            continue
         reset = _reset_of(event_type, payload or {}, ts)
         if reset is not None and reset > now and (account not in paused or reset > paused[account]):
             paused[account] = reset
     return paused
+
+
+async def _failover_hops(s: Any, run_ids: set[int],
+                         since: datetime) -> dict[int, list[tuple[int, str, str]]]:
+    """{run: [(seq, from_account_id, from_capability)] of its run.failover events, by seq}."""
+    out: dict[int, list[tuple[int, str, str]]] = {}
+    rows = (await s.execute(
+        select(AgentRunEventRow.run_id, AgentRunEventRow.seq, AgentRunEventRow.payload)
+        .where(AgentRunEventRow.run_id.in_(run_ids), AgentRunEventRow.type == "run.failover",
+               AgentRunEventRow.ts >= since)
+        .order_by(AgentRunEventRow.run_id, AgentRunEventRow.seq))).all()
+    for run_id, seq, payload in rows:
+        payload = payload or {}
+        out.setdefault(run_id, []).append(
+            (seq, str(payload.get("from_account_id")), str(payload.get("from_capability"))))
+    return out
+
+
+def _signal_pools(payload: dict[str, Any], seq: int, hops: Any, row_account: str,
+                  row_capability: str) -> tuple[str, str]:
+    """(account, capability) that emitted a quota signal: the pool stamped on the event if it
+    carries one (pool_account_id / pool_capability), else the pool the run was on at that seq -
+    the `from_*` of its first run.failover written after the signal - else the run row's."""
+    stamped = payload.get("pool_account_id"), payload.get("pool_capability")
+    if stamped[0] and stamped[1]:
+        return str(stamped[0]), str(stamped[1])
+    for hop_seq, from_account, from_capability in hops:
+        if hop_seq > seq:
+            return from_account, from_capability
+    return row_account, row_capability
 
 
 async def unfinished_runs(accounts: list[str], capability: str) -> dict[str, int]:

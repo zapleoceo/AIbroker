@@ -572,7 +572,10 @@ quota takes the job. Implemented in `aibroker.agent.failover`.
 - a run that already moved 2 times (`MAX_HOPS`);
 - a run where an earlier attempt did work: any event other than lifecycle events (`run.started`,
   `billing.attested`, `session.assigned`, `run.waiting_quota`, `model.observed`, `model.rerouted`,
-  `usage`), a client tool call, or a text/file change.
+  `usage`, `run.failover`), a client tool call, or a text/file change.
+
+A moved run can move once more: `run.failover` is a lifecycle event, so a run that moved once still
+qualifies, up to `MAX_HOPS` = 2 hops.
 
 Only `pending` runs move. A `running` run keeps its route.
 
@@ -580,7 +583,8 @@ Only `pending` runs move. A `running` run keeps its route.
 - the run's account is paused (quota wait or account-down) for at least 60 s more (`FAILOVER_MIN_PAUSE_S`);
 - the target is the setting's model for that project (a project's own entry replaces `"*"`); `target_model`
   returns it, and `compatibility_problem` is empty: the target is a verified subscription model, its
-  route is enabled, the codex billing gate passes, client tools and image input are accepted there;
+  route is enabled, the codex billing gate passes, client tools and image input are accepted there,
+  and a `no_shell` job only moves to Codex (the only adapter that runs without command tools);
 - the project's agent policy allows the target model with the picked account (`project_allowed`, `policy_for`);
 - an account of the target provider is free now: listed by the policy, not excluded, no quota or
   account-down pause, and PROVEN able to serve: its worker reports the login OK; with login probes
@@ -799,6 +803,10 @@ email, no token): `ClaudeCLI` reads only `authMethod` / `apiProvider` from the p
   (every such signal counts; lookback 8 days, so a weekly limit that resets days ahead still pauses the
   account; a deadline-expired wait keeps its reset in `reset_at`). If every
   candidate is paused, the one whose reset comes first is picked, and the job waits honestly there.
+  A quota signal (`run.waiting_quota`, `run.failed quota_exhausted`) counts for the pool (account + capability)
+  that emitted it: the `pool_account_id` / `pool_capability` stamped on the event if present, else the `from_*`
+  pool of the run's first `run.failover` written after the signal (`_signal_pools`, `_failover_hops`), else the
+  run row's pool. So after a quota failover the old pool stays paused, and the new pool is not paused by the old signals.
 - **Account-down pause** (`ACCOUNT_DOWN_CODES`, `_reset_of`; 2026-10-21, `auth_refresh_failed` added 2026-10-28): a
   `run.failed` whose `error_code` is `subscription_disabled` ("organization has disabled Claude subscription access") or
   `auth_refresh_failed` ("Failed to refresh OAuth token") means the login cannot serve at all, which is not a usage

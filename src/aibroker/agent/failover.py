@@ -18,7 +18,8 @@ Which runs move (all must hold; anything else stays where the client put it):
   wait, model / usage reports), no text, tool call, file change or client tool;
 - its account is paused (quota wait or account-down pause) for at least FAILOVER_MIN_PAUSE_S more;
 - the target model is verified, its route enabled, the project's agent policy allows it with the
-  picked account, client tools / image input / the Codex billing gate are accepted there;
+  picked account, client tools / image input / the Codex billing gate are accepted there, and a
+  `no_shell` job only moves to Codex (the only adapter that runs without command tools);
 - an account of the target provider is free now: listed by the project policy, not excluded, no
   quota or account-down pause, and PROVEN able to serve: its worker reports the login OK, or, with
   login probes off (AGENT_LOGIN_ENABLED=false), a run completed on it within POOL_PROOF_WINDOW;
@@ -76,7 +77,8 @@ POOL_PROOF_WINDOW = timedelta(hours=6)
 SCAN_LIMIT = 200
 # Events an attempt may have left and still count as "did no work".
 LIFECYCLE_EVENTS = frozenset({"run.started", "billing.attested", "session.assigned",
-                              "run.waiting_quota", "model.observed", "model.rerouted", "usage"})
+                              "run.waiting_quota", "model.observed", "model.rerouted", "usage",
+                              "run.failover"})
 Reason = Literal["quota_wait", "primary_paused"]
 _CAPABILITY_PROVIDER = {cap: provider for provider, cap in PROVIDERS.items()}
 
@@ -155,6 +157,9 @@ def compatibility_problem(job: DeepJobRow, target: str) -> str | None:
                                      s.AGENT_CODEX_PAID_CONTINUATION_VERIFIED_OFF):
             return "billing gate: codex paid continuation not verified off"
     client = (job.request or {}).get("client_job") or {}
+    if client.get("no_shell") and spec.provider != "codex-sub":
+        # only the Codex adapter can run without command tools: the client forbade a shell
+        return f"no_shell is not enforced on {spec.provider}"
     if client.get("tools") and not subscription_tools_accepted(target, job.project_id):
         return f"client tools are not accepted on {target}"
     if (job.request or {}).get("attachments") and "vision" not in spec.capabilities:

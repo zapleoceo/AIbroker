@@ -410,3 +410,70 @@ async def test_postgres_claim_vs_move_exactly_one_winner_per_run(setup, monkeypa
             assert rid in per_run
         else:
             assert job.status == "running" and rid not in per_run
+
+
+# ---- independent review #12835: pool attribution, no_shell, second hop ----
+
+async def _park_on_current_pool(run_id: int, until: datetime) -> None:
+    """The run hits the limit again on the pool it is on now (an unstamped quota wait)."""
+    async with get_session() as s:
+        job = await s.get(DeepJobRow, run_id)
+        run = await s.get(AgentRunRow, run_id)
+        run.quota_waits += 1
+        run.last_seq += 1
+        s.add(AgentRunEventRow(run_id=run_id, seq=run.last_seq, ts=_now(), type="run.waiting_quota",
+                               payload={"not_before": until.isoformat(), "attempt": 1}))
+        job.run_after = until
+
+
+async def test_a_moved_run_leaves_its_quota_pause_with_the_old_pool(setup):
+    from aibroker.agent.accounts import quota_resets
+    await _job(60)
+    assert await failover.failover_waiting_runs() == 1
+    assert "owner" in await quota_resets(["owner"], "agent:codex")          # codex still paused
+    assert await quota_resets(["owner", "claude-2"], "agent:claude") == {}  # claude is not
+    await _job(61, "agent:claude", "owner", model=HAIKU, quota_wait=False)  # a normal Claude job
+    assert await failover.failover_waiting_runs() == 0                      # stays on Claude
+    assert (await _rows(61))[0].capability == "agent:claude"
+
+
+async def test_stamped_quota_signals_count_for_their_own_pool(setup):
+    from aibroker.agent.accounts import quota_resets
+    await _job(62, quota_wait=False)
+    async with get_session() as s:
+        run = await s.get(AgentRunRow, 62)
+        run.last_seq += 1
+        s.add(AgentRunEventRow(run_id=62, seq=run.last_seq, ts=_now(), type="run.waiting_quota",
+                               payload={**_waiting(1), "pool_account_id": "claude-2",
+                                        "pool_capability": "agent:claude"}))
+    assert await quota_resets(["owner"], "agent:codex") == {}
+    assert "claude-2" in await quota_resets(["claude-2"], "agent:claude")
+
+
+async def test_a_no_shell_job_never_moves_to_claude(setup):
+    await _job(63, client={"no_shell": True})
+    assert await failover.failover_waiting_runs() == 0
+    assert (await _rows(63))[0].capability == "agent:codex"
+    job, _ = await _rows(63)
+    assert failover.compatibility_problem(job, HAIKU) == "no_shell is not enforced on claude-sub"
+
+
+async def test_second_hop_back_then_max_hops(setup):
+    await _job(64)
+    assert await failover.failover_waiting_runs() == 1                      # codex -> claude
+    later = _now() + timedelta(hours=1)                                     # codex pause is over
+    async with get_session() as s:                                          # workers kept probing
+        for row in (await s.execute(select(AgentLoginStatusRow))).scalars():
+            row.checked_at = later
+    await _park_on_current_pool(64, _now() + timedelta(hours=3))            # now claude is out
+    async with get_session() as s:                                          # both Claude logins
+        run = await s.get(AgentRunRow, 64)
+    other = "claude-2" if run.account_id == "owner" else "owner"
+    await _other_run(65, other, "run.waiting_quota", _now(), _waiting(3))
+    assert await failover.failover_waiting_runs(now=later) == 1             # claude -> codex
+    job, run = await _rows(64)
+    assert (job.capability, run.account_id) == ("agent:codex", "owner")
+    assert len(job.request["failover"]["hops"]) == 2
+    assert job.request["failover"]["original_model"] == CODEX
+    strict = failover.strict_reason(job, run)
+    assert strict == "moved too often"                                      # no third hop
