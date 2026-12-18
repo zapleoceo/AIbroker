@@ -120,3 +120,22 @@ async def test_one_winner_and_one_audit_row(console):
     assert sorted(r.status_code for r in replies) == [200, 409]
     async with get_session() as db:
         assert len((await db.scalars(select(AuditLogRow))).all()) == 1
+
+
+async def test_usage_report_scope_and_parity(console, monkeypatch):
+    from tests import dash_seed
+    window = {"from": "2026-11-01", "to": "2026-11-03"}
+    got = await console.get("/management/usage", params=window)
+    assert got.status_code == 403
+    settings = get_settings()
+    monkeypatch.setattr(settings, "CONSOLE_MANAGEMENT_SCOPES", "usage:read")
+    got = await console.get("/management/usage", params=window)
+    assert got.status_code == 200 and got.headers["cache-control"] == "no-store"
+    assert (await console.get("/management/usage", params={**window, "to": "invalid"})).status_code == 422
+    assert (await console.get("/management/usage", params={**window, "to": "2026-11-01"})).status_code == 422
+    assert (await console.get("/management/projects")).status_code == 403
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="https://test",
+                                 cookies=dash_seed.cookies()) as owner:
+        assert (await owner.get("/dashboard/usage", params=window)).json() == got.json()
+    console.headers["X-Console-Key"] = secrets.token_hex(32)
+    assert (await console.get("/management/usage")).status_code == 401

@@ -108,6 +108,9 @@ class RunWaitingQuota(_Event):
     attempt: int
     reset_reported: bool = False
     reason: str = ""      # the CLI's limit wording (<=300 chars), kept for a deadline expiry
+    # A reset time read from the wording but not confirmed (no zone, past time rolled forward,
+    # stale date): visible only, the wait used the backoff.
+    reset_estimate: str | None = None
     # The pool (account + agent lane) that hit the limit, fixed when the event is written: a run
     # whose row later moves to another pool (failover) never carries this pause along.
     pool_account_id: str | None = None
@@ -138,7 +141,8 @@ class RunFailed(_Event):
     error_class: str
     message: str = ""
     reset_at: str | None = None   # ISO UTC when a quota limit resets, if the CLI said
-    pool_account_id: str | None = None   # the pool the failure belongs to (see RunWaitingQuota)
+    reset_estimate: str | None = None    # read but unconfirmed reset (see RunWaitingQuota)
+    pool_account_id: str | None = None   # the pool the failure belongs to (any error class)
     pool_capability: str | None = None
 
 

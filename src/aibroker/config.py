@@ -86,6 +86,10 @@ class Settings(BaseSettings):
     # so the route answers 404 and nothing is spent (Dot #9631).
     VOICE_REPLY_ENABLED: bool = False
     ASYNC_SPEECH_ADMISSION_ENABLED: bool = False  # turn on only once all job workers understand speech
+    # Route queues (T1 §5, routing/queues.py): POST /v1/jobs?queue=<name> and the table-driven
+    # chat-fast / chat-smart. Off (the default until the owner switches it on): `queue=` answers
+    # 503 and capability calls never read the tables, so every existing call keeps its route.
+    ROUTE_QUEUES_ENABLED: bool = False
     # Gemini Omni video (/v1/video/jobs): ONE ceiling for the whole generation: the
     # create call, waiting for the hosted file to become ACTIVE, and the download.
     GEMINI_VIDEO_TIMEOUT_S: float = 420.0
@@ -217,6 +221,10 @@ class Settings(BaseSettings):
     # How long (since submit) a chat:batch job may wait for a free subscription lane share
     # before it takes the gemini walk; 0 = never wait.
     CHAT_BATCH_SLOT_WAIT_S: int = Field(600, ge=0, le=21600)
+    # IANA zone the subscription CLIs print local times in (the worker containers' TZ, prod
+    # "UTC"). Codex says "try again at Dec 23rd, 2026 10:40 AM" without a zone: only with this
+    # set is such a dated reset a confirmed pause; empty = an estimate, the short backoff applies.
+    AGENT_CLI_TZ: str = ""
     AGENT_SUBSCRIPTION_CODEX_ENABLED: bool = False
     AGENT_SUBSCRIPTION_CODEX_TOOLS_ENABLED: bool = False
     AGENT_SUBSCRIPTION_CODEX_TOOLS_VERIFIED_MODELS: str = "[]"

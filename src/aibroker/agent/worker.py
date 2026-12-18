@@ -224,6 +224,7 @@ async def expire_overdue_waiting() -> int:
                         "(quota wait is past the job deadline)",
                 # the stored reset keeps the account paused for new-run selection (accounts.py)
                 reset_at=reason.get("not_before") if reason.get("reset_reported") else None,
+                reset_estimate=reason.get("reset_estimate"),
                 # the pool of the wait, not whatever the run row says now
                 pool_account_id=reason.get("pool_account_id"),
                 pool_capability=reason.get("pool_capability")))

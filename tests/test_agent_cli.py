@@ -24,7 +24,9 @@ from aibroker.agent.parsers import (
     ClaudeParser,
     classify_failure,
     parse_claude_auth_status,
+    parse_reset,
     parse_reset_at,
+    parse_reset_estimate,
 )
 from aibroker.agent.registry import clear_adapters, register_adapter
 from aibroker.agent.runs import create_run, list_events
@@ -206,11 +208,29 @@ def test_claude_parser_error_result_and_quota():
 _WEEKLY = "You've hit your weekly limit \u00b7 resets Oct 15, 8pm (UTC)"
 
 
-def test_claude_parser_weekly_limit_result_is_quota_with_reset():
+@pytest.mark.parametrize("now,reset_at,estimate", [
+    ("2026-10-12T10:00:00", "2026-10-15T20:00:00+00:00", None),
+    # "Oct 15" read in December is a stale date: rolled a year on, an estimate, never a pause
+    ("2026-12-18T10:00:00", None, "2027-10-15T20:00:00+00:00"),
+])
+def test_claude_parser_weekly_limit_result_is_quota_with_reset(monkeypatch, now, reset_at,
+                                                                estimate):
+    from datetime import UTC, datetime
+
+    from aibroker.agent import parsers
+
+    frozen = datetime.fromisoformat(now).replace(tzinfo=UTC)
+
+    class _Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return frozen if tz is not None else frozen.replace(tzinfo=None)
+
+    monkeypatch.setattr(parsers, "datetime", _Clock)
     out = _feed(ClaudeParser(), [{"type": "result", "subtype": "success", "is_error": True,
                                   "result": _WEEKLY, "num_turns": 1, "usage": {}}])
     assert out[-1].type == "run.failed" and out[-1].error_class == "quota_exhausted"
-    assert out[-1].reset_at is not None and out[-1].reset_at.endswith("-10-15T20:00:00+00:00")
+    assert (out[-1].reset_at, out[-1].reset_estimate) == (reset_at, estimate)
     fin = ClaudeParser().finish(1, _WEEKLY)
     assert fin.error_class == "quota_exhausted"
 
@@ -232,27 +252,90 @@ def test_classify_unrelated_limits_stay_cli_error(msg):
     assert classify_failure(msg) == "cli_error"
 
 
-@pytest.mark.parametrize("msg,now,want", [
-    (_WEEKLY, "2026-10-12T10:00:00", "2026-10-15T20:00:00+00:00"),
-    ("resets Dec 31, 11:30pm (UTC)", "2027-01-02T00:00:00", "2027-12-31T23:30:00+00:00"),
-    ("resets Jan 2, 9am (UTC)", "2026-12-30T00:00:00", "2027-01-02T09:00:00+00:00"),
-    ("resets 8pm (UTC)", "2026-10-12T10:00:00", "2026-10-12T20:00:00+00:00"),
-    ("resets 8pm (UTC)", "2026-10-12T21:00:00", "2026-10-13T20:00:00+00:00"),
-    ("resets 12am (UTC)", "2026-10-12T10:00:00", "2026-10-13T00:00:00+00:00"),
-    ("resets 3pm (Europe/Kyiv)", "2026-10-12T10:00:00", "2026-10-12T12:00:00+00:00"),
-    ("resets 3pm (Mars/Base)", "2026-10-12T10:00:00", None),
-    ("resets 8pm (America)", "2026-10-12T10:00:00", None),            # a directory, not a zone
-    ("resets 8pm (" + "A" * 300 + ")", "2026-10-12T10:00:00", None),  # overlong zone
-    ("resets 8pm (a b)", "2026-10-12T10:00:00", None),
-    ("resets Mon 12:00am", "2026-10-12T10:00:00", "2026-10-19T00:00:00+00:00"),   # Mon 12 Oct
-    ("resets Wed 3:45pm (UTC)", "2026-10-12T10:00:00", "2026-10-14T15:45:00+00:00"),
-    ("resets Mon 11pm (UTC)", "2026-10-12T10:00:00", "2026-10-12T23:00:00+00:00"),
-    ("resets Foo 3pm (UTC)", "2026-10-12T10:00:00", None),
-    ("resets Feb 30, 3pm (UTC)", "2026-10-12T10:00:00", None),
-    ("no time here", "2026-10-12T10:00:00", None)])
-def test_parse_reset_at_clock_forms(msg, now, want):
+# Codex wording as stored in prod 2026-12-18 (the only quota form in 1,948 prod events,
+# 2026-10..12; Codex prints its local time without a zone).
+_CODEX = ("You\u2019ve hit your usage limit. Visit https://chatgpt.com/settings/usage to purchase "
+          "more credits or try again at Dec 23rd, 2026 10:40 AM.")
+
+# (message, now UTC, CLI zone or None, parsed reset, confirmed). Confirmed = a pause the broker
+# may hold: explicit (or configured) zone, explicit date or still-ahead time, <= 8 days ahead.
+_FORMS = [
+    (_WEEKLY, "2026-10-12T10:00:00", None, "2026-10-15T20:00:00+00:00", True),
+    # stale date rolled a year forward: never a confirmed (multi-month) pause
+    ("resets Dec 31, 11:30pm (UTC)", "2027-01-02T00:00:00", None, "2027-12-31T23:30:00+00:00",
+     False),
+    ("resets Jan 2, 9am (UTC)", "2026-12-30T00:00:00", None, "2027-01-02T09:00:00+00:00", True),
+    ("resets 8pm (UTC)", "2026-10-12T10:00:00", None, "2026-10-12T20:00:00+00:00", True),
+    # a time-only phrase already past: "tomorrow" is a guess
+    ("resets 8pm (UTC)", "2026-10-12T21:00:00", None, "2026-10-13T20:00:00+00:00", False),
+    ("resets 12am (UTC)", "2026-10-12T10:00:00", None, "2026-10-13T00:00:00+00:00", False),
+    ("resets 3pm (Europe/Kyiv)", "2026-10-12T10:00:00", None, "2026-10-12T12:00:00+00:00", True),
+    ("resets Mon 12:00am", "2026-10-12T10:00:00", None, "2026-10-19T00:00:00+00:00", False),
+    ("resets Wed 3:45pm (UTC)", "2026-10-12T10:00:00", None, "2026-10-14T15:45:00+00:00", True),
+    ("resets Mon 11pm (UTC)", "2026-10-12T10:00:00", None, "2026-10-12T23:00:00+00:00", True),
+    ("5-hour limit reached \u2219 resets 3pm (Europe/Kyiv)", "2026-12-18T08:00:00", None,
+     "2026-12-18T13:00:00+00:00", True),
+    (_CODEX, "2026-12-18T08:00:00", None, "2026-12-23T10:40:00+00:00", False),   # zone unknown
+    (_CODEX, "2026-12-18T08:00:00", "UTC", "2026-12-23T10:40:00+00:00", True),
+    (_CODEX, "2026-12-18T08:00:00", "Europe/Kyiv", "2026-12-23T08:40:00+00:00", True),
+    (_CODEX, "2027-01-03T08:00:00", "UTC", "2026-12-23T10:40:00+00:00", False),  # already past
+    ("or try again at 10:40 PM.", "2026-12-18T08:00:00", "UTC", "2026-12-18T22:40:00+00:00",
+     False),                                                                     # time only
+    ("or try again at 7:05 AM.", "2026-12-18T08:00:00", "UTC", "2026-12-19T07:05:00+00:00",
+     False),
+    ("or try again at Jan 2nd 9:00 PM.", "2026-12-30T08:00:00", "UTC",
+     "2027-01-02T21:00:00+00:00", True),
+    ("or try again at Jan 1st, 2027 12:15 AM.", "2026-12-31T23:00:00", "UTC",
+     "2027-01-01T00:15:00+00:00", True),
+    ("try again in 4 days 3 hours 12 minutes", "2026-12-18T08:00:00", None,
+     "2026-12-22T11:12:00+00:00", True),
+    ("Rate limit reached, try again in 1h 30m", "2026-12-18T08:00:00", None,
+     "2026-12-18T09:30:00+00:00", True),
+    ("limit reached; resets at 2026-12-23T10:40:00Z", "2026-12-18T08:00:00", None,
+     "2026-12-23T10:40:00+00:00", True),
+    ("limit reached; resets at 2026-12-23 12:40:00+02:00", "2026-12-18T08:00:00", None,
+     "2026-12-23T10:40:00+00:00", True),
+    ("limit reached; resets at 2026-12-23 10:40:00", "2026-12-18T08:00:00", None,
+     "2026-12-23T10:40:00+00:00", False),                                        # no offset
+]
+
+
+@pytest.mark.parametrize("msg,now,tz,want,confirmed", _FORMS)
+def test_parse_reset_forms_and_confirmation(msg, now, tz, want, confirmed):
     from datetime import UTC, datetime
-    assert parse_reset_at(msg, datetime.fromisoformat(now).replace(tzinfo=UTC)) == want
+    from zoneinfo import ZoneInfo
+    zone = None if tz is None else UTC if tz == "UTC" else ZoneInfo(tz)
+    at = datetime.fromisoformat(now).replace(tzinfo=UTC)
+    assert parse_reset(msg, at, zone) == (want, confirmed)
+    if tz is not None:
+        assert parse_reset_at(msg, at, zone) == (want if confirmed else None)
+        assert parse_reset_estimate(msg, at, zone) == (None if confirmed else want)
+
+
+@pytest.mark.parametrize("msg", [
+    "resets 3pm (Mars/Base)", "resets 8pm (America)", "resets 8pm (" + "A" * 300 + ")",
+    "resets 8pm (a b)", "resets Foo 3pm (UTC)", "resets Feb 30, 3pm (UTC)",
+    "or try again at Feb 30th, 2027 1:00 AM.", "no time here"])
+def test_unreadable_reset_wording_gives_nothing(msg):
+    from datetime import UTC, datetime
+    assert parse_reset(msg, datetime(2026, 10, 12, 10, tzinfo=UTC), UTC) == (None, False)
+
+
+def test_cli_zone_comes_from_the_setting(monkeypatch):
+    from datetime import UTC, datetime
+    s = get_settings()
+    now = datetime(2026, 12, 18, 8, tzinfo=UTC)
+    monkeypatch.setattr(s, "AGENT_CLI_TZ", "")
+    assert parse_reset_at(_CODEX, now) is None
+    assert parse_reset_estimate(_CODEX, now) == "2026-12-23T10:40:00+00:00"
+    monkeypatch.setattr(s, "AGENT_CLI_TZ", "UTC")
+    assert parse_reset_at(_CODEX, now) == "2026-12-23T10:40:00+00:00"
+    monkeypatch.setattr(s, "AGENT_CLI_TZ", "Not/AZone")
+    assert parse_reset_at(_CODEX, now) is None
+
+
+def test_codex_usage_limit_is_quota_with_reset():
+    assert classify_failure(_CODEX) == "quota_exhausted"
 
 
 def test_classify_and_parse_are_fast_on_hostile_input():
