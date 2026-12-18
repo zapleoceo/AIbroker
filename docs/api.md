@@ -1755,3 +1755,32 @@ as the retired add-key form did. `services/provider_keys.py` serves these routes
 * Every change writes an audit event by `console:owner`: `key.added`, `key.edit`, `key.delete`,
   `key.test`.
 
+
+### Runs across all projects (2026-12-18)
+
+Owner request 2026-12-18: the console's Runs page lists every client request across projects,
+with filters, one request card and a CSV export, as the retired Requests page did. Same SQL as
+`routes/dashboard_requests.py`, shaped as JSON by `services/console_runs.py`:
+
+| Method | Path | Scope | Route |
+|---|---|---|---|
+| `GET` | `/management/runs` | `runs:read` | `console_runs_list` → `list_runs` |
+| `GET` | `/management/runs/filters` | `runs:read` | `console_run_filters` → `run_filters` |
+| `GET` | `/management/runs/{ref}` | `runs:read` | `console_run` → `run_detail` |
+| `GET` | `/management/runs.csv` | `runs:read` | `console_runs_export` → `runs_csv` |
+
+* `ref` is a usage id or `job-<id>`. An unknown or purged request gives 404 (`Request not found`).
+* List query parameters: `range` (`today`, `7d`, `30d` or `all`) or `from` and `to`, read in `tz`
+  (an IANA zone, default UTC; see `run_filter`); then `project`, `workflow`, `capability`, `provider`,
+  `model`, `status` (`ok`, `failed`, `pending`, `running`, `cancelled`), `type` (`job`, `direct`, `agent`),
+  `label`, `q` (request id), `sort` (`time`, `cost`, `latency`, `tokens`), `dir` and `page`.
+* The list answers `runs` (fields `RUN_FIELDS` plus `error_label`), `page`, `page_size` (50) and `has_more`.
+* The card answers `summary` (`RUN_FIELDS` plus `error_label`), `job` (`JOB_FIELDS`, including
+  `error_message`, or null) and `attempts` (`ATTEMPT_FIELDS`, each with `error_label`).
+* Datetimes are UTC ISO 8601 with a `Z` suffix.
+* `/management/runs/filters` gives the choices for the filter bar: projects, providers, capabilities,
+  workflows, statuses, kinds, and a queue strip (`by_status`, `failed_24h`, `stuck_pending`, `stuck_running`).
+* The CSV has the old export columns, formula-safe cells and at most 20000 rows
+  (`CSV_EXPORT_LIMIT`), sent as an attachment with `Cache-Control: no-store`.
+* No prompt, payload, result or secret is in any row or card: the broker keeps none of them in
+  `usage_log`, and job payloads are not read.
