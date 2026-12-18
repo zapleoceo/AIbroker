@@ -1700,6 +1700,7 @@ as the retired add-key form did. `services/provider_keys.py` serves these routes
 
 * The secret is write-only. `KeyCreate.token` and `KeyPatch.token` (rotation) are encrypted at once.
   No response, audit row or error contains it; a test hint has the token masked.
+* A balance in the test hint counts only when `available` is a number (`int` or `float`, not `bool`).
 * The catalogue lists each provider with `scopes` (`key_scopes`), `paid`, `routed`, default `models`,
   `probe` and `needs_account_id`. A provider in no chain is absent, except `KEY_ONLY_SCOPES`:
   `vivix` keys (`llm:video`) can be stored for the Vivix video ledger; no chain picks them.
