@@ -344,6 +344,7 @@ async def _wait_for_quota(run: AgentRunRow, job: DeepJobRow, failed: ev.RunFaile
         # the project's API walk (services/subscription_primary.py).
         return await _finish(run.run_id, ev.RunFailed(
             error_class="quota_exhausted", reset_at=failed.reset_at,
+            reset_estimate=failed.reset_estimate,
             message=f"{failed.message} (subscription-first: back to the API walk)"),
             totals, mode, lease)
     now = _now()
@@ -359,10 +360,11 @@ async def _wait_for_quota(run: AgentRunRow, job: DeepJobRow, failed: ev.RunFaile
         when = f"reset {failed.reset_at}" if reset else f"next retry {not_before.isoformat()}Z"
         return await _finish(run.run_id, ev.RunFailed(
             error_class="quota_exhausted", reset_at=failed.reset_at,
+            reset_estimate=failed.reset_estimate,
             message=f"{failed.message} ({when} is past the job deadline)"), totals, mode, lease)
     await record_usage(run.run_id, totals, mode, lease)
     await park_for_quota(run.run_id, not_before, reset_reported=reset is not None, lease=lease,
-                         reason=failed.message[:300])
+                         reason=failed.message[:300], reset_estimate=failed.reset_estimate)
     return "waiting_quota"
 
 

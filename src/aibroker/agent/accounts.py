@@ -91,23 +91,34 @@ async def quota_resets(accounts: list[str], capability: str,
         )).all()
     paused: dict[str, datetime] = {}
     for account, event_type, payload, ts in rows:
+        if not _same_pool(payload or {}, account, capability):
+            continue          # the run moved pools after this signal: it is not this pool's
         reset = _reset_of(event_type, payload or {}, ts)
         if reset is not None and reset > now and (account not in paused or reset > paused[account]):
             paused[account] = reset
     return paused
 
 
+def _same_pool(payload: dict[str, Any], account: str, capability: str) -> bool:
+    """A quota signal stamped with its pool counts only for that pool; an unstamped (older)
+    one is judged by the run row, as before."""
+    stamped = payload.get("pool_account_id"), payload.get("pool_capability")
+    return stamped == (None, None) or stamped == (account, capability)
+
+
 async def reported_reset(account: str, capability: str,
                          now: datetime | None = None) -> datetime | None:
-    """When the account's usage limit ends, if a run of this account already got the reset time
-    from the CLI and it is still ahead (`run.waiting_quota` with reset_reported, or `run.failed`
-    quota_exhausted carrying reset_at); None when no reset is known. A backoff guess never counts."""
+    """When this pool's usage limit ends, if a CONFIRMED reset time (`run.waiting_quota` with
+    reset_reported, or `run.failed` quota_exhausted carrying reset_at) stamped with exactly this
+    pool (pool_account_id, pool_capability: frozen when the event was written) is still ahead;
+    None otherwise. The run row is not consulted: a run that failed over to another pool never
+    carries its old pause along. A backoff guess or an unconfirmed estimate never counts."""
     now = now or _now()
     async with get_session() as s:
         rows = (await s.execute(
             select(AgentRunEventRow.type, AgentRunEventRow.payload)
-            .join(AgentRunRow, AgentRunEventRow.run_id == AgentRunRow.run_id)
-            .where(AgentRunRow.account_id == account, AgentRunRow.capability == capability,
+            .where(AgentRunEventRow.payload["pool_account_id"].as_string() == account,
+                   AgentRunEventRow.payload["pool_capability"].as_string() == capability,
                    AgentRunEventRow.ts >= now - QUOTA_LOOKBACK,
                    AgentRunEventRow.type.in_(("run.waiting_quota", "run.failed")))
         )).all()

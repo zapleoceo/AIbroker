@@ -154,6 +154,48 @@ async def test_backoff_guess_of_another_run_does_not_park(cfg):
     assert await execute_run(second, cfg) == "completed"
 
 
+async def test_codex_reset_does_not_follow_a_run_that_failed_over_to_claude(cfg):
+    """The pause belongs to the pool that hit the limit (frozen on the event), not to whatever
+    pool the run row names later (failover #259 moves a Codex run to Claude)."""
+    from aibroker.agent.accounts import quota_resets, reported_reset
+    from aibroker.agent.runs import park_for_quota
+
+    _, pid = await _project()
+    rid, _ = await create_run(
+        project=SimpleNamespace(id=pid), capability="agent:codex", prompt="p", task_id="t",
+        account_id="owner", session_id=None, idempotency_key=None, wall_timeout_s=30,
+        idle_timeout_s=30, allowed_tools=[], deadline_s=3600)
+    reset = _now() + timedelta(days=3)
+    await park_for_quota(rid, reset, reset_reported=True, reason="try again at ...")
+    assert (await list_events(rid))[-1].payload["pool_account_id"] == "owner"
+    assert (await list_events(rid))[-1].payload["pool_capability"] == "agent:codex"
+    async with get_session() as s:            # failover: the same run now belongs to Claude
+        row = await s.get(AgentRunRow, rid)
+        row.capability, row.account_id = "agent:claude", "acc"
+    assert await reported_reset("acc", "agent:claude") is None
+    assert "acc" not in await quota_resets(["acc"], "agent:claude")
+    assert await reported_reset("owner", "agent:codex") is not None
+    nxt = await _run(deadline_s=3600)            # a new Claude run on "acc" starts normally
+    fake = FakeAgentCLI([ev.RunCompleted(final_text="ok")])
+    register_adapter("agent:claude", lambda: fake)
+    assert await execute_run(nxt, cfg) == "completed" and fake.started is not None
+
+
+async def test_unconfirmed_reset_is_an_estimate_with_the_short_backoff(cfg):
+    rid = await _run(deadline_s=3600)
+    est = (datetime.now(UTC) + timedelta(days=5)).isoformat()
+    register_adapter("agent:claude", lambda: FakeAgentCLI([_quota(reset_estimate=est)]))
+    assert await execute_run(rid, cfg) == "waiting_quota"
+    _, job = await _row(rid)
+    assert (job.run_after - _now()).total_seconds() <= 60          # backoff, not 5 days
+    last = (await list_events(rid))[-1].payload
+    assert last["reset_reported"] is False and last["reset_estimate"] == est
+    nxt = await _run(deadline_s=3600)                 # an estimate never pauses the pool
+    fake = FakeAgentCLI([ev.RunCompleted(final_text="ok")])
+    register_adapter("agent:claude", lambda: fake)
+    assert await execute_run(nxt, cfg) == "completed"
+
+
 async def test_backoff_doubles_and_is_capped(cfg, monkeypatch):
     now = _now()    # one frozen clock: the wait is then exact, however slow the runner
     monkeypatch.setattr(executor, "_now", lambda: now)

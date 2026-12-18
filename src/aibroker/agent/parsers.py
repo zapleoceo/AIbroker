@@ -100,34 +100,80 @@ def classify_failure(message: str) -> str:
     return "model_unavailable" if _MODEL_UNAVAILABLE.search(head) else "cli_error"
 
 
-def parse_reset_at(message: str, now: datetime | None = None,
-                   local_tz: tzinfo | None = None) -> str | None:
-    """When a quota message states the reset time -> ISO UTC, else None. Understands
-    'limit reached|<epoch seconds>', an ISO-8601 stamp, 'in N days/hours/minutes' (compound),
-    Codex's 'try again at Dec 23rd, 2026 10:40 AM' / 'try again at 10:40 AM' (the CLI's local
-    time = `local_tz`, default this process's zone: worker and CLI share the container) and
-    Claude's 'resets Oct 15, 8pm (Europe/Kyiv)'."""
+# The longest subscription limit is weekly: a reset further ahead than this is a stale or
+# misread date (e.g. a past "Dec 31" pushed a year forward), never a confirmed pause.
+_MAX_CONFIRMED_AHEAD = timedelta(days=8)
+
+
+def parse_reset(message: str, now: datetime | None = None,
+                local_tz: tzinfo | None = None) -> tuple[str | None, bool]:
+    """(ISO UTC reset, confirmed) from a quota message, or (None, False).
+
+    Confirmed = the message pins the instant without guessing: `|<epoch>`, an ISO stamp with an
+    offset, a relative 'in N days/hours/minutes', or a clock time with an explicit zone (or the
+    configured CLI zone `local_tz`) that lies ahead without rolling a past time forward, at most
+    8 days ahead. Everything else (no zone, a time-only phrase already past, a far-rolled date)
+    is only an ESTIMATE: callers keep the short backoff and show the estimate.
+    Forms: Codex 'try again at Dec 23rd, 2026 10:40 AM' / 'try again at 10:40 AM' (the only form
+    seen in prod, 2026-10..12, Codex prints its local time without a zone) and Claude
+    'resets Oct 15, 8pm (Europe/Kyiv)' / 'resets Mon 12:00am' / 'resets 8pm (UTC)'."""
     now = now or datetime.now(UTC)
     message = (message or "")[:_MAX_SCAN]
     m = re.search(r"\|\s*(\d{10})\b", message)
     if m:
-        return datetime.fromtimestamp(int(m.group(1)), UTC).isoformat()
+        return datetime.fromtimestamp(int(m.group(1)), UTC).isoformat(), True
     m = _ISO_STAMP.search(message)
     if m:
         with contextlib.suppress(ValueError):
             at = datetime.fromisoformat(m.group(1).replace("Z", "+00:00"))
-            return (at if at.tzinfo else at.replace(tzinfo=UTC)).astimezone(UTC).isoformat()
-    at = _parse_try_again_at(message, now, local_tz or _local_tz())
-    if at is not None:
-        return at
+            if at.tzinfo is None:
+                return at.replace(tzinfo=UTC).isoformat(), False
+            return _checked(at, now, True)
+    found = _parse_try_again_at(message, now, local_tz)
+    if found is not None:
+        return found
     delta = _parse_relative(message)
     if delta is not None:
-        return (now + delta).isoformat()
-    return _parse_resets_clock(message, now)
+        return (now + delta).isoformat(), True
+    return _parse_resets_clock(message, now) or (None, False)
 
 
-def _local_tz() -> tzinfo:
-    return datetime.now().astimezone().tzinfo or UTC
+def parse_reset_at(message: str, now: datetime | None = None,
+                   local_tz: tzinfo | None = None) -> str | None:
+    """The CONFIRMED reset time of a quota message (ISO UTC), else None (see parse_reset)."""
+    at, confirmed = parse_reset(message, now, local_tz or cli_tz())
+    return at if confirmed else None
+
+
+def parse_reset_estimate(message: str, now: datetime | None = None,
+                         local_tz: tzinfo | None = None) -> str | None:
+    """A reset time read from the message but NOT confirmed (no zone, past time rolled forward,
+    stale date): shown for visibility, never used as a pause."""
+    at, confirmed = parse_reset(message, now, local_tz or cli_tz())
+    return None if confirmed else at
+
+
+def cli_tz() -> tzinfo | None:
+    """The zone the subscription CLIs print local times in (AGENT_CLI_TZ, an IANA name set by the
+    operator for the worker containers), or None when unknown."""
+    from aibroker.config import get_settings
+
+    name = (get_settings().AGENT_CLI_TZ or "").strip()
+    if not name:
+        return None
+    if name.upper() in ("UTC", "GMT", "Z"):
+        return UTC
+    try:
+        return ZoneInfo(name)
+    except (ZoneInfoNotFoundError, ValueError, OSError):
+        log.error("AGENT_CLI_TZ=%r is not a known zone: CLI reset times stay estimates", name)
+        return None
+
+
+def _checked(at: datetime, now: datetime, confirmed: bool) -> tuple[str, bool]:
+    """Confirmed only when ahead of `now` and at most _MAX_CONFIRMED_AHEAD away."""
+    ok = confirmed and now <= at <= now + _MAX_CONFIRMED_AHEAD
+    return at.astimezone(UTC).isoformat(), ok
 
 
 def _parse_relative(message: str) -> timedelta | None:
@@ -141,38 +187,43 @@ def _parse_relative(message: str) -> timedelta | None:
     return total or None
 
 
-def _parse_try_again_at(message: str, now: datetime, tz: tzinfo) -> str | None:
-    """Codex 'try again at Dec 23rd, 2026 10:40 AM' (other day) / 'try again at 10:40 AM' (same
-    day; a time already past means tomorrow) in the CLI's local zone -> ISO UTC. A date without
-    a year that is already past means next year."""
+def _parse_try_again_at(message: str, now: datetime,
+                        tz: tzinfo | None) -> tuple[str, bool] | None:
+    """Codex 'try again at Dec 23rd, 2026 10:40 AM' / 'try again at 10:40 AM' in the CLI's local
+    zone `tz`. Confirmed only with a known zone and an explicit date ahead (at most 8 days); a
+    time-only phrase or an unknown zone (read as UTC) is an estimate. A yearless past date rolls
+    into next year: Dec 30 -> 'Jan 2nd' stays near, a stale date lands far ahead (unconfirmed)."""
     m = _TRY_AGAIN_AT.search(message)
     if not m or not 1 <= int(m["hour"]) <= 12:
         return None
     hour = int(m["hour"]) % 12 + (12 if m["ap"][0].lower() == "p" else 0)
     minute = int(m["min"] or 0)
-    local_now = now.astimezone(tz)
+    zone = tz or UTC
+    local_now = now.astimezone(zone)
+    rolled = False
     try:
         if m["mon"]:
             mon = _MONTHS.get(m["mon"][:3].lower())
             if mon is None:
                 return None
             year = int(m["year"]) if m["year"] else local_now.year
-            at = datetime(year, mon, int(m["day"]), hour, minute, tzinfo=tz)
-            if not m["year"] and at < local_now:
+            at = datetime(year, mon, int(m["day"]), hour, minute, tzinfo=zone)
+            if not m["year"] and at < local_now:   # Dec -> Jan; a stale date lands far ahead
                 at = at.replace(year=at.year + 1)
         else:
             at = local_now.replace(hour=hour, minute=minute, second=0, microsecond=0)
             if at < local_now:
-                at += timedelta(days=1)
+                at, rolled = at + timedelta(days=1), True
     except ValueError:
         return None
-    return at.astimezone(UTC).isoformat()
+    return _checked(at, now, tz is not None and bool(m["mon"]) and not rolled)
 
 
-def _parse_resets_clock(message: str, now: datetime) -> str | None:
+def _parse_resets_clock(message: str, now: datetime) -> tuple[str, bool] | None:
     """'resets Oct 15, 8pm (UTC)' / 'resets Mon 12:00am' / 'resets 8:30am (UTC)' -> ISO UTC.
-    No date: today if still ahead, else tomorrow. Weekday: next such day at that time. A past
-    date means next year. No zone -> UTC; a malformed/unknown zone -> None."""
+    No date: today if still ahead, else tomorrow (an estimate). Weekday: next such day at that
+    time. A past date means next year (an estimate). No zone -> UTC as an estimate; a
+    malformed/unknown zone -> None. Confirmed needs the explicit zone and no roll-forward."""
     m = _RESETS.search(message)
     if not m or not 1 <= int(m["hour"]) <= 12:
         return None
@@ -186,13 +237,14 @@ def _parse_resets_clock(message: str, now: datetime) -> str | None:
     hour = int(m["hour"]) % 12 + (12 if m["ap"].lower() == "pm" else 0)
     minute = int(m["min"] or 0)
     local_now = now.astimezone(tz)
+    rolled = False
     try:
         if m["mon"]:
             mon = _MONTHS.get(m["mon"].lower())
             if mon is None:
                 return None
             at = datetime(local_now.year, mon, int(m["day"]), hour, minute, tzinfo=tz)
-            if at < local_now:
+            if at < local_now:   # Dec -> Jan; a stale date lands far ahead and stays unconfirmed
                 at = at.replace(year=at.year + 1)
         else:
             at = local_now.replace(hour=hour, minute=minute, second=0, microsecond=0)
@@ -203,9 +255,10 @@ def _parse_resets_clock(message: str, now: datetime) -> str | None:
                 at += timedelta(days=(wd - local_now.weekday()) % 7)
             if at < local_now:
                 at += timedelta(days=7 if m["wd"] else 1)
+                rolled = not m["wd"]   # a weekday reset is always "the next one"
     except ValueError:
         return None
-    return at.astimezone(UTC).isoformat()
+    return _checked(at, now, m["tz"] is not None and not rolled)
 
 
 def _json(line: str) -> dict[str, Any] | None:
@@ -286,7 +339,8 @@ class ClaudeParser:
             if data.get("is_error") or str(data.get("subtype", "success")).startswith("error"):
                 msg = text or str(data.get("subtype"))
                 out.append(ev.RunFailed(error_class=classify_failure(msg), message=msg[:2000],
-                                        reset_at=parse_reset_at(msg)))
+                                        reset_at=parse_reset_at(msg),
+                                        reset_estimate=parse_reset_estimate(msg)))
             else:
                 out.append(ev.RunCompleted(final_text=text))
             return out
@@ -295,7 +349,8 @@ class ClaudeParser:
     def finish(self, returncode: int, stderr_tail: str = "") -> StreamEvent:
         msg = stderr_tail.strip() or f"claude exited {returncode} without a result"
         return ev.RunFailed(error_class=classify_failure(msg), message=msg[:2000],
-                            reset_at=parse_reset_at(msg))
+                            reset_at=parse_reset_at(msg),
+                            reset_estimate=parse_reset_estimate(msg))
 
 
 def _observed(model: Any, kind: Any, source: str) -> ev.ModelObserved | None:
@@ -440,7 +495,8 @@ class CodexParser:
         if sandbox_failure(msg) or sandbox_failure(stderr_tail):
             return ev.RunFailed(error_class="sandbox_unavailable", message=msg[:2000])
         return ev.RunFailed(error_class=classify_failure(msg), message=msg[:2000],
-                            reset_at=parse_reset_at(msg))
+                            reset_at=parse_reset_at(msg),
+                            reset_estimate=parse_reset_estimate(msg))
 
 
 def parse_codex_login_status(text: str) -> BillingMode:
