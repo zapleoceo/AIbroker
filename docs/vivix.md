@@ -1,6 +1,9 @@
 # Vivix transport foundation (2026-11-16)
 
-Status: disabled provider integration, not an operational Vivix video service.
+Status (2026-12-18): Vivix **A1** (avatar video, `vivix-a1`) is wired behind `VIVIX_A1_ENABLED`;
+see [A1 activation](#a1-activation-2026-12-18). W1 stays a disabled stub. The rest of this
+document describes the original disabled foundation; where it says `get_runtime()` returns
+`None`, that is now true only while `VIVIX_A1_ENABLED` is off.
 The registered `vivix` ProviderSpec has an HTTP transport but no routable models,
 default capability, automatic key probe or billing probe. It is classified as paid.
 There is no free-price fallback. No personal workspace entitlement, balance,
@@ -66,8 +69,7 @@ personal key or a bare model name. No ITStep credentials or credits are used.
 
 ### Local lifecycle and accounting stage
 
-`VivixService` is internal; the public route is guarded by `get_runtime()`, which
-unconditionally returns `None` in shipped code. `prepare` admits an exact
+`VivixService` is internal; the public route is guarded by `get_runtime()`, which returns `None` unless `VIVIX_A1_ENABLED` is on (see A1 activation). `prepare` admits an exact
 account/model/request only with a nonexpired `VivixQuote`: a positive USD ceiling,
 request digest, account identity, provenance, and explicit inclusion of reference
 fees. The quote is a trusted internal input, never a public client assertion.
@@ -127,15 +129,15 @@ can refund an unsubmitted request or finish accounting for a submitted one.
 
 A successful settled Vivix poll returns `video_url` and `billing_status: settled`;
 it does not download the video or encode it as base64. Unknown acceptance reports
-reconciliation required and retains the hold. A terminal job without a receipt
-stays pending with unknown cost, never reported as free. Credential values and
+reconciliation required and retains the hold. A terminal job without a receipt finishes with `cost_usd: null`, `cost_unknown: true` and
+`billing_status: unpriced` while its hold stays reserved (see A1 activation); it is never reported as free. Credential values and
 raw provider error bodies are not persisted. The ledger contains private request
 inputs/result URLs and must retain access restrictions and unresolved holds.
 
 Remaining gates: an authorized implementation of `VivixRuntime` backed by verified
 permission/media/quote/receipt sources, PostgreSQL migration/concurrency tests,
-Haiku docs review and authorized release. No runtime, activation flag, new key,
-price table or discovery call is supplied. `tests/test_vivix_postgres.py` explicitly
+Haiku docs review and authorized release. The A1 runtime, the `VIVIX_A1_ENABLED` flag and the price table are supplied (see A1 activation);
+no key or discovery call is. `tests/test_vivix_postgres.py` explicitly
 skips without a guarded PostgreSQL `TEST_DATABASE_URL`; the local SQLite mock
 route/dispatcher/accounting suite does not substitute for those checks.
 
@@ -152,7 +154,7 @@ public request shape. `MediaEvidence` contains trusted inspection facts and
 `validate_media` checks them against exact requested URLs and material limits.
 `Authorization` binds a Broker key/account to permissions, quote and media evidence;
 `Receipt` supplies final verified cost. `VivixRuntime` is the trusted provider of
-those facts; `get_runtime` currently returns no implementation. `VivixDisabled`
+those facts; `get_runtime` returns no implementation unless `VIVIX_A1_ENABLED` is on. `VivixDisabled`
 is the explicit refusal, and `vivix_jobs.submit` / `execute` bridge standard jobs.
 `BrokerVivixStore` uses `held`, `spent` and `check` for existing Broker budgets.
 `VivixLedgerLock` serializes admissions and `VivixJobRow` persists job/hold state;
@@ -179,11 +181,48 @@ The previous three strict XFAIL reproductions now require correct budget rejecti
 Both paths serialize admission and monetary transitions, and ordinary booking
 atomically replaces its hold with actual usage, including billed rejection.
 PostgreSQL validation and migration rollout remain release gates; Vivix stays
-unconditionally disabled. No production migration or provider call was made.
+disabled by default (`VIVIX_A1_ENABLED`). No production migration or provider call was made.
+
+## A1 activation (2026-12-18)
+
+Owner decisions 2026-12-18: «По Vivix дополнение мы используем API A1, не W1» and
+«Для Vivix считай по прайсу». `get_runtime()` returns `VivixA1Runtime` (`services/vivix_a1.py`)
+when `VIVIX_A1_ENABLED` is on; it accepts only `model: "vivix-a1"` (other models: `VideoRejected`).
+
+* **Request:** `POST /v1/video/jobs` with `{"provider": "vivix", "model": "vivix-a1", "inputs": {...}}`
+  (A1 inputs of `vivix_inputs.AvatarInputs`), scope `llm:video`, mandatory `Idempotency-Key`.
+* **Key rotation (`authorize`, `_candidates`):** paid, active, alive `vivix` keys with `llm:video`,
+  least spent today first. A key is used only if `GET /v1/balance?scope=A` (`wallet_a`) shows a
+  positive wallet A and `GET /v1/models` lists `vivix-a1`. The first use stores the Vivix
+  `workspace_id` as the key's `account_id` (`_bind_account`); a key bound to another workspace
+  is skipped. The job then stays bound to that key.
+* **Media evidence (`providers/vivix_inspect.py`, `inspect_a1`, `a1_references`, `fetch`):** the
+  Broker reads each referenced image/audio URL once (public HTTPS hosts only, no redirects,
+  10 MB cap) and records size and image dimensions for `validate_media`. Nothing is stored.
+* **Price table:** `provider_prices` (migration 038, `db/price_models.py` `ProviderPriceRow`,
+  `services/provider_prices.py`). A1 is priced in USD per second of rendered video per
+  resolution (`720p`, `480p`). Seeded value: **not set** — the A1 API price is not published
+  (checked 2026-12-18: docs.vivix.ai avatar-video-generation, billing/balance, changelog,
+  accounts-and-billing; vivix.ai/pricing lists only Streaming Avatar plans). The owner sets it
+  in the console («Прайс»); every edit is audited as `price.edit`.
+* **Reservation (`ceiling`, `estimate_seconds`):** price x estimated seconds x
+  `VIVIX_A1_MARGIN` (1.25). Seconds come from `duration_ms`, dialogue length (10 chars/s) or
+  audio size (8000 bytes/s), at least 5 s. Without a price the hold is `VIVIX_UNPRICED_HOLD_USD`
+  (5 USD). Broker key/project/global daily and monthly caps apply; the isolated lifetime
+  ceilings default to 1,000,000 USD (`VIVIX_*_LIFETIME_USD`).
+* **Settlement (`receipt`):** price x `video_duration_ms` from the A1 status (`VideoResult.duration_ms`,
+  `vivix_contract._duration`). A failed or timed-out generation books `0` with the price-table
+  evidence. When the price or the rendered length is unknown, the job still finishes
+  (`_finish_unpriced`): the client gets `video_url` with `cost_usd: null`, `cost_unknown: true`,
+  `billing_status: "unpriced"`, and the hold stays reserved. Saving a Vivix price in the console
+  runs `settle_unpriced`, which books those jobs into `usage_log` and updates their result.
+* **Rollout:** apply `038_provider_prices.sql`, deploy, set `VIVIX_A1_ENABLED=1` on the API
+  service, recreate it, add a Vivix key in the console (tier paid, scope `llm:video`) and grant
+  the consuming project `llm:video`.
 
 ### Console keys (2026-12-18)
 
 The owner console can store a Vivix key (scope `llm:video`, tier `paid`) and test it: the test reads
 `GET /v1/balance` and shows the A and W ledger balances (see api.md, provider keys). Storing a
-key does not activate Vivix: `get_runtime()` still returns no runtime. Activation still needs
+key activates nothing by itself: A1 runs only with `VIVIX_A1_ENABLED` (see A1 activation above). Activation still needs
 per-task billing evidence; Vivix status responses carry no charged amount and A1 pricing is not published.

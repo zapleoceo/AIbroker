@@ -7,6 +7,8 @@ class VideoResult:
     id: str
     status: str
     url: str | None = None
+    # Vivix A1 reports the rendered length; it is the billed quantity of the price table.
+    duration_ms: int | None = None
 
     @property
     def terminal(self) -> bool:

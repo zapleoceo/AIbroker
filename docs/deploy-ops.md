@@ -1413,6 +1413,12 @@ including startup and the normal five-second loop; a hung attempt produces no fr
 This evidence does not guarantee instantaneous revocation. Verify the whole serving fleet
 (every API and worker process) before relying on account-only policy changes.
 
+## Vivix A1 (2026-12-18)
+
+Apply `infra/sql/migrations/038_provider_prices.sql` before deploying the code, then set
+`VIVIX_A1_ENABLED=1` for the API service and recreate it. Off (`0`, the default) keeps every
+Vivix request at `503`. Details: [vivix.md](vivix.md#a1-activation-2026-12-18).
+
 ## Optional console management
 
 Disabled by default. Only the API container receives `CONSOLE_MANAGEMENT_KEY_SHA256`

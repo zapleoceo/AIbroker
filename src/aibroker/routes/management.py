@@ -3,15 +3,17 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import logging
 import re
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException, Path, Query, Request, Response
 
 from aibroker.config import get_settings
-from aibroker.services import provider_keys
+from aibroker.services import provider_keys, provider_prices, vivix_runtime
 from aibroker.services.project_limits import LimitsPatch, management_projects, update_project_limits
 
+log = logging.getLogger(__name__)
 router = APIRouter(prefix="/management", include_in_schema=False)
 _SCOPES = {"projects:read", "limits:write", "keys:read", "keys:write"}
 _KEY_ID = Annotated[int, Path(gt=0, le=2**63 - 1)]
@@ -75,3 +77,25 @@ async def console_key_delete(key_id: _KEY_ID,
 @router.post("/keys/{key_id}/test", dependencies=[_require("keys:write")])
 async def console_key_test(key_id: _KEY_ID) -> dict:
     return await provider_keys.test_key(key_id)
+
+
+@router.get("/prices", dependencies=[_require("keys:read")])
+async def console_prices() -> list[dict]:
+    return await provider_prices.list_prices()
+
+
+@router.patch("/prices/{provider}/{model}/{variant}", dependencies=[_require("keys:write")])
+async def console_price_update(provider: Annotated[str, Path(max_length=50)],
+                               model: Annotated[str, Path(max_length=120)],
+                               variant: Annotated[str, Path(max_length=32)],
+                               body: provider_prices.PricePatch) -> dict:
+    saved = await provider_prices.update_price(provider, model, variant, body)
+    if provider == "vivix" and vivix_runtime.get_runtime() is not None:
+        from aibroker.services.vivix_a1 import settle_unpriced
+
+        try:
+            saved["settled_jobs"] = await settle_unpriced()
+        except Exception:  # noqa: BLE001 — the price is saved; settlement retries on the next save
+            log.warning("vivix: settling unpriced jobs failed", exc_info=True)
+            saved["settled_jobs"] = None
+    return saved

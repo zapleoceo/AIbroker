@@ -42,5 +42,5 @@ HeyGen's error-code docs (https://developers.heygen.com/docs/error-codes, checke
 2026-12-13) do not document any HTTP status of `POST /v3/models/videos` as unbilled.
 So a refused create is treated as possibly billed, 4xx included: the budget hold stays and
 the job ends with the unknown outcome. An error on a poll or download after an accepted
-create also keeps the hold. Vivix (disabled) has no documented rule either; its ambiguous
+create also keeps the hold. Vivix (off unless `VIVIX_A1_ENABLED`) has no documented rule either; its ambiguous
 submissions keep their hold unchanged.

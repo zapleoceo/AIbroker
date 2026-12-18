@@ -250,6 +250,8 @@ services:
       GLOBAL_DAILY_CAP_USD: ${GLOBAL_DAILY_CAP_USD:-20.0}
       REFUSE_UNPRICED_PAID_CALLS: ${REFUSE_UNPRICED_PAID_CALLS:-true}
       CONSOLE_ONLY_HTML: ${CONSOLE_ONLY_HTML:-1}
+      # Vivix A1 avatar video: set 1 only after migration 038 is applied (docs/vivix.md).
+      VIVIX_A1_ENABLED: ${VIVIX_A1_ENABLED:-0}
       PUBLIC_HOST: ${PUBLIC_HOST:-aib.zapleo.com}
       LOG_LEVEL: ${LOG_LEVEL:-INFO}
       CONSERVATIVE_RESERVATIONS: ${CONSERVATIVE_RESERVATIONS:-true}

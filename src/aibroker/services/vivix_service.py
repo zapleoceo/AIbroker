@@ -65,7 +65,7 @@ class VivixService:
                 return old
             body.update(provider_status=result.status)
             if result.terminal:
-                body.update(state="terminal", url=result.url)
+                body.update(state="terminal", url=result.url, video_duration_ms=result.duration_ms)
             await self.store.save(old, body)
         return await self.store.load(job_id, project_id)
 

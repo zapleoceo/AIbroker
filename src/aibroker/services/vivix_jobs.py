@@ -92,6 +92,20 @@ async def _pending(row: DeepJobRow, state: str) -> None:
                 error_message=None))
 
 
+async def _finish_unpriced(row: DeepJobRow, store: BrokerVivixStore, snapshot: Snapshot) -> None:
+    """Deliver a finished job whose cost is not known yet (no price, or no rendered length).
+    The hold stays reserved; vivix_a1.settle_unpriced books the cost once the price is set."""
+    if not snapshot.body.get("unpriced"):
+        await store.save(snapshot, {**snapshot.body, "unpriced": True})
+    success = snapshot.body.get("provider_status") == "succeeded"
+    await _finish(row.id, status="done" if success else "error", result_meta={
+        "provider": "vivix", "model": snapshot.body["model"], "video_url": snapshot.body.get("url"),
+        "mime_type": "video/mp4", "cost_usd": None, "cost_unknown": True,
+        "billing_status": "unpriced", "reserved_usd": float(snapshot.reserved_usd)},
+        error_message=None if success else "Vivix generation failed",
+        expect_started_at=row.started_at)
+
+
 async def execute(row: DeepJobRow, project: ProjectRow) -> None:
     runtime = vivix_runtime.get_runtime()
     if runtime is None:
@@ -135,6 +149,9 @@ async def execute(row: DeepJobRow, project: ProjectRow) -> None:
                 snapshot = await service.reconcile(job_id=snapshot.id, project_id=snapshot.project_id,
                                                     actual_usd=receipt.actual_usd,
                                                     evidence=receipt.evidence)
+            elif snapshot.body["state"] == "terminal":
+                await _finish_unpriced(row, store, snapshot)
+                return
     except VideoRejected:
         if not await project_enabled(project.id):
             raise ProjectDisabled(PROJECT_DISABLED) from None

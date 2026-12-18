@@ -24,7 +24,7 @@ uses live usage, not the former 30-second cache. No network operation holds a DB
 Lock order is shared budget lock, then Vivix ledger lock (Vivix only), then key.
 Vivix monetary transitions also take the shared lock. Its local lifetime limits,
 CAS lifecycle and ambiguous-submit retention remain unchanged. `get_runtime`
-still returns None, so the public Vivix route remains disabled/503.
+still returns None unless `VIVIX_A1_ENABLED` is on, so the public Vivix route is disabled/503 by default.
 
 `record_usage(reservation_id=...)` takes the shared lock, validates the exact
 key/project binding and calls `booking_reservation`. In the SAME transaction it

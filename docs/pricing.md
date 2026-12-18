@@ -16,6 +16,7 @@ numbers here are what a PAID key would be charged. Code: `providers/pricing.py`
 | Embeddings | Same map, input tokens only. |
 | Whisper-style ASR | Per audio minute from `ModelSpec.usd_per_minute` (provider registry) x duration. Groq bills at least 10 s per request (`MIN_BILLED_AUDIO_S`). |
 | Gemini chat transcription | Token price; the audio part of the prompt is billed at the model's audio rate (see below). |
+| Vivix A1 (`video`, provider `vivix`) | Owner price table (`provider_prices`, console «Прайс»): USD per second of rendered video x `video_duration_ms`. Unset price: the job runs, cost unknown until the owner sets it. See vivix.md. |
 | Gemini TTS (`speech`) | Token price: text tokens in at the text rate, audio tokens out at the audio output rate (`providers/gemini_tts.py` `tts_cost`). See Gemini audio. |
 | Gemini Omni video (`video`) | Token price: input tokens at the text rate, video output tokens at the video rate (`providers/gemini_video.py` `video_cost`). See Gemini Omni video. |
 | Gemini image (`image`) | Token price: prompt tokens at the text input rate, image output tokens (candidate + thought tokens) at the image output rate (`providers/gemini_image.py` `image_cost`). See Gemini image. |

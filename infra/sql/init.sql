@@ -287,6 +287,20 @@ CREATE INDEX IF NOT EXISTS ix_vivix_jobs_project_id ON vivix_jobs(project_id);
 CREATE INDEX IF NOT EXISTS ix_vivix_jobs_account_id ON vivix_jobs(account_id);
 CREATE INDEX IF NOT EXISTS ix_vivix_jobs_api_key_id ON vivix_jobs(api_key_id);
 
+-- 038 owner-maintained provider prices (NULL price = not set)
+CREATE TABLE IF NOT EXISTS provider_prices (
+  provider       VARCHAR(50)  NOT NULL,
+  model          VARCHAR(120) NOT NULL,
+  variant        VARCHAR(32)  NOT NULL,
+  unit           VARCHAR(32)  NOT NULL,
+  usd_per_unit   NUMERIC(24,8) CHECK (usd_per_unit IS NULL OR usd_per_unit >= 0),
+  source         TEXT NOT NULL DEFAULT '',
+  note           TEXT NOT NULL DEFAULT '',
+  effective_date DATE,
+  updated_at     TIMESTAMP NOT NULL DEFAULT now(),
+  PRIMARY KEY (provider, model, variant)
+);
+
 -- 012 destructive-DDL guard (event trigger); see migrations/012_block_destructive_ddl.sql
 DO $guard$
 BEGIN

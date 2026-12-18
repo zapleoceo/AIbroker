@@ -1029,11 +1029,11 @@ Poll `GET /v1/jobs/{id}` as usual. A finished Gemini video job has `text: null` 
 
 The staged Vivix request shape is `{ "provider": "vivix", "model": "<exact model>",
 "inputs": { ...native A1/W1 fields... } }` with mandatory `Idempotency-Key` and
-`llm:video` project scope. It currently returns **503 disabled**: no trusted runtime
-or activation configuration is shipped. Quotes, credentials and account selection
-are never accepted from this request. When a future authorized runtime is wired,
-the separate durable Vivix branch returns a settled `video_url` and
-`billing_status`, not `video_base64`; unknown billing stays null while pending.
+`llm:video` project scope. It returns **503 disabled** while `VIVIX_A1_ENABLED` is off. Quotes, credentials and account selection
+are never accepted from this request. With the flag on, the A1 branch returns a `video_url` and
+`billing_status`, not `video_base64`: `settled` with `cost_usd` once the owner's price table is set.
+Until then the job finishes with `cost_usd: null`, `cost_unknown: true`, `billing_status: "unpriced"`
+and its hold kept (see [vivix.md](vivix.md#a1-activation-2026-12-18)).
 See [Vivix integration and remaining gates](vivix.md).
 
 - **Paid keys only.** `run_video` rotates the chosen provider's keys with `tier='paid'` and scope `llm:video`; a free key is never picked. With no such key the job is requeued like any job with no capacity.
@@ -1683,6 +1683,18 @@ A missing configuration or failed transaction gives 503. Bad credentials give 40
 missing scope 403, absent project 404, stale version 409 and invalid changes 422.
 After a conflict or uncertain response, reload before explicitly retrying.
 See the server-only setup in [deploy-ops](deploy-ops.md).
+
+### Price table (2026-12-18)
+
+`GET /management/prices` (`keys:read`, `console_prices` → `list_prices`) lists the known price
+rows, including rows the owner has not saved yet: `provider`, `model`, `variant`, `unit`,
+`usd_per_unit` (`null` = price not set), `source`, `note`, `effective_date`, `version`.
+`PATCH /management/prices/{provider}/{model}/{variant}` (`keys:write`, `console_price_update` →
+`update_price`, `PricePatch`) changes `usd_per_unit`, `source`, `note`, `effective_date`; it needs
+the current `version` (`409` when stale), a null price needs `confirm_clear`, an unknown row is
+`404`. Each change writes `price.edit` by `console:owner`. Saving a Vivix row also books finished
+Vivix jobs that were waiting for a price (`settled_jobs` in the response). Rows today: Vivix A1
+`usd_per_second` for `720p` and `480p` (see [vivix.md](vivix.md)). `get_price` is the billing read.
 
 ### Provider keys (2026-12-18)
 

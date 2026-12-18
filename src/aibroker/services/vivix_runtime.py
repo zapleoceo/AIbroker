@@ -1,4 +1,4 @@
-"""Trusted integration boundary. No configured runtime or activation switch is shipped."""
+"""Trusted integration boundary. VIVIX_A1_ENABLED switches on the A1 runtime (services/vivix_a1.py)."""
 from dataclasses import dataclass, field
 from typing import Any, Protocol
 
@@ -35,7 +35,19 @@ class VivixRuntime(Protocol):
     async def receipt(self, job: Snapshot) -> Receipt | None: ...
 
 
+_runtime: VivixRuntime | None = None
+
+
 def get_runtime() -> VivixRuntime | None:
-    # Implement only after verified account, media, quote and receipt sources + release gates.
-    # Shared budget migrations and PostgreSQL validation are also release gates (docs/vivix.md).
-    return None
+    """The A1 runtime when enabled (owner decision 2026-12-18: A1 only, price-table billing).
+    Migrations 028-030 and 038 must be applied first (docs/vivix.md)."""
+    global _runtime
+    from aibroker.config import get_settings
+
+    if not get_settings().VIVIX_A1_ENABLED:
+        return None
+    if _runtime is None:
+        from aibroker.services.vivix_a1 import VivixA1Runtime
+
+        _runtime = VivixA1Runtime()
+    return _runtime

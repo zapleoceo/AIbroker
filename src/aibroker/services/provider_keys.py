@@ -24,6 +24,7 @@ from aibroker.providers.auto_discover import discover_and_store
 from aibroker.providers.health_probes import PROBE_TIMEOUT_S, probe
 from aibroker.providers.registry import REGISTRY, paid_providers
 from aibroker.routing.chains import usable_scopes_for_provider
+from aibroker.services import vivix_runtime
 
 ACTOR = "console:owner"
 VERSION = r"^[0-9a-f]{64}$"
@@ -48,7 +49,8 @@ def key_catalogue() -> list[dict[str, Any]]:
         scopes = key_scopes(name)
         if not scopes:
             continue
-        routed = bool(usable_scopes_for_provider(name))
+        routed = bool(usable_scopes_for_provider(name)) or (
+            name == "vivix" and vivix_runtime.get_runtime() is not None)
         out.append({"provider": name, "paid": name in paid, "routed": routed, "scopes": scopes,
                     "models": dict(spec.defaults), "probe": spec.probe is not None or name == "vivix",
                     "needs_account_id": bool(spec.probe and spec.probe.needs_account_id)})

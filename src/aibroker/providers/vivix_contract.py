@@ -71,5 +71,12 @@ def video_result(data: dict[str, Any], *, video_id: str, world: bool) -> VideoRe
     if status == "succeeded":
         if not isinstance(url, str) or not url.startswith("https://") or not urlsplit(url).netloc:
             raise ValueError("Vivix succeeded without a playable HTTPS URL")
-        return VideoResult(video_id, status, url)
-    return VideoResult(video_id, status)
+        return VideoResult(video_id, status, url, _duration(data) if not world else None)
+    return VideoResult(video_id, status, None, _duration(data) if not world else None)
+
+
+def _duration(data: dict[str, Any]) -> int | None:
+    value = data.get("video_duration_ms")
+    if isinstance(value, str) and value.isdigit():
+        value = int(value)
+    return value if type(value) is int and 0 <= value < 2**31 else None
