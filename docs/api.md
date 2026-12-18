@@ -72,7 +72,8 @@ adaptive cooldowns), so a CDN/browser must never cache a snapshot.
 | Method | Path | Body | Returns |
 |---|---|---|---|
 | `POST` | `/v1/chat?capability=<cap>` | — | **`410 Gone`** — sync chat removed 2026-07-10; use `/v1/jobs` |
-| `POST` | `/v1/jobs?capability=<cap>` | `ChatRequest` (+ `key_tier`) | `JobSubmitResponse` (async — `202` + `job_id`). **The way to do chat.** |
+| `POST` | `/v1/jobs?capability=<cap>` | `ChatRequest` (+ `key_tier`) | `JobSubmitResponse` (async — `202` + `job_id`). **The way to do chat.** `capability` defaults to `chat:fast`. |
+| `POST` | `/v1/jobs?queue=<name>` | `ChatRequest` (+ `key_tier`), no `model` | `JobSubmitResponse`. Runs the chat job on a route queue (see "Route queues" below); `capability`, if given, must match the queue |
 | `GET` | `/v1/jobs/{job_id}` | — | `DeepJobResponse` (poll: `pending`\|`done`\|`error`\|`cancelled`; also `trace_id`, `labels`) |
 | `GET` | `/v1/jobs/{job_id}?wait=<seconds>` | — | same `DeepJobResponse` as the plain poll; long poll: returns as soon as the job is terminal, else the pending state after `wait` s (optional, number ≥ 0, clamped to 25; default 0 = immediate). See "Long-poll job results" |
 | `POST` | `/v1/jobs/wait` | `{"ids": [int \| numeric string, 1..100], "wait": number ≥ 0 (default 25, clamped to 25)}` | `{done, pending, unknown, deferred}`: batch long poll, returns as soon as ANY listed job is terminal. See "Long-poll job results" |
@@ -597,6 +598,33 @@ budget. `chat:deep` is **async-only** (nemotron runs minutes);
 `POST /v1/chat` returns `410 Gone` for every capability. `POST /v1/deep` +
 `GET /v1/deep/{job_id}` remain as backward-compatible aliases of the generic
 endpoints.
+
+**Route queues: `queue=<name>` and `route` (2026-12-18).** `POST /v1/jobs?queue=<name>` runs a
+chat job on a named route queue instead of `capability=`. The queue fixes the lane and the models:
+
+- `capability`, if also given, must equal the queue's capability, else `400`.
+- A body `model` with `queue` is `400` (the queue chooses the models).
+- An unknown queue is `404`. `owner_project_id` is stored for the console (B2) and is not enforced in B1: any project with the lane's scope may submit to any queue. With `ROUTE_QUEUES_ENABLED=false` (the default until the owner turns it on), `queue=` answers `503`, and capability calls keep their built-in route.
+- The queue name is stored in the job request (`request.queue`) and is part of the payload hash
+  for queue jobs only, so capability jobs keep their hashes.
+- The worker reads the queue fresh before the walk and runs the version active now. A retired or unknown queue fails the job (`unknown route queue`). The queue wait counts against `deadline_ms`; with no
+  free slot before the deadline the `route` trace records `queue_busy`.
+
+Poll responses of chat jobs carry a `route` object:
+
+```
+"route": {"queue": "chat-smart", "version": 0,
+          "steps": [{"provider": "…", "model": "…", "ms": 812, "outcome": "ok"}],
+          "chosen": {"provider": "…", "model": "…", "key_label": "…"}}
+```
+
+`route` is filled when the job is `done`, and on `error` when a queue deadline failed. `outcome` is
+one of `ok`, `timeout`, `no_key`, `deadline`, `queue_busy`, `skipped:tools|media|json|size|tier`,
+`EmptyBody`, `InvalidJSON`, or the provider error kind. For capability jobs other than `chat:fast`
+and `chat:smart`, `queue` and `version` are `null`. `chat:fast` and `chat:smart` run on the system
+queues `chat-fast` and `chat-smart` (see [routing.md](routing.md#route-queues-2026-12-18)), so a
+plain `capability=chat:fast` job reports them too. The management API for queues is not there yet
+(part B2, `/management/queues`).
 
 ### Long-poll job results — `GET /v1/jobs/{id}?wait` and `POST /v1/jobs/wait`
 

@@ -372,3 +372,35 @@ CREATE TABLE IF NOT EXISTS media_dispatch (
   usage_id BIGINT
 );
 CREATE INDEX IF NOT EXISTS ix_media_dispatch_project_id ON media_dispatch(project_id);
+
+-- Route queues (migrations 039-040, T1 §5): named queues of model steps; services/route_queues.py.
+CREATE TABLE IF NOT EXISTS route_queues (
+  name VARCHAR(64) PRIMARY KEY,
+  kind VARCHAR(16) NOT NULL DEFAULT 'request_type',
+  active_version INTEGER,
+  owner_project_id BIGINT REFERENCES projects(id) ON DELETE SET NULL,
+  created_at TIMESTAMP NOT NULL DEFAULT now(),
+  CONSTRAINT ck_route_queues_kind CHECK (kind IN ('request_type', 'agent', 'system'))
+);
+
+CREATE TABLE IF NOT EXISTS route_queue_versions (
+  name VARCHAR(64) NOT NULL REFERENCES route_queues(name) ON DELETE CASCADE,
+  version INTEGER NOT NULL,
+  status VARCHAR(16) NOT NULL DEFAULT 'draft',
+  capability VARCHAR(30) NOT NULL,
+  steps JSONB NOT NULL,
+  deadline_ms INTEGER NOT NULL,
+  hedge_after_ms INTEGER,
+  max_concurrency INTEGER,
+  budget_usd_day NUMERIC(12, 4),
+  data_policy VARCHAR(16) NOT NULL DEFAULT 'personal_ok',
+  json_required BOOLEAN NOT NULL DEFAULT FALSE,
+  created_by VARCHAR(128),
+  created_at TIMESTAMP NOT NULL DEFAULT now(),
+  note TEXT,
+  PRIMARY KEY (name, version),
+  CONSTRAINT ck_route_queue_versions_status CHECK (status IN ('draft', 'active', 'retired')),
+  CONSTRAINT ck_route_queue_versions_policy CHECK (data_policy IN ('personal_ok', 'no_personal')),
+  CONSTRAINT ck_route_queue_versions_deadline CHECK (deadline_ms > 0),
+  CONSTRAINT ck_route_queue_versions_concurrency CHECK (max_concurrency IS NULL OR max_concurrency > 0)
+);

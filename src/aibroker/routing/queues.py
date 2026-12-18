@@ -1,0 +1,189 @@
+"""Route queues — a named, versioned list of model steps (Office redesign T1 §5, part B1).
+
+A queue replaces "capability -> chain from code" with "queue name -> steps the owner chose":
+each step is a provider (optionally an exact model and a key tier) with its own timeout, and the
+version carries the whole-walk deadline and a concurrency cap. This module is POLICY only (shapes
+and the save/read rules); the database side is services/route_queues.py and the execution is
+run_chat in services/llm_service.py, which walks a queue through the same `_Step` list a model
+pin uses.
+
+System queues: `chat-fast` and `chat-smart` mirror the `chat:fast` / `chat:smart` capability
+chains. Until the owner activates a version of one in the table, the broker runs its BUILT-IN
+version 0, flagged `legacy`: run_chat then takes exactly the old capability walk (free-first,
+JSON and deepseek reshaping, affinity), so `capability=` callers see no change.
+"""
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass, field
+from typing import Any
+
+from aibroker.providers.catalog import UnknownModel, resolve_pin
+from aibroker.providers.job_contract import JOB_CAPABILITIES
+from aibroker.providers.registry import model_for, providers_with_json
+from aibroker.routing.chains import chain_for
+
+# Queue name: what callers put in `?queue=`. Lowercase, dots for namespaces (agent.triage).
+NAME_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
+
+MAX_STEPS = 5
+# Steps 1..DISTINCT_HEAD must each use a provider no earlier step used (T1 §5.1: "steps 2 and 3
+# are other providers than the previous ones") — a queue whose fallback is the same vendor
+# does not survive that vendor's outage.
+DISTINCT_HEAD = 3
+MIN_STEP_TIMEOUT_MS = 200
+# Flat-rate subscription routes; allowed only with an explicit flag and never as the first step
+# of a queue with a deadline under 30 s (a CLI run takes seconds to start).
+SUBSCRIPTION_PROVIDERS = frozenset({"codex-sub", "claude-sub"})
+SUBSCRIPTION_MIN_DEADLINE_MS = 30_000
+
+# Capabilities a queue may serve: the chat-shaped job lanes run_chat handles. chat:deep is
+# left out (single provider, 19-minute calls: nothing a queue would change).
+QUEUE_CAPABILITIES = frozenset(JOB_CAPABILITIES - {"chat:deep"})
+
+KINDS = frozenset({"request_type", "agent", "system"})
+DATA_POLICIES = frozenset({"personal_ok", "no_personal"})
+TIERS = frozenset({"free", "paid"})
+
+# Per-call timeout of the legacy capability walk (llm_service._CALL_TIMEOUT_S) and its
+# wall-clock budget (llm_service._CHAT_WALL_DEADLINE_S); the built-in system versions report them.
+LEGACY_STEP_TIMEOUT_MS = 60_000
+LEGACY_DEADLINE_MS = 18 * 60_000
+
+SYSTEM_QUEUES: dict[str, str] = {"chat-fast": "chat:fast", "chat-smart": "chat:smart"}
+CAPABILITY_SYSTEM_QUEUE: dict[str, str] = {cap: name for name, cap in SYSTEM_QUEUES.items()}
+
+
+class QueueInvalid(ValueError):
+    """A queue version breaks a rule; `problems` lists every broken rule."""
+
+    def __init__(self, name: str, problems: list[str]) -> None:
+        super().__init__(f"queue {name!r} is invalid: " + "; ".join(problems))
+        self.name = name
+        self.problems = problems
+
+
+@dataclass(frozen=True)
+class QueueStep:
+    provider: str
+    model: str | None = None
+    tier: str | None = None          # None = any key; "free" / "paid" = that tier only
+    timeout_ms: int = LEGACY_STEP_TIMEOUT_MS
+
+
+@dataclass(frozen=True)
+class QueueVersion:
+    name: str
+    version: int
+    capability: str
+    steps: tuple[QueueStep, ...]
+    deadline_ms: int
+    kind: str = "request_type"
+    hedge_after_ms: int | None = None
+    max_concurrency: int | None = None
+    json_required: bool = False
+    data_policy: str = "personal_ok"
+    # Stored for the console (B2) and later parts; not enforced by the B1 walk.
+    budget_usd_day: float | None = None
+    owner_project_id: int | None = None
+    # Built-in system version: run the capability walk unchanged (see module docstring).
+    legacy: bool = False
+    note: str | None = field(default=None, compare=False)
+
+
+def is_system(name: str) -> bool:
+    return name in SYSTEM_QUEUES
+
+
+def builtin_system_version(name: str) -> QueueVersion:
+    """Version 0 of a system queue: today's capability chain, run by the legacy walk."""
+    capability = SYSTEM_QUEUES[name]
+    return QueueVersion(
+        name=name, version=0, capability=capability, kind="system", legacy=True,
+        steps=tuple(QueueStep(p) for p in chain_for(capability)),  # type: ignore[arg-type]
+        deadline_ms=LEGACY_DEADLINE_MS,
+    )
+
+
+def parse_steps(raw: Any) -> tuple[QueueStep, ...]:
+    """Steps from their stored JSON; a shape error raises QueueInvalid."""
+    if not isinstance(raw, list):
+        raise QueueInvalid("?", ["steps must be a JSON array"])
+    steps = []
+    for i, s in enumerate(raw, 1):
+        if not isinstance(s, dict) or not isinstance(s.get("provider"), str):
+            raise QueueInvalid("?", [f"step {i}: provider is required"])
+        timeout = s.get("timeout_ms", LEGACY_STEP_TIMEOUT_MS)
+        if not isinstance(timeout, int) or isinstance(timeout, bool):
+            raise QueueInvalid("?", [f"step {i}: timeout_ms must be an integer"])
+        steps.append(QueueStep(provider=s["provider"], model=s.get("model") or None,
+                               tier=s.get("tier") or None, timeout_ms=timeout))
+    return tuple(steps)
+
+
+def problems(v: QueueVersion) -> list[str]:
+    """Every rule `v` breaks (empty = valid). Checked on save (B2) and again on read, so a row
+    edited by hand is refused instead of half-run."""
+    out: list[str] = []
+    if not NAME_RE.match(v.name):
+        out.append("name: lowercase letters, digits, '.', '_' or '-', at most 64")
+    if v.kind not in KINDS:
+        out.append(f"kind must be one of {sorted(KINDS)}")
+    if v.capability not in QUEUE_CAPABILITIES:
+        out.append(f"capability must be one of {sorted(QUEUE_CAPABILITIES)}")
+        return out
+    if not 1 <= len(v.steps) <= MAX_STEPS:
+        out.append(f"a queue has 1..{MAX_STEPS} steps")
+    if v.data_policy not in DATA_POLICIES:
+        out.append(f"data_policy must be one of {sorted(DATA_POLICIES)}")
+    if v.deadline_ms <= 0:
+        out.append("deadline_ms must be positive")
+    if v.max_concurrency is not None and v.max_concurrency < 1:
+        out.append("max_concurrency must be >= 1")
+    if v.hedge_after_ms is not None:
+        # Hedging (a second step started while the first still runs) is not executed yet:
+        # refuse it instead of silently ignoring a setting the owner relies on.
+        out.append("hedge_after_ms is not supported yet")
+    incapable = providers_with_json("incapable")
+    seen: list[str] = []
+    for i, s in enumerate(v.steps, 1):
+        if s.tier is not None and s.tier not in TIERS:
+            out.append(f"step {i}: tier must be free, paid or empty")
+        if s.timeout_ms < MIN_STEP_TIMEOUT_MS:
+            out.append(f"step {i}: timeout_ms must be >= {MIN_STEP_TIMEOUT_MS}")
+        if i <= DISTINCT_HEAD and s.provider in seen:
+            out.append(f"step {i}: provider {s.provider} is already used by an earlier step")
+        seen.append(s.provider)
+        if s.provider in SUBSCRIPTION_PROVIDERS:
+            # T1 §5.1 allows them behind an explicit flag, never leading a queue with a deadline
+            # under 30 s; the API walk cannot run them, they go through the subscription chain
+            # (services/subscription_chain.py, PR #267). Refused until that is wired in.
+            if i == 1 and v.deadline_ms < SUBSCRIPTION_MIN_DEADLINE_MS:
+                out.append(f"step {i}: a subscription step cannot lead a queue with a deadline "
+                           f"under {SUBSCRIPTION_MIN_DEADLINE_MS} ms")
+            out.append(f"step {i}: subscription steps are not executed by queues yet")
+            continue
+        if s.model:
+            try:
+                resolve_pin(s.model, v.capability, [s.provider])
+            except UnknownModel as e:
+                out.append(f"step {i}: {e}")
+        elif not model_for(s.provider, v.capability):
+            out.append(f"step {i}: provider {s.provider} has no model for {v.capability}")
+        if v.json_required and s.provider in incapable:
+            out.append(f"step {i}: provider {s.provider} cannot return JSON")
+    if sum(s.timeout_ms for s in v.steps) > v.deadline_ms:
+        out.append("sum of step timeout_ms exceeds deadline_ms")
+    return out
+
+
+def validated(v: QueueVersion) -> QueueVersion:
+    """`v` when it breaks no rule, else QueueInvalid. Built-in legacy versions skip the check:
+    they are the capability chain itself (6 steps for chat:fast, 60 s each)."""
+    if v.legacy:
+        return v
+    found = problems(v)
+    if found:
+        raise QueueInvalid(v.name, found)
+    return v
+
