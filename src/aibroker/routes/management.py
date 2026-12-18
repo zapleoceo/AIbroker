@@ -9,12 +9,12 @@ from typing import Annotated
 from fastapi import APIRouter, Depends, HTTPException, Path, Query, Request, Response
 
 from aibroker.config import get_settings
+from aibroker.services import console_runs, provider_keys
 from aibroker.services import project_limits as projects
-from aibroker.services import provider_keys
 from aibroker.services.project_limits import LimitsPatch, management_projects, update_project_limits
 
 router = APIRouter(prefix="/management", include_in_schema=False)
-_SCOPES = {"projects:read", "projects:write", "limits:write", "keys:read", "keys:write"}
+_SCOPES = {"projects:read", "projects:write", "limits:write", "keys:read", "keys:write", "runs:read"}
 _ID = Annotated[int, Path(gt=0, le=2**63 - 1)]
 _VERSION = Annotated[str, Query(pattern=r"^[0-9a-f]{64}$")]
 
@@ -108,3 +108,28 @@ async def console_key_delete(key_id: _ID,
 @router.post("/keys/{key_id}/test", dependencies=[_require("keys:write")])
 async def console_key_test(key_id: _ID) -> dict:
     return await provider_keys.test_key(key_id)
+
+
+@router.get("/runs", dependencies=[_require("runs:read")])
+async def console_runs_list(request: Request) -> dict:
+    return await console_runs.list_runs(request.query_params)
+
+
+@router.get("/runs/filters", dependencies=[_require("runs:read")])
+async def console_run_filters() -> dict:
+    return await console_runs.run_filters()
+
+
+@router.get("/runs.csv", dependencies=[_require("runs:read")])
+async def console_runs_export(request: Request) -> Response:
+    return Response(await console_runs.runs_csv(request.query_params), media_type="text/csv; charset=utf-8",
+                    headers={"Content-Disposition": 'attachment; filename="aibroker-requests.csv"',
+                             "Cache-Control": "no-store"})
+
+
+@router.get("/runs/{ref}", dependencies=[_require("runs:read")])
+async def console_run(ref: Annotated[str, Path(pattern=r"^(job-)?[0-9]{1,19}$")]) -> dict:
+    detail = await console_runs.run_detail(ref)
+    if detail is None:
+        raise HTTPException(404, "Request not found")
+    return detail
