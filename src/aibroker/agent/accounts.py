@@ -11,7 +11,7 @@ from __future__ import annotations
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
-from sqlalchemy import func, select
+from sqlalchemy import and_, func, not_, select
 
 from aibroker.agent.job_status import STATUS_ERROR, error_code
 from aibroker.config import get_settings
@@ -76,25 +76,45 @@ def _reset_of(event_type: str, payload: dict[str, Any],
 async def quota_resets(accounts: list[str], capability: str,
                        now: datetime | None = None) -> dict[str, datetime]:
     """{account: when its CURRENT pause ends}; accounts without an active pause are absent.
-    One query: the run.waiting_quota / run.failed events of the last QUOTA_LOOKBACK for these
-    accounts. Every signal whose reset (`_reset_of`: quota reset, or account-down failure + pause)
-    is still in the future counts; the account stays paused until the latest of those resets."""
+    The run.waiting_quota / run.failed events of the last QUOTA_LOOKBACK of this pool (these
+    accounts on this agent lane). An event belongs to the pool stamped on it when it was written
+    (`pool_account_id` / `pool_capability`), not to the run row's current one: a subscription
+    rotation rewrites the row (Codex -> Claude) and keeps its event log, so the pause stays with
+    the pool that hit it. Unstamped (older) events are judged by the run row. Every signal whose
+    reset (`_reset_of`: quota reset, or account-down failure + pause) is still in the future
+    counts; the account stays paused until the latest of those resets."""
     now = now or _now()
+    since = now - QUOTA_LOOKBACK
+    own_pool = and_(AgentRunRow.account_id.in_(accounts), AgentRunRow.capability == capability)
+    query = (select(AgentRunRow.account_id, AgentRunRow.capability, AgentRunEventRow.type,
+                    AgentRunEventRow.payload, AgentRunEventRow.ts)
+             .join(AgentRunEventRow, AgentRunEventRow.run_id == AgentRunRow.run_id)
+             .where(AgentRunEventRow.ts >= since,
+                    AgentRunEventRow.type.in_(("run.waiting_quota", "run.failed"))))
     async with get_session() as s:
-        rows = (await s.execute(
-            select(AgentRunRow.account_id, AgentRunEventRow.type, AgentRunEventRow.payload,
-                   AgentRunEventRow.ts)
-            .join(AgentRunEventRow, AgentRunEventRow.run_id == AgentRunRow.run_id)
-            .where(AgentRunRow.account_id.in_(accounts), AgentRunRow.capability == capability,
-                   AgentRunEventRow.ts >= now - QUOTA_LOOKBACK,
-                   AgentRunEventRow.type.in_(("run.waiting_quota", "run.failed")))
-        )).all()
+        rows = (await s.execute(query.where(own_pool))).all()
+        # runs whose row moved to another pool after a signal of this one
+        rows += (await s.execute(query.where(
+            not_(own_pool), AgentRunRow.last_event_at >= since,
+            AgentRunEventRow.payload["pool_capability"].as_string() == capability))).all()
     paused: dict[str, datetime] = {}
-    for account, event_type, payload, ts in rows:
-        reset = _reset_of(event_type, payload or {}, ts)
+    for row_account, row_capability, event_type, payload, ts in rows:
+        payload = payload or {}
+        account, pool_capability = _pool_of(payload, row_account, row_capability)
+        if pool_capability != capability or account not in accounts:
+            continue          # a signal of another pool (the run moved after it)
+        reset = _reset_of(event_type, payload, ts)
         if reset is not None and reset > now and (account not in paused or reset > paused[account]):
             paused[account] = reset
     return paused
+
+
+def _pool_of(payload: dict[str, Any], account: str, capability: str) -> tuple[str, str]:
+    """(account, agent lane) a quota / failure signal belongs to: the pool stamped on the event
+    when it was written, else (an older, unstamped event) the run row's."""
+    if payload.get("pool_account_id") or payload.get("pool_capability"):
+        return payload.get("pool_account_id"), payload.get("pool_capability")
+    return account, capability
 
 
 async def unfinished_runs(accounts: list[str], capability: str) -> dict[str, int]:

@@ -1187,6 +1187,9 @@ async def jobs_submit(
                             "tools": [t.model_dump(exclude_none=True) for t in body.tools or []],
                             "tool_choice": body.tool_choice,
                             "terminal_tools": body.terminal_tools or [],
+                            # the CLI ignores it; kept for a later move to an API lane
+                            "temperature": body.temperature,
+                            **({"key_tier": body.key_tier} if body.key_tier != "auto" else {}),
                             **({"no_shell": True} if body.no_shell else {})},
                 job_idempotency_key=idempotency_key, job_payload_hash=client_hash,
                 trace_id=trace_id, labels=body.labels, priority=priority, charge_request=True,

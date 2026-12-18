@@ -51,7 +51,7 @@ from aibroker.agent.subscription_input import subscription_messages
 from aibroker.agent.subscription_job import prompt_for_messages
 from aibroker.config import get_settings
 from aibroker.db.engine import get_session
-from aibroker.db.models import AgentRunRow, DeepJobRow, ProjectRow
+from aibroker.db.models import AgentRunEventRow, AgentRunRow, DeepJobRow, ProjectRow
 from aibroker.providers.job_contract import subscription_prompt_problem
 from aibroker.providers.subscriptions import PROVIDERS, subscription_model
 from aibroker.services import subscription_chain
@@ -232,7 +232,8 @@ async def _defer(row: DeepJobRow, project_id: int) -> bool:
     back for BATCH_DEFER_S (no retry spent) while it is younger than its slot wait."""
     wait = slot_wait_s(project_id, row.capability)
     now = datetime.now(UTC).replace(tzinfo=None)
-    if not wait or row.created_at is None or (now - row.created_at).total_seconds() >= wait:
+    since = _lane_since(row)
+    if not wait or since is None or (now - since).total_seconds() >= wait:
         return False
     async with get_session() as s:
         moved = await s.execute(
@@ -248,13 +249,28 @@ async def _defer(row: DeepJobRow, project_id: int) -> bool:
     return bool(moved.rowcount)
 
 
+def _lane_since(row: DeepJobRow) -> datetime | None:
+    """When the job entered its chat lane: its creation, or the operator reroute
+    (scripts/reroute_to_batch.py stamps result_meta.lane_since) of an older agent job."""
+    stamp = (row.result_meta or {}).get("lane_since")
+    if isinstance(stamp, str):
+        try:
+            return datetime.fromisoformat(stamp)
+        except ValueError:
+            pass
+    return row.created_at
+
+
 def _limits(row: DeepJobRow) -> tuple[int, int, int]:
-    """(wall, idle, deadline since job creation) of the handed-off run."""
-    if row.capability != BATCH_LANE:
-        return PRIMARY_WALL_S, PRIMARY_IDLE_S, PRIMARY_DEADLINE_S
+    """(wall, idle, deadline_s counted from job creation) of the handed-off run. deadline_s is
+    the job's age plus this leg's budget, so a rotation to the next subscription after a failed
+    one still gets its full time."""
+    wall, idle, budget = ((BATCH_WALL_S, BATCH_IDLE_S, BATCH_DEADLINE_S)
+                          if row.capability == BATCH_LANE
+                          else (PRIMARY_WALL_S, PRIMARY_IDLE_S, PRIMARY_DEADLINE_S))
     age = 0 if row.created_at is None else int(
         (datetime.now(UTC).replace(tzinfo=None) - row.created_at).total_seconds())
-    return BATCH_WALL_S, BATCH_IDLE_S, max(age, 0) + BATCH_DEADLINE_S
+    return wall, idle, max(age, 0) + budget
 
 
 async def _fresh_run(s: Any, run_id: int, project_id: int, cand: Candidate) -> None:
@@ -266,11 +282,31 @@ async def _fresh_run(s: Any, run_id: int, project_id: int, cand: Candidate) -> N
         s.add(AgentRunRow(run_id=run_id, project_id=project_id, capability=cand.capability,
                           task_id="jobs", account_id=cand.account_id, model=cand.cli_model))
         return
+    await _stamp_pool(s, run)
     run.capability, run.account_id, run.model, run.task_id = (
         cand.capability, cand.account_id, cand.cli_model, "jobs")
     run.outcome = run.session_id = run.resume_session_id = run.workspace = None
     run.cancel_requested = False
     run.quota_waits = 0
+    # the usage of the previous leg is not this leg's (its events keep it)
+    run.billing_mode = run.usage_source = run.cost_usd = None
+    run.usage_input_tokens = run.usage_output_tokens = None
+    run.usage_cache_read_tokens = run.usage_turns = None
+
+
+async def _stamp_pool(s: Any, run: AgentRunRow) -> None:
+    """Pin the run's older quota / failure events (written before events carried their pool) to
+    the pool they happened on, before the row moves to another one (agent/accounts.quota_resets
+    reads the stamp)."""
+    events = (await s.scalars(
+        select(AgentRunEventRow).where(
+            AgentRunEventRow.run_id == run.run_id,
+            AgentRunEventRow.type.in_(("run.waiting_quota", "run.failed"))))).all()
+    for event in events:
+        payload = event.payload or {}
+        if not (payload.get("pool_account_id") or payload.get("pool_capability")):
+            event.payload = {**payload, "pool_account_id": run.account_id,
+                             "pool_capability": run.capability}
 
 
 async def _move(row: DeepJobRow, project: ProjectRow, req: dict[str, Any], cand: Candidate,
@@ -278,7 +314,8 @@ async def _move(row: DeepJobRow, project: ProjectRow, req: dict[str, Any], cand:
     wall, idle, deadline = _limits(row)
     request = {
         # Short limits: a slow or queued subscription must fall back to the API walk quickly
-        # (deadline counts from job creation, so a worker backlog also ends in the fallback).
+        # (deadline_s counts from job creation and holds this leg's budget from the handoff;
+        # a worker backlog ends in the fallback through queue_timeout_s).
         "prompt": prompt, "task_id": "jobs", "account_id": cand.account_id, "session_id": None,
         "wall_timeout_s": wall, "idle_timeout_s": idle, "allowed_tools": [],
         "model": cand.cli_model, "deadline_s": deadline, "attachments": attachments,
@@ -298,23 +335,29 @@ async def _move(row: DeepJobRow, project: ProjectRow, req: dict[str, Any], cand:
             # overshoot the cap (released at commit).
             await s.execute(text("SELECT pg_advisory_xact_lock(:ns, :k)"),
                             {"ns": _LOCK_NAMESPACE, "k": project.id})
-        if await _in_flight(s, project.id, cand.capability) >= cap:
-            log.info("job %d: %s lane share full (%d) - straight to the API walk",
-                     row.id, cand.model_id, cap)
-            _note(notes, f"{cand.model_id}: lane share full")
-            return False
-        moved = await s.execute(
-            update(DeepJobRow)
-            .where(DeepJobRow.id == row.id, DeepJobRow.status == "running",
-                   DeepJobRow.started_at == row.started_at,
-                   DeepJobRow.cancel_requested.is_(False))   # a cancel stays a cancel
-            .values(capability=cand.capability, request=request, status="pending",
-                    started_at=None, retry_count=0, error_message=None,
-                    run_after=datetime.now(UTC).replace(tzinfo=None))
-            .execution_options(synchronize_session=False))
-        if not moved.rowcount:
-            return False          # re-claimed, finished or cancelled: the API path handles it
-        await _fresh_run(s, row.id, project.id, cand)
+        full = await _in_flight(s, project.id, cand.capability) >= cap
+        if not full:
+            moved = await s.execute(
+                update(DeepJobRow)
+                .where(DeepJobRow.id == row.id, DeepJobRow.status == "running",
+                       DeepJobRow.started_at == row.started_at,
+                       DeepJobRow.cancel_requested.is_(False))   # a cancel stays a cancel
+                .values(capability=cand.capability, request=request, status="pending",
+                        started_at=None, retry_count=0, error_message=None,
+                        run_after=datetime.now(UTC).replace(tzinfo=None))
+                .execution_options(synchronize_session=False))
+            if not moved.rowcount:
+                return False      # re-claimed, finished or cancelled: the API path handles it
+            await _fresh_run(s, row.id, project.id, cand)
+    if full:
+        # `choose` saw room, but concurrent handoffs filled the share meanwhile (checked again
+        # under the lock): chat:batch waits for a slot like a share that was full from the start
+        if await _defer(row, project.id):
+            return True
+        log.info("job %d: %s lane share full (%d) - straight to the API walk",
+                 row.id, cand.model_id, cap)
+        _note(notes, f"{cand.model_id}: lane share full")
+        return False
     log.info("job %d (%s) sent to %s first", row.id, row.capability, cand.model_id)
     await audit(actor=f"project:{project.name}", action="subscription_first",
                 target=f"job:{row.id}", metadata={"lane": row.capability, "model": cand.model_id,

@@ -729,6 +729,16 @@ email, no token): `ClaudeCLI` reads only `authMethod` / `apiProvider` from the p
   (every such signal counts; lookback 8 days, so a weekly limit that resets days ahead still pauses the
   account; a deadline-expired wait keeps its reset in `reset_at`). If every
   candidate is paused, the one whose reset comes first is picked, and the job waits honestly there.
+  Pool stamp (2026-12-19, #267, same approach as #263): `run.waiting_quota` and every `run.failed` carry
+  `pool_account_id` / `pool_capability`, frozen when the event is written (`park_for_quota` and
+  `append_event` stamp them from the run row; the deadline expiry copies them from the last waiting event).
+  `quota_resets` counts a signal for the pool stamped on it, not for the run row's current account and lane:
+  a subscription-first rotation (`services/subscription_primary._fresh_run`, Codex -> Claude) rewrites the row and
+  keeps its event log, so the Codex pause stays on Codex and never lands on Claude. Unstamped older events are
+  judged by the run row; `_fresh_run` stamps a run's unstamped quota / failure events with the old pool before it
+  moves the row. A second query reads stamped signals of runs whose row now names another pool (runs active in the
+  lookback). `auth_health.codex_auth_available` likewise reads Codex 401 failures stamped `agent:codex`/`owner` on
+  runs that moved on.
 - **Account-down pause** (`ACCOUNT_DOWN_CODES`, `_reset_of`; 2026-10-21, `auth_refresh_failed` added 2026-10-28): a
   `run.failed` whose `error_code` is `subscription_disabled` ("organization has disabled Claude subscription access") or
   `auth_refresh_failed` ("Failed to refresh OAuth token") means the login cannot serve at all, which is not a usage

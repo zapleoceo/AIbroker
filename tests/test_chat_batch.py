@@ -4,6 +4,7 @@ $ cap. Text only. No CLI, no network."""
 from __future__ import annotations
 
 import json
+from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -12,6 +13,8 @@ import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import select
 
+from aibroker.agent import auth_health
+from aibroker.agent.accounts import quota_resets
 from aibroker.agent.events import RunCompleted, RunFailed
 from aibroker.agent.runs import append_event
 from aibroker.config import get_settings
@@ -118,6 +121,34 @@ async def test_paid_answer_records_its_tier_and_passes_the_schema(monkeypatch):
     assert out.provider == "gemini" and out.key_tier == "paid" and out.key_label == "gem-paid"
     assert seen["response_format"] == SCHEMA
     assert picks == [("gemini", "free"), ("gemini", "paid")]
+
+
+async def test_free_pass_walks_every_free_key_before_the_paid_key(monkeypatch):
+    """gemini's usual allowance is 3 keys, but it has ~7 free ones: all of them go first, and an
+    empty / invalid answer on a free key moves to the next free key, not to the paid one."""
+    free = iter(range(1, 6))
+
+    def key_for(tier):
+        if tier == "free":
+            n = next(free, None)
+            return None if n is None else SimpleNamespace(id=n, tier="free", label=f"f{n}")
+        return None
+
+    bad = AttemptResult(flow=Flow.NEXT_PROVIDER, rejection="InvalidJSON")
+    svc, picks = _walk_env(monkeypatch, key_for=key_for, result=bad)
+    monkeypatch.setattr(svc, "_free_key_count", AsyncMock(return_value=7))
+    await _walk(svc)
+    assert picks == [("gemini", "free")] * 6 + [("gemini", "paid")]
+
+
+async def test_a_request_the_free_key_refuses_is_not_sent_to_the_paid_key(monkeypatch):
+    def key_for(tier):
+        return SimpleNamespace(id=1, tier=tier, label=tier)
+
+    refused = AttemptResult(flow=Flow.REQUEST_REJECTED, error=RuntimeError("400 bad schema"))
+    svc, picks = _walk_env(monkeypatch, key_for=key_for, result=refused)
+    await _walk(svc)
+    assert picks == [("gemini", "free")]
 
 
 async def test_paid_key_stops_at_the_project_budget(monkeypatch):
@@ -272,6 +303,107 @@ async def test_a_failed_codex_run_rotates_to_claude_before_the_api(batch_on):
     assert sorted(seqs) == list(range(1, len(seqs) + 1))     # one event log, no seq clash
 
 
+async def test_rotation_leaves_the_codex_pause_on_codex(batch_on):
+    """#267 review п.1: the rotation rewrites the run row Codex -> Claude; the Codex quota pause
+    stays with the pool stamped on its event (Claude is not paused, Codex still is)."""
+    project = await _project()
+    reset = (datetime.now(UTC) + timedelta(hours=3)).replace(microsecond=0)
+    assert await subscription_primary.hand_off(await _job(990958), project, dict(_REQ))
+    async with get_session() as s:
+        run = await s.get(AgentRunRow, 990958)
+        run.usage_input_tokens, run.billing_mode = 1234, "subscription"
+    await append_event(990958, RunFailed(error_class="quota_exhausted", message="limit",
+                                         reset_at=reset.isoformat()))
+    async with get_session() as s:
+        await s.execute(DeepJobRow.__table__.update().where(DeepJobRow.id == 990958)
+                        .values(status="running", started_at=datetime.now(UTC)
+                                .replace(tzinfo=None)))
+    job = await _get(990958)
+    assert await subscription_primary.hand_off(job, project, dict(job.request))
+    async with get_session() as s:
+        run = await s.get(AgentRunRow, 990958)
+    assert (run.capability, run.usage_input_tokens, run.billing_mode) == ("agent:claude", None,
+                                                                          None)
+    assert await quota_resets(["owner"], "agent:claude") == {}
+    assert (await quota_resets(["owner"], "agent:codex"))["owner"] == reset.replace(tzinfo=None)
+
+
+async def test_rotation_stamps_an_older_unstamped_pause_with_its_pool(batch_on):
+    project = await _project()
+    reset = (datetime.now(UTC) + timedelta(hours=3)).replace(microsecond=0, tzinfo=None)
+    assert await subscription_primary.hand_off(await _job(990959), project, dict(_REQ))
+    async with get_session() as s:      # an event written before events carried their pool
+        s.add(AgentRunEventRow(run_id=990959, seq=1, ts=datetime.now(UTC).replace(tzinfo=None),
+                               type="run.waiting_quota",
+                               payload={"not_before": reset.isoformat(), "attempt": 1}))
+        run = await s.get(AgentRunRow, 990959)
+        run.last_seq, run.last_event_at = 1, datetime.now(UTC).replace(tzinfo=None)
+        await s.execute(DeepJobRow.__table__.update().where(DeepJobRow.id == 990959)
+                        .values(status="running", capability="chat:batch",
+                                started_at=datetime.now(UTC).replace(tzinfo=None),
+                                request={**_REQ, "subscription_tried_models": [CODEX]}))
+    job = await _get(990959)
+    assert await subscription_primary.hand_off(job, project, dict(job.request))
+    assert (await _get(990959)).capability == "agent:claude"
+    assert await quota_resets(["owner"], "agent:claude") == {}
+    assert (await quota_resets(["owner"], "agent:codex"))["owner"] == reset
+
+
+async def test_codex_401_still_counts_after_the_run_rotated(batch_on, monkeypatch):
+    project = await _project()
+    assert await subscription_primary.hand_off(await _job(990940), project, dict(_REQ))
+    await append_event(990940, RunFailed(
+        error_class="cli_error", message="workspace routing discovery unauthorized (401)"))
+    async with get_session() as s:
+        await s.execute(DeepJobRow.__table__.update().where(DeepJobRow.id == 990940)
+                        .values(status="running", started_at=datetime.now(UTC)
+                                .replace(tzinfo=None)))
+    job = await _get(990940)
+    assert await subscription_primary.hand_off(job, project, dict(job.request))
+    assert (await _get(990940)).capability == "agent:claude"
+    monkeypatch.setattr(auth_health, "_cached_until", 0.0)
+    assert await auth_health.codex_auth_available() is False
+
+
+async def test_rotation_gives_the_next_leg_its_own_deadline():
+    created = datetime.now(UTC).replace(tzinfo=None) - timedelta(seconds=200)
+    old = DeepJobRow(id=1, capability="chat:smart", created_at=created)
+    assert subscription_primary._limits(old)[2] >= 200 + subscription_primary.PRIMARY_DEADLINE_S
+
+
+async def test_share_filled_meanwhile_defers_instead_of_the_api(batch_on, monkeypatch):
+    """#267 review п.2: `choose` reads the share without the lock; when concurrent handoffs fill
+    it before the locked recount, a chat:batch job is deferred, not sent to the API walk."""
+    monkeypatch.setattr(get_settings(), "CHAT_BATCH_MAX_CONCURRENT", 1)
+    project = await _project()
+    assert await subscription_primary.hand_off(await _job(990942), project, dict(_REQ))
+
+    async def room_anyway(project, models, tried, has_room):
+        return subscription_chain.Choice(candidate=subscription_chain.Candidate(
+            CODEX, "codex-sub", "agent:codex", "owner"))
+
+    monkeypatch.setattr(subscription_chain, "choose", room_anyway)
+    assert await subscription_primary.hand_off(await _job(990943), project, dict(_REQ))
+    job = await _get(990943)
+    assert (job.capability, job.status) == ("chat:batch", "pending")
+    assert job.result_meta["pending_reason"] == "subscription_lane_full"
+
+
+async def test_rerouted_job_waits_for_a_slot_from_the_move(batch_on, monkeypatch):
+    monkeypatch.setattr(get_settings(), "CHAT_BATCH_MAX_CONCURRENT", 1)
+    project = await _project()
+    assert await subscription_primary.hand_off(await _job(990944), project, dict(_REQ))
+    _block(monkeypatch, {"claude-sub": "subscription account is logged out"})
+    old = await _job(990945, age_s=get_settings().CHAT_BATCH_SLOT_WAIT_S + 100)
+    now = datetime.now(UTC).replace(tzinfo=None)
+    async with get_session() as s:
+        await s.execute(DeepJobRow.__table__.update().where(DeepJobRow.id == 990945)
+                        .values(result_meta={"lane_since": now.isoformat()}))
+    old.result_meta = {"lane_since": now.isoformat()}
+    assert await subscription_primary.hand_off(old, project, dict(_REQ))
+    assert (await _get(990945)).result_meta["pending_reason"] == "subscription_lane_full"
+
+
 async def test_both_tried_means_the_api_walk(batch_on):
     req = {**_REQ, "subscription_tried_models": [CODEX, CLAUDE],
            "subscription_tried": {"model": CLAUDE, "outcome": "failed", "error": "x"}}
@@ -308,12 +440,13 @@ async def test_reroute_moves_text_agent_jobs_only_with_apply():
     await _project(990960)
     base = {"prompt": "Continue ... dialog", "attachments": [],
             "client_job": {"capability": "chat:smart", "provider": "codex-sub", "model": CODEX,
-                           "response_format": SCHEMA, "workflow": "sim", "tools": []}}
+                           "response_format": SCHEMA, "workflow": "sim", "tools": [],
+                           "temperature": 0.1}}
     with_tools = {**base, "client_job": {**base["client_job"], "tools": [{"type": "function"}]}}
     async with get_session() as s:
         for jid, req in ((990961, base), (990962, with_tools)):   # parent rows first (FK)
             s.add(DeepJobRow(id=jid, project_id=990960, capability="agent:codex",
-                             status="pending", retry_count=4, request=req))
+                             status="pending", retry_count=4, request=req, priority=0))
         await s.flush()
         for jid in (990961, 990962):
             s.add(AgentRunRow(run_id=jid, project_id=990960, capability="agent:codex",
@@ -327,9 +460,103 @@ async def test_reroute_moves_text_agent_jobs_only_with_apply():
     assert job.capability == "chat:batch" and job.retry_count == 0
     assert job.request["messages"] == [{"role": "user", "content": "Continue ... dialog"}]
     assert job.request["response_format"] == SCHEMA and job.request["max_tokens"] == 8192
+    assert job.request["temperature"] == 0.1 and job.priority == PRIORITY_BATCH
+    assert job.result_meta["lane_since"]
     async with get_session() as s:
         assert (await s.get(AgentRunRow, 990961)).quota_waits == 0
     assert (await _get(990962)).capability == "agent:codex"
+
+
+async def test_reroute_rechecks_the_current_row(monkeypatch):
+    """#267 review п.4: the move decides from the locked current row - a cancel requested after
+    the listing keeps the job where it is."""
+    await _project(990963)
+    req = {"prompt": "dialog", "attachments": [],
+           "client_job": {"model": CODEX, "response_format": SCHEMA, "tools": []}}
+    async with get_session() as s:
+        s.add(DeepJobRow(id=990964, project_id=990963, capability="agent:codex",
+                         status="pending", retry_count=0, request=req))
+    real = reroute_to_batch.get_session
+    opened = []
+
+    @asynccontextmanager
+    async def cancel_before_the_move():
+        opened.append(1)
+        if len(opened) == 2:          # after the listing, before the locked re-read
+            async with real() as s:
+                await s.execute(DeepJobRow.__table__.update()
+                                .where(DeepJobRow.id == 990964).values(cancel_requested=True))
+        async with real() as s:
+            yield s
+
+    monkeypatch.setattr(reroute_to_batch, "get_session", cancel_before_the_move)
+    moved, kept = await reroute_to_batch.reroute(990963, apply=True, max_tokens=100)
+    assert (moved, kept) == ([], [990964])
+    assert (await _get(990964)).capability == "agent:codex"
+
+
+async def test_reroute_write_itself_rechecks_the_cancel(monkeypatch):
+    """DOT #12877: a cancel that lands between the locked read and the UPDATE keeps the job
+    where it is - the UPDATE carries the conditions itself."""
+    await _project(990965)
+    req = {"prompt": "dialog", "attachments": [],
+           "client_job": {"model": CODEX, "response_format": SCHEMA, "tools": []}}
+    async with get_session() as s:
+        s.add(DeepJobRow(id=990966, project_id=990965, capability="agent:codex",
+                         status="pending", retry_count=0, request=req))
+    real = reroute_to_batch.get_session
+
+    class CancelBeforeWrite:
+        def __init__(self, s):
+            self.s, self.done = s, False
+
+        async def execute(self, stmt, *a, **kw):
+            if getattr(stmt, "is_update", False) and not self.done:
+                self.done = True
+                await self.s.execute(DeepJobRow.__table__.update()
+                                     .where(DeepJobRow.id == 990966)
+                                     .values(cancel_requested=True))
+            return await self.s.execute(stmt, *a, **kw)
+
+        def __getattr__(self, name):
+            return getattr(self.s, name)
+
+    @asynccontextmanager
+    async def session():
+        async with real() as s:
+            yield CancelBeforeWrite(s)
+
+    monkeypatch.setattr(reroute_to_batch, "get_session", session)
+    moved, kept = await reroute_to_batch.reroute(990965, apply=True, max_tokens=100)
+    assert (moved, kept) == ([], [990966])
+    job = await _get(990966)
+    assert (job.capability, job.cancel_requested) == ("agent:codex", True)
+
+
+async def test_reroute_keeps_the_job_limits_and_queue_policy():
+    """DOT #12877: an explicit key tier stays (free never reaches a paid key and keeps the job
+    off the subscription leg); project, idempotency, payload hash, trace and labels stay; the
+    lane's batch priority applies."""
+    await _project(990967)
+    req = {"prompt": "dialog", "attachments": [],
+           "client_job": {"model": CODEX, "response_format": SCHEMA, "tools": [],
+                          "key_tier": "free", "temperature": 0.3}}
+    async with get_session() as s:
+        s.add(DeepJobRow(id=990968, project_id=990967, capability="agent:codex",
+                         status="pending", retry_count=2, request=req, priority=0,
+                         idempotency_key="idem-1", payload_hash="ph-1", trace_id="tr-1",
+                         labels={"batch": "a"}))
+    moved, kept = await reroute_to_batch.reroute(990967, apply=True, max_tokens=100)
+    assert (moved, kept) == ([990968], [])
+    job = await _get(990968)
+    assert job.request["key_tier"] == "free" and job.request["temperature"] == 0.3
+    assert not subscription_primary.wants_subscription(990967, "chat:batch", job.request)
+    assert (job.project_id, job.idempotency_key, job.payload_hash, job.trace_id,
+            job.labels) == (990967, "idem-1", "ph-1", "tr-1", {"batch": "a"})
+    assert job.priority == PRIORITY_BATCH and job.capability == "chat:batch"
+    assert reroute_to_batch.batch_request(
+        {**req, "client_job": {**req["client_job"], "key_tier": None}}, 100).get(
+        "key_tier") is None                     # no explicit tier: the lane's normal walk
 
 
 async def test_reroute_cli_is_a_dry_run_by_default(monkeypatch, capsys):
