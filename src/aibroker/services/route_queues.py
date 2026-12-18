@@ -1,10 +1,11 @@
 """Route queues: read the active version of a queue, and hold its concurrency slots.
 
 Policy and rules live in routing/queues.py; this module is the database and runtime side.
-`resolve` caches each answer for a few seconds (a queue is read on every job) and fails OPEN to
-the built-in system versions: a missing table or a sick database must never stop chat-fast /
-chat-smart, whose built-in version is today's capability chain. A non-system queue that cannot
-be read is unknown (the caller answers 404 / fails the job).
+`resolve` caches each answer for a few seconds at submit (a queue is read on every job); the
+worker reads it again fresh (`fresh=True`) right before the walk, so a revoked or changed queue is
+never run from a stale copy. A read error falls back to the built-in system versions (today's
+capability chain, the route chat-fast / chat-smart callers always had); for any other queue a
+fresh read error raises QueueUnavailable (the job is retried later, never run on a guess).
 """
 from __future__ import annotations
 
@@ -12,6 +13,7 @@ import asyncio
 import contextlib
 import logging
 import time
+import uuid
 from collections.abc import AsyncIterator
 from typing import Any
 
@@ -33,12 +35,19 @@ from aibroker.routing.queues import (
 
 log = logging.getLogger(__name__)
 
+
+class QueueUnavailable(RuntimeError):
+    """A non-system queue could not be read right now (database error): retry, do not guess."""
+
 _CACHE_TTL_S = 10.0
 _cache: dict[str, tuple[float, QueueVersion | None]] = {}
 
 # Slot wait: how often a job waiting for a full queue looks again.
 _SLOT_POLL_S = 0.2
-_local_slots: dict[str, int] = {}
+# A lease outlives the walk it guards by this much (the walk itself is bounded by the deadline).
+_LEASE_MARGIN_S = 30.0
+# Per-process leases when Redis is off or failing: queue -> {holder: monotonic expiry}.
+_local_leases: dict[str, dict[str, float]] = {}
 
 
 def clear_cache() -> None:
@@ -54,7 +63,8 @@ def _from_rows(q: RouteQueueRow, v: RouteQueueVersionRow) -> QueueVersion:
         name=q.name, version=v.version, capability=v.capability, steps=steps,
         deadline_ms=v.deadline_ms, kind=q.kind, hedge_after_ms=v.hedge_after_ms,
         max_concurrency=v.max_concurrency, json_required=v.json_required,
-        data_policy=v.data_policy, note=v.note,
+        data_policy=v.data_policy, note=v.note, owner_project_id=q.owner_project_id,
+        budget_usd_day=float(v.budget_usd_day) if v.budget_usd_day is not None else None,
     ))
 
 
@@ -71,20 +81,24 @@ async def _load(name: str) -> QueueVersion | None:
         return _from_rows(q, v)
 
 
-async def resolve(name: str) -> QueueVersion | None:
+async def resolve(name: str, *, fresh: bool = False) -> QueueVersion | None:
     """The version a job on queue `name` runs now: the active row, else for a system queue its
     built-in version 0; None = unknown queue. A broken active row is refused (logged) — a system
-    queue then falls back to its built-in version, any other queue is unknown."""
+    queue then falls back to its built-in version, any other queue is unknown. `fresh` skips the
+    cache (the worker's check right before the walk) and raises QueueUnavailable when a
+    non-system queue cannot be read."""
     hit = _cache.get(name)
     now = time.monotonic()
-    if hit is not None and hit[0] > now:
+    if not fresh and hit is not None and hit[0] > now:
         return hit[1]
     try:
         found = await _load(name)
     except QueueInvalid as e:
         log.error("route queue %s: active version refused: %s", name, e)
         found = None
-    except Exception:  # noqa: BLE001 — fail open: the built-in system queues must keep serving
+    except Exception as e:  # noqa: BLE001 — system queues fall back to their built-in version
+        if fresh and not is_system(name):
+            raise QueueUnavailable(f"route queue {name!r} cannot be read now") from e
         log.warning("route queue %s: lookup failed, using the built-in version", name,
                     exc_info=True)
         found = None
@@ -109,42 +123,51 @@ def _slot_key(name: str) -> str:
     return f"aib:qslot:{name}"
 
 
-async def _try_take(name: str, limit: int, ttl_s: float) -> bool:
-    shared = await shared_state.slot_acquire(_slot_key(name), limit, ttl_s)
-    if shared is not None:
-        return shared
-    if _local_slots.get(name, 0) >= limit:
+def _local_take(name: str, limit: int, holder: str, ttl_s: float) -> bool:
+    now = time.monotonic()
+    leases = {h: exp for h, exp in _local_leases.get(name, {}).items() if exp > now}
+    if holder not in leases and len(leases) >= limit:
+        _local_leases[name] = leases
         return False
-    _local_slots[name] = _local_slots.get(name, 0) + 1
+    leases[holder] = now + ttl_s
+    _local_leases[name] = leases
     return True
 
 
-async def _give_back(name: str) -> None:
-    await shared_state.slot_release(_slot_key(name))
-    if _local_slots.get(name):
-        _local_slots[name] -= 1
+async def _try_take(name: str, limit: int, holder: str, ttl_s: float) -> bool:
+    shared = await shared_state.lease_acquire(_slot_key(name), limit, holder, int(ttl_s * 1000))
+    if shared is not None:
+        return shared
+    return _local_take(name, limit, holder, ttl_s)
+
+
+async def _give_back(name: str, holder: str) -> None:
+    await shared_state.lease_release(_slot_key(name), holder)
+    _local_leases.get(name, {}).pop(holder, None)
 
 
 @contextlib.asynccontextmanager
-async def queue_slot(queue: QueueVersion | None, wait_s: float) -> AsyncIterator[bool]:
-    """Hold one of the queue's `max_concurrency` slots for the walk; yields False when no slot
-    freed within `wait_s` (the caller then does not run). A queue without a cap always yields
-    True. Slots are shared across workers through Redis, per process without it."""
+async def queue_slot(queue: QueueVersion | None, deadline_at: float) -> AsyncIterator[bool]:
+    """Hold one of the queue's `max_concurrency` leases for the walk; yields False when none
+    freed before `deadline_at` (time.monotonic(): the SAME deadline the walk then runs under, so
+    waiting for a slot eats into the queue's deadline instead of adding to it). A queue without
+    a cap always yields True. Leases are shared across workers through Redis (atomic, one per
+    holder, each with its own expiry); with Redis off or failing they are per process."""
     limit = queue.max_concurrency if queue is not None else None
     if not limit or queue is None:
         yield True
         return
-    ttl_s = queue.deadline_ms / 1000 + 30
-    give_up = time.monotonic() + max(0.0, wait_s)
-    taken = await _try_take(queue.name, limit, ttl_s)
-    while not taken and time.monotonic() < give_up:
+    holder = uuid.uuid4().hex
+    ttl_s = max(0.0, deadline_at - time.monotonic()) + _LEASE_MARGIN_S
+    taken = await _try_take(queue.name, limit, holder, ttl_s)
+    while not taken and time.monotonic() + _SLOT_POLL_S < deadline_at:
         await asyncio.sleep(_SLOT_POLL_S)
-        taken = await _try_take(queue.name, limit, ttl_s)
+        taken = await _try_take(queue.name, limit, holder, ttl_s)
     try:
         yield taken
     finally:
         if taken:
-            await _give_back(queue.name)
+            await _give_back(queue.name, holder)
 
 
 def route_payload(queue: QueueVersion | None, steps: list[dict[str, Any]],

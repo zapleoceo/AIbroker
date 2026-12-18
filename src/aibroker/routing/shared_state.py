@@ -149,32 +149,47 @@ async def set_saturated(ids: frozenset[int], ttl: float) -> None:
         _trip(e)
 
 
-async def slot_acquire(key: str, limit: int, ttl_s: float) -> bool | None:
-    """Take one of `limit` shared slots under `key` (a counter with a TTL safety net, so a
-    worker that died holding a slot frees it after `ttl_s`). True = taken, False = full,
-    None = store disabled (caller falls back to its in-process counter)."""
+
+# Concurrency leases (route queues, services/route_queues.py): one sorted set per queue, member =
+# holder id, score = that holder's own expiry in ms of REDIS time. Acquire is ONE script — drop
+# expired leases, check the limit, add the holder — so two workers can never both take the last
+# slot, and a worker that died holding a lease frees it when ITS lease expires (no shared TTL).
+_LEASE_ACQUIRE = """
+local t = redis.call('TIME')
+local now = tonumber(t[1]) * 1000 + math.floor(tonumber(t[2]) / 1000)
+local ttl = tonumber(ARGV[2])
+redis.call('ZREMRANGEBYSCORE', KEYS[1], '-inf', now)
+if not redis.call('ZSCORE', KEYS[1], ARGV[3]) then
+  if redis.call('ZCARD', KEYS[1]) >= tonumber(ARGV[1]) then return 0 end
+end
+redis.call('ZADD', KEYS[1], now + ttl, ARGV[3])
+if redis.call('PTTL', KEYS[1]) < ttl + 60000 then redis.call('PEXPIRE', KEYS[1], ttl + 60000) end
+return 1
+"""
+# Release removes only the caller's own lease: a late release after expiry cannot free a slot
+# another holder took since.
+_LEASE_RELEASE = "return redis.call('ZREM', KEYS[1], ARGV[1])"
+
+
+async def lease_acquire(key: str, limit: int, holder: str, ttl_ms: int) -> bool | None:
+    """Take one of `limit` leases under `key` for `holder`, expiring after `ttl_ms`.
+    True = taken, False = full, None = store disabled or failed (caller uses its own fallback)."""
     client = _get_client()
     if client is None:
         return None
     try:
-        taken = await client.incr(key)
-        await client.expire(key, max(1, int(ttl_s)))
-        if taken > limit:
-            await client.decr(key)
-            return False
-        return True
+        return bool(await client.eval(_LEASE_ACQUIRE, 1, key, limit, max(1, int(ttl_ms)), holder))
     except Exception as e:
         _trip(e)
         return None
 
 
-async def slot_release(key: str) -> None:
-    """Give back a slot taken by slot_acquire; never below zero."""
+async def lease_release(key: str, holder: str) -> None:
+    """Drop `holder`'s lease under `key`; a lost Redis leaves it to expire on its own."""
     client = _get_client()
     if client is None:
         return
     try:
-        if await client.decr(key) < 0:
-            await client.set(key, 0)
+        await client.eval(_LEASE_RELEASE, 1, key, holder)
     except Exception as e:
         _trip(e)

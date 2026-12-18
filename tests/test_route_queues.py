@@ -245,10 +245,11 @@ async def test_resolve_refuses_a_broken_row_and_system_queue_falls_back():
 
 async def test_queue_slot_caps_concurrency():
     v = _three_steps(max_concurrency=1)
-    async with (route_queues.queue_slot(v, wait_s=0) as first,
-                route_queues.queue_slot(v, wait_s=0.3) as second):
+    now = time.monotonic()
+    async with (route_queues.queue_slot(v, now) as first,
+                route_queues.queue_slot(v, now + 0.3) as second):
         assert first is True and second is False
-    async with route_queues.queue_slot(v, wait_s=0) as again:
+    async with route_queues.queue_slot(v, time.monotonic()) as again:
         assert again is True
 
 
@@ -256,10 +257,10 @@ async def test_submit_checks_queue_capability_and_model(monkeypatch):
     from aibroker.routes.proxy import _queue_capability
 
     await _store("agent.triage", [{"provider": "groq", "timeout_ms": 1000}])
-    assert await _queue_capability("agent.triage", None, None) == "chat:fast"
-    assert await _queue_capability("chat-smart", None, None) == "chat:smart"
-    for args, code in [(("nope", None, None), 404), (("agent.triage", "chat:smart", None), 400),
-                       (("agent.triage", None, "gemini-3.1-flash-lite"), 400)]:
+    assert await _queue_capability("agent.triage", None, None, 1) == "chat:fast"
+    assert await _queue_capability("chat-smart", None, None, 1) == "chat:smart"
+    for args, code in [(("nope", None, None, 1), 404), (("agent.triage", "chat:smart", None, 1), 400),
+                       (("agent.triage", None, "gemini-3.1-flash-lite", 1), 400)]:
         with pytest.raises(HTTPException) as e:
             await _queue_capability(*args)
         assert e.value.status_code == code
@@ -303,6 +304,12 @@ async def test_http_submit_on_queue_stores_it_and_poll_returns_route():
 # ─── edge branches ──────────────────────────────────────────────────────────
 
 
+def test_rules_refuse_policies_that_are_not_enforced():
+    found = " | ".join(problems(_three_steps(data_policy="no_personal", budget_usd_day=1.0)))
+    assert "data_policy no_personal is not enforced yet" in found
+    assert "budget_usd_day is not enforced yet" in found
+
+
 def test_rules_report_every_header_problem():
     v = _three_steps(name="Bad Name", kind="other", steps=(), data_policy="x", deadline_ms=0,
                      max_concurrency=0)
@@ -329,34 +336,59 @@ async def test_queue_steps_skip_what_the_request_cannot_use(monkeypatch):
 
 
 class _FakeRedis:
+    """Runs the two lease scripts with their semantics (sorted set of holder -> expiry ms)."""
+
     def __init__(self):
-        self.n = 0
+        self.now_ms = 1_000_000
+        self.sets: dict[str, dict[str, int]] = {}
 
-    async def incr(self, key):
-        self.n += 1
-        return self.n
+    async def eval(self, script, numkeys, key, *args):
+        from aibroker.routing import shared_state
 
-    async def expire(self, key, ttl):
-        return True
+        leases = self.sets.setdefault(key, {})
+        if script == shared_state._LEASE_RELEASE:
+            return 1 if leases.pop(args[0], None) is not None else 0
+        assert script == shared_state._LEASE_ACQUIRE
+        limit, ttl, holder = int(args[0]), int(args[1]), args[2]
+        for h in [h for h, exp in leases.items() if exp <= self.now_ms]:
+            del leases[h]
+        if holder not in leases and len(leases) >= limit:
+            return 0
+        leases[holder] = self.now_ms + ttl
+        return 1
 
-    async def decr(self, key):
-        self.n -= 1
-        return self.n
 
-    async def set(self, key, value):
-        self.n = value
-
-
-async def test_shared_slots_through_redis(monkeypatch):
+async def test_shared_leases_are_per_holder_and_expire_on_their_own(monkeypatch):
     from aibroker.routing import shared_state
 
     fake = _FakeRedis()
     monkeypatch.setattr(shared_state, "_get_client", lambda: fake)
-    assert await shared_state.slot_acquire("k", 1, 10) is True
-    assert await shared_state.slot_acquire("k", 1, 10) is False
-    await shared_state.slot_release("k")
-    await shared_state.slot_release("k")
-    assert fake.n == 0
+    assert await shared_state.lease_acquire("k", 1, "a", 1000) is True
+    assert await shared_state.lease_acquire("k", 1, "b", 1000) is False
+    fake.now_ms += 1500                       # a died holding its lease: it expires alone
+    assert await shared_state.lease_acquire("k", 1, "b", 1000) is True
+    await shared_state.lease_release("k", "a")   # a's late release must not free b's slot
+    assert await shared_state.lease_acquire("k", 1, "c", 1000) is False
+    await shared_state.lease_release("k", "b")
+    assert await shared_state.lease_acquire("k", 1, "c", 1000) is True
+
+
+async def test_lost_redis_falls_back_to_process_leases(monkeypatch):
+    from aibroker.routing import shared_state
+
+    class _Down:
+        async def eval(self, *a):
+            raise ConnectionError("redis gone")
+
+    monkeypatch.setattr(shared_state, "_get_client", lambda: _Down())
+    monkeypatch.setattr(shared_state, "_trip", lambda e: None)
+    assert await shared_state.lease_acquire("k", 1, "a", 1000) is None
+    v = _three_steps(name="agent.lost-redis", max_concurrency=1)
+    now = time.monotonic()
+    async with route_queues.queue_slot(v, now + 1) as first:
+        async with route_queues.queue_slot(v, now) as second:
+            assert first is True and second is False
+    assert route_queues._local_leases["agent.lost-redis"] == {}
 
 
 async def test_job_queue_resolves_the_queue_of_a_job(monkeypatch):
@@ -380,3 +412,119 @@ async def test_job_queue_resolves_the_queue_of_a_job(monkeypatch):
                                                            key_label="k"))
     assert meta == {"queue": "chat-smart", "version": 0, "steps": [],
                     "chosen": {"provider": "gemini", "model": "m", "key_label": "k"}}
+
+
+# ─── review fixes: project binding, one deadline, flag-off / read-error parity ─
+
+
+async def _store_owned(name: str, owner: int) -> None:
+    async with get_session() as s:
+        s.add(RouteQueueRow(name=name, kind="agent", active_version=1, owner_project_id=owner))
+        await s.flush()
+        s.add(RouteQueueVersionRow(name=name, version=1, status="active", capability="chat:fast",
+                                   steps=[{"provider": "groq", "timeout_ms": 1000}],
+                                   deadline_ms=5000))
+
+
+async def test_owned_queue_is_unknown_to_other_projects_at_submit_and_on_worker(monkeypatch):
+    from aibroker.db.models import ProjectRow
+    from aibroker.routes.proxy import _queue_capability
+    from aibroker.services import job_queue
+
+    async with get_session() as s:
+        s.add(ProjectRow(id=41, name="owner41", project_key_hash="h41", project_key_prefix="p41",
+                         allowed_scopes=["llm:chat"], is_active=True, notes=""))
+    await _store_owned("agent.private", 41)
+    assert await _queue_capability("agent.private", None, None, 41) == "chat:fast"
+    with pytest.raises(HTTPException) as e:
+        await _queue_capability("agent.private", None, None, 42)
+    assert e.value.status_code == 404
+    req = {"queue": "agent.private"}
+    assert (await job_queue._job_queue_version(SimpleNamespace(capability="chat:fast",
+                                                               project_id=41), req))[1] is None
+    # Revoked after the submit: the worker's fresh read refuses it, the cache is not consulted.
+    async with get_session() as s:
+        (await s.get(RouteQueueRow, "agent.private")).owner_project_id = 99
+    error = (await job_queue._job_queue_version(SimpleNamespace(capability="chat:fast",
+                                                                project_id=41), req))[1]
+    assert error == "unknown route queue 'agent.private'"
+
+
+async def test_worker_requeues_when_a_queue_cannot_be_read(monkeypatch):
+    from aibroker.services import job_queue
+
+    async def broken(name):
+        raise OSError("db down")
+
+    monkeypatch.setattr(route_queues, "_load", broken)
+    with pytest.raises(route_queues.QueueUnavailable):
+        await job_queue._job_queue_version(SimpleNamespace(capability="chat:fast", project_id=1),
+                                           {"queue": "agent.triage"})
+    # A system queue never fails: the built-in version (the route capability callers had).
+    assert (await route_queues.resolve("chat-fast", fresh=True)).legacy
+
+
+@pytest.mark.parametrize("mode", ["flag_off", "read_error"])
+async def test_capability_route_unchanged_with_flag_off_or_read_error(monkeypatch, mode):
+    from aibroker.config import get_settings
+
+    await _store("chat-fast", [{"provider": "gemini", "timeout_ms": 1000}])
+    if mode == "flag_off":
+        monkeypatch.setenv("ROUTE_QUEUES_ENABLED", "false")
+        get_settings.cache_clear()
+    else:
+        async def broken(name):
+            raise OSError("db down")
+        monkeypatch.setattr(route_queues, "_load", broken)
+    try:
+        queue = await route_queues.for_capability("chat:fast")
+        assert queue.legacy and queue.version == 0
+        assert [s.provider for s in queue.steps] == chain_for("chat:fast")
+    finally:
+        get_settings.cache_clear()
+
+
+async def test_slot_wait_and_walk_share_one_deadline(monkeypatch):
+    """Overload: the only slot is busy for 0.6 s of a 1 s deadline; the walk then gets the
+    remaining ~0.4 s, not a fresh second — the job ends by the queue's deadline."""
+    from aibroker.services import job_queue
+
+    seen: dict = {}
+
+    async def fake_run_chat(**kw):
+        seen["left"] = kw["deadline_at"] - time.monotonic()
+        await asyncio.sleep(max(0.0, kw["deadline_at"] - time.monotonic()))
+        return None
+
+    monkeypatch.setattr(job_queue, "run_chat", fake_run_chat)
+    v = _three_steps(name="agent.busy", max_concurrency=1,
+                     steps=(QueueStep("groq", timeout_ms=500), QueueStep("gemini", timeout_ms=500)),
+                     deadline_ms=1000)
+
+    async def hog():
+        async with route_queues.queue_slot(v, time.monotonic() + 5):
+            await asyncio.sleep(0.6)
+
+    hogger = asyncio.create_task(hog())
+    await asyncio.sleep(0.05)
+    t0 = time.monotonic()
+    trace: list[dict] = []
+    out = await job_queue._walk_on_queue(v, trace, project=PROJECT, capability="chat:fast")
+    elapsed = time.monotonic() - t0
+    await hogger
+    assert out is None
+    assert seen["left"] < 0.5                 # what was left of the ONE deadline
+    assert elapsed < 1.0 + 0.3
+
+    # Busy for the whole deadline: no walk at all, the trace says why.
+    async def hog_long():
+        async with route_queues.queue_slot(v, time.monotonic() + 5):
+            await asyncio.sleep(1.5)
+
+    seen.clear()
+    hogger = asyncio.create_task(hog_long())
+    await asyncio.sleep(0.05)
+    trace = []
+    assert await job_queue._walk_on_queue(v, trace, project=PROJECT, capability="chat:fast") is None
+    await hogger
+    assert "left" not in seen and trace[-1]["outcome"] == "queue_busy"

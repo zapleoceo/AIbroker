@@ -477,6 +477,7 @@ async def run_chat(
     key_tier: str = "auto",
     queue: QueueVersion | None = None,
     trace: list[dict[str, Any]] | None = None,
+    deadline_at: float | None = None,
 ) -> ChatOutcome | _BudgetExhausted | _ContentFailed | _Cancelled | None:
     """Walk the capability chain; return the first provider that succeeds, else None.
 
@@ -497,7 +498,9 @@ async def run_chat(
     `queue` (routing/queues.py): a route queue's version. A built-in (legacy) version changes
     nothing — the capability walk runs as before. Any other version walks ITS steps in order,
     each within its own `timeout_ms` (a timed-out step moves on to the next one at once), the
-    whole walk within `deadline_ms`; `capability` must be the queue's and `model` is ignored.
+    whole walk within `deadline_ms` — or by `deadline_at` (time.monotonic()) when the caller
+    already started the queue's clock (waiting for a concurrency slot counts against the same
+    deadline); `capability` must be the queue's and `model` is ignored.
     `trace`, when given, receives one entry per attempt or skipped step:
     {provider, model, ms, outcome} — the job's `route.steps`.
     """
@@ -579,7 +582,8 @@ async def run_chat(
     finish_by = _now() + (
         _DEEP_FINISH_BY_S if capability == "chat:deep" else _CHAT_WALL_DEADLINE_S)
     if custom:
-        finish_by = min(finish_by, _now() + queue.deadline_ms / 1000)
+        finish_by = min(finish_by, deadline_at if deadline_at is not None
+                        else _now() + queue.deadline_ms / 1000)
     attempts = 0
     content_failures = 0     # attempts that came back EmptyBody / InvalidJSON
     rejected: RequestRejected | None = None   # first provider 400 on the request itself

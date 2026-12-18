@@ -46,6 +46,7 @@ from aibroker.db.resilience import retry_stale_statement
 from aibroker.providers.catalog import UnknownModel
 from aibroker.routing.chains import has_paid_tail
 from aibroker.routing.key_tier import normalize as normalize_key_tier
+from aibroker.routing.queues import may_use
 from aibroker.services import route_queues, speech_jobs, subscription_primary
 from aibroker.services.attempt import PaidCall, paid_call
 from aibroker.services.deep_jobs import AUDIO_FIELD, JOBS_CHANNEL, _finish
@@ -566,16 +567,34 @@ _QUEUE_NO_RETRY_DEADLINE_MS = 60_000
 
 async def _job_queue_version(row: DeepJobRow, req: dict[str, Any]):
     """(queue version, error): the route queue the job runs on — `request.queue` for a
-    `?queue=` job, the system queue of a chat:fast / chat:smart job, else None."""
+    `?queue=` job, the system queue of a chat:fast / chat:smart job, else None. A `?queue=`
+    job is checked again here, FRESH (no cache): the queue may have been changed, retired or
+    taken away from the project since the submit. A queue that cannot be read now raises
+    route_queues.QueueUnavailable (the caller requeues the job)."""
     name = req.get("queue")
     if not name:
         return await route_queues.for_capability(row.capability), None
     if not get_settings().ROUTE_QUEUES_ENABLED:
         return None, "route queues are switched off (ROUTE_QUEUES_ENABLED)"
-    queue = await route_queues.resolve(name)
-    if queue is None:
+    queue = await route_queues.resolve(name, fresh=True)
+    if queue is None or not may_use(queue, row.project_id):
         return None, f"unknown route queue {name!r}"
+    if queue.capability != row.capability:
+        return None, f"route queue {name!r} now serves {queue.capability}, not {row.capability}"
     return queue, None
+
+
+async def _walk_on_queue(queue, trace: list[dict[str, Any]], **chat: Any):
+    """run_chat under the queue's concurrency cap and ONE deadline: the clock starts before the
+    slot wait, and the walk gets only what is left of it. No queue (or no cap) = plain run_chat."""
+    if queue is None or queue.legacy:
+        return await run_chat(queue=queue, trace=trace, **chat)
+    deadline_at = time.monotonic() + queue.deadline_ms / 1000
+    async with route_queues.queue_slot(queue, deadline_at) as slot:
+        if slot:
+            return await run_chat(queue=queue, trace=trace, deadline_at=deadline_at, **chat)
+    trace.append({"provider": None, "model": None, "ms": 0, "outcome": "queue_busy"})
+    return None
 
 
 def _route_meta(queue, trace: list[dict[str, Any]], outcome: Any = None) -> dict[str, Any]:
@@ -644,7 +663,12 @@ async def _execute(row: DeepJobRow) -> None:  # pragma: no cover
     # subscription before any API key; it comes back here only if the subscription failed.
     queue, queue_error = None, None
     if row.capability not in ("transcription", "video", "image"):
-        queue, queue_error = await _job_queue_version(row, req)
+        try:
+            queue, queue_error = await _job_queue_version(row, req)
+        except route_queues.QueueUnavailable as e:
+            await _requeue_or_fail(row.id, row.retry_count, str(e),
+                                   expect_started_at=row.started_at)
+            return
     if queue_error:
         log.warning("job %d: %s%s", row.id, queue_error, tag)
         await _finish(row.id, status="error", error_message=queue_error,
@@ -675,22 +699,18 @@ async def _execute(row: DeepJobRow) -> None:  # pragma: no cover
             elif row.capability == "image":
                 outcome = await _run_image_job(project, req)
             else:
-                async with route_queues.queue_slot(
-                        queue, wait_s=queue.deadline_ms / 1000 if queue else 0) as slot:
-                    outcome = None if not slot else await run_chat(
-                        project=project, capability=row.capability,
-                        messages=req["messages"], model=req.get("model"),
-                        max_tokens=req["max_tokens"], temperature=req["temperature"],
-                        response_format=req.get("response_format"),
-                        workflow=req.get("workflow"),
-                        paid_only=paid_only,
-                        tools=req.get("tools"), tool_choice=req.get("tool_choice"),
-                        should_stop=lambda: cancel_flag(row.id),
-                        key_tier=key_tier, queue=queue, trace=trace,
-                    )
-                if not slot:
-                    trace.append({"provider": None, "model": None, "ms": 0,
-                                  "outcome": "queue_busy"})
+                outcome = await _walk_on_queue(
+                    queue, trace,
+                    project=project, capability=row.capability,
+                    messages=req["messages"], model=req.get("model"),
+                    max_tokens=req["max_tokens"], temperature=req["temperature"],
+                    response_format=req.get("response_format"),
+                    workflow=req.get("workflow"),
+                    paid_only=paid_only,
+                    tools=req.get("tools"), tool_choice=req.get("tool_choice"),
+                    should_stop=lambda: cancel_flag(row.id),
+                    key_tier=key_tier,
+                )
     except ProjectDisabled:
         await _end_disabled(row, call_sent=walk.call_sent)
         return

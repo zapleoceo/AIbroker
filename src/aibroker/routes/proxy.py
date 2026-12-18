@@ -80,6 +80,7 @@ from aibroker.providers.vivix_inputs import VivixJobRequest
 from aibroker.routes.jobs_control import idempotency_conflict, known_job_id
 from aibroker.routing import chain_for, pin_chain_for, scope_for
 from aibroker.routing.key_tier import KeyTier, paid_lane
+from aibroker.routing.queues import may_use
 from aibroker.services import job_wait, route_queues, speech_jobs, transcription_jobs
 from aibroker.services.deep_jobs import (
     AUDIO_FIELD,
@@ -1093,13 +1094,15 @@ async def speech_job_result(job_id: int, ctx: ProjectCtx = Depends(require_proje
     })
 
 
-async def _queue_capability(name: str, capability: str | None, model: str | None) -> str:
+async def _queue_capability(name: str, capability: str | None, model: str | None,
+                            project_id: int) -> str:
     """The lane of route queue `name` for a `?queue=` submit; HTTP errors for a switched-off
-    feature, an unknown queue, a conflicting `capability` or a model pin."""
+    feature, an unknown queue (or one owned by another project: same 404, its existence is not
+    disclosed), a conflicting `capability` or a model pin. The worker checks again before the walk."""
     if not get_settings().ROUTE_QUEUES_ENABLED:
         raise HTTPException(503, "route queues are switched off")
     version = await route_queues.resolve(name)
-    if version is None:
+    if version is None or not may_use(version, project_id):
         raise HTTPException(404, f"unknown route queue {name!r}")
     if capability is not None and capability != version.capability:
         raise HTTPException(400, f"queue {name!r} serves {version.capability}, "
@@ -1129,7 +1132,7 @@ async def jobs_submit(
     `queue=<name>` runs the job on a route queue (routing/queues.py) instead: the queue fixes
     the lane and the models, so `model` is refused and `capability`, if given, must match."""
     if queue is not None:
-        capability = await _queue_capability(queue, capability, body.model)
+        capability = await _queue_capability(queue, capability, body.model, ctx.project.id)
     capability = capability or "chat:fast"
     if capability not in _JOB_CAPABILITIES:
         raise HTTPException(

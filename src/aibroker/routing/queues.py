@@ -83,6 +83,9 @@ class QueueVersion:
     max_concurrency: int | None = None
     json_required: bool = False
     data_policy: str = "personal_ok"
+    budget_usd_day: float | None = None
+    # NULL = every project with the lane's scope may use the queue; set = that project only.
+    owner_project_id: int | None = None
     # Built-in system version: run the capability walk unchanged (see module docstring).
     legacy: bool = False
     note: str | None = field(default=None, compare=False)
@@ -90,6 +93,12 @@ class QueueVersion:
 
 def is_system(name: str) -> bool:
     return name in SYSTEM_QUEUES
+
+
+def may_use(v: QueueVersion, project_id: int) -> bool:
+    """Whether `project_id` may run jobs on `v`: a queue owned by a project is that project's
+    alone (another project sees it as unknown); an unowned queue is shared."""
+    return v.owner_project_id is None or v.owner_project_id == project_id
 
 
 def builtin_system_version(name: str) -> QueueVersion:
@@ -133,6 +142,11 @@ def problems(v: QueueVersion) -> list[str]:
         out.append(f"a queue has 1..{MAX_STEPS} steps")
     if v.data_policy not in DATA_POLICIES:
         out.append(f"data_policy must be one of {sorted(DATA_POLICIES)}")
+    elif v.data_policy != "personal_ok":
+        # Not enforced by the walk yet: refused rather than advertised and ignored.
+        out.append(f"data_policy {v.data_policy} is not enforced yet")
+    if v.budget_usd_day is not None:
+        out.append("budget_usd_day is not enforced yet")
     if v.deadline_ms <= 0:
         out.append("deadline_ms must be positive")
     if v.max_concurrency is not None and v.max_concurrency < 1:
