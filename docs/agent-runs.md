@@ -221,8 +221,11 @@ path in `aibroker.agent.rpc`.
   Codex run. Each additional model or modality still needs its own verification.
 - On **quota exhaustion** the run WAITS (see below), visible as `waiting_quota`.
   **No fallback to API billing/OpenRouter, no "extra usage", no rotation to another account.**
+  One exception: a queued `/v1/jobs` subscription run may move to the other subscription provider
+  by quota failover, when enabled (see [Quota failover](#quota-failover)).
   On `/v1/agent/runs` the caller chooses the account (`account_id`). On `/v1/jobs` (`claude-sub`) the
-  broker chooses it once at submit; it is never swapped afterwards (see below).
+  broker chooses it once at submit; it is not swapped afterwards except by quota failover while the
+  run is still `pending` (see [Quota failover](#quota-failover)).
 
 ## Architecture
 
@@ -304,6 +307,7 @@ reported - never dollars. Text is clipped to `MAX_TEXT_CHARS` on store.
 | `run.cancelled` | `RunCancelled` | - |
 | `run.timed_out` | `RunTimedOut` | limit (wall/idle) |
 | `billing.attested` | `BillingAttested` | auth_method, api_provider, paid_continuation_verified_off, fallback (`none`), project_daily_cap_usd |
+| `run.failover` | `RunFailover` | from_capability, from_account_id, from_model, to_capability, to_account_id, to_model, reason, paused_until (non-terminal; see [Quota failover](#quota-failover)) |
 
 Exactly one terminal event ends a run (`TERMINAL_TYPES`).
 
@@ -530,7 +534,8 @@ UNVERIFIED) and `resets [Mon D,|Mon] H[:MM]am|pm [(TZ)]` (seen in prod 2026-10-1
 tomorrow; `Mon 12:00am` (weekday, no date) is the next such weekday; no zone means UTC; a past date means next year. An unknown zone or invalid date gives no reset time, so the
 exponential backoff applies. The retry runs on the SAME account and subscription route (the
 billing guard re-checks every attempt) and resumes this run's own session; usage adds up
-across attempts. Never an API/OpenRouter fallback, never another account.
+across attempts. Never an API/OpenRouter fallback, never another account (the only move of a
+queued run to another account or provider is [Quota failover](#quota-failover), when enabled).
 
 The wait is bounded by the request's overall `deadline_s` (default 6 h, counted from creation):
 a `not_before` past it, an `execute_run` after it, or `expire_overdue_waiting` (worker tick)
@@ -550,6 +555,62 @@ from the public app-server protocol and are UNVERIFIED against a real run. Limit
 time is parsed (`parse_reset_at` reads `|<epoch>`, "in N minutes/hours" and `resets ...` forms), the wait
 uses the backoff, and a subscription-first job fails at once without a time pause on the account
 (`accounts._reset_of` returns no pause).
+
+## Quota failover
+
+Setting `AGENT_QUOTA_FAILOVER` (JSON, default `"{}"` = off; see [deploy-ops.md](deploy-ops.md#quota-failover-agent_quota_failover)).
+A queued `/v1/jobs` subscription run whose account is out of quota moves to the other subscription
+provider (`codex-sub` <-> `claude-sub`) when an account there has quota now. Owner rule: whoever has
+quota takes the job. Implemented in `aibroker.agent.failover`.
+
+**Pinned runs never move** (`strict_reason` returns the first matching reason):
+- every `/v1/agent/runs` run (the caller names capability, account and model);
+- `subscription_first` jobs (they already fall back to the API walk);
+- `/v1/jobs` with `strict_provider: true` (see [api.md](api.md));
+- a run where the client asked to resume a session (`session_id`);
+- a run with a cancel requested;
+- a run that already moved 2 times (`MAX_HOPS`);
+- a run where an earlier attempt did work: any event other than lifecycle events (`run.started`,
+  `billing.attested`, `session.assigned`, `run.waiting_quota`, `model.observed`, `model.rerouted`,
+  `usage`), a client tool call, or a text/file change.
+
+Only `pending` runs move. A `running` run keeps its route.
+
+**Conditions (all must hold, checked by `failover_waiting_runs` on every sweep):**
+- the run's account is paused (quota wait or account-down) for at least 60 s more (`FAILOVER_MIN_PAUSE_S`);
+- the target is the setting's model for that project (a project's own entry replaces `"*"`); `target_model`
+  returns it, and `compatibility_problem` is empty: the target is a verified subscription model, its
+  route is enabled, the codex billing gate passes, client tools and image input are accepted there;
+- the project's agent policy allows the target model with the picked account (`project_allowed`, `policy_for`);
+- an account of the target provider is free now: listed by the policy, not excluded, no quota or
+  account-down pause, login verdict OK. The least-loaded one is picked.
+
+**Exactly one executor.** The move is one compare-and-set update of the queue row (still `pending`,
+same capability, no cancel requested) together with the run row, before the new route is woken.
+A worker claim and the move cannot both win; a move that loses is skipped.
+
+**What is recorded:**
+- `request.failover` on the job: from/to capability, provider, account and model, `reason`
+  (`quota_wait` when the run already had a quota wait, else `primary_paused`), `paused_until`, `at`,
+  `original_model` (the client's pin) and `hops`.
+- a `run.failover` event (`RunFailover`: from_capability, from_account_id, from_model, to_capability,
+  to_account_id, to_model, reason, paused_until), non-terminal, written before the new route starts.
+- audit action `agent_quota_failover` (actor `system:quota_failover`).
+- the job poll shows `evidence.failover` and the new route; see [api.md](api.md).
+  The dashboard shows a `↩ <from provider>` pill on the moved agent row ([dashboard.md](dashboard.md)).
+
+**Where it runs.** The sweep `_sweep_quota_failover` in the LLM dispatcher calls `failover_waiting_runs`
+at most every 10 s. It runs with the owner DB role: the agent workers' role cannot rewrite a run's
+capability, account or model.
+
+**Setting:**
+
+```
+AGENT_QUOTA_FAILOVER={"21":{"codex-sub":"claude-sub/claude-haiku-5-5"},"*":{"claude-sub":"codex-sub/gpt-6.1-sol"}}
+```
+
+Each value is the exact subscription model a run moves to when the key provider is out of quota.
+Malformed JSON logs one error and turns the feature off.
 
 ## Input attachments
 
@@ -744,7 +805,8 @@ email, no token): `ClaudeCLI` reads only `authMethod` / `apiProvider` from the p
   project no candidate, the submit is refused with 503 (it never falls back to `owner`). Runs already created keep
   their account; `/v1/agent/runs`, where the caller names the account, is not affected. Filling it is an owner decision.
 - A started run never changes account; a quota wait stays on the same account; there is no fallback to
-  paid API. `codex-sub` stays on `owner`.
+  paid API. `codex-sub` stays on `owner`. Except: a queued `/v1/jobs` run may move to the other
+  subscription provider by quota failover, when `AGENT_QUOTA_FAILOVER` is set ([Quota failover](#quota-failover)).
 - **Catalog:** `claude-sub/claude-opus-5-5` and `claude-sub/claude-haiku-5-5` are listed but
   `available: false` until a live check. Fable is not listed.
 

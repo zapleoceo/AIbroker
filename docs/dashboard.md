@@ -170,6 +170,7 @@ and "subscription" as cost. New filters: `type=agent` (agent runs only) and `lab
 / `run_id` of the job; `label=exam_run_id:ex-1` pins the key, a bare value matches either);
 `provider` and `model` now also match agent jobs; labels are shown as pills linking to the label
 filter and exported to the CSV (`billing`, `labels` columns). `parse_label` parses the filter value.
+An agent row whose run was moved by [quota failover](agent-runs.md#quota-failover) shows a `↩ <from provider>` pill.
 
 ### One row per client request
 

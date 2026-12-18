@@ -712,6 +712,33 @@ Activation for vera (project 2) on prod, all chat lanes (owner decision 2026-11-
 
 Rollback: set `SUBSCRIPTION_PRIMARY={}` and recreate the same services. A handed-off run that a codex worker has claimed finishes there, or falls back to the API walk if it fails. One still `pending` after the default 20 s goes back to the API walk, unless its project is inactive or missing: then it ends with `project_disabled`. The fallback is recorded on each job.
 
+## Quota failover (AGENT_QUOTA_FAILOVER)
+
+`AGENT_QUOTA_FAILOVER` (`config.py`, default `"{}"` = off) lets a queued `/v1/jobs` subscription run
+whose account is out of quota move to the other subscription provider (`codex-sub` <-> `claude-sub`)
+when an account there has quota. Rules and guarantees: [agent-runs.md](agent-runs.md#quota-failover).
+Keys are project ids, or `"*"` for all projects; a project's own entry replaces `"*"`. Malformed JSON
+logs one error and turns it off.
+
+Enable in the `api` service env (server `.env`, then recreate `api`):
+
+```
+AGENT_QUOTA_FAILOVER={"21":{"codex-sub":"claude-sub/claude-haiku-5-5"}}
+```
+
+Set it on `api`, not the agent workers: the LLM dispatcher runs the sweep (`_sweep_quota_failover`,
+every 10 s), and the agent workers' DB role cannot rewrite a run's capability, account or model.
+
+Prerequisites, all needed on the target route:
+- the target model is in `AGENT_SUBSCRIPTION_VERIFIED_MODELS`, and its provider is enabled
+  (`AGENT_SUBSCRIPTION_CODEX_ENABLED=true` for `codex-sub`);
+- the project's agent policy allows the target provider's accounts (`llm:agent` and the account list);
+- client tools are accepted on the target model (the tools gate), and image input is verified there;
+- at least one target-provider account has a login reported OK and no quota pause.
+
+Rollback: set `AGENT_QUOTA_FAILOVER={}` and recreate `api`. Runs already moved keep their new route;
+they are not moved back.
+
 ## Subscription live-test evidence (2026-10-13)
 
 `AGENT_SUBSCRIPTION_TESTED_MODELS` is read by the `api` service only (not the workers). It is a JSON

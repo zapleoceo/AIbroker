@@ -37,6 +37,7 @@ from typing import Any
 import asyncpg
 from sqlalchemy import func, select, text, update
 
+from aibroker.agent.failover import failover_waiting_runs
 from aibroker.agent.runs import fail_disabled_project_runs
 from aibroker.config import get_settings
 from aibroker.db import get_session
@@ -271,6 +272,24 @@ async def _sweep_subscription_first() -> None:
         await subscription_primary.expire_overdue()
     except Exception as e:  # noqa: BLE001
         log.warning("subscription-first queue sweep failed: %s", e)
+
+
+_QUOTA_FAILOVER_EVERY_S = 10.0
+_last_quota_failover = float("-inf")
+
+
+async def _sweep_quota_failover() -> None:
+    """Move queued subscription runs off a provider that is out of quota to the other one
+    (agent/failover.py), at most every _QUOTA_FAILOVER_EVERY_S. Off while AGENT_QUOTA_FAILOVER
+    is empty; never breaks the loop."""
+    global _last_quota_failover
+    if time.monotonic() - _last_quota_failover < _QUOTA_FAILOVER_EVERY_S:
+        return
+    _last_quota_failover = time.monotonic()
+    try:
+        await failover_waiting_runs()
+    except Exception as e:  # noqa: BLE001
+        log.warning("quota failover sweep failed: %s", e)
 
 
 async def _sweep_disabled_agent_runs() -> None:
@@ -860,6 +879,7 @@ async def drain_once(limit: int = _MAX_CONCURRENCY) -> int:  # pragma: no cover
     async submit→drain→poll integration tests (all skipif ON_SQLITE)."""
     await _requeue_stale_running()
     await _sweep_subscription_first()
+    await _sweep_quota_failover()
     await _sweep_disabled_agent_runs()
     claimed = await _claim_batch(limit)
     if claimed:
@@ -1021,6 +1041,7 @@ async def _dispatch(stop: asyncio.Event,
             last_requeue = time.monotonic() - (_REQUEUE_STALE_EVERY_S - wait if wait else 0.0)
         if time.monotonic() - last_sub_sweep >= _SUBSCRIPTION_SWEEP_EVERY_S:
             await _sweep_subscription_first()   # never raises
+            await _sweep_quota_failover()       # never raises
             await _sweep_disabled_agent_runs()  # never raises
             last_sub_sweep = time.monotonic()
         if listener is not None:          # Postgres-only (make_interval)

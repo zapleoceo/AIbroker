@@ -64,7 +64,7 @@
 {# "N tries → provider · model" (served), or what is known while the request is still open. #}
 {% macro req_outcome(r) -%}
 {%- if r.is_agent -%}
-  <b>{{ r.provider }}</b><span class="dim"> · {{ r.model or "—" }}</span>{% if r.model_served and r.model_served != r.model %}<span class="dim" title="{{ t('model served', 'модель ответа') }}"> → {{ r.model_served }}</span>{% endif %}
+  <b>{{ r.provider }}</b><span class="dim"> · {{ r.model or "—" }}</span>{% if r.model_served and r.model_served != r.model %}<span class="dim" title="{{ t('model served', 'модель ответа') }}"> → {{ r.model_served }}</span>{% endif %}{% if r.failover_from %} <span class="pill" title="{{ t('quota failover', 'переключение по лимиту') }}: {{ r.failover_reason }}">↩ {{ r.failover_from }}</span>{% endif %}
 {%- elif not r.tries -%}
   <span class="dim">{{ t("no attempt yet", "попыток ещё не было") }}</span>
 {%- else -%}

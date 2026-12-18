@@ -110,6 +110,20 @@ class RunWaitingQuota(_Event):
     reason: str = ""      # the CLI's limit wording (<=300 chars), kept for a deadline expiry
 
 
+class RunFailover(_Event):
+    """Non-terminal: the queued run moved to the other subscription provider because its own
+    account was out of quota (agent/failover.py). Written before the new route starts."""
+    type: Literal["run.failover"] = "run.failover"
+    from_capability: str
+    from_account_id: str
+    from_model: str
+    to_capability: str
+    to_account_id: str
+    to_model: str
+    reason: Literal["quota_wait", "primary_paused"]
+    paused_until: str | None = None
+
+
 class BillingAttested(_Event):
     """What the broker actually checked on THIS run, written after the billing guard passed and
     before the CLI starts. Never written when the guard refuses. No secrets: only the auth
@@ -147,7 +161,7 @@ class RunTimedOut(_Event):
 
 AnyEvent = (RunStarted | SessionAssigned | ModelRerouted | ModelObserved | MessageDelta | ToolCall | ToolResult
             | FileChanged | Usage | RunCompleted | RunFailed | RunCancelled | RunTimedOut | RunWaitingQuota
-            | BillingAttested)
+            | BillingAttested | RunFailover)
 AgentEvent = Annotated[AnyEvent, Field(discriminator="type")]
 _ADAPTER: TypeAdapter[AgentEvent] = TypeAdapter(AgentEvent)
 

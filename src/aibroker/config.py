@@ -207,6 +207,11 @@ class Settings(BaseSettings):
     # A matching job runs on the subscription first and falls back to the project's normal API
     # walk only when the subscription fails. "{}" = off.
     SUBSCRIPTION_PRIMARY: str = "{}"
+    # Quota failover between subscription providers (agent/failover.py, docs/agent-runs.md):
+    # JSON {"<project id>"|"*": {"codex-sub": "claude-sub/<model>", "claude-sub": "codex-sub/<model>"}}.
+    # A queued /v1/jobs subscription run whose account is out of quota moves to the other
+    # provider's model when an account there has quota. "{}" = off.
+    AGENT_QUOTA_FAILOVER: str = "{}"
     AGENT_SUBSCRIPTION_CODEX_ENABLED: bool = False
     AGENT_SUBSCRIPTION_CODEX_TOOLS_ENABLED: bool = False
     AGENT_SUBSCRIPTION_CODEX_TOOLS_VERIFIED_MODELS: str = "[]"
