@@ -1679,6 +1679,12 @@ Omitted fields and the used counter are preserved. `update_project_limits` locks
 the row, checks the version and commits each effective change with a single
 `project.edit` audit event. The response is the updated project.
 
+`console_usage` serves `GET /management/usage?from=YYYY-MM-DD&to=YYYY-MM-DD` with
+`usage:read`. It returns the same report as the owner page `/dashboard/usage`
+(`owner_usage`: spend and request counts per project, model and provider, plus coverage)
+for the period; without parameters it uses the current month (`default_range`). An invalid
+period gives 422. The response is not cached.
+
 A missing configuration or failed transaction gives 503. Bad credentials give 401,
 missing scope 403, absent project 404, stale version 409 and invalid changes 422.
 After a conflict or uncertain response, reload before explicitly retrying.
