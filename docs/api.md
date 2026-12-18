@@ -1715,6 +1715,7 @@ as the retired add-key form did. `services/provider_keys.py` serves these routes
   `http_status`, `hint` and `balances`. It does not change the key. For Vivix it reads
   `GET https://api.vivix.ai/v1/balance` and treats only envelope `code == 0` as alive; `balances`
   lists each ledger scope (`A`, `W`) with its available amount.
+* Status codes: create `201`; delete `204` with no body and `Cache-Control: no-store`; catalogue, list, patch and test `200`.
 * Every change writes an audit event by `console:owner`: `key.added`, `key.edit`, `key.delete`,
   `key.test`.
 
