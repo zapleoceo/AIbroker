@@ -82,6 +82,17 @@ class Settings(BaseSettings):
     GEMINI_ASR_TIMEOUT_S: float = 60.0
     # Gemini TTS (/v1/speech): a voice note of a few sentences renders in ~3-10 s.
     GEMINI_TTS_TIMEOUT_S: float = 60.0
+    # Vivix A1 avatar video (POST /v1/video/jobs with provider "vivix"). Off until migration 038
+    # is applied. Cost comes from the owner's price table (services/provider_prices.py).
+    VIVIX_A1_ENABLED: bool = False
+    # Reservation per job while the A1 price is not set; the job runs, its cost stays unknown.
+    VIVIX_UNPRICED_HOLD_USD: float = 5.0
+    # Reservation = price x estimated seconds x this margin.
+    VIVIX_A1_MARGIN: float = 1.25
+    # Lifetime ceilings of the isolated Vivix ledger; Broker daily/monthly caps still apply.
+    VIVIX_ACCOUNT_LIFETIME_USD: float = 1_000_000.0
+    VIVIX_PROJECT_LIFETIME_USD: float = 1_000_000.0
+    VIVIX_GLOBAL_LIFETIME_USD: float = 1_000_000.0
     # POST /v1/voice/reply (SIM's cloned voice in calls): off until it is released on purpose,
     # so the route answers 404 and nothing is spent (Dot #9631).
     VOICE_REPLY_ENABLED: bool = False

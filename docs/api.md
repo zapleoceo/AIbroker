@@ -1684,6 +1684,18 @@ missing scope 403, absent project 404, stale version 409 and invalid changes 422
 After a conflict or uncertain response, reload before explicitly retrying.
 See the server-only setup in [deploy-ops](deploy-ops.md).
 
+### Price table (2026-12-18)
+
+`GET /management/prices` (`keys:read`, `console_prices` → `list_prices`) lists the known price
+rows, including rows the owner has not saved yet: `provider`, `model`, `variant`, `unit`,
+`usd_per_unit` (`null` = price not set), `source`, `note`, `effective_date`, `version`.
+`PATCH /management/prices/{provider}/{model}/{variant}` (`keys:write`, `console_price_update` →
+`update_price`, `PricePatch`) changes `usd_per_unit`, `source`, `note`, `effective_date`; it needs
+the current `version` (`409` when stale), a null price needs `confirm_clear`, an unknown row is
+`404`. Each change writes `price.edit` by `console:owner`. Saving a Vivix row also books finished
+Vivix jobs that were waiting for a price (`settled_jobs` in the response). Rows today: Vivix A1
+`usd_per_second` for `720p` and `480p` (see [vivix.md](vivix.md)). `get_price` is the billing read.
+
 ### Provider keys (2026-12-18)
 
 Owner request 2026-12-18: add provider keys (ElevenLabs, Vivix and the rest) from the console,

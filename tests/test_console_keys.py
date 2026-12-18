@@ -139,3 +139,21 @@ async def test_vivix_test_reads_the_balance(console, monkeypatch):
                         lambda **kw: real(transport=httpx.MockTransport(handler), **kw))
     out = (await console.post(f"{KEYS}/{row['id']}/test")).json()
     assert out["verdict"] == "alive" and out["balances"] == [{"scope": "W", "available": 12.5}]
+
+
+async def test_price_table_read_and_edit(console):
+    rows = (await console.get("/management/prices")).json()
+    a1 = next(r for r in rows if r["model"] == "vivix-a1" and r["variant"] == "720p")
+    assert a1["usd_per_unit"] is None and a1["note"] == "цена не задана" and a1["unit"] == "usd_per_second"
+    path = "/management/prices/vivix/vivix-a1/720p"
+    saved = await console.patch(path, json={"version": a1["version"], "usd_per_unit": 0.05,
+                                            "source": "owner", "effective_date": "2026-12-18"})
+    assert saved.status_code == 200 and saved.json()["usd_per_unit"] == 0.05
+    assert (await console.patch(path, json={"version": a1["version"], "usd_per_unit": 1})).status_code == 409
+    assert (await console.patch(path, json={"version": saved.json()["version"], "usd_per_unit": None})
+            ).status_code == 422
+    assert (await console.patch("/management/prices/x/y/z", json={"version": "0" * 64, "note": "n"})
+            ).status_code == 404
+    async with get_session() as db:
+        event = await db.scalar(select(AuditLogRow).where(AuditLogRow.action == "price.edit"))
+        assert event.actor == "console:owner" and event.target == "vivix/vivix-a1/720p"
