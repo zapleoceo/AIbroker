@@ -28,6 +28,7 @@ Capability = Literal[
     "chat:code",
     "chat:edit",
     "chat:deep",
+    "chat:batch",
     "structured",
     "vision",
     "transcription",
@@ -58,6 +59,10 @@ CAPABILITY_CHAINS: dict[Capability, list[str]] = {
     "chat:edit": ["gemini", "deepseek", "anthropic"],
     # Long-context / async reasoning (1M ctx Nemotron); single provider by design.
     "chat:deep": ["nvidia"],
+    # Mass text analytics (owner 2026-12-18, SIM): a flat-rate subscription first (Codex or
+    # Claude, services/subscription_primary.py), then gemini FREE keys, then the gemini PAID
+    # key under the project's $ cap (FREE_THEN_PAID_CAPABILITIES). Text only, no tools.
+    "chat:batch": ["gemini"],
     # Always JSON -> no zai (no response_format); cerebras' only model was deleted.
     "prefilter": ["groq", "gemini", "openrouter", "sambanova", "cloudflare"],
     # Small fast NON-reasoning models first (gpt-oss "thinks" ~16s on one phrase).
@@ -101,6 +106,8 @@ CAPABILITY_SCOPE: dict[Capability, str] = {
     "chat:code": "llm:chat",
     "chat:edit": "llm:edit",
     "chat:deep": "llm:deep",
+    # Same keys as the other chat lanes (every gemini key carries llm:chat).
+    "chat:batch": "llm:chat",
     "structured": "llm:chat",
     "prefilter": "llm:chat",
     "translate": "llm:chat",
@@ -133,6 +140,16 @@ def usable_scopes_for_provider(provider: str) -> frozenset[str]:
     )
 
 
+# Capabilities whose API walk takes every FREE-tier key of the chain first and only then the
+# paid keys, provider by provider (a mixed provider such as gemini would otherwise pick its paid
+# key in random order among the free ones). The paid pass stays under the project's $ cap.
+# vision: owner decision 2026-12-18, Gemini free keys, then the paid key (docs/routing.md).
+FREE_THEN_PAID_CAPABILITIES: frozenset[str] = frozenset({"chat:batch", "vision"})
+
+# Text-only lanes: images, inline media and client tools are refused at submit (400).
+TEXT_ONLY_CAPABILITIES: frozenset[str] = frozenset({"chat:batch"})
+
+
 def has_paid_tail(capability: Capability) -> bool:
     """True if `capability`'s chain reaches a paid provider with a wired model —
     the only case where the job queue's final-retry paid_only escalation can do
@@ -158,7 +175,7 @@ def chain_for(capability: Capability) -> list[str]:
 # Lanes that are the same KIND of call (a chat completion): a model wired for one
 # chat lane can legitimately be pinned on another (providers/catalog._serves).
 CHAT_FAMILY = frozenset({"chat:fast", "chat:smart", "chat:sales", "chat:code",
-                         "chat:edit", "chat:deep", "structured", "prefilter",
+                         "chat:edit", "chat:deep", "chat:batch", "structured", "prefilter",
                          "translate"})
 
 

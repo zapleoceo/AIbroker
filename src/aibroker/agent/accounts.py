@@ -92,7 +92,8 @@ async def quota_resets(accounts: list[str], capability: str,
     is still in the future counts; the account stays paused until the latest of those resets.
     A signal stamped with its pool (pool_account_id, pool_capability) counts for exactly that
     pool, whatever the run row says now (a run that failed over keeps its old pool's pause
-    there); an unstamped (older, or account-down) one is judged by the run row."""
+    there); an unstamped (older) one is judged by the run row. Every run.failed is stamped
+    (runs.append_event), account-down failures included."""
     now = now or _now()
     stamped_account = AgentRunEventRow.payload["pool_account_id"].as_string()
     stamped_capability = AgentRunEventRow.payload["pool_capability"].as_string()

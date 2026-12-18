@@ -750,7 +750,7 @@ email, no token): `ClaudeCLI` reads only `authMethod` / `apiProvider` from the p
   candidate is paused, the one whose reset comes first is picked, and the job waits honestly there. A `run.failed` `quota_exhausted` with no usable reset time pauses its account for `QUOTA_NO_RESET_PAUSE` (30 min) from the event time (`_reset_of`, 2026-12-18), so new runs stop landing on a spent login.
   `quota_resets` counts a signal stamped with its pool (`pool_account_id`/`pool_capability`) for exactly that
   pool, whatever the run row says now (a run that failed over keeps its old pool's pause on the old pool);
-  unstamped events (legacy, or account-down failures) are judged by the run row (SQL: OR of the two cases).
+  unstamped (legacy) events are judged by the run row (SQL: OR of the two cases).
   `reported_reset(account, capability)` (`accounts`) is a thin wrapper over `reported_pause(account, capability)`,
   which returns `(reset, CLI wording)` (wording = the event's `reason` or `message`): the latest still-future
   reset the CLI actually reported (`run.waiting_quota` with `reset_reported`, or `run.failed` quota_exhausted with
@@ -766,6 +766,12 @@ email, no token): `ClaudeCLI` reads only `authMethod` / `apiProvider` from the p
   followed by " (CLI: <original CLI wording>)" for diagnostics (an already-adopted wording is not nested).
   Or it ends `quota_exhausted` with `reset_at` when it is past the job deadline; a subscription-first job is
   handed back to the API walk at once. So a queue of runs on a limited account burns no limit error per run.
+  Since #267 (2026-12-19) every `run.failed` is stamped (`append_event`), not only `quota_exhausted`, so an
+  account-down pause and a Codex 401 stay with their pool when a subscription-first rotation
+  (`services/subscription_primary._fresh_run`, Codex -> Claude) rewrites the run row and keeps its event log.
+  `_fresh_run` stamps the run's unstamped (pre-stamp) `run.waiting_quota` / `run.failed` events with the old
+  pool before it moves the row. `auth_health.codex_auth_available` also reads Codex 401 failures stamped
+  `agent:codex`/`owner` on runs whose row moved on.
 - **Account-down pause** (`ACCOUNT_DOWN_CODES`, `_reset_of`; 2026-10-21, `auth_refresh_failed` added 2026-10-28): a
   `run.failed` whose `error_code` is `subscription_disabled` ("organization has disabled Claude subscription access") or
   `auth_refresh_failed` ("Failed to refresh OAuth token") means the login cannot serve at all, which is not a usage

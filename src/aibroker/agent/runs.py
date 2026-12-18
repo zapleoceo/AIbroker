@@ -350,8 +350,10 @@ async def append_event(run_id: int, event: AnyEvent, lease: Lease | None = None,
         run.last_seq += 1
         run.last_event_at = now
         payload = event.model_dump(mode="json")
-        if event.type == "run.failed" and payload.get("error_class") == "quota_exhausted":
-            # the pool that hit the limit, frozen now: the run row may move pools later
+        if event.type == "run.failed":
+            # the pool the failure belongs to, frozen now: the run row may move pools later
+            # (subscription rotation), so a quota or account-down pause and a Codex 401
+            # (auth_health) stay with this pool
             payload["pool_account_id"] = payload.get("pool_account_id") or run.account_id
             payload["pool_capability"] = payload.get("pool_capability") or run.capability
         if event.type == "run.completed":

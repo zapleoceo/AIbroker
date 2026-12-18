@@ -1,6 +1,6 @@
 """The vision lane (owner decision 2026-12-18): subscription models first (Codex, Claude:
-whichever account can serve now), then Gemini free keys, then the Gemini paid key. The
-self-hosted Qwen3-VL is retired."""
+whichever account can serve now, a failed one rotates to the next), then Gemini free keys, then
+the Gemini paid key. The self-hosted Qwen3-VL is retired."""
 from __future__ import annotations
 
 import base64
@@ -19,7 +19,7 @@ from aibroker.config import get_settings
 from aibroker.db import get_session
 from aibroker.db.models import AgentLoginStatusRow, AgentRunRow, DeepJobRow, ProjectRow
 from aibroker.routing.chains import chain_for, has_paid_tail
-from aibroker.services import job_queue, subscription_primary
+from aibroker.services import job_queue, subscription_chain, subscription_primary
 
 CODEX = "codex-sub/gpt-6-luna"
 CLAUDE = "claude-sub/claude-haiku-5-5"
@@ -95,23 +95,23 @@ def test_vision_api_chain_is_gemini_only_with_its_paid_key_in_the_same_walk():
 
 
 def test_lane_is_off_by_default_and_reads_its_order(vision_on, monkeypatch):
-    assert subscription_primary.candidate_models(PID, "vision") == [CODEX, CLAUDE]
-    assert subscription_primary.candidate_models(PID, "chat:smart") == []
+    assert subscription_primary.primary_models(PID, "vision") == (CODEX, CLAUDE)
+    assert subscription_primary.primary_models(PID, "chat:smart") == ()
     assert subscription_primary.wants_subscription(PID, "vision", dict(_REQ))
     # a pin, an explicit key tier or a failed subscription run keep the job on the API walk
     assert not subscription_primary.wants_subscription(PID, "vision", {**_REQ, "model": "x"})
     assert not subscription_primary.wants_subscription(PID, "vision", {**_REQ, "key_tier": "paid"})
     assert not subscription_primary.wants_subscription(
-        PID, "vision", {**_REQ, "subscription_tried": {"model": CODEX, "outcome": "failed"}})
+        PID, "vision", {**_REQ, "subscription_tried_models": [CODEX, CLAUDE]})
     for raw in ("{}", "", "not json", '{"models": []}', '{"models": ["a", "a"]}'):
         monkeypatch.setattr(get_settings(), "VISION_SUBSCRIPTION", raw)
-        assert subscription_primary.candidate_models(PID, "vision") == []
+        assert subscription_primary.primary_models(PID, "vision") == ()
         assert not subscription_primary.wants_subscription(PID, "vision", dict(_REQ))
 
 
 def test_off_by_default():
     assert get_settings().VISION_SUBSCRIPTION == "{}"
-    assert subscription_primary.candidate_models(PID, "vision") == []
+    assert subscription_primary.primary_models(PID, "vision") == ()
 
 
 # --- handoff ------------------------------------------------------------------------------------
@@ -137,7 +137,7 @@ async def test_codex_takes_it_first_without_agent_scope(vision_on):
 
 
 async def test_codex_out_of_quota_hands_it_to_claude(vision_on, monkeypatch):
-    monkeypatch.setattr(subscription_primary, "quota_resets", _paused("agent:codex"))
+    monkeypatch.setattr(subscription_chain, "quota_resets", _paused("agent:codex"))
     project = await _project()
     row = await _running_job(990972)
     skipped: list = []
@@ -146,9 +146,7 @@ async def test_codex_out_of_quota_hands_it_to_claude(vision_on, monkeypatch):
     assert job.capability == "agent:claude"
     assert job.request["account_id"] in ("claude-2", "owner")
     assert job.request["model"] == "claude-haiku-5-5"
-    assert [s["model"] for s in skipped] == [CODEX] and "paused" in skipped[0]["error"]
-    # the reason travels with the job
-    assert job.request["client_job"]["subscription_trail"] == skipped
+    assert skipped == []
     subscription_primary.wake_worker.assert_awaited_once_with("agent:claude", 990972)
 
 
@@ -172,13 +170,13 @@ async def test_excluded_claude_accounts_are_never_picked(vision_on, monkeypatch)
     skipped: list = []
     assert not await subscription_primary.hand_off(row, project, dict(_REQ), skipped)
     assert (await _job(990974)).capability == "vision"
-    assert "no claude-sub account" in skipped[0]["error"]
+    assert f"{CLAUDE}: no account may take new runs" in skipped[0]
 
 
 @pytest.mark.parametrize("block", ["quota", "billing", "state_unavailable", "not_vision"])
 async def test_every_blocked_subscription_means_the_gemini_walk(vision_on, monkeypatch, block):
     if block == "quota":
-        monkeypatch.setattr(subscription_primary, "quota_resets",
+        monkeypatch.setattr(subscription_chain, "quota_resets",
                             _paused("agent:codex", "agent:claude"))
     elif block == "billing":
         monkeypatch.setattr(get_settings(), "AGENT_CODEX_PAID_CONTINUATION_VERIFIED_OFF", False)
@@ -187,7 +185,7 @@ async def test_every_blocked_subscription_means_the_gemini_walk(vision_on, monke
     elif block == "state_unavailable":
         async def boom(*a, **k):
             raise RuntimeError("store down")
-        monkeypatch.setattr(subscription_primary, "quota_resets", boom)
+        monkeypatch.setattr(subscription_chain, "quota_resets", boom)
     else:
         monkeypatch.setattr(get_settings(), "AGENT_SUBSCRIPTION_VISION_VERIFIED_MODELS",
                             '{"codex-sub": []}')
@@ -196,7 +194,9 @@ async def test_every_blocked_subscription_means_the_gemini_walk(vision_on, monke
     skipped: list = []
     assert not await subscription_primary.hand_off(row, project, dict(_REQ), skipped)
     assert (await _job(990975)).capability == "vision"
-    assert [s["model"] for s in skipped] == [CODEX, CLAUDE]
+    assert len(skipped) == 1
+    if block != "not_vision":           # an image the listed models cannot read skips the lane
+        assert CODEX in skipped[0] and CLAUDE in skipped[0]
     subscription_primary.wake_worker.assert_not_awaited()
 
 
@@ -215,19 +215,14 @@ async def test_each_claude_login_has_its_own_billing_gate(vision_on, monkeypatch
     assert (await _job(990990)).request["account_id"] == expected
 
 
-@pytest.mark.parametrize(("age_s", "handed"), [(10, True), (280, False)])
-async def test_an_old_job_skips_the_subscription_leg(vision_on, age_s, handed):
-    """The subscription deadline counts from job creation: a job with too little of it left
-    goes straight to the Gemini walk instead of taking a lane slot only to time out."""
+async def test_an_old_job_still_gets_the_full_subscription_budget(vision_on):
+    """deadline_s counts from job creation, so the handoff adds the job's age: a job that waited
+    in a backlog does not time out at once."""
     project = await _project()
     row = await _running_job(990991)
-    row.created_at = datetime.now(UTC).replace(tzinfo=None) - timedelta(seconds=age_s)
-    skipped: list = []
-    assert await subscription_primary.hand_off(row, project, dict(_REQ), skipped) is handed
-    assert (await _job(990991)).capability == ("agent:codex" if handed else "vision")
-    if not handed:
-        assert skipped[0]["model"] is None and "deadline left" in skipped[0]["error"]
-        subscription_primary.wake_worker.assert_not_awaited()
+    row.created_at = datetime.now(UTC).replace(tzinfo=None) - timedelta(seconds=280)
+    assert await subscription_primary.hand_off(row, project, dict(_REQ))
+    assert (await _job(990991)).request["deadline_s"] >= 280 + subscription_primary.PRIMARY_DEADLINE_S
 
 
 async def test_a_quota_failure_without_reset_time_still_pauses_the_account(vision_on,
@@ -239,7 +234,7 @@ async def test_a_quota_failure_without_reset_time_still_pauses_the_account(visio
     skipped: list = []
     assert not await subscription_primary.hand_off(await _running_job(990993), project,
                                                    dict(_REQ), skipped)
-    assert "paused" in skipped[0]["error"]
+    assert "paused" in skipped[0]
 
 
 def test_a_quota_failure_without_reset_time_pauses_for_a_while_from_the_failure():
@@ -260,7 +255,7 @@ async def test_a_full_vision_share_goes_to_gemini(vision_on, monkeypatch):
     assert not await subscription_primary.hand_off(await _running_job(990977), project,
                                                    dict(_REQ), skipped)
     assert (await _job(990977)).capability == "vision"
-    assert "lane share full" in skipped[0]["error"]
+    assert "lane share full" in skipped[0]
 
 
 async def test_vision_share_is_separate_from_a_projects_chat_share(vision_on, monkeypatch):
@@ -283,7 +278,7 @@ async def test_a_remote_image_url_stays_on_the_api_walk(vision_on):
     row = await _running_job(990980, req)
     skipped: list = []
     assert not await subscription_primary.hand_off(row, project, req, skipped)
-    assert skipped and skipped[0]["model"] is None
+    assert skipped
 
 
 # --- after the handoff ----------------------------------------------------------------------------
@@ -302,7 +297,7 @@ async def test_a_completed_run_answers_the_vision_job(vision_on):
     RunFailed(error_class="rate_limited", message="429"),
     RunTimedOut(limit="deadline"),
 ])
-async def test_a_failed_run_goes_to_the_gemini_walk_with_its_reason(vision_on, event):
+async def test_a_failed_run_rotates_to_the_next_model_then_gemini(vision_on, event):
     project = await _project()
     assert await subscription_primary.hand_off(await _running_job(990982), project, dict(_REQ))
     await append_event(990982, event)
@@ -310,8 +305,17 @@ async def test_a_failed_run_goes_to_the_gemini_walk_with_its_reason(vision_on, e
     assert (job.capability, job.status) == ("vision", "pending")
     assert job.request["messages"] == _REQ["messages"]
     assert job.request["subscription_tried"]["model"] == CODEX
-    assert [t["model"] for t in job.request["subscription_trail"]] == [CODEX]
-    # one subscription run per job: the next dispatch walks Gemini
+    assert job.request["subscription_tried_models"] == [CODEX]
+    # the next dispatch tries Claude; after it fails too, the job walks Gemini
+    assert subscription_primary.wants_subscription(PID, "vision", job.request)
+    async with get_session() as s:
+        row = await s.get(DeepJobRow, 990982)
+        row.status, row.started_at = "running", datetime(2026, 12, 18, 9, 5)
+    assert await subscription_primary.hand_off(await _job(990982), project, job.request)
+    assert (await _job(990982)).capability == "agent:claude"
+    await append_event(990982, RunFailed(error_class="cli_error", message="boom"))
+    job = await _job(990982)
+    assert job.request["subscription_tried_models"] == [CODEX, CLAUDE]
     assert not subscription_primary.wants_subscription(PID, "vision", job.request)
 
 
@@ -344,7 +348,7 @@ async def test_the_executor_does_not_ask_for_agent_access(vision_on, monkeypatch
 
 async def test_dispatcher_records_why_gemini_served_it(vision_on, monkeypatch):
     """No subscription could take it: the Gemini walk serves it and result_meta says why."""
-    monkeypatch.setattr(subscription_primary, "quota_resets",
+    monkeypatch.setattr(subscription_chain, "quota_resets",
                         _paused("agent:codex", "agent:claude"))
     await _project()
     row = await _running_job(990985)
@@ -358,7 +362,7 @@ async def test_dispatcher_records_why_gemini_served_it(vision_on, monkeypatch):
     assert run_chat.await_args.kwargs["paid_only"] is False
     meta = finish.await_args.kwargs["result_meta"]
     assert meta["provider"] == "gemini" and meta["key_label"] == "free-1"
-    assert [t["model"] for t in meta["subscription_fallback"]] == [CODEX, CLAUDE]
+    assert CODEX in meta["routing"]["skipped"] and CLAUDE in meta["routing"]["skipped"]
     assert "vision_type" not in meta
 
 
@@ -381,7 +385,7 @@ async def test_dispatcher_result_has_no_trail_without_a_vision_lane():
     with patch.object(job_queue, "run_chat", AsyncMock(return_value=outcome)), \
          patch.object(job_queue, "_finish", finish):
         await job_queue._execute(row)
-    assert finish.await_args.kwargs["result_meta"]["subscription_fallback"] is None
+    assert finish.await_args.kwargs["result_meta"]["routing"] is None
 
 
 # --- cancel ---------------------------------------------------------------------------------------

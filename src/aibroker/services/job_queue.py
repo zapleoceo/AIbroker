@@ -558,6 +558,20 @@ async def _ended_after_send(row: DeepJobRow, walk: QueuedJob) -> bool:
     return True
 
 
+def routing_meta(req: dict[str, Any], skipped: list[str]) -> dict[str, Any] | None:
+    """The subscription legs a job went through before the API walk answered it: each tried
+    model with its outcome / error (`subscription_tried`) and why no further one took it.
+    None when the job never was a subscription-first candidate."""
+    last = req.get("subscription_tried")
+    tried = req.get("subscription_tried_models")
+    if not (last or tried or skipped):
+        return None
+    return {"subscription_tried": tried if isinstance(tried, list) else (
+                [last.get("model")] if isinstance(last, dict) else []),
+            "last_failure": last if isinstance(last, dict) else None,
+            "skipped": "; ".join(skipped)[:600] or None}
+
+
 # A queue job whose deadline is at most this short fails at once when no step answered in
 # time: its caller (the server dispatcher) has a seconds-long SLA and its own fallback, so a
 # retry minutes later is worse than an honest error. Longer queues retry like any job.
@@ -657,7 +671,8 @@ async def _execute(row: DeepJobRow) -> None:  # pragma: no cover
     # no-op, so the final retry stays a normal walk instead.
     # Subscription-first projects and the vision lane (services/subscription_primary.py): the
     # job goes to a subscription before any API key; it comes back here only if every listed
-    # subscription failed or could not take it (`skipped` says why, kept in result_meta).
+    # subscription failed or could not take it (`skipped` says why: result_meta.routing).
+    skipped: list[str] = []
     queue, queue_error = None, None
     if row.capability not in ("transcription", "video", "image"):
         try:
@@ -673,7 +688,6 @@ async def _execute(row: DeepJobRow) -> None:  # pragma: no cover
         return
     custom_queue = queue is not None and not queue.legacy
     trace: list[dict[str, Any]] = []
-    skipped: list[dict[str, Any]] = []
     # A queue job runs the queue's steps; the subscription-first handoff is for capability jobs.
     if (row.capability not in ("transcription", "video", "image") and not custom_queue
             and subscription_primary.wants_subscription(row.project_id, row.capability, req)
@@ -818,15 +832,15 @@ async def _execute(row: DeepJobRow) -> None:  # pragma: no cover
             "key_label": outcome.key_label, "request_id": outcome.request_id,
             "cache_read_tokens": getattr(outcome, "cache_read_tokens", 0),
             "cache_write_tokens": getattr(outcome, "cache_write_tokens", 0),
-            # Why no subscription served it (vision lane / subscription-first projects):
-            # each skipped or failed subscription model with its reason; None otherwise.
-            "subscription_fallback": subscription_primary.fallback_trail(req, skipped),
             "tool_calls": getattr(outcome, "tool_calls", None),
             "finish_reason": getattr(outcome, "finish_reason", None),
             "refusal": getattr(outcome, "refusal", None),
             # Video only: what `result_text` (base64) decodes to, and its length.
             "mime_type": getattr(outcome, "mime_type", None),
             "video_s": getattr(outcome, "video_s", None),
+            "key_tier": getattr(outcome, "key_tier", None),
+            # Why the API answered a subscription-first job (None for every other job).
+            "routing": routing_meta(req, skipped),
             # Which queue/version ran and every step tried (T1 §5.2); chat walks only.
             "route": (_route_meta(queue, trace, outcome)
                       if row.capability not in ("transcription", "video", "image") else None),

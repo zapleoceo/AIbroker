@@ -246,7 +246,7 @@ Before pushing, run `bash scripts/docs_gate.sh` with a fresh `origin/master` (`-
 ### Capabilities (for `/v1/jobs`)
 
 `chat:fast`, `chat:smart`, `chat:sales`, `chat:code`, `chat:edit`,
-`chat:deep`, `prefilter`, `structured`, `translate`, `vision`. (`transcription`
+`chat:deep`, `chat:batch`, `prefilter`, `structured`, `translate`, `vision`. (`transcription`
 goes through `/v1/transcribe/jobs`, `embedding` through `/v1/embed`, `decision`
 through `/v1/decisions`, `speech` through `/v1/speech`, `video` through `/v1/video/jobs`.)
 
@@ -271,6 +271,8 @@ entirely (`provider="cache"` in the response). TTL is per-capability:
 24h for `translate` (a phrase's translation is stable), 10 min for
 `prefilter` (kept short so a prompt/threshold change rolls through
 quickly). Chat capabilities are never cached.
+
+`chat:batch` (2026-12-18, mass text analytics, first client SIM) is text only. `POST /v1/jobs?capability=chat:batch` answers `400` for client `tools` or `tool_choice`, for tool history, for any non-text content part (images, video, files, audio) and for a subscription `model` pin (`omit model; this capability chooses the subscription itself`). Priority is always `batch` (the submit check is `text_only_problem` in `providers/job_contract.py`). `response_format` `json_object` and `json_schema` are accepted: gemini gets it natively; a subscription answer gets it embedded in the prompt and is validated as for any subscription job. Free-tier gemini keys are tried before the paid key, under the project's `$` cap. The job's `result_meta` keeps `key_tier` (tier of the key that answered) and `routing` (subscriptions tried, last failure, skip reasons; `null` when none) for the dashboard request drawer; they are not fields of the poll response. Details: [routing.md](routing.md#subscription-first-chat-lanes-2026-11-26).
 
 ### Request bounds (2026-07-16)
 
@@ -438,7 +440,7 @@ When the new comparison finds no in-flight job, the broker also rebuilds that ol
 
 #### Subscription-first projects (2026-11-26)
 
-For a project the owner listed in `SUBSCRIPTION_PRIMARY`, a chat job on an allowed lane (`chat:fast`, `chat:smart`, `chat:sales`, `chat:code`, `chat:edit`, `structured`, `prefilter`, `translate`) may be answered first by a `codex-sub/&` subscription model. The client changes nothing: the same `POST /v1/jobs`, the same `job_id` and the same poll loop.
+For a project the owner listed in `SUBSCRIPTION_PRIMARY`, a chat job on an allowed lane (`chat:fast`, `chat:smart`, `chat:sales`, `chat:code`, `chat:edit`, `structured`, `prefilter`, `translate`, `chat:batch`) may be answered first by a subscription model (`codex-sub/&` or `claude-sub/&`; the first listed model that can serve now takes the job, and a failed one is not tried again). The client changes nothing: the same `POST /v1/jobs`, the same `job_id` and the same poll loop.
 
 - A subscription answer finishes the job as `done`, and the poll shows the subscription evidence as for any subscription job. It is not billed per token and does not count against the project's `$` cap.
 - The poll result has the same response shape as any chat job.
@@ -1185,8 +1187,8 @@ image plus a prompt.
 Chain (2026-12-18): a subscription lane first, then `gemini` only. An unpinned
 vision job is handed to the first model in `VISION_SUBSCRIPTION` whose account can
 serve now (Codex or Claude subscription; see [routing.md](routing.md#vision-lane-2026-12-18)
-and [subscription-models.md](subscription-models.md#vision-lane-2026-12-18)). When none
-can serve, or that run fails, the job takes the Gemini walk in one pass: free Gemini
+and [subscription-models.md](subscription-models.md#vision-lane-2026-12-18)). A failed run
+moves the job to the next listed model. When none is left (or none can serve), the job takes the Gemini walk in one pass: free Gemini
 keys first, then the paid Gemini key (normal `key_tier` auto behaviour; budget caps
 apply). No other provider serves `vision`. A `model` pin that the vision chain does not
 serve is `400` ("not served by any provider of the vision chain"). Remote image URLs and
@@ -1381,7 +1383,7 @@ canonical name (`"gpt-oss-120b"`, which several providers serve).
 
 Pin-only models are never in the default walk and are served only when pinned. They are listed in [providers.md](providers.md) (Gemini pinned text models, and "Catalog refresh 2026-11-21") and priced in [pricing.md](pricing.md). Examples: `gemini/gemini-4-neon`, `gemini/gemini-3.8-flash`, `anthropic/claude-sonnet-5-5`, `openai/gpt-6.2-sol`, `openrouter/moonshotai/kimi-k3.1-pro`, `cohere/command-a-plus-05-2026`, `cloudflare/@cf/zai-org/glm-5.3`.
 
-**Pin chain for chat-family lanes (2026-11-21).** For a chat-family lane (`chat:fast`, `chat:smart`, `chat:sales`, `chat:code`, `chat:edit`, `chat:deep`, `structured`, `prefilter`, `translate`) a pinned `model` may be served by **any** provider that registers a chat-family model, not only by the lane's own chain. The order is the lane's own chain first, then the providers of the other chat lanes, then providers that sit in no chat walk (mistral, cohere). Unpinned fallback walks are unchanged. So `POST /v1/jobs?capability=structured` with `"model": "openrouter/moonshotai/kimi-k3.1-pro"` works although openrouter is not in the structured walk. A JSON request still filters out JSON-incapable providers (zai). The chain is `pin_chain_for(capability)` in `routing/chains.py`; `chain_for` is the unpinned walk.
+**Pin chain for chat-family lanes (2026-11-21).** For a chat-family lane (`chat:fast`, `chat:smart`, `chat:sales`, `chat:code`, `chat:edit`, `chat:deep`, `chat:batch`, `structured`, `prefilter`, `translate`) a pinned `model` may be served by **any** provider that registers a chat-family model, not only by the lane's own chain. The order is the lane's own chain first, then the providers of the other chat lanes, then providers that sit in no chat walk (mistral, cohere). Unpinned fallback walks are unchanged. So `POST /v1/jobs?capability=structured` with `"model": "openrouter/moonshotai/kimi-k3.1-pro"` works although openrouter is not in the structured walk. A JSON request still filters out JSON-incapable providers (zai). The chain is `pin_chain_for(capability)` in `routing/chains.py`; `chain_for` is the unpinned walk.
 
 Chat lanes are interchangeable for pinning (a model wired for `prefilter` may be pinned
 on `chat:fast`); an embedding model cannot be pinned on chat. The project still needs the

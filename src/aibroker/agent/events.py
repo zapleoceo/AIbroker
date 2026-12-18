@@ -142,7 +142,7 @@ class RunFailed(_Event):
     message: str = ""
     reset_at: str | None = None   # ISO UTC when a quota limit resets, if the CLI said
     reset_estimate: str | None = None    # read but unconfirmed reset (see RunWaitingQuota)
-    pool_account_id: str | None = None   # quota_exhausted: the pool that hit the limit
+    pool_account_id: str | None = None   # the pool the failure belongs to (any error class)
     pool_capability: str | None = None
 
 
