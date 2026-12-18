@@ -298,3 +298,85 @@ async def test_http_submit_on_queue_stores_it_and_poll_returns_route():
     async with get_session() as s:
         row = await s.get(DeepJobRow, plain.json()["job_id"])
         assert row.capability == "chat:fast" and "queue" not in row.request
+
+
+# ─── edge branches ──────────────────────────────────────────────────────────
+
+
+def test_rules_report_every_header_problem():
+    v = _three_steps(name="Bad Name", kind="other", steps=(), data_policy="x", deadline_ms=0,
+                     max_concurrency=0)
+    found = " | ".join(problems(v))
+    for part in ("name:", "kind must", "1..5 steps", "data_policy", "deadline_ms must",
+                 "max_concurrency"):
+        assert part in found
+    assert "capability must" in problems(_three_steps(capability="chat:deep"))[0]
+    tiers = problems(_three_steps(steps=(QueueStep("groq", tier="gold", timeout_ms=500),),
+                                  json_required=True))
+    assert any("tier must" in p for p in tiers)
+
+
+async def test_queue_steps_skip_what_the_request_cannot_use(monkeypatch):
+    monkeypatch.setattr(svc, "TOOL_PROVIDERS", frozenset({"gemini"}))
+    queue = _three_steps(steps=(QueueStep("groq", timeout_ms=500),
+                                QueueStep("gemini", tier="free", timeout_ms=500)))
+    trace: list[dict] = []
+    steps = await svc._queue_steps(queue, tools=[{"type": "function"}], media=frozenset(),
+                                   response_format=None, est_tokens=10, paid_only=True,
+                                   free_only=False, trace=trace)
+    assert steps == []
+    assert [t["outcome"] for t in trace] == ["skipped:tools", "skipped:tier"]
+
+
+class _FakeRedis:
+    def __init__(self):
+        self.n = 0
+
+    async def incr(self, key):
+        self.n += 1
+        return self.n
+
+    async def expire(self, key, ttl):
+        return True
+
+    async def decr(self, key):
+        self.n -= 1
+        return self.n
+
+    async def set(self, key, value):
+        self.n = value
+
+
+async def test_shared_slots_through_redis(monkeypatch):
+    from aibroker.routing import shared_state
+
+    fake = _FakeRedis()
+    monkeypatch.setattr(shared_state, "_get_client", lambda: fake)
+    assert await shared_state.slot_acquire("k", 1, 10) is True
+    assert await shared_state.slot_acquire("k", 1, 10) is False
+    await shared_state.slot_release("k")
+    await shared_state.slot_release("k")
+    assert fake.n == 0
+
+
+async def test_job_queue_resolves_the_queue_of_a_job(monkeypatch):
+    from aibroker.services import job_queue
+
+    row = SimpleNamespace(capability="chat:smart")
+    queue, error = await job_queue._job_queue_version(row, {})
+    assert queue.name == "chat-smart" and error is None
+    assert (await job_queue._job_queue_version(row, {"queue": "nope"}))[1] == \
+        "unknown route queue 'nope'"
+    monkeypatch.setenv("ROUTE_QUEUES_ENABLED", "false")
+    from aibroker.config import get_settings
+    get_settings.cache_clear()
+    try:
+        assert "switched off" in (await job_queue._job_queue_version(row, {"queue": "x"}))[1]
+        assert (await route_queues.for_capability("chat:fast")).legacy
+    finally:
+        monkeypatch.delenv("ROUTE_QUEUES_ENABLED")
+        get_settings.cache_clear()
+    meta = job_queue._route_meta(queue, [], SimpleNamespace(provider="gemini", model="m",
+                                                           key_label="k"))
+    assert meta == {"queue": "chat-smart", "version": 0, "steps": [],
+                    "chosen": {"provider": "gemini", "model": "m", "key_label": "k"}}
