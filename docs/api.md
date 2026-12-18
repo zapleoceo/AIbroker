@@ -604,7 +604,7 @@ chat job on a named route queue instead of `capability=`. The queue fixes the la
 
 - `capability`, if also given, must equal the queue's capability, else `400`.
 - A body `model` with `queue` is `400` (the queue chooses the models).
-- An unknown queue is `404`. `owner_project_id` is stored for the console (B2) and is not enforced in B1: any project with the lane's scope may submit to any queue. With `ROUTE_QUEUES_ENABLED=false`, `queue=` answers `503`.
+- An unknown queue is `404`. `owner_project_id` is stored for the console (B2) and is not enforced in B1: any project with the lane's scope may submit to any queue. With `ROUTE_QUEUES_ENABLED=false` (the default until the owner turns it on), `queue=` answers `503`, and capability calls keep their built-in route.
 - The queue name is stored in the job request (`request.queue`) and is part of the payload hash
   for queue jobs only, so capability jobs keep their hashes.
 - The worker reads the queue fresh before the walk and runs the version active now. A retired or unknown queue fails the job (`unknown route queue`). The queue wait counts against `deadline_ms`; with no

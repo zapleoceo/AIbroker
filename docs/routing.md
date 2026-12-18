@@ -2374,6 +2374,6 @@ queue falls back to its built-in version (logged as an error).
 **Tables and rollout.** Migration 039 creates `route_queues`, migration 040 `route_queue_versions`
 (036-038 are reserved by open PRs). Apply both before deploying the code; see
 [deploy-ops.md](deploy-ops.md#route-queues-migrations-039-040-2026-12-18). Submit reads are cached for 10 s per process. The worker reads the queue fresh before each walk and runs the version active now; a retired or unknown queue fails the job (`unknown route queue`). A read error serves the built-in version of a system queue; for any other queue,
-submit answers 404 and the worker requeues the job (`QueueUnavailable`), never running it on a guess. `ROUTE_QUEUES_ENABLED` (default `true`) turns the feature off: `queue=` answers `503` and
-capability calls never read the tables. A read error on a system queue also runs built-in version 0
+submit answers 404 and the worker requeues the job (`QueueUnavailable`), never running it on a guess. `ROUTE_QUEUES_ENABLED` (default `false`: off until the owner turns it on) makes `queue=` answer `503`, and
+capability calls never read the tables, so every existing call keeps its built-in route. A read error on a system queue also runs built-in version 0
 (the route before this feature).

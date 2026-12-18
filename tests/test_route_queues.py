@@ -32,10 +32,35 @@ MSGS = [{"role": "user", "content": "hi"}]
 
 @pytest.fixture(autouse=True)
 def _fresh_cache(monkeypatch):
+    """Queues are off by default; these tests exercise them switched on (a test may turn the
+    flag off again with setenv + get_settings.cache_clear())."""
+    from aibroker.config import get_settings
+
     route_queues.clear_cache()
+    monkeypatch.setenv("ROUTE_QUEUES_ENABLED", "true")
+    get_settings.cache_clear()
     monkeypatch.setattr("aibroker.services.attempt.has_known_price", lambda m: True)
     yield
     route_queues.clear_cache()
+    get_settings.cache_clear()
+
+
+async def test_queues_are_off_by_default_and_capability_keeps_its_route(monkeypatch):
+    from fastapi.testclient import TestClient
+
+    from aibroker.config import get_settings
+    from aibroker.main import app
+    from tests.test_routes_proxy import _make_project
+
+    monkeypatch.delenv("ROUTE_QUEUES_ENABLED")
+    get_settings.cache_clear()
+    assert get_settings().ROUTE_QUEUES_ENABLED is False
+    await _store("chat-fast", [{"provider": "gemini", "timeout_ms": 1000}])
+    assert (await route_queues.for_capability("chat:fast")).legacy
+    key, _ = await _make_project(["llm:chat"])
+    r = TestClient(app).post("/v1/jobs?queue=chat-fast", headers={"X-Project-Key": key},
+                             json={"messages": MSGS, "max_tokens": 64})
+    assert r.status_code == 503
 
 
 def _three_steps(**kw) -> QueueVersion:
