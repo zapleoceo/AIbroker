@@ -2307,3 +2307,61 @@ a later provider can still answer.
 Job (`services/job_queue.py`, `_execute`): a `RequestRejected` outcome ends the job at once with
 status `error`, no retry and no requeue. The error text is `provider <name> rejected the request
 (HTTP 400): <provider message>`; `GET /v1/jobs/{id}` shows it in `error` (see [api.md](api.md)).
+
+## Route queues (2026-12-18)
+
+A route queue is a named, versioned list of model steps chosen by the owner. It replaces
+"capability → chain from code" with "queue name → steps" for `POST /v1/jobs?queue=<name>`
+(see "Route queues: `queue=` and `route`" in [api.md](api.md), after the async jobs section). Part B1 of the Office redesign:
+the core only, no management API yet (B2, `/management/queues`).
+
+**Code map.** `routing/queues.py` is policy only: `QueueVersion` (one version: steps, deadline,
+concurrency cap, `legacy` flag), `QueueStep` (provider, optional exact model, tier, `timeout_ms`),
+`QueueInvalid` (carries every broken rule in `problems`), `parse_steps` (stored JSON to steps),
+`problems` (every rule the version breaks) and `validated` (raises `QueueInvalid` or returns the
+version). `is_system` and `builtin_system_version` describe the system queues. `db/queue_models.py`
+holds `RouteQueueRow` (name, kind, `active_version`) and `RouteQueueVersionRow` (one row per
+version). `services/route_queues.py` reads and runs them: `resolve` (the version a job runs now,
+cached), `for_capability` (the system queue of `chat:fast` / `chat:smart`), `clear_cache`,
+`queue_slot` (the concurrency slot) and `route_payload` (the `route` object of a job).
+`services/llm_service.py` `run_chat(queue=, trace=)` walks a queue; `routes/proxy.py` and
+`services/job_queue.py` take `queue=` on submit and set `route` on the job.
+
+**System queues.** `chat-fast` and `chat-smart` mirror `chat:fast` and `chat:smart`. With no active
+version in `route_queues`, the broker runs the built-in version 0 (`builtin_system_version`, flag
+`legacy`): exactly the old capability walk (free-first, JSON and deepseek reshaping, affinity), so
+`capability=chat:fast` callers see no change. `legacy` versions skip `validated`; they are the
+capability chain itself (6 steps for `chat:fast`, 60 s per call). Any other queue has no built-in
+version: no active row means unknown (404).
+
+**Steps.** A non-system version has 1..5 steps, walked in the owner's order with no reshaping and no
+affinity. Each step has its own `timeout_ms` (at least 200): a call gets what is left of the step
+budget, and a timed-out step moves to the next step at once. Steps 2 and 3 (`DISTINCT_HEAD`) must use
+providers no earlier step used, so a queue does not share its fallback vendor. A step may pin a
+`model`, which must serve the capability (or the provider must have a model for it); `tier` is
+`free`, `paid` or any key. When `json_required` is set, every provider must return JSON.
+
+**Deadline.** `deadline_ms` bounds the whole walk, and the sum of the step timeouts may not exceed
+it. A queue job with a deadline of 60 s or less fails at once with no retry, with the error `route queue <name>: no step answered within <N> ms`. Longer queues requeue like any job. Queue jobs skip
+the subscription-first handoff.
+
+**Concurrency.** `max_concurrency` slots are shared across workers through Redis
+(`aib:qslot:<name>`, taken with `slot_acquire` and returned with `slot_release` in
+`routing/shared_state.py`); without Redis the count is per process. A job waits up to its deadline
+for a free slot (`queue_slot`); when none frees, the trace records `queue_busy`.
+
+**Rules checked on read.** A version is refused when any rule fails: name pattern (lowercase, digits,
+`.`, `_`, `-`, at most 64), capability in the job lanes except `chat:deep`, steps 1..5, steps 2-3
+distinct providers, models that serve the capability, JSON-capable providers when `json_required`,
+`timeout_ms` at least 200, and sum(`timeout_ms`) at most `deadline_ms`. `hedge_after_ms` is refused
+(not executed yet). Subscription steps (`codex-sub`, `claude-sub`) are refused for now (not executed by
+queues until the subscription chain is wired in after PR #267), and a subscription step may never lead
+a queue with a deadline under 30 s. A refused active row makes a non-system queue unknown; a system
+queue falls back to its built-in version (logged as an error).
+
+**Tables and rollout.** Migration 039 creates `route_queues`, migration 040 `route_queue_versions`
+(036-038 are reserved by open PRs). Apply both before deploying the code; see
+[deploy-ops.md](deploy-ops.md#route-queues-migrations-039-040-2026-12-18). Reads are cached for 10 s
+per process and fail open: a database error serves the built-in system queues, and a non-system queue
+is unknown. `ROUTE_QUEUES_ENABLED` (default `true`) turns the feature off: `queue=` answers `503` and
+capability calls never read the tables.

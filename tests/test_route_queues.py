@@ -263,3 +263,38 @@ async def test_submit_checks_queue_capability_and_model(monkeypatch):
         with pytest.raises(HTTPException) as e:
             await _queue_capability(*args)
         assert e.value.status_code == code
+
+
+# ─── HTTP: submit with ?queue= and read `route` back ────────────────────────
+
+
+async def test_http_submit_on_queue_stores_it_and_poll_returns_route():
+    from fastapi.testclient import TestClient
+
+    from aibroker.db.models import DeepJobRow
+    from aibroker.main import app
+    from tests.test_routes_proxy import _make_project
+
+    await _store("agent.triage", [{"provider": "groq", "timeout_ms": 1000}])
+    key, _ = await _make_project(["llm:chat"])
+    client = TestClient(app)
+    body = {"messages": MSGS, "max_tokens": 64}
+    r = client.post("/v1/jobs?queue=agent.triage", headers={"X-Project-Key": key}, json=body)
+    assert r.status_code == 202, r.text
+    job_id = r.json()["job_id"]
+    route = {"queue": "agent.triage", "version": 1, "chosen": {"provider": "groq"},
+             "steps": [{"provider": "groq", "model": "m", "ms": 120, "outcome": "ok"}]}
+    async with get_session() as s:
+        row = await s.get(DeepJobRow, job_id)
+        assert row.capability == "chat:fast" and row.request["queue"] == "agent.triage"
+        row.status, row.result_text, row.result_meta = "done", "hi", {"route": route}
+    polled = client.get(f"/v1/jobs/{job_id}", headers={"X-Project-Key": key}).json()
+    assert polled["route"] == route
+    assert client.post("/v1/jobs?queue=nope", headers={"X-Project-Key": key},
+                       json=body).status_code == 404
+    plain = client.post("/v1/jobs", headers={"X-Project-Key": key},
+                        json={**body, "messages": [{"role": "user", "content": "other"}]})
+    assert plain.status_code == 202
+    async with get_session() as s:
+        row = await s.get(DeepJobRow, plain.json()["job_id"])
+        assert row.capability == "chat:fast" and "queue" not in row.request

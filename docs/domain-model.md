@@ -154,6 +154,16 @@ lookup (migration 010), a partial UNIQUE `(project_id, idempotency_key) WHERE id
 (`ux_deep_jobs_idempotency`) and a partial `(project_id, trace_id) WHERE trace_id IS NOT NULL`
 (`ix_deep_jobs_trace`), both migration 020.
 
+### `route_queues` and `route_queue_versions` (migrations 039-040)
+
+Route queues (2026-12-18): `RouteQueueRow` (`route_queues`: `name` PK, `kind` `request_type` / `agent` /
+`system`, `active_version`, `owner_project_id`) and `RouteQueueVersionRow` (`route_queue_versions`: PK
+`(name, version)`, `status` draft / active / retired, `capability`, `steps` JSONB of 1..5 steps,
+`deadline_ms`, `max_concurrency`, `json_required`, `data_policy`). A queue is read through its
+`active_version`; the rules are checked again on every read (`routing/queues.py`, see
+[routing.md](routing.md#route-queues-2026-12-18)). The system queues `chat-fast` and `chat-smart` need no
+row. See also [deploy-ops.md](deploy-ops.md#route-queues-migrations-039-040-2026-12-18).
+
 ### `provider_observations`
 
 Self-learned, provider-level facts from real responses — hardcoded
