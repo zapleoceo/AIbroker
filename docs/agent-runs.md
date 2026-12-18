@@ -592,7 +592,7 @@ and the run row (`FOR UPDATE`), then re-checks on the locked data: the run versi
 (`agent_runs.last_seq` + `deep_jobs.retry_count`), status still `pending` with no start, capability and
 account unchanged, cancel flags, the pin rules (`strict_reason`) and "did no work". Any change aborts
 the move (logged `quota failover aborted (...)`); the next sweep decides on a fresh read. A worker
-claim and the move cannot both win.
+claim and the move cannot both win. After the re-check, both rows are written with compare-and-set UPDATEs on the version just checked (`deep_jobs`: still pending, not started, same capability and `retry_count`, no cancel; `agent_runs`: same `last_seq`, capability, account, no outcome or cancel), so the move is also safe on a database without row locks. A concurrent mover that already wrote the same `run.failover` seq makes this move return False (lost race), never an error. Postgres tests in `tests/test_agent_quota_failover.py` cover a worker holding the claimed row (the move backs off) and claim vs sweep on many runs (exactly one winner per run).
 - a worker claimed the run, wrote text and parked it again on the same capability: never moved
   (`last_seq` changed);
 - a claim requeued before the CLI started: not moved by the stale sweep; moved later only if the
