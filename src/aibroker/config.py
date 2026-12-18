@@ -211,6 +211,10 @@ class Settings(BaseSettings):
     # A matching job runs on the subscription first and falls back to the project's normal API
     # walk only when the subscription fails. "{}" = off.
     SUBSCRIPTION_PRIMARY: str = "{}"
+    # IANA zone the subscription CLIs print local times in (the worker containers' TZ, prod
+    # "UTC"). Codex says "try again at Dec 23rd, 2026 10:40 AM" without a zone: only with this
+    # set is such a dated reset a confirmed pause; empty = an estimate, the short backoff applies.
+    AGENT_CLI_TZ: str = ""
     AGENT_SUBSCRIPTION_CODEX_ENABLED: bool = False
     AGENT_SUBSCRIPTION_CODEX_TOOLS_ENABLED: bool = False
     AGENT_SUBSCRIPTION_CODEX_TOOLS_VERIFIED_MODELS: str = "[]"
