@@ -114,6 +114,46 @@ async def test_reported_reset_time_sets_not_before(cfg):
     assert (await list_events(rid))[-1].payload["reset_reported"] is True
 
 
+async def test_known_account_reset_parks_next_run_without_starting_the_cli(cfg):
+    """Another run of the same account already reported the reset: the next run waits for it
+    without spending a CLI call (and a limit error) of its own."""
+    first = await _run(deadline_s=3600)
+    reset = (datetime.now(UTC) + timedelta(minutes=10)).isoformat()
+    register_adapter("agent:claude", lambda: FakeAgentCLI([_quota(reset_at=reset)]))
+    await execute_run(first, cfg)
+    second = await _run(deadline_s=3600)
+    fake = FakeAgentCLI([ev.RunCompleted(final_text="never")])
+    register_adapter("agent:claude", lambda: fake)
+    assert await execute_run(second, cfg) == "waiting_quota"
+    assert fake.started is None
+    run, job = await _row(second)
+    assert run.quota_waits == 1 and 600 < (job.run_after - _now()).total_seconds() <= 611
+    assert (await list_events(second))[-1].payload["reset_reported"] is True
+
+
+async def test_known_account_reset_past_deadline_fails_without_starting_the_cli(cfg):
+    first = await _run(deadline_s=3600)
+    reset = (datetime.now(UTC) + timedelta(days=5)).isoformat()
+    register_adapter("agent:claude", lambda: FakeAgentCLI([_quota(reset_at=reset)]))
+    assert await execute_run(first, cfg) == "failed"
+    second = await _run(deadline_s=3600)
+    fake = FakeAgentCLI([ev.RunCompleted(final_text="never")])
+    register_adapter("agent:claude", lambda: fake)
+    assert await execute_run(second, cfg) == "failed" and fake.started is None
+    last = (await list_events(second))[-1]
+    assert last.payload["error_class"] == "quota_exhausted" and last.payload["reset_at"]
+
+
+async def test_backoff_guess_of_another_run_does_not_park(cfg):
+    first = await _run(deadline_s=3600)
+    register_adapter("agent:claude", lambda: FakeAgentCLI([_quota()]))       # no reset wording
+    await execute_run(first, cfg)
+    second = await _run(deadline_s=3600)
+    fake = FakeAgentCLI([ev.RunCompleted(final_text="ok")])
+    register_adapter("agent:claude", lambda: fake)
+    assert await execute_run(second, cfg) == "completed"
+
+
 async def test_backoff_doubles_and_is_capped(cfg, monkeypatch):
     now = _now()    # one frozen clock: the wait is then exact, however slow the runner
     monkeypatch.setattr(executor, "_now", lambda: now)

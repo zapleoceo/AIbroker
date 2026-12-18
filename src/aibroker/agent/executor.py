@@ -20,6 +20,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from aibroker.agent import events as ev
+from aibroker.agent.accounts import reported_reset
 from aibroker.agent.adapter import AgentCLI, AgentRunSpec
 from aibroker.agent.attachments import write_attachments
 from aibroker.agent.billing import check_billing_mode
@@ -191,6 +192,9 @@ async def execute_run(run_id: int, cfg: ExecConfig) -> str | None:
         if owner is None:
             log.warning("agent run %d is already being executed", run_id)
             return None
+        paused = await _known_account_pause(run, job, cfg, owner)
+        if paused is not None:
+            return paused
         return await _while_owned(owner, _execute_with_session(run, job, adapter, cfg))
 
 
@@ -328,7 +332,7 @@ def _now() -> datetime:
 
 
 async def _wait_for_quota(run: AgentRunRow, job: DeepJobRow, failed: ev.RunFailed,
-                          totals: dict[str, int | None], mode: str, cfg: ExecConfig,
+                          totals: dict[str, int | None], mode: str | None, cfg: ExecConfig,
                           lease: Lease | None = None) -> str:
     """Quota exhausted = WAIT: requeue until the reported reset time (+5 s), else
     exponential backoff capped at quota_backoff_cap_s. Same account, same subscription
@@ -360,6 +364,26 @@ async def _wait_for_quota(run: AgentRunRow, job: DeepJobRow, failed: ev.RunFaile
     await park_for_quota(run.run_id, not_before, reset_reported=reset is not None, lease=lease,
                          reason=failed.message[:300])
     return "waiting_quota"
+
+
+async def _known_account_pause(run: AgentRunRow, job: DeepJobRow, cfg: ExecConfig,
+                               lease: Lease | None = None) -> str | None:
+    """The account already reported when its usage limit resets (another run got the CLI's
+    wording): wait for that reset - or end/hand back the run - WITHOUT starting the CLI, so a
+    queue of runs does not burn one limit error each (prod 2026-12-18: 44 SIM runs retried every
+    30 min). None = no known pause, start normally."""
+    try:
+        reset = await reported_reset(run.account_id, run.capability)
+    except Exception:  # noqa: BLE001 - unreadable: the CLI itself will report the limit
+        log.exception("agent run %d: account pause lookup failed", run.run_id)
+        return None
+    if reset is None:
+        return None
+    reset_iso = reset.replace(tzinfo=UTC).isoformat()
+    return await _wait_for_quota(run, job, ev.RunFailed(
+        error_class="quota_exhausted", reset_at=reset_iso,
+        message=f"account {run.account_id} usage limit until {reset_iso}"),
+        {}, run.billing_mode, cfg, lease)
 
 
 async def _drive(run: AgentRunRow, job: DeepJobRow, adapter: AgentCLI,

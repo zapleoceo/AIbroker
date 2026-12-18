@@ -255,6 +255,44 @@ def test_parse_reset_at_clock_forms(msg, now, want):
     assert parse_reset_at(msg, datetime.fromisoformat(now).replace(tzinfo=UTC)) == want
 
 
+# Real-shaped Codex wording (prod 2026-12-18, digits as in the CLI), a past same-day time,
+# a date without year across New Year, compound relative forms and an ISO stamp.
+_CODEX = ("You\u2019ve hit your usage limit. Visit https://chatgpt.com/settings/usage to purchase "
+          "more credits or try again at Dec 23rd, 2026 10:40 AM.")
+
+
+@pytest.mark.parametrize("msg,now,tz,want", [
+    (_CODEX, "2026-12-18T08:00:00", "UTC", "2026-12-23T10:40:00+00:00"),
+    (_CODEX, "2026-12-18T08:00:00", "Europe/Kyiv", "2026-12-23T08:40:00+00:00"),
+    ("You've hit your usage limit. Upgrade to Pro (https://chatgpt.com/explore/pro) or try again "
+     "at 10:40 PM.", "2026-12-18T08:00:00", "UTC", "2026-12-18T22:40:00+00:00"),
+    ("or try again at 7:05 AM.", "2026-12-18T08:00:00", "UTC", "2026-12-19T07:05:00+00:00"),
+    ("or try again at Jan 2nd 9:00 PM.", "2026-12-30T08:00:00", "UTC", "2027-01-02T21:00:00+00:00"),
+    ("or try again at Jan 1st, 2027 12:15 AM.", "2026-12-31T23:00:00", "UTC",
+     "2027-01-01T00:15:00+00:00"),
+    ("or try again at Feb 30th, 2027 1:00 AM.", "2026-12-18T08:00:00", "UTC", None),
+    ("try again in 4 days 3 hours 12 minutes", "2026-12-18T08:00:00", "UTC",
+     "2026-12-22T11:12:00+00:00"),
+    ("Rate limit reached, try again in 1h 30m", "2026-12-18T08:00:00", "UTC",
+     "2026-12-18T09:30:00+00:00"),
+    ("limit reached; resets at 2026-12-23T10:40:00Z", "2026-12-18T08:00:00", "UTC",
+     "2026-12-23T10:40:00+00:00"),
+    ("limit reached; resets at 2026-12-23 12:40:00+02:00", "2026-12-18T08:00:00", "UTC",
+     "2026-12-23T10:40:00+00:00"),
+    ("5-hour limit reached \u2219 resets 3pm (Europe/Kyiv)", "2026-12-18T08:00:00", "UTC",
+     "2026-12-18T13:00:00+00:00")])
+def test_parse_reset_at_codex_and_claude_forms(msg, now, tz, want):
+    from datetime import UTC, datetime
+    from zoneinfo import ZoneInfo
+    zone = UTC if tz == "UTC" else ZoneInfo(tz)
+    got = parse_reset_at(msg, datetime.fromisoformat(now).replace(tzinfo=UTC), zone)
+    assert got == want
+
+
+def test_codex_usage_limit_is_quota_with_reset():
+    assert classify_failure(_CODEX) == "quota_exhausted"
+
+
 def test_classify_and_parse_are_fast_on_hostile_input():
     import time
     from datetime import UTC, datetime

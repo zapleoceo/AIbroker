@@ -97,6 +97,33 @@ async def quota_resets(accounts: list[str], capability: str,
     return paused
 
 
+async def reported_reset(account: str, capability: str,
+                         now: datetime | None = None) -> datetime | None:
+    """When the account's usage limit ends, if a run of this account already got the reset time
+    from the CLI and it is still ahead (`run.waiting_quota` with reset_reported, or `run.failed`
+    quota_exhausted carrying reset_at); None when no reset is known. A backoff guess never counts."""
+    now = now or _now()
+    async with get_session() as s:
+        rows = (await s.execute(
+            select(AgentRunEventRow.type, AgentRunEventRow.payload)
+            .join(AgentRunRow, AgentRunEventRow.run_id == AgentRunRow.run_id)
+            .where(AgentRunRow.account_id == account, AgentRunRow.capability == capability,
+                   AgentRunEventRow.ts >= now - QUOTA_LOOKBACK,
+                   AgentRunEventRow.type.in_(("run.waiting_quota", "run.failed")))
+        )).all()
+    latest: datetime | None = None
+    for event_type, payload in rows:
+        payload = payload or {}
+        if event_type == "run.waiting_quota" and not payload.get("reset_reported"):
+            continue
+        if event_type == "run.failed" and payload.get("error_class") != "quota_exhausted":
+            continue
+        reset = _reset_of(event_type, payload)
+        if reset is not None and reset > now and (latest is None or reset > latest):
+            latest = reset
+    return latest
+
+
 async def unfinished_runs(accounts: list[str], capability: str) -> dict[str, int]:
     """{account: runs of this capability not finished yet (pending, queued or running)}."""
     async with get_session() as s:

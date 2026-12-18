@@ -6,11 +6,12 @@ and must be re-checked against real output before the route is called ready.
 """
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
 import os
 import re
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime, timedelta, tzinfo
 from typing import Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -61,6 +62,20 @@ _RESETS = re.compile(
     r"(?P<wd>[A-Za-z]{3})[a-z]*,?\s+)?"
     r"(?P<hour>\d{1,2})(?::(?P<min>\d{2}))?\s*(?P<ap>[ap]m)\s*(?:\((?P<tz>[^)]{0,300})\))?", re.I)
 _TZ_TOKEN = re.compile(r"[A-Za-z_]+(?:/[A-Za-z_+-]+){0,2}")
+# Codex (codex-rs UsageLimitReachedError): "... or try again at Dec 23rd, 2026 10:40 AM." on another
+# day, "... or try again at 10:40 AM." the same day; prod 2026-12-18 (deep_jobs of project 21).
+_TRY_AGAIN_AT = re.compile(
+    r"try again at\s+(?:(?P<mon>[A-Za-z]{3,9})\.?\s+(?P<day>\d{1,2})(?:st|nd|rd|th)?,?\s+"
+    r"(?:(?P<year>\d{4}),?\s+)?)?(?P<hour>\d{1,2})(?::(?P<min>\d{2}))?\s*(?P<ap>[ap]\.?m\.?)",
+    re.I)
+_RELATIVE = re.compile(
+    r"\bin\s+~?((?:\d+\s*(?:days?|d|hours?|hrs?|h|minutes?|mins?|m)\b[\s,]*(?:and\s+)?){1,4})",
+    re.I)
+_RELATIVE_PART = re.compile(r"(\d+)\s*(days?|d|hours?|hrs?|h|minutes?|mins?|m)\b", re.I)
+_UNIT_STEP = {"d": timedelta(days=1), "h": timedelta(hours=1), "m": timedelta(minutes=1)}
+_ISO_STAMP = re.compile(
+    r"(?:resets?|try again|retry)\s+(?:at|after)?\s*"
+    r"(\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?)", re.I)
 
 
 _SANDBOX = re.compile(
@@ -85,19 +100,73 @@ def classify_failure(message: str) -> str:
     return "model_unavailable" if _MODEL_UNAVAILABLE.search(head) else "cli_error"
 
 
-def parse_reset_at(message: str, now: datetime | None = None) -> str | None:
+def parse_reset_at(message: str, now: datetime | None = None,
+                   local_tz: tzinfo | None = None) -> str | None:
     """When a quota message states the reset time -> ISO UTC, else None. Understands
-    'limit reached|<epoch seconds>' and 'in N minutes/hours'. UNVERIFIED wording."""
+    'limit reached|<epoch seconds>', an ISO-8601 stamp, 'in N days/hours/minutes' (compound),
+    Codex's 'try again at Dec 23rd, 2026 10:40 AM' / 'try again at 10:40 AM' (the CLI's local
+    time = `local_tz`, default this process's zone: worker and CLI share the container) and
+    Claude's 'resets Oct 15, 8pm (Europe/Kyiv)'."""
     now = now or datetime.now(UTC)
     message = (message or "")[:_MAX_SCAN]
-    m = re.search(r"\|\s*(\d{10})\b", message or "")
+    m = re.search(r"\|\s*(\d{10})\b", message)
     if m:
         return datetime.fromtimestamp(int(m.group(1)), UTC).isoformat()
-    m = re.search(r"in (\d+)\s*(minute|hour|min|hr)s?", message or "", re.I)
+    m = _ISO_STAMP.search(message)
     if m:
-        step = timedelta(hours=1) if m.group(2).lower().startswith("h") else timedelta(minutes=1)
-        return (now + int(m.group(1)) * step).isoformat()
-    return _parse_resets_clock(message or "", now)
+        with contextlib.suppress(ValueError):
+            at = datetime.fromisoformat(m.group(1).replace("Z", "+00:00"))
+            return (at if at.tzinfo else at.replace(tzinfo=UTC)).astimezone(UTC).isoformat()
+    at = _parse_try_again_at(message, now, local_tz or _local_tz())
+    if at is not None:
+        return at
+    delta = _parse_relative(message)
+    if delta is not None:
+        return (now + delta).isoformat()
+    return _parse_resets_clock(message, now)
+
+
+def _local_tz() -> tzinfo:
+    return datetime.now().astimezone().tzinfo or UTC
+
+
+def _parse_relative(message: str) -> timedelta | None:
+    """'in 30 minutes' / 'in 2 hours' / 'in 4 days 3 hours 12 minutes' / 'in 1h 30m' -> delta."""
+    m = _RELATIVE.search(message)
+    if not m:
+        return None
+    total = timedelta()
+    for amount, unit in _RELATIVE_PART.findall(m.group(1)):
+        total += int(amount) * _UNIT_STEP[unit.lower()[0]]
+    return total or None
+
+
+def _parse_try_again_at(message: str, now: datetime, tz: tzinfo) -> str | None:
+    """Codex 'try again at Dec 23rd, 2026 10:40 AM' (other day) / 'try again at 10:40 AM' (same
+    day; a time already past means tomorrow) in the CLI's local zone -> ISO UTC. A date without
+    a year that is already past means next year."""
+    m = _TRY_AGAIN_AT.search(message)
+    if not m or not 1 <= int(m["hour"]) <= 12:
+        return None
+    hour = int(m["hour"]) % 12 + (12 if m["ap"][0].lower() == "p" else 0)
+    minute = int(m["min"] or 0)
+    local_now = now.astimezone(tz)
+    try:
+        if m["mon"]:
+            mon = _MONTHS.get(m["mon"][:3].lower())
+            if mon is None:
+                return None
+            year = int(m["year"]) if m["year"] else local_now.year
+            at = datetime(year, mon, int(m["day"]), hour, minute, tzinfo=tz)
+            if not m["year"] and at < local_now:
+                at = at.replace(year=at.year + 1)
+        else:
+            at = local_now.replace(hour=hour, minute=minute, second=0, microsecond=0)
+            if at < local_now:
+                at += timedelta(days=1)
+    except ValueError:
+        return None
+    return at.astimezone(UTC).isoformat()
 
 
 def _parse_resets_clock(message: str, now: datetime) -> str | None:

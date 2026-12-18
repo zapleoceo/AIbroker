@@ -524,8 +524,12 @@ the CLI's wording, max 300 chars), puts
 the job back to `pending` with `run_after = not_before`, and the API shows status
 `waiting_quota` with `not_before` and `quota_waits`. `not_before` is the reported reset time
 (+5 s) or, without one, exponential backoff 60 s x 2^n capped at 30 min
-(`quota_backoff_cap_s`). `parse_reset_at` reads `|<epoch>`, "in N minutes/hours" (wording
-UNVERIFIED) and `resets [Mon D,|Mon] H[:MM]am|pm [(TZ)]` (seen in prod 2026-10-12: "resets Oct 15, 8pm
+(`quota_backoff_cap_s`). `parse_reset_at` reads `|<epoch>`, an ISO-8601 stamp after `resets`/`try again`/`retry`
+(`at`/`after` optional), "in N days/hours/minutes" incl. compound "in 4 days 3 hours 12 minutes" / "in 1h 30m"
+(wording UNVERIFIED), Codex "try again at Dec 23rd, 2026 10:40 AM" (year optional; a date already past means
+next year) or "try again at 10:40 AM" (same day; a time already past means tomorrow; the CLI's wall clock is
+`local_tz`, default the worker's zone, UTC in prod; seen in prod 2026-12-18), and
+`resets [Mon D,|Mon] H[:MM]am|pm [(TZ)]` (seen in prod 2026-10-12: "resets Oct 15, 8pm
 (UTC)"). The zone is UTC/GMT or an IANA name. With no date the reset is today if still ahead, else
 tomorrow; `Mon 12:00am` (weekday, no date) is the next such weekday; no zone means UTC; a past date means next year. An unknown zone or invalid date gives no reset time, so the
 exponential backoff applies. The retry runs on the SAME account and subscription route (the
@@ -547,7 +551,7 @@ status `failed` (its `turn.error`, else the last `error` notification without `w
 error reply to `turn/start`; or, when the App Server closes before `turn/completed`, its last such
 notification, else its stderr tail. Other turn failures stay `client_tool_protocol`. The frame shapes come
 from the public app-server protocol and are UNVERIFIED against a real run. Limitation (as for `codex exec`): when no reset
-time is parsed (`parse_reset_at` reads `|<epoch>`, "in N minutes/hours" and `resets ...` forms), the wait
+time is parsed (`parse_reset_at` reads the forms listed above), the wait
 uses the backoff, and a subscription-first job fails at once without a time pause on the account
 (`accounts._reset_of` returns no pause).
 
@@ -729,6 +733,13 @@ email, no token): `ClaudeCLI` reads only `authMethod` / `apiProvider` from the p
   (every such signal counts; lookback 8 days, so a weekly limit that resets days ahead still pauses the
   account; a deadline-expired wait keeps its reset in `reset_at`). If every
   candidate is paused, the one whose reset comes first is picked, and the job waits honestly there.
+  `reported_reset(account, capability)` (`accounts`) gives the latest still-future reset the CLI actually
+  reported (`run.waiting_quota` with `reset_reported`, or `run.failed` quota_exhausted with `reset_at`); a
+  backoff guess never counts. Before the CLI starts, `execute_run` (`_known_account_pause`, inside run
+  ownership) checks it for the run's own account: if a reset is known, the run goes through `_wait_for_quota`
+  without starting the CLI, parked until that reset (+5 s), or ended `quota_exhausted` with `reset_at` when it
+  is past the job deadline; a subscription-first job is handed back to the API walk at once. So a queue of runs
+  on a limited account burns no limit error per run.
 - **Account-down pause** (`ACCOUNT_DOWN_CODES`, `_reset_of`; 2026-10-21, `auth_refresh_failed` added 2026-10-28): a
   `run.failed` whose `error_code` is `subscription_disabled` ("organization has disabled Claude subscription access") or
   `auth_refresh_failed` ("Failed to refresh OAuth token") means the login cannot serve at all, which is not a usage
