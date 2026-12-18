@@ -311,9 +311,11 @@ async def test_reroute_moves_text_agent_jobs_only_with_apply():
                            "response_format": SCHEMA, "workflow": "sim", "tools": []}}
     with_tools = {**base, "client_job": {**base["client_job"], "tools": [{"type": "function"}]}}
     async with get_session() as s:
-        for jid, req in ((990961, base), (990962, with_tools)):
+        for jid, req in ((990961, base), (990962, with_tools)):   # parent rows first (FK)
             s.add(DeepJobRow(id=jid, project_id=990960, capability="agent:codex",
                              status="pending", retry_count=4, request=req))
+        await s.flush()
+        for jid in (990961, 990962):
             s.add(AgentRunRow(run_id=jid, project_id=990960, capability="agent:codex",
                               task_id="jobs", account_id="owner", model="gpt-6.1-sol",
                               quota_waits=4))
