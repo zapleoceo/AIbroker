@@ -1426,7 +1426,7 @@ Set only the approved scopes as a comma-separated list. `projects:read` lists
 projects. `limits:write` allows edits. `keys:read` lists provider keys and `keys:write` adds,
 changes, tests and deletes them (2026-12-18, see api.md); add both for the console key form.
 `projects:write` creates projects, edits name, contact and scopes, rotates the project key and deletes projects
-(2026-12-18, see api.md). `runs:read` lists all requests, one request card and the CSV export (2026-12-18). Empty or unrecognized scopes disable access. Deploy the API release that knows a new
+(2026-12-18, see api.md). `runs:read` lists all requests, one request card and the CSV export (2026-12-18). `subscriptions:read` shows subscription login health, `subscriptions:write` starts, completes and cancels a re-login, `audit:read` reads the audit log, and the unknown-holds list uses `runs:read` (2026-12-18). Empty or unrecognized scopes disable access. Deploy the API release that knows a new
 scope before adding that scope to `CONSOLE_MANAGEMENT_SCOPES`, because an unrecognized scope disables all console management (503).
 Verify an uncredentialed GET is rejected and check the list through the authorized
 console. Test changes on fixtures only. To disable, unset the digest and scopes,
