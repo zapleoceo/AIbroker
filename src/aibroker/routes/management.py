@@ -6,13 +6,15 @@ import hmac
 import re
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, HTTPException, Path, Request, Response
+from fastapi import APIRouter, Depends, HTTPException, Path, Query, Request, Response
 
 from aibroker.config import get_settings
+from aibroker.services import provider_keys
 from aibroker.services.project_limits import LimitsPatch, management_projects, update_project_limits
 
 router = APIRouter(prefix="/management", include_in_schema=False)
-_SCOPES = {"projects:read", "limits:write"}
+_SCOPES = {"projects:read", "limits:write", "keys:read", "keys:write"}
+_KEY_ID = Annotated[int, Path(gt=0, le=2**63 - 1)]
 
 
 def _require(scope: str):
@@ -41,3 +43,35 @@ async def console_projects() -> list[dict]:
 @router.patch("/projects/{project_id}/limits", dependencies=[_require("limits:write")])
 async def console_limits(project_id: Annotated[int, Path(gt=0, le=2**63 - 1)], body: LimitsPatch) -> dict:
     return await update_project_limits(project_id, body)
+
+
+@router.get("/keys/catalogue", dependencies=[_require("keys:read")])
+async def console_key_catalogue() -> list[dict]:
+    return provider_keys.key_catalogue()
+
+
+@router.get("/keys", dependencies=[_require("keys:read")])
+async def console_keys() -> list[dict]:
+    return await provider_keys.list_keys()
+
+
+@router.post("/keys", status_code=201, dependencies=[_require("keys:write")])
+async def console_key_create(body: provider_keys.KeyCreate) -> dict:
+    return await provider_keys.create_key(body)
+
+
+@router.patch("/keys/{key_id}", dependencies=[_require("keys:write")])
+async def console_key_update(key_id: _KEY_ID, body: provider_keys.KeyPatch) -> dict:
+    return await provider_keys.update_key(key_id, body)
+
+
+@router.delete("/keys/{key_id}", status_code=204, dependencies=[_require("keys:write")])
+async def console_key_delete(key_id: _KEY_ID,
+                             version: Annotated[str, Query(pattern=provider_keys.VERSION)]) -> Response:
+    await provider_keys.delete_key(key_id, version)
+    return Response(status_code=204, headers={"Cache-Control": "no-store"})
+
+
+@router.post("/keys/{key_id}/test", dependencies=[_require("keys:write")])
+async def console_key_test(key_id: _KEY_ID) -> dict:
+    return await provider_keys.test_key(key_id)

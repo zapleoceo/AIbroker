@@ -180,3 +180,10 @@ Both paths serialize admission and monetary transitions, and ordinary booking
 atomically replaces its hold with actual usage, including billed rejection.
 PostgreSQL validation and migration rollout remain release gates; Vivix stays
 unconditionally disabled. No production migration or provider call was made.
+
+### Console keys (2026-12-18)
+
+The owner console can store a Vivix key (scope `llm:video`, tier `paid`) and test it: the test reads
+`GET /v1/balance` and shows the A and W ledger balances (see api.md, provider keys). Storing a
+key does not activate Vivix: `get_runtime()` still returns no runtime. Activation still needs
+per-task billing evidence; Vivix status responses carry no charged amount and A1 pricing is not published.
