@@ -46,7 +46,7 @@ from aibroker.db.resilience import retry_stale_statement
 from aibroker.providers.catalog import UnknownModel
 from aibroker.routing.chains import has_paid_tail
 from aibroker.routing.key_tier import normalize as normalize_key_tier
-from aibroker.services import speech_jobs, subscription_primary
+from aibroker.services import route_queues, speech_jobs, subscription_primary
 from aibroker.services.attempt import PaidCall, paid_call
 from aibroker.services.deep_jobs import AUDIO_FIELD, JOBS_CHANNEL, _finish
 from aibroker.services.image_service import (
@@ -558,6 +558,47 @@ async def _ended_after_send(row: DeepJobRow, walk: QueuedJob) -> bool:
     return True
 
 
+# A queue job whose deadline is at most this short fails at once when no step answered in
+# time: its caller (the server dispatcher) has a seconds-long SLA and its own fallback, so a
+# retry minutes later is worse than an honest error. Longer queues retry like any job.
+_QUEUE_NO_RETRY_DEADLINE_MS = 60_000
+
+
+async def _job_queue_version(row: DeepJobRow, req: dict[str, Any]):
+    """(queue version, error): the route queue the job runs on — `request.queue` for a
+    `?queue=` job reads its queue FRESH here (no cache), so it runs the version active now.
+    A queue that cannot be read now raises route_queues.QueueUnavailable (the caller requeues
+    the job)."""
+    name = req.get("queue")
+    if not name:
+        return await route_queues.for_capability(row.capability), None
+    if not get_settings().ROUTE_QUEUES_ENABLED:
+        return None, "route queues are switched off (ROUTE_QUEUES_ENABLED)"
+    queue = await route_queues.resolve(name, fresh=True)
+    if queue is None:
+        return None, f"unknown route queue {name!r}"
+    return queue, None
+
+
+async def _walk_on_queue(queue, trace: list[dict[str, Any]], **chat: Any):
+    """run_chat under the queue's concurrency cap and ONE deadline: the clock starts before the
+    slot wait, and the walk gets only what is left of it. No queue (or no cap) = plain run_chat."""
+    if queue is None or queue.legacy:
+        return await run_chat(queue=queue, trace=trace, **chat)
+    deadline_at = time.monotonic() + queue.deadline_ms / 1000
+    async with route_queues.queue_slot(queue, deadline_at) as slot:
+        if slot:
+            return await run_chat(queue=queue, trace=trace, deadline_at=deadline_at, **chat)
+    trace.append({"provider": None, "model": None, "ms": 0, "outcome": "queue_busy"})
+    return None
+
+
+def _route_meta(queue, trace: list[dict[str, Any]], outcome: Any = None) -> dict[str, Any]:
+    chosen = ({"provider": outcome.provider, "model": outcome.model,
+               "key_label": outcome.key_label} if outcome is not None else None)
+    return route_queues.route_payload(queue, trace, chosen)
+
+
 async def _execute(row: DeepJobRow) -> None:  # pragma: no cover
     """Run one claimed job to a terminal state (done) or re-queue/fail it.
     Reached only from a real claimed row → Postgres-only via drain_once tests
@@ -617,8 +658,24 @@ async def _execute(row: DeepJobRow) -> None:  # pragma: no cover
     # Subscription-first projects and the vision lane (services/subscription_primary.py): the
     # job goes to a subscription before any API key; it comes back here only if every listed
     # subscription failed or could not take it (`skipped` says why, kept in result_meta).
+    queue, queue_error = None, None
+    if row.capability not in ("transcription", "video", "image"):
+        try:
+            queue, queue_error = await _job_queue_version(row, req)
+        except route_queues.QueueUnavailable as e:
+            await _requeue_or_fail(row.id, row.retry_count, str(e),
+                                   expect_started_at=row.started_at)
+            return
+    if queue_error:
+        log.warning("job %d: %s%s", row.id, queue_error, tag)
+        await _finish(row.id, status="error", error_message=queue_error,
+                      expect_started_at=row.started_at)
+        return
+    custom_queue = queue is not None and not queue.legacy
+    trace: list[dict[str, Any]] = []
     skipped: list[dict[str, Any]] = []
-    if (row.capability not in ("transcription", "video", "image")
+    # A queue job runs the queue's steps; the subscription-first handoff is for capability jobs.
+    if (row.capability not in ("transcription", "video", "image") and not custom_queue
             and subscription_primary.wants_subscription(row.project_id, row.capability, req)
             and await subscription_primary.hand_off(row, project, req, skipped)):
         return
@@ -640,7 +697,8 @@ async def _execute(row: DeepJobRow) -> None:  # pragma: no cover
             elif row.capability == "image":
                 outcome = await _run_image_job(project, req)
             else:
-                outcome = await run_chat(
+                outcome = await _walk_on_queue(
+                    queue, trace,
                     project=project, capability=row.capability,
                     messages=req["messages"], model=req.get("model"),
                     max_tokens=req["max_tokens"], temperature=req["temperature"],
@@ -728,6 +786,13 @@ async def _execute(row: DeepJobRow) -> None:  # pragma: no cover
             "all providers returned empty/invalid JSON for this prompt",
             expect_started_at=row.started_at, max_retries=_MAX_CONTENT_RETRIES)
         return
+    if outcome is None and custom_queue and queue.deadline_ms <= _QUEUE_NO_RETRY_DEADLINE_MS:
+        await _finish(row.id, status="error",
+                      error_message=f"route queue {queue.name}: no step answered within "
+                                    f"{queue.deadline_ms} ms",
+                      result_meta={"route": _route_meta(queue, trace)},
+                      expect_started_at=row.started_at)
+        return
     if outcome is None:
         # No provider available right now — retry as capacity frees up.
         await _requeue_or_fail(row.id, row.retry_count,
@@ -762,6 +827,9 @@ async def _execute(row: DeepJobRow) -> None:  # pragma: no cover
             # Video only: what `result_text` (base64) decodes to, and its length.
             "mime_type": getattr(outcome, "mime_type", None),
             "video_s": getattr(outcome, "video_s", None),
+            # Which queue/version ran and every step tried (T1 §5.2); chat walks only.
+            "route": (_route_meta(queue, trace, outcome)
+                      if row.capability not in ("transcription", "video", "image") else None),
         },
         expect_started_at=row.started_at,
     )

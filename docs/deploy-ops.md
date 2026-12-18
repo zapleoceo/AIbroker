@@ -373,6 +373,32 @@ docker exec -i aibroker-postgres psql -v ON_ERROR_STOP=1 -U aibroker aibroker \
 
 `infra/sql/init.sql` mirrors the DDL.
 
+### Route queues: migrations 039-040 (2026-12-18)
+
+Migration 039 (`039_route_queues.sql`) creates `route_queues` (name, kind, `active_version`, `owner_project_id`: NULL = shared; stored for the console (B2), not enforced in B1).
+Migration 040 (`040_route_queue_versions.sql`) creates `route_queue_versions` (one row per version: steps as
+JSONB, `deadline_ms`, `max_concurrency`, `json_required`, `data_policy`, status draft / active / retired).
+Both are new tables that nothing else reads; both are idempotent. Numbers 036-038 are reserved by open PRs.
+
+Apply 039, then 040, BEFORE deploying the code that reads them. Without the tables a `queue=` submit
+for a non-system queue answers 404; the system queues `chat-fast` and `chat-smart` fall back to their
+built-in version, so chat keeps working.
+
+```
+docker exec -i aibroker-postgres psql -v ON_ERROR_STOP=1 -U aibroker aibroker \
+  < /var/www/aibroker/infra/sql/migrations/039_route_queues.sql
+docker exec -i aibroker-postgres psql -v ON_ERROR_STOP=1 -U aibroker aibroker \
+  < /var/www/aibroker/infra/sql/migrations/040_route_queue_versions.sql
+```
+
+`infra/sql/init.sql` mirrors both DDLs. Rollback: deploy the previous code; the tables can stay.
+
+**Setting `ROUTE_QUEUES_ENABLED`** (default `false`, `config.py`: off until the owner turns it on; the tables above can be applied while it is off). `false` makes `POST /v1/jobs?queue=` answer
+`503` and keeps capability calls from reading the tables (they run the built-in system versions; a read error does the same). Leases need no migration: they
+live in Redis (`aib:qslot:<name>`) and are per process without it. Set it
+in the server `.env` and recreate the `api` and job workers, as for any `.env` change. See
+[routing.md](routing.md#route-queues-2026-12-18) for the queue rules. Turning it on is a separate owner decision: named queues then work for any project with the lane's scope.
+
 ### Removing the compare page (migration 034)
 
 Migration 034 (`034_drop_compare_tables.sql`) drops `compare_requests` and `compare_results`, the
@@ -1209,7 +1235,9 @@ The console sends the original string in `X-Console-Key` over HTTPS. Never use t
 project key or admin key, log this header or expose the credential to a browser.
 
 Set only the approved scopes as a comma-separated list. `projects:read` lists
-projects. `limits:write` allows edits. Empty or unrecognized scopes disable access.
+projects. `limits:write` allows edits. `usage:read` serves `GET /management/usage`, the owner usage
+report. Deploy the code before adding `usage:read` to prod: an older build treats it as
+unknown and answers 503 for the whole management API. Empty or unrecognized scopes disable access.
 Verify an uncredentialed GET is rejected and check the list through the authorized
 console. Test changes on fixtures only. To disable, unset the digest and scopes,
 recreate the API container and verify GET returns 503. No schema migration or
