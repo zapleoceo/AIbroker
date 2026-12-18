@@ -1423,7 +1423,9 @@ The console sends the original string in `X-Console-Key` over HTTPS. Never use t
 project key or admin key, log this header or expose the credential to a browser.
 
 Set only the approved scopes as a comma-separated list. `projects:read` lists
-projects. `limits:write` allows edits. Empty or unrecognized scopes disable access.
+projects. `limits:write` allows edits. `usage:read` serves `GET /management/usage`, the owner usage
+report. Deploy the code before adding `usage:read` to prod: an older build treats it as
+unknown and answers 503 for the whole management API. Empty or unrecognized scopes disable access.
 Verify an uncredentialed GET is rejected and check the list through the authorized
 console. Test changes on fixtures only. To disable, unset the digest and scopes,
 recreate the API container and verify GET returns 503. No schema migration or
