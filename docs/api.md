@@ -98,7 +98,9 @@ adaptive cooldowns), so a CDN/browser must never cache a snapshot.
 
 For a subscription job, `requested_model` is the exact route pin from the
 request. Older jobs without a request pin retain `requested_model: null` in
-their poll response. `model_served` is filled only by response-level evidence (an API response message) and
+their poll response. After a [quota failover](agent-runs.md#quota-failover) `requested_model` stays the
+client's original pin, while `evidence.model_requested`, `account_id` and the provider show the new route.
+`model_served` is filled only by response-level evidence (an API response message) and
 otherwise stays `null` (weaker evidence appears only in `evidence`); this
 does not prevent a functional result. `tokens_in`, `tokens_out`,
 `total_tokens`, `cache_read_tokens`, and `reasoning_tokens` contain only counts
@@ -133,7 +135,12 @@ alone is not enough.
 
 `account_id` (additive) names the login that serves a subscription job: `owner` for `codex-sub`, and for
 `claude-sub` the account chosen at submit (for example `claude-2`). It is `null` on other jobs. It does
-not change during the run.
+not change during the run, except a quota failover while the run is still `pending`.
+
+`evidence.failover` is present only on a run moved by quota failover. It holds the from and to
+provider, account and model, `reason` (`quota_wait` | `primary_paused`), `paused_until`, `at`,
+`original_model` (the client's pin) and `hops` (earlier moves, at most 2). See
+[agent-runs.md](agent-runs.md#quota-failover).
 
 ### Agent run billing attestation (`GET /v1/agent/runs/{id}`)
 
@@ -1506,7 +1513,12 @@ model that is not a subscription route, and (`... no_shell with tools`) together
 enters the Idempotency-Key payload hash only when `true`, so the hashes of requests without it do
 not change. It relies on the `NO_SHELL_FEATURES` list of `codex-cli` 0.162.1 (all eight names re-checked in 0.167.1) (the `--disable`
 feature names); recheck that list after every Codex CLI upgrade. Use it for image jobs: a model that skips the built-in image generation and draws
-with a script otherwise leaves a file it wrote itself.
+with a script otherwise leaves a file it wrote itself. A `no_shell` subscription job is never moved by quota failover to Claude.
+
+`POST /v1/jobs` request field `strict_provider` (boolean, default `false`): for a subscription model
+only. `true` pins the job to its provider: it is never moved by [quota failover](agent-runs.md#quota-failover).
+`400 unsupported_for_api_model: strict_provider` with an API model. Runs created through `/v1/agent/runs`
+are never moved either, so the field has no effect there.
 
 **Known limitation (Codex CLI 0.167.1, since 2026-11-12): `no_shell` also disables image
 generation.** 0.167.1 runs the image tool through code mode, which `no_shell` turns off: the model

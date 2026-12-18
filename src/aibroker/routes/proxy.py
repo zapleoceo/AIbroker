@@ -179,6 +179,9 @@ class ChatRequest(BaseModel):
     # Codex subscription jobs only, no `tools`: the CLI runs with its command tools disabled
     # (image generation stays on), so the model cannot write files through a shell.
     no_shell: bool = False
+    # Subscription models only: keep the job on the pinned provider even when its account is
+    # out of quota (no quota failover, agent/failover.py). 400 with an API model.
+    strict_provider: bool = False
     # Key tier for this request (docs/api.md "Key tier"): "auto" keeps the free-first walk,
     # "paid" uses only paid keys from the first attempt, "free" only free keys. Ignored by
     # subscription models.
@@ -633,6 +636,11 @@ class JobEvidence(BaseModel):
         False, description="an observation was dropped or evicted at the cap of 10")
     observations_complete: bool = Field(
         True, description="false when observations_truncated: the summary may be incomplete")
+    failover: dict[str, Any] | None = Field(
+        None, description="set when the queued run moved to the other subscription provider "
+                          "because its own account was out of quota (docs/agent-runs.md "
+                          "\"Quota failover\"): from/to provider, account and model, reason, "
+                          "paused_until, at, hops")
     model_rerouted: bool | None = Field(
         None, description="false ONLY for a completed Codex app-server run (reroute notifications "
                           "are observed there and fail the run closed); null when unknown "
@@ -798,6 +806,7 @@ def _job_evidence(meta: dict[str, Any], request: dict[str, Any] | None = None,
         run_status=outcome or run_status,
         observations_truncated=truncated, observations_complete=not truncated,
         model_rerouted=False if outcome == "completed" and meta.get("app_server_path") else None,
+        failover=(request or {}).get("failover"),
     )
 
 
@@ -824,7 +833,9 @@ def _job_response(row: Any, files: Any = _SYNC_FILES) -> DeepJobResponse:
     the same fail-safe reason."""
     request = getattr(row, "request", None) or {}
     meta = row.result_meta or {}
-    requested_model = (request.get("client_job") or {}).get("model") or request.get("model")
+    # A quota failover changes the route, never what the client asked for.
+    requested_model = ((request.get("failover") or {}).get("original_model")
+                       or (request.get("client_job") or {}).get("model") or request.get("model"))
     # Subscription runs only: the account is chosen at creation and never changes.
     account_id = request.get("account_id") if request.get("client_job") else None
     now = datetime.now(UTC).replace(tzinfo=None)
@@ -958,6 +969,7 @@ def _client_request(body: ChatRequest, queue: str | None = None) -> dict[str, An
                 # only when set, so payload hashes of older clients do not change
                 **({"terminal_tools": body.terminal_tools} if body.terminal_tools else {})}
                if body.tools else {}) | ({"no_shell": True} if body.no_shell else {})
+        | ({"strict_provider": True} if body.strict_provider else {})
         # only when not "auto", so payload hashes of existing clients do not change
         | ({"key_tier": body.key_tier} if body.key_tier != "auto" else {})
         # only for `?queue=` jobs, so payload hashes of capability jobs do not change
@@ -1161,6 +1173,8 @@ async def jobs_submit(
                    if idempotency_key or subscription else None)
     if body.no_shell and subscription is None:
         raise HTTPException(400, "unsupported_for_subscription_model: no_shell")
+    if body.strict_provider and subscription is None:
+        raise HTTPException(400, "unsupported_for_api_model: strict_provider")
     # Subscription jobs validate their own attachments in subscription_messages.
     _require_image_access(ctx, [m.model_dump(exclude_unset=True) for m in body.messages],
                           check_decode=subscription is None, capability=capability)
@@ -1220,7 +1234,8 @@ async def jobs_submit(
                             # the CLI ignores it; kept for a later move to an API lane
                             "temperature": body.temperature,
                             **({"key_tier": body.key_tier} if body.key_tier != "auto" else {}),
-                            **({"no_shell": True} if body.no_shell else {})},
+                            **({"no_shell": True} if body.no_shell else {}),
+                            **({"strict_provider": True} if body.strict_provider else {})},
                 job_idempotency_key=idempotency_key, job_payload_hash=client_hash,
                 trace_id=trace_id, labels=body.labels, priority=priority, charge_request=True,
             )
