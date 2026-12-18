@@ -385,9 +385,9 @@ async def test_lost_redis_falls_back_to_process_leases(monkeypatch):
     assert await shared_state.lease_acquire("k", 1, "a", 1000) is None
     v = _three_steps(name="agent.lost-redis", max_concurrency=1)
     now = time.monotonic()
-    async with route_queues.queue_slot(v, now + 1) as first:
-        async with route_queues.queue_slot(v, now) as second:
-            assert first is True and second is False
+    async with (route_queues.queue_slot(v, now + 1) as first,
+                route_queues.queue_slot(v, now) as second):
+        assert first is True and second is False
     assert route_queues._local_leases["agent.lost-redis"] == {}
 
 
@@ -494,7 +494,6 @@ async def test_slot_wait_and_walk_share_one_deadline(monkeypatch):
     async def fake_run_chat(**kw):
         seen["left"] = kw["deadline_at"] - time.monotonic()
         await asyncio.sleep(max(0.0, kw["deadline_at"] - time.monotonic()))
-        return None
 
     monkeypatch.setattr(job_queue, "run_chat", fake_run_chat)
     v = _three_steps(name="agent.busy", max_concurrency=1,

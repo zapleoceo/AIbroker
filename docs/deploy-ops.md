@@ -375,7 +375,7 @@ docker exec -i aibroker-postgres psql -v ON_ERROR_STOP=1 -U aibroker aibroker \
 
 ### Route queues: migrations 039-040 (2026-12-18)
 
-Migration 039 (`039_route_queues.sql`) creates `route_queues` (name, kind, `active_version`, owner project).
+Migration 039 (`039_route_queues.sql`) creates `route_queues` (name, kind, `active_version`, `owner_project_id`: NULL = shared).
 Migration 040 (`040_route_queue_versions.sql`) creates `route_queue_versions` (one row per version: steps as
 JSONB, `deadline_ms`, `max_concurrency`, `json_required`, `data_policy`, status draft / active / retired).
 Both are new tables that nothing else reads; both are idempotent. Numbers 036-038 are reserved by open PRs.
@@ -394,7 +394,8 @@ docker exec -i aibroker-postgres psql -v ON_ERROR_STOP=1 -U aibroker aibroker \
 `infra/sql/init.sql` mirrors both DDLs. Rollback: deploy the previous code; the tables can stay.
 
 **Setting `ROUTE_QUEUES_ENABLED`** (default `true`, `config.py`). `false` makes `POST /v1/jobs?queue=` answer
-`503` and keeps capability calls from reading the tables (they run the built-in system versions). Set it
+`503` and keeps capability calls from reading the tables (they run the built-in system versions; a read error does the same). Leases need no migration: they
+live in Redis (`aib:qslot:<name>`) and are per process without it. Set it
 in the server `.env` and recreate the `api` and job workers, as for any `.env` change. See
 [routing.md](routing.md#route-queues-2026-12-18) for the queue rules.
 

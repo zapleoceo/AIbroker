@@ -2321,10 +2321,13 @@ concurrency cap, `legacy` flag), `QueueStep` (provider, optional exact model, ti
 `problems` (every rule the version breaks) and `validated` (raises `QueueInvalid` or returns the
 version). `is_system` and `builtin_system_version` describe the system queues. `db/queue_models.py`
 holds `RouteQueueRow` (name, kind, `active_version`) and `RouteQueueVersionRow` (one row per
-version). `services/route_queues.py` reads and runs them: `resolve` (the version a job runs now,
-cached), `for_capability` (the system queue of `chat:fast` / `chat:smart`), `clear_cache`,
-`queue_slot` (the concurrency slot) and `route_payload` (the `route` object of a job).
-`services/llm_service.py` `run_chat(queue=, trace=)` walks a queue; `routes/proxy.py` and
+version). `services/route_queues.py` reads and runs them: `resolve(name, fresh=)` (the version a job runs now:
+cached at submit, read fresh by the worker; `QueueUnavailable` when a non-system queue cannot be read
+at that moment), `for_capability` (the system queue of `chat:fast` / `chat:smart`), `clear_cache`,
+`queue_slot(queue, deadline_at)` (the concurrency lease) and `route_payload` (the `route` object of a job).
+`routing/queues.py` also has `may_use` (project binding). `services/job_queue.py` `_walk_on_queue` runs
+the walk under the lease and under the one deadline.
+`services/llm_service.py` `run_chat(queue=, trace=, deadline_at=)` walks a queue; `routes/proxy.py` and
 `services/job_queue.py` take `queue=` on submit and set `route` on the job.
 
 **System queues.** `chat-fast` and `chat-smart` mirror `chat:fast` and `chat:smart`. With no active
@@ -2343,25 +2346,38 @@ providers no earlier step used, so a queue does not share its fallback vendor. A
 
 **Deadline.** `deadline_ms` bounds the whole walk, and the sum of the step timeouts may not exceed
 it. A queue job with a deadline of 60 s or less fails at once with no retry, with the error `route queue <name>: no step answered within <N> ms`. Longer queues requeue like any job. Queue jobs skip
-the subscription-first handoff.
+the subscription-first handoff. The queue's clock starts before the slot wait: `_walk_on_queue`
+sets one `deadline_at` (monotonic, now + `deadline_ms`); `queue_slot(queue, deadline_at)` waits only
+until it, and `run_chat(..., deadline_at=)` gets only what is left. Waiting for a slot eats into
+`deadline_ms`, it does not add to it. If no slot frees before the deadline, the trace records
+`queue_busy` and there is no walk.
 
-**Concurrency.** `max_concurrency` slots are shared across workers through Redis
-(`aib:qslot:<name>`, taken with `slot_acquire` and returned with `slot_release` in
-`routing/shared_state.py`); without Redis the count is per process. A job waits up to its deadline
-for a free slot (`queue_slot`); when none frees, the trace records `queue_busy`.
+**Concurrency.** `max_concurrency` is the number of leases a queue hands out at once, shared across
+workers in Redis: one sorted set per queue (`aib:qslot:<name>`), member = holder id, score = that
+holder's own expiry in Redis server time. `lease_acquire` (`routing/shared_state.py`) is one Lua script
+(drop expired leases, check the limit, add the holder), so two workers cannot both take the last slot.
+`lease_release` removes only the caller's own lease, so a late release after expiry never frees a slot
+another holder took. A worker that dies holding a lease frees it when its own lease expires (remaining
+deadline + 30 s). With Redis off or failing, leases are kept per process.
+
+**Project binding.** `owner_project_id` set = only that project may use the queue (`may_use`); another
+project gets the same `404` as for an unknown queue at submit, so existence is not disclosed. NULL =
+shared. The worker applies the same check on its fresh read.
 
 **Rules checked on read.** A version is refused when any rule fails: name pattern (lowercase, digits,
 `.`, `_`, `-`, at most 64), capability in the job lanes except `chat:deep`, steps 1..5, steps 2-3
 distinct providers, models that serve the capability, JSON-capable providers when `json_required`,
 `timeout_ms` at least 200, and sum(`timeout_ms`) at most `deadline_ms`. `hedge_after_ms` is refused
-(not executed yet). Subscription steps (`codex-sub`, `claude-sub`) are refused for now (not executed by
+(not executed yet). A version with `data_policy` other than `personal_ok`, or with `budget_usd_day` set, is refused ("not enforced yet"): the walk does not execute them yet. Subscription steps (`codex-sub`, `claude-sub`) are refused for now (not executed by
 queues until the subscription chain is wired in after PR #267), and a subscription step may never lead
 a queue with a deadline under 30 s. A refused active row makes a non-system queue unknown; a system
 queue falls back to its built-in version (logged as an error).
 
 **Tables and rollout.** Migration 039 creates `route_queues`, migration 040 `route_queue_versions`
 (036-038 are reserved by open PRs). Apply both before deploying the code; see
-[deploy-ops.md](deploy-ops.md#route-queues-migrations-039-040-2026-12-18). Reads are cached for 10 s
-per process and fail open: a database error serves the built-in system queues, and a non-system queue
-is unknown. `ROUTE_QUEUES_ENABLED` (default `true`) turns the feature off: `queue=` answers `503` and
-capability calls never read the tables.
+[deploy-ops.md](deploy-ops.md#route-queues-migrations-039-040-2026-12-18). Submit reads are cached for 10 s per process. The worker reads the queue fresh before each walk, so a
+queue revoked from the project, retired, or changed since the submit fails the job (`unknown route queue`,
+or `now serves X`). A read error serves the built-in version of a system queue; for any other queue,
+submit answers 404 and the worker requeues the job (`QueueUnavailable`), never running it on a guess. `ROUTE_QUEUES_ENABLED` (default `true`) turns the feature off: `queue=` answers `503` and
+capability calls never read the tables. A read error on a system queue also runs built-in version 0
+(the route before this feature).
