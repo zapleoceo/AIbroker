@@ -1684,3 +1684,37 @@ missing scope 403, absent project 404, stale version 409 and invalid changes 422
 After a conflict or uncertain response, reload before explicitly retrying.
 See the server-only setup in [deploy-ops](deploy-ops.md).
 
+### Provider keys (2026-12-18)
+
+Owner request 2026-12-18: add provider keys (ElevenLabs, Vivix and the rest) from the console,
+as the retired add-key form did. `services/provider_keys.py` serves these routes:
+
+| Method | Path | Scope | Route |
+|---|---|---|---|
+| `GET` | `/management/keys/catalogue` | `keys:read` | `console_key_catalogue` → `key_catalogue` |
+| `GET` | `/management/keys` | `keys:read` | `console_keys` → `list_keys` |
+| `POST` | `/management/keys` | `keys:write` | `console_key_create` → `create_key` (`KeyCreate`) |
+| `PATCH` | `/management/keys/{key_id}` | `keys:write` | `console_key_update` → `update_key` (`KeyPatch`) |
+| `DELETE` | `/management/keys/{key_id}?version=` | `keys:write` | `console_key_delete` → `delete_key` |
+| `POST` | `/management/keys/{key_id}/test` | `keys:write` | `console_key_test` → `test_key` |
+
+* The secret is write-only. `KeyCreate.token` and `KeyPatch.token` (rotation) are encrypted at once.
+  No response, audit row or error contains it; a test hint has the token masked.
+* The catalogue lists each provider with `scopes` (`key_scopes`), `paid`, `routed`, default `models`,
+  `probe` and `needs_account_id`. A provider in no chain is absent, except `KEY_ONLY_SCOPES`:
+  `vivix` keys (`llm:video`) can be stored for the Vivix video ledger; no chain picks them.
+* A key view has the configuration, counters, health, timestamps and a `version`. The version
+  covers configuration and the encrypted secret, not counters. `PATCH` and `DELETE` need the
+  current version (`409` when stale). `PATCH` changes only the fields sent: `label`, `tier`,
+  `scopes`, `is_active`, `is_reserve`, cost caps, manual limits, `account_id`, `token`. A null cap
+  needs `confirm_clear`. A new secret or re-enabling resets `is_alive` and the error count.
+* Create answers `201`, `409` when the provider/label pair exists (rotate that key instead) and `422`
+  for an unknown provider, a scope the provider cannot serve, a short token or a bad value.
+  It then reads published limits once (`discover_and_store`), best effort.
+* Test makes one cheap provider call (`probe`, the monitor's check) and returns `verdict`,
+  `http_status`, `hint` and `balances`. It does not change the key. For Vivix it reads
+  `GET https://api.vivix.ai/v1/balance` and treats only envelope `code == 0` as alive; `balances`
+  lists each ledger scope (`A`, `W`) with its available amount.
+* Every change writes an audit event by `console:owner`: `key.added`, `key.edit`, `key.delete`,
+  `key.test`.
+
