@@ -13,7 +13,7 @@ import json
 import logging
 import time
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 from typing import Any
 
@@ -67,7 +67,7 @@ from aibroker.routing import (
     pin_chain_for,
     scope_for,
 )
-from aibroker.routing.chains import free_first_walk
+from aibroker.routing.chains import FREE_THEN_PAID_CAPABILITIES, free_first_walk
 from aibroker.routing.model_cooldown import cooled_models
 from aibroker.routing.queues import QueueVersion
 from aibroker.routing.selector import has_free_key
@@ -152,11 +152,12 @@ def _max_keys(provider: str) -> int:
     return max_keys_for(provider)
 
 
-def _attempt_budget(chain: list[str]) -> int:
+def _attempt_budget(chain: list[str], extra: int = 0) -> int:
     """Total attempts allowed over `chain`: the sum of every provider's key
-    allowance, bounded by the runaway backstop — so each provider (incl. the paid
-    tail) is reachable before a 503; a saturated provider costs 0 attempts."""
-    return min(_MAX_ATTEMPTS_ABS, sum(_max_keys(p) for p in chain))
+    allowance (+ `extra`: a free pass that walks every free key), bounded by the
+    runaway backstop — so each provider (incl. the paid tail) is reachable before
+    a 503; a saturated provider costs 0 attempts."""
+    return min(_MAX_ATTEMPTS_ABS, sum(_max_keys(p) for p in chain) + extra)
 
 
 def _call_timeout(capability: str, provider: str | None = None) -> float:
@@ -211,6 +212,7 @@ class ChatOutcome:
     tool_calls: list[dict[str, Any]] | None = None
     finish_reason: str | None = None
     refusal: str | None = None
+    key_tier: str | None = None    # tier of the key that answered (free / trial / paid)
 
 
 class _BudgetExhausted:
@@ -332,6 +334,7 @@ class _Step:
     tier: str | None = None
     key_id: int | None = None      # route-affinity leg: exactly this key, one attempt
     free_only: bool = False        # affinity leg must not spend where free-first walks
+    attempts: int | None = None    # free pass of a free-then-paid walk: every free key
     timeout_s: float | None = None  # route-queue step: the whole leg's time budget
 
 
@@ -383,6 +386,45 @@ async def _queue_steps(
             continue
         out.append(_Step(qs.provider, model, qs.tier, timeout_s=qs.timeout_ms / 1000))
     return out
+
+
+def _free_then_paid_steps(chain: list[str], *, paid_only: bool) -> list[_Step]:
+    """Every free-tier key of the chain first, then the paid keys (chat:batch): a mixed provider
+    such as gemini must not pick its paid key while a free one can still answer."""
+    paid = paid_providers()
+    free_pass = [] if paid_only else [_Step(p, None, "free") for p in chain if p not in paid]
+    return free_pass + [_Step(p, None, "paid") for p in chain]
+
+
+async def _every_free_key(steps: list[_Step]) -> list[_Step]:
+    """The free pass of a free-then-paid walk gets one attempt per free-tier key of its
+    provider (gemini has ~7, its usual allowance is 3), so the paid key is reached only
+    after every free one had its turn. A failed count keeps the usual allowance."""
+    out = []
+    for step in steps:
+        if step.tier == "free" and step.key_id is None:
+            try:
+                n = await _free_key_count(step.provider)
+            except Exception:  # noqa: BLE001 - the usual allowance still walks the pass
+                log.debug("free key count failed", exc_info=True)
+                n = 0
+            step = replace(step, attempts=max(_max_keys(step.provider), n))
+        out.append(step)
+    return out
+
+
+async def _free_key_count(provider: str) -> int:
+    """Live free-tier keys of `provider` (an upper bound of what the free pass can pick)."""
+    from sqlalchemy import func, select
+
+    from aibroker.db import get_session
+    from aibroker.db.models import ApiKeyRow
+
+    async with get_session() as s:
+        return int(await s.scalar(
+            select(func.count()).select_from(ApiKeyRow)
+            .where(ApiKeyRow.provider == provider, ApiKeyRow.tier == "free",
+                   ApiKeyRow.is_active.is_(True), ApiKeyRow.is_alive.is_(True))) or 0)
 
 
 def _pinned_steps(targets: list[PinTarget], *, paid_only: bool) -> list[_Step]:
@@ -443,9 +485,11 @@ def _shape_chain(
     return deprioritize_deepseek_for_savings(chain, should_defer=should_defer_deepseek)
 
 
-def _chat_outcome(provider: str, key_label: str, res: AttemptResult) -> ChatOutcome:
+def _chat_outcome(provider: str, key_label: str, res: AttemptResult,
+                  key_tier: str | None = None) -> ChatOutcome:
     meta = res.meta
     return ChatOutcome(
+        key_tier=key_tier,
         text=res.payload, provider=provider, model=meta["model"],
         model_served=meta.get("model_served"),
         tokens_in=meta["tokens_in"], tokens_out=meta["tokens_out"],
@@ -558,7 +602,8 @@ async def run_chat(
         if media:
             chain = [p for p in chain if _media_pool(p, capability, None, media)]
         chain = await _size_filtered(chain, est_tokens, capability)
-        steps = [_Step(p) for p in chain]
+        steps = (await _every_free_key(_free_then_paid_steps(chain, paid_only=paid_only))
+                 if capability in FREE_THEN_PAID_CAPABILITIES else [_Step(p) for p in chain])
     if tools:
         est_tokens += len(json.dumps(tools, ensure_ascii=False)) // 3 + 1
     # Sizes the money hold only; routing and size learning keep est_tokens.
@@ -574,7 +619,10 @@ async def run_chat(
     if free_only:
         # A pinned walk's paid pass is dropped; every other leg must land on a free key.
         steps = [s for s in steps if s.tier != "paid"]
-    attempt_cap = _attempt_budget([s.provider for s in steps])
+    attempt_cap = _attempt_budget(
+        [s.provider for s in steps],
+        extra=sum(s.attempts - _max_keys(s.provider) for s in steps if s.attempts))
+    rejected_providers: set[str] = set()   # refused the request itself: its paid keys would too
     base_tier = "paid" if paid_only else ("free" if free_only else None)
     degraded_free = False   # a spent paid budget downgrades the REST of the walk
     # Every capability gets a wall-clock deadline so a storm walk can't outlast the
@@ -590,6 +638,8 @@ async def run_chat(
     other_failures = False   # any failure that a later retry could plausibly cure
     for step in steps:
         provider = step.provider
+        if step.tier == "paid" and provider in rejected_providers:
+            continue
         require_tier = "free" if (degraded_free and step.tier is None) else (
             step.tier or base_tier)
         # Starting offset into the provider's model pool, fixed ONCE from the first
@@ -600,7 +650,8 @@ async def run_chat(
         step_finish_by = (min(finish_by, _now() + step.timeout_s)
                           if step.timeout_s is not None else finish_by)
         tried = False
-        for attempt_in_provider in range(1 if step.key_id else _max_keys(provider)):
+        for attempt_in_provider in range(
+                1 if step.key_id else (step.attempts or _max_keys(provider))):
             if should_stop is not None and await should_stop():
                 log.info("chat:%s cancelled by the client before attempt %d", capability, attempts + 1)
                 return CANCELLED
@@ -702,6 +753,8 @@ async def run_chat(
             if flow is Flow.REQUEST_REJECTED:
                 if rejected is None and res.error is not None:
                     rejected = RequestRejected(provider, public_detail(res.error))
+                if step.attempts:      # free pass of a free-then-paid walk
+                    rejected_providers.add(provider)
                 break      # sibling keys would refuse it the same way; next provider
             if flow is not Flow.SUCCESS:
                 if res.rejection in _CONTENT_FAILURES:
@@ -715,7 +768,7 @@ async def run_chat(
                                         max_tokens=max_tokens, temperature=temperature,
                                         project_id=project.id,
                                         response_format=response_format)
-                return _chat_outcome(provider, key.label, res)
+                return _chat_outcome(provider, key.label, res, key.tier)
             if flow is Flow.BUDGET_EXHAUSTED:
                 if paid_only:
                     log.warning("chat:%s — paid tail budget-capped, no free "
@@ -737,6 +790,8 @@ async def run_chat(
                     continue
                 break
             if flow is Flow.NEXT_PROVIDER:
+                if step.attempts and res.rejection in _CONTENT_FAILURES:
+                    continue   # free pass: an empty / invalid answer - the next free key first
                 break
             # Flow.NEXT_KEY — walk to this provider's next key
     if rejected is not None and not other_failures and not content_failures:

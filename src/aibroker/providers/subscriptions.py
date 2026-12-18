@@ -11,7 +11,8 @@ from aibroker.providers.registry import ModelSpec
 log = logging.getLogger(__name__)
 PROVIDERS = {"claude-sub": "agent:claude", "codex-sub": "agent:codex"}
 CHAT_CAPABILITIES = frozenset({"chat:fast", "chat:smart", "chat:sales", "chat:code",
-                               "chat:edit", "chat:deep", "structured", "prefilter", "translate"})
+                               "chat:edit", "chat:deep", "chat:batch", "structured", "prefilter",
+                               "translate"})
 _MODEL_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
 
 

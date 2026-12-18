@@ -211,6 +211,16 @@ class Settings(BaseSettings):
     # A matching job runs on the subscription first and falls back to the project's normal API
     # walk only when the subscription fails. "{}" = off.
     SUBSCRIPTION_PRIMARY: str = "{}"
+    # chat:batch (mass text analytics) lane default: ordered subscription models tried before the
+    # gemini free -> gemini paid walk, for every project allowed agent runs (a project's own
+    # SUBSCRIPTION_PRIMARY entry listing chat:batch overrides it). JSON list of catalog ids, e.g.
+    # ["codex-sub/gpt-6.1-sol", "claude-sub/claude-sonnet-5-5"]. "[]" = API walk only.
+    CHAT_BATCH_SUBSCRIPTION_MODELS: str = "[]"
+    # Per project and agent lane: chat:batch subscription runs queued or running at once.
+    CHAT_BATCH_MAX_CONCURRENT: int = Field(2, ge=1, le=64)
+    # How long (since submit) a chat:batch job may wait for a free subscription lane share
+    # before it takes the gemini walk; 0 = never wait.
+    CHAT_BATCH_SLOT_WAIT_S: int = Field(600, ge=0, le=21600)
     # IANA zone the subscription CLIs print local times in (the worker containers' TZ, prod
     # "UTC"). Codex says "try again at Dec 23rd, 2026 10:40 AM" without a zone: only with this
     # set is such a dated reset a confirmed pause; empty = an estimate, the short backoff applies.

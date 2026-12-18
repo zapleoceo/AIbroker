@@ -447,7 +447,14 @@ async def get_job(job_id: int) -> dict[str, Any] | None:
     async with get_session() as s:
         r = (await s.execute(text(
             "SELECT j.id, j.project_id, p.name AS project, j.capability, j.status, "
-            "j.retry_count, j.created_at, j.started_at, j.completed_at, j.error_message "
+            "j.retry_count, j.created_at, j.started_at, j.completed_at, j.error_message, "
+            # chat:batch / subscription-first route: key tier that answered, the subscription
+            # models tried before the API walk, why none was (or no further one was) used
+            "j.result_meta ->> 'key_tier' AS key_tier, "
+            "j.result_meta ->> 'pending_reason' AS pending_reason, "
+            "j.result_meta -> 'routing' ->> 'subscription_tried' AS routing_tried, "
+            "j.result_meta -> 'routing' -> 'last_failure' ->> 'error' AS routing_error, "
+            "j.result_meta -> 'routing' ->> 'skipped' AS routing_skipped "
             "FROM deep_jobs j LEFT JOIN projects p ON p.id = j.project_id "
             "WHERE j.id = :id"), {"id": job_id})).first()
     return _row(r, "created_at", "started_at", "completed_at") if r else None
