@@ -9,12 +9,13 @@ from typing import Annotated
 from fastapi import APIRouter, Depends, HTTPException, Path, Query, Request, Response
 
 from aibroker.config import get_settings
-from aibroker.services import console_runs, provider_keys
+from aibroker.services import console_ops, console_runs, provider_keys
 from aibroker.services import project_limits as projects
 from aibroker.services.project_limits import LimitsPatch, management_projects, update_project_limits
 
 router = APIRouter(prefix="/management", include_in_schema=False)
-_SCOPES = {"projects:read", "projects:write", "limits:write", "keys:read", "keys:write", "runs:read"}
+_SCOPES = {"projects:read", "projects:write", "limits:write", "keys:read", "keys:write", "runs:read",
+           "subscriptions:read", "subscriptions:write", "audit:read"}
 _ID = Annotated[int, Path(gt=0, le=2**63 - 1)]
 _VERSION = Annotated[str, Query(pattern=r"^[0-9a-f]{64}$")]
 
@@ -133,3 +134,36 @@ async def console_run(ref: Annotated[str, Path(pattern=r"^(job-)?[0-9]{1,19}$")]
     if detail is None:
         raise HTTPException(404, "Request not found")
     return detail
+
+
+@router.get("/subscriptions", dependencies=[_require("subscriptions:read")])
+async def console_subscriptions() -> list[dict]:
+    return await console_ops.subscription_accounts()
+
+
+@router.post("/subscriptions/{provider}/{account_id}/login", dependencies=[_require("subscriptions:write")])
+async def console_login_start(provider: Annotated[str, Path(max_length=32)],
+                              account_id: Annotated[str, Path(max_length=64)]) -> dict:
+    return await console_ops.start_login(provider, account_id)
+
+
+@router.post("/subscriptions/login/{session_id}/code", dependencies=[_require("subscriptions:write")])
+async def console_login_code(session_id: _ID, body: console_ops.LoginCode) -> dict:
+    return await console_ops.submit_login_code(session_id, body)
+
+
+@router.post("/subscriptions/login/{session_id}/cancel", dependencies=[_require("subscriptions:write")])
+async def console_login_cancel(session_id: _ID) -> dict:
+    return await console_ops.cancel_login(session_id)
+
+
+@router.get("/holds", dependencies=[_require("runs:read")])
+async def console_holds() -> dict:
+    return await console_ops.holds()
+
+
+@router.get("/audit", dependencies=[_require("audit:read")])
+async def console_audit(before: Annotated[int | None, Query(gt=0, le=2**63 - 1)] = None,
+                        actor: Annotated[str | None, Query(max_length=100)] = None,
+                        action: Annotated[str | None, Query(max_length=50)] = None) -> dict:
+    return await console_ops.audit_entries(before, actor or None, action or None)

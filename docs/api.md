@@ -1784,3 +1784,35 @@ with filters, one request card and a CSV export, as the retired Requests page di
   (`CSV_EXPORT_LIMIT`), sent as an attachment with `Cache-Control: no-store`.
 * No prompt, payload, result or secret is in any row or card: the broker keeps none of them in
   `usage_log`, and job payloads are not read.
+
+### Subscription sign-ins, unknown holds and audit log (2026-12-18)
+
+Owner request 2026-12-18: the console shows subscription login health, starts and completes a
+re-login, lists unknown holds and reads the audit log, as the retired pages did. `services/console_ops.py`
+serves these routes:
+
+| Method | Path | Scope | Route |
+|---|---|---|---|
+| `GET` | `/management/subscriptions` | `subscriptions:read` | `console_subscriptions` → `subscription_accounts` |
+| `POST` | `/management/subscriptions/{provider}/{account_id}/login` | `subscriptions:write` | `console_login_start` → `start_login` |
+| `POST` | `/management/subscriptions/login/{session_id}/code` | `subscriptions:write` | `console_login_code` → `submit_login_code` (`LoginCode`, body `{code}`) |
+| `POST` | `/management/subscriptions/login/{session_id}/cancel` | `subscriptions:write` | `console_login_cancel` → `cancel_login` |
+| `GET` | `/management/holds` | `runs:read` | `console_holds` → `holds` |
+| `GET` | `/management/audit?before=&actor=&action=` | `audit:read` | `console_audit` → `audit_entries` |
+
+* The security model is the old Subscriptions page's (see [subscription-logins](subscription-logins.md)).
+  The console only opens a sign-in session. The account's own worker runs the CLI. The pasted code is
+  sealed to that worker's public key at once and is never returned, logged or audited.
+* Start gives 404 for an unknown account. Code gives 409 when the sign-in no longer waits for a code,
+  with a fixed text that never quotes the code. Cancel gives 409 when the sign-in has already finished.
+* A session view has `id`, `state`, `message`, `active`, `wants_code`, `updated_at` and `verify_url`.
+  `verify_url` is present only while the worker waits for the owner (state `awaiting_user`). The view
+  never holds `user_code`, the public key or the sealed code. Finished sessions stay visible for one hour.
+* Audit events by actor `console:owner`: `subscription.relogin` (target `provider/account session=<id>`),
+  `subscription.relogin.code` (target `session=<id> ok=true|false`; the code is never in it) and
+  `subscription.relogin.cancel` (target `session=<id>`).
+* Holds are read-only, as on the old page. The answer is `age_hours`, `total_usd` and `holds`. Each hold has
+  `ref`, `job_id`, `project_id`, `project`, `kind`, `model`, `amount_usd`, `since`, `provider_ref`, `aged`
+  (after 72 hours), `undetermined` and `guidance` (Russian text, as on the old page).
+* Audit entries are `id`, `actor`, `action`, `target`, `metadata`, `ip` and `created_at`, newest first.
+  `action` matches a prefix. `next_before` is the cursor for the next, older page (null when none).
