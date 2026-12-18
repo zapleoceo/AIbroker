@@ -210,7 +210,9 @@ async def test_two_sweeps_race_one_move(setup):
 
 
 async def test_claim_and_move_race_exactly_one_executor(setup, monkeypatch):
-    """A codex worker claiming the run and the failover racing: one of them wins, never both."""
+    """A codex worker claiming the run and the failover racing: one of them wins, never both.
+    On SQLite (one connection) the two calls run one after the other, so this pins the outcome
+    rules only; the real concurrent race is the test_postgres_* tests (CI, AIBROKER_TEST_PG_URL)."""
     await _job(15)
     async with get_session() as s:                 # retry time reached: the codex lane may claim
         (await s.get(DeepJobRow, 15)).run_after = _now() - timedelta(seconds=1)
@@ -432,9 +434,29 @@ async def test_a_moved_run_leaves_its_quota_pause_with_the_old_pool(setup):
     assert await failover.failover_waiting_runs() == 1
     assert "owner" in await quota_resets(["owner"], "agent:codex")          # codex still paused
     assert await quota_resets(["owner", "claude-2"], "agent:claude") == {}  # claude is not
+    async with get_session() as s:                  # the move pinned the old wait to its pool
+        wait = (await s.execute(select(AgentRunEventRow).where(
+            AgentRunEventRow.run_id == 60, AgentRunEventRow.type == "run.waiting_quota"))
+        ).scalars().one()
+    assert (wait.payload["pool_account_id"], wait.payload["pool_capability"]) == (
+        "owner", "agent:codex")
     await _job(61, "agent:claude", "owner", model=HAIKU, quota_wait=False)  # a normal Claude job
     assert await failover.failover_waiting_runs() == 0                      # stays on Claude
     assert (await _rows(61))[0].capability == "agent:claude"
+
+
+async def test_a_claude_to_codex_move_does_not_pull_codex_jobs_to_claude(setup):
+    """The reverse direction of #12835 item 1: after claude -> codex the Claude pause stays on
+    Claude, codex is not paused, and an ordinary Codex job is left where it is."""
+    from aibroker.agent.accounts import quota_resets
+    await _job(67, "agent:claude", "owner", model=HAIKU)
+    await _other_run(68, "claude-2", "run.waiting_quota", _now(), _waiting(2))
+    assert await failover.failover_waiting_runs() == 1                      # claude -> codex
+    assert await quota_resets(["owner"], "agent:codex") == {}
+    assert "owner" in await quota_resets(["owner"], "agent:claude")
+    await _job(69, quota_wait=False)                                        # a normal Codex job
+    assert await failover.failover_waiting_runs() == 0
+    assert (await _rows(69))[0].capability == "agent:codex"
 
 
 async def test_stamped_quota_signals_count_for_their_own_pool(setup):

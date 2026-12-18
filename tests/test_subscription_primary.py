@@ -24,7 +24,13 @@ from aibroker.db.models import (
     ProjectRow,
     UsageLogRow,
 )
-from aibroker.services import attempt, job_queue, llm_service, subscription_primary
+from aibroker.services import (
+    attempt,
+    job_queue,
+    llm_service,
+    subscription_chain,
+    subscription_primary,
+)
 
 MODEL = "codex-sub/gpt-6.1-sol"
 PID = 990901
@@ -41,9 +47,9 @@ def primary_on(monkeypatch):
         {str(PID): {"model": MODEL, "capabilities": ["chat:smart"]}}))
     monkeypatch.setattr(s, "AGENT_SUBSCRIPTION_CODEX_ENABLED", True)
     monkeypatch.setattr(s, "AGENT_CODEX_PAID_CONTINUATION_VERIFIED_OFF", True)
-    monkeypatch.setattr(subscription_primary, "subscription_model_verified", lambda m: True)
-    monkeypatch.setattr(subscription_primary, "project_allowed", lambda pid: True)
-    monkeypatch.setattr(subscription_primary, "policy_violation", lambda *a: None)
+    monkeypatch.setattr(subscription_chain, "subscription_model_verified", lambda m: True)
+    monkeypatch.setattr(subscription_chain, "project_allowed", lambda pid: True)
+    monkeypatch.setattr(subscription_chain, "policy_violation", lambda *a: None)
     monkeypatch.setattr(subscription_primary, "wake_worker", AsyncMock())
 
 
@@ -388,7 +394,7 @@ async def test_an_unanswerable_preflight_check_leaves_the_job_on_the_api_walk(pr
     def boom(*a, **k):
         raise SQLAlchemyError("store down")
 
-    monkeypatch.setattr(subscription_primary, broken, boom)
+    monkeypatch.setattr(subscription_chain, broken, boom)
     project = await _project(["llm:chat", "llm:agent"])
     row = await _running_job(990926)
     assert not await subscription_primary.hand_off(row, project, dict(_REQ))

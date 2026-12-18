@@ -13,7 +13,7 @@ import json
 import logging
 import time
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 from typing import Any
 
@@ -44,12 +44,13 @@ from aibroker.providers.peak_pricing import peak_multiplier
 from aibroker.providers.prompt_cache import cache_key_for
 
 # Re-exported: tests and services/__init__ import classify_provider_error from here.
-from aibroker.providers.provider_errors import classify_provider_error
+from aibroker.providers.provider_errors import classify_provider_error, is_timeout
 from aibroker.providers.public_errors import public_detail, public_error
 from aibroker.providers.registry import (
     max_keys_for,
     model_for,
     paid_providers,
+    providers_with_json,
     reads_media,
     rotation_for,
     spec_or_default,
@@ -66,8 +67,9 @@ from aibroker.routing import (
     pin_chain_for,
     scope_for,
 )
-from aibroker.routing.chains import free_first_walk
+from aibroker.routing.chains import FREE_THEN_PAID_CAPABILITIES, free_first_walk
 from aibroker.routing.model_cooldown import cooled_models
+from aibroker.routing.queues import QueueVersion
 from aibroker.routing.selector import has_free_key
 from aibroker.services import response_cache
 from aibroker.services.attempt import (
@@ -150,11 +152,12 @@ def _max_keys(provider: str) -> int:
     return max_keys_for(provider)
 
 
-def _attempt_budget(chain: list[str]) -> int:
+def _attempt_budget(chain: list[str], extra: int = 0) -> int:
     """Total attempts allowed over `chain`: the sum of every provider's key
-    allowance, bounded by the runaway backstop — so each provider (incl. the paid
-    tail) is reachable before a 503; a saturated provider costs 0 attempts."""
-    return min(_MAX_ATTEMPTS_ABS, sum(_max_keys(p) for p in chain))
+    allowance (+ `extra`: a free pass that walks every free key), bounded by the
+    runaway backstop — so each provider (incl. the paid tail) is reachable before
+    a 503; a saturated provider costs 0 attempts."""
+    return min(_MAX_ATTEMPTS_ABS, sum(_max_keys(p) for p in chain) + extra)
 
 
 def _call_timeout(capability: str, provider: str | None = None) -> float:
@@ -209,6 +212,7 @@ class ChatOutcome:
     tool_calls: list[dict[str, Any]] | None = None
     finish_reason: str | None = None
     refusal: str | None = None
+    key_tier: str | None = None    # tier of the key that answered (free / trial / paid)
 
 
 class _BudgetExhausted:
@@ -330,6 +334,97 @@ class _Step:
     tier: str | None = None
     key_id: int | None = None      # route-affinity leg: exactly this key, one attempt
     free_only: bool = False        # affinity leg must not spend where free-first walks
+    attempts: int | None = None    # free pass of a free-then-paid walk: every free key
+    timeout_s: float | None = None  # route-queue step: the whole leg's time budget
+
+
+# A queue step whose remaining budget is below this starts no call: it cannot answer in time.
+_MIN_QUEUE_CALL_S = 0.2
+
+
+def _attempt_outcome(res: AttemptResult) -> str:
+    """Short outcome of one attempt for the job's `route` trace."""
+    if res.flow is Flow.SUCCESS:
+        return "ok"
+    if res.error is not None and is_timeout(res.error):
+        return "timeout"
+    if res.rejection:
+        return res.rejection
+    if res.error is not None:
+        return classify_provider_error(res.error)
+    return res.flow.name.lower()
+
+
+async def _queue_steps(
+    queue: QueueVersion, *, tools: list[dict[str, Any]] | None, media: frozenset[str],
+    response_format: dict[str, Any] | None, est_tokens: int, paid_only: bool, free_only: bool,
+    trace: list[dict[str, Any]] | None,
+) -> list[_Step]:
+    """A route queue's steps in the OWNER's order (no reshaping, no affinity), each with its own
+    time budget. A step this request cannot use (tools, inline media, JSON, prompt size, key tier)
+    is skipped and the skip is written to the trace."""
+    capability = queue.capability
+    incapable = set(_wants_json(response_format) and providers_with_json("incapable") or ())
+    sized = set(await _size_filtered([s.provider for s in queue.steps], est_tokens, capability))
+    out: list[_Step] = []
+    for qs in queue.steps:
+        model = resolve_pin(qs.model, capability, [qs.provider])[0].model if qs.model else None
+        reason = None
+        if tools and qs.provider not in TOOL_PROVIDERS:
+            reason = "skipped:tools"
+        elif media and not _media_pool(qs.provider, capability, model, media):
+            reason = "skipped:media"
+        elif qs.provider in incapable:
+            reason = "skipped:json"
+        elif qs.provider not in sized:
+            reason = "skipped:size"
+        elif (paid_only and qs.tier == "free") or (free_only and qs.tier == "paid"):
+            reason = "skipped:tier"
+        if reason:
+            if trace is not None:
+                trace.append({"provider": qs.provider, "model": model, "ms": 0, "outcome": reason})
+            continue
+        out.append(_Step(qs.provider, model, qs.tier, timeout_s=qs.timeout_ms / 1000))
+    return out
+
+
+def _free_then_paid_steps(chain: list[str], *, paid_only: bool) -> list[_Step]:
+    """Every free-tier key of the chain first, then the paid keys (chat:batch): a mixed provider
+    such as gemini must not pick its paid key while a free one can still answer."""
+    paid = paid_providers()
+    free_pass = [] if paid_only else [_Step(p, None, "free") for p in chain if p not in paid]
+    return free_pass + [_Step(p, None, "paid") for p in chain]
+
+
+async def _every_free_key(steps: list[_Step]) -> list[_Step]:
+    """The free pass of a free-then-paid walk gets one attempt per free-tier key of its
+    provider (gemini has ~7, its usual allowance is 3), so the paid key is reached only
+    after every free one had its turn. A failed count keeps the usual allowance."""
+    out = []
+    for step in steps:
+        if step.tier == "free" and step.key_id is None:
+            try:
+                n = await _free_key_count(step.provider)
+            except Exception:  # noqa: BLE001 - the usual allowance still walks the pass
+                log.debug("free key count failed", exc_info=True)
+                n = 0
+            step = replace(step, attempts=max(_max_keys(step.provider), n))
+        out.append(step)
+    return out
+
+
+async def _free_key_count(provider: str) -> int:
+    """Live free-tier keys of `provider` (an upper bound of what the free pass can pick)."""
+    from sqlalchemy import func, select
+
+    from aibroker.db import get_session
+    from aibroker.db.models import ApiKeyRow
+
+    async with get_session() as s:
+        return int(await s.scalar(
+            select(func.count()).select_from(ApiKeyRow)
+            .where(ApiKeyRow.provider == provider, ApiKeyRow.tier == "free",
+                   ApiKeyRow.is_active.is_(True), ApiKeyRow.is_alive.is_(True))) or 0)
 
 
 def _pinned_steps(targets: list[PinTarget], *, paid_only: bool) -> list[_Step]:
@@ -390,9 +485,11 @@ def _shape_chain(
     return deprioritize_deepseek_for_savings(chain, should_defer=should_defer_deepseek)
 
 
-def _chat_outcome(provider: str, key_label: str, res: AttemptResult) -> ChatOutcome:
+def _chat_outcome(provider: str, key_label: str, res: AttemptResult,
+                  key_tier: str | None = None) -> ChatOutcome:
     meta = res.meta
     return ChatOutcome(
+        key_tier=key_tier,
         text=res.payload, provider=provider, model=meta["model"],
         model_served=meta.get("model_served"),
         tokens_in=meta["tokens_in"], tokens_out=meta["tokens_out"],
@@ -422,6 +519,9 @@ async def run_chat(
     tool_choice: Any = None,
     should_stop: Callable[[], Awaitable[bool]] | None = None,
     key_tier: str = "auto",
+    queue: QueueVersion | None = None,
+    trace: list[dict[str, Any]] | None = None,
+    deadline_at: float | None = None,
 ) -> ChatOutcome | _BudgetExhausted | _ContentFailed | _Cancelled | None:
     """Walk the capability chain; return the first provider that succeeds, else None.
 
@@ -439,7 +539,19 @@ async def run_chat(
     `should_stop` is polled before every attempt (the job queue's cancel flag); True -> `CANCELLED`.
     `key_tier` (routing/key_tier.py): "paid" walks paid keys only from the first attempt
     (same shape as `paid_only`), "free" walks free-tier keys only and never escalates.
+    `queue` (routing/queues.py): a route queue's version. A built-in (legacy) version changes
+    nothing — the capability walk runs as before. Any other version walks ITS steps in order,
+    each within its own `timeout_ms` (a timed-out step moves on to the next one at once), the
+    whole walk within `deadline_ms` — or by `deadline_at` (time.monotonic()) when the caller
+    already started the queue's clock (waiting for a concurrency slot counts against the same
+    deadline); `capability` must be the queue's and `model` is ignored.
+    `trace`, when given, receives one entry per attempt or skipped step:
+    {provider, model, ms, outcome} — the job's `route.steps`.
     """
+    custom = queue is not None and not queue.legacy
+    if custom:
+        capability = queue.capability
+        model = None
     free_only = key_tier == "free"
     paid_only = (paid_only and not free_only) or key_tier == "paid"
     pinned_tool_provider = tool_model_provider(model) if tools else None
@@ -461,7 +573,11 @@ async def run_chat(
     # Inline video / PDF: only models that read them inline may be walked (Gemini),
     # every other provider would drop or reject the block.
     media = media_kinds(messages)
-    if model:
+    if custom:
+        steps = await _queue_steps(queue, tools=tools, media=media,
+                                   response_format=response_format, est_tokens=est_tokens,
+                                   paid_only=paid_only, free_only=free_only, trace=trace)
+    elif model:
         targets = resolve_pin(model, capability, pin_chain_for(capability))
         if media:
             targets = [t for t in targets if reads_media(t.model, media)]
@@ -486,7 +602,8 @@ async def run_chat(
         if media:
             chain = [p for p in chain if _media_pool(p, capability, None, media)]
         chain = await _size_filtered(chain, est_tokens, capability)
-        steps = [_Step(p) for p in chain]
+        steps = (await _every_free_key(_free_then_paid_steps(chain, paid_only=paid_only))
+                 if capability in FREE_THEN_PAID_CAPABILITIES else [_Step(p) for p in chain])
     if tools:
         est_tokens += len(json.dumps(tools, ensure_ascii=False)) // 3 + 1
     # Sizes the money hold only; routing and size learning keep est_tokens.
@@ -494,26 +611,35 @@ async def run_chat(
                    if get_settings().CONSERVATIVE_RESERVATIONS else est_tokens)
 
     prefix = affinity.prefix_fingerprint(messages)
-    steps = await _with_affinity(steps, project.id, workflow, capability, model,
-                                 paid_only=paid_only, prefix=prefix)
+    if not custom:   # a queue's order is the owner's choice: no affine leg jumps it
+        steps = await _with_affinity(steps, project.id, workflow, capability, model,
+                                     paid_only=paid_only, prefix=prefix)
     if media:
         steps = [s for s in steps if s.model is None or reads_media(s.model, media)]
     if free_only:
         # A pinned walk's paid pass is dropped; every other leg must land on a free key.
         steps = [s for s in steps if s.tier != "paid"]
-    attempt_cap = _attempt_budget([s.provider for s in steps])
+    attempt_cap = _attempt_budget(
+        [s.provider for s in steps],
+        extra=sum(s.attempts - _max_keys(s.provider) for s in steps if s.attempts))
+    rejected_providers: set[str] = set()   # refused the request itself: its paid keys would too
     base_tier = "paid" if paid_only else ("free" if free_only else None)
     degraded_free = False   # a spent paid budget downgrades the REST of the walk
     # Every capability gets a wall-clock deadline so a storm walk can't outlast the
     # job's stale-reclaim window and get re-executed by another worker.
     finish_by = _now() + (
         _DEEP_FINISH_BY_S if capability == "chat:deep" else _CHAT_WALL_DEADLINE_S)
+    if custom:
+        finish_by = min(finish_by, deadline_at if deadline_at is not None
+                        else _now() + queue.deadline_ms / 1000)
     attempts = 0
     content_failures = 0     # attempts that came back EmptyBody / InvalidJSON
     rejected: RequestRejected | None = None   # first provider 400 on the request itself
     other_failures = False   # any failure that a later retry could plausibly cure
     for step in steps:
         provider = step.provider
+        if step.tier == "paid" and provider in rejected_providers:
+            continue
         require_tier = "free" if (degraded_free and step.tier is None) else (
             step.tier or base_tier)
         # Starting offset into the provider's model pool, fixed ONCE from the first
@@ -521,7 +647,11 @@ async def run_chat(
         # quota first, then advancing by attempt_in_provider guarantees consecutive
         # attempts hit DIFFERENT models.
         rotation_base: int | None = None
-        for attempt_in_provider in range(1 if step.key_id else _max_keys(provider)):
+        step_finish_by = (min(finish_by, _now() + step.timeout_s)
+                          if step.timeout_s is not None else finish_by)
+        tried = False
+        for attempt_in_provider in range(
+                1 if step.key_id else (step.attempts or _max_keys(provider))):
             if should_stop is not None and await should_stop():
                 log.info("chat:%s cancelled by the client before attempt %d", capability, attempts + 1)
                 return CANCELLED
@@ -530,7 +660,18 @@ async def run_chat(
                             capability, attempt_cap)
                 return None
             call_timeout = _call_timeout(capability, provider)
-            if _now() + call_timeout > finish_by:
+            if step.timeout_s is not None:
+                # Queue step: the call gets what is left of the step (and of the deadline).
+                call_timeout = min(call_timeout, step_finish_by - _now())
+                if call_timeout < _MIN_QUEUE_CALL_S:
+                    if trace is not None and not tried:
+                        trace.append({"provider": provider, "model": step.model, "ms": 0,
+                                      "outcome": "deadline"})
+                    if step_finish_by >= finish_by:
+                        log.info("chat:%s queue %s deadline reached", capability, queue.name)
+                        return None
+                    break   # this step's budget is spent: next step
+            elif _now() + call_timeout > finish_by:
                 log.warning("chat:%s — a %ds %s attempt would end past the "
                             "finish-by deadline mid-walk; stop starting attempts "
                             "so the job finishes before stale-reclaim "
@@ -551,8 +692,12 @@ async def run_chat(
             if key is not None and step.free_only and key.tier != "free":
                 key = None   # free-first is policy: a warm paid cache is not worth a bill
             if key is None:
+                if trace is not None and not tried:
+                    trace.append({"provider": provider, "model": step.model, "ms": 0,
+                                  "outcome": "no_key"})
                 break  # no (more) available key for this provider → next step
             attempts += 1
+            tried = True
             # Rotate across the provider's models instead of hammering one: Google
             # meters its free tier PER MODEL per key, so a 429 on the primary says
             # nothing about the others. Offsetting by key.id and attempt spreads the
@@ -569,6 +714,7 @@ async def run_chat(
             if not use_model:
                 break  # provider can't serve this capability → next step
             ck = cache_key_for(project.id, workflow or "", capability, model or "", prefix)
+            started = _now()
             res = await run_attempt(Attempt(
                 key=key, project=project, provider=provider, model=use_model,
                 capability=capability, workflow=workflow, est_tokens=est_tokens,
@@ -582,13 +728,22 @@ async def run_chat(
                     max_tokens=max_tokens, temperature=temperature,
                     response_format=response_format, capability=capability,
                     timeout=call_timeout, tools=tools, tool_choice=tool_choice,
-                    cache_key=ck),
+                    cache_key=ck, hard_timeout=step.timeout_s is not None),
                 check=_chat_gate(provider=provider, key_id=key.id,
                                  response_format=response_format, tools=tools,
                                  tool_choice=tool_choice),
                 pinned_model=model, prefix=prefix,
             ))
             flow = res.flow
+            if trace is not None:
+                trace.append({"provider": provider, "model": use_model,
+                              "ms": int((_now() - started) * 1000),
+                              "outcome": _attempt_outcome(res)})
+            if (step.timeout_s is not None and flow is not Flow.SUCCESS
+                    and res.error is not None and is_timeout(res.error)):
+                # A queue step that hung is over: the next step, not a sibling key.
+                other_failures = True
+                break
             if flow is Flow.NEXT_KEY and isinstance(res.error, UnpricedModelError):
                 rejected = rejected or RequestRejected(provider, str(res.error))
                 if require_tier == "paid":
@@ -598,6 +753,8 @@ async def run_chat(
             if flow is Flow.REQUEST_REJECTED:
                 if rejected is None and res.error is not None:
                     rejected = RequestRejected(provider, public_detail(res.error))
+                if step.attempts:      # free pass of a free-then-paid walk
+                    rejected_providers.add(provider)
                 break      # sibling keys would refuse it the same way; next provider
             if flow is not Flow.SUCCESS:
                 if res.rejection in _CONTENT_FAILURES:
@@ -611,7 +768,7 @@ async def run_chat(
                                         max_tokens=max_tokens, temperature=temperature,
                                         project_id=project.id,
                                         response_format=response_format)
-                return _chat_outcome(provider, key.label, res)
+                return _chat_outcome(provider, key.label, res, key.tier)
             if flow is Flow.BUDGET_EXHAUSTED:
                 if paid_only:
                     log.warning("chat:%s — paid tail budget-capped, no free "
@@ -633,6 +790,8 @@ async def run_chat(
                     continue
                 break
             if flow is Flow.NEXT_PROVIDER:
+                if step.attempts and res.rejection in _CONTENT_FAILURES:
+                    continue   # free pass: an empty / invalid answer - the next free key first
                 break
             # Flow.NEXT_KEY — walk to this provider's next key
     if rejected is not None and not other_failures and not content_failures:
@@ -682,8 +841,15 @@ def _chat_call(*, provider: str, key, model: str, messages: list[dict[str, Any]]
                max_tokens: int, temperature: float,
                response_format: dict[str, Any] | None, capability: str,
                timeout: float, tools: list[dict[str, Any]] | None, tool_choice: Any,
-               cache_key: str):
+               cache_key: str, hard_timeout: bool = False):
     async def call(plain: str):
+        if hard_timeout:
+            # Route-queue step: OUR clock bounds the call, whatever the transport does with
+            # `timeout` (a queue switches steps within the step's budget, T1 §11 B1).
+            return await asyncio.wait_for(_send(plain), timeout)
+        return await _send(plain)
+
+    async def _send(plain: str):
         return await call_llm(
             model=model, messages=messages, api_key=plain,
             max_tokens=max_tokens, temperature=temperature,

@@ -524,15 +524,34 @@ wording: `hit your (weekly|session|5-hour|daily|opus|fable|sonnet) limit`, `week
 reached`, plus the older usage/quota/rate-limit words; `context limit`, "session limit of 10 MB" etc.
 stay `cli_error`; only the first 2000 chars are scanned; quota wording is checked first), `_wait_for_quota` does not fail the run: `park_for_quota` stores the non-terminal
 `run.waiting_quota` event (`RunWaitingQuota`: `not_before`, `attempt`, `reset_reported`, `reason` =
-the CLI's wording, max 300 chars), puts
+the CLI's wording, max 300 chars, `reset_estimate`, `pool_account_id`, `pool_capability`), puts
 the job back to `pending` with `run_after = not_before`, and the API shows status
-`waiting_quota` with `not_before` and `quota_waits`. `not_before` is the reported reset time
+`waiting_quota` with `not_before` and `quota_waits`. `not_before` is the confirmed reset time
 (+5 s) or, without one, exponential backoff 60 s x 2^n capped at 30 min
-(`quota_backoff_cap_s`). `parse_reset_at` reads `|<epoch>`, "in N minutes/hours" (wording
-UNVERIFIED) and `resets [Mon D,|Mon] H[:MM]am|pm [(TZ)]` (seen in prod 2026-10-12: "resets Oct 15, 8pm
-(UTC)"). The zone is UTC/GMT or an IANA name. With no date the reset is today if still ahead, else
-tomorrow; `Mon 12:00am` (weekday, no date) is the next such weekday; no zone means UTC; a past date means next year. An unknown zone or invalid date gives no reset time, so the
-exponential backoff applies. The retry runs on the SAME account and subscription route (the
+(`quota_backoff_cap_s`).
+
+Reset parsing (`parsers.parse_reset(message, now, local_tz) -> (iso, confirmed)`): `parse_reset_at` returns
+only a CONFIRMED reset, `parse_reset_estimate` the read but unconfirmed one. Confirmed: `|<epoch>`; an ISO-8601
+stamp WITH offset after `resets`/`try again`/`retry` (`at`/`after` optional); "in N days/hours/minutes" incl.
+compound "in 4 days 3 hours 12 minutes" / "in 1h 30m" (wording UNVERIFIED); `resets [Mon D,|Mon] H[:MM]am|pm (TZ)`
+with an explicit zone (seen in prod 2026-10-12: "resets Oct 15, 8pm (UTC)"; UTC/GMT or IANA name), or a clock
+time with no zone when `AGENT_CLI_TZ` is set (`parsers.cli_tz()`). A confirmed time must lie ahead without rolling
+a past time-only phrase to tomorrow, and at most 8 days ahead (`_MAX_CONFIRMED_AHEAD`; a stale date rolled a year
+forward lands far ahead and stays unconfirmed; Dec 30 -> "Jan 2nd" is fine). With no date the reset is today if
+still ahead, else tomorrow; `Mon 12:00am` is the next such weekday; a past date means next year.
+
+Estimate (read, not confirmed): no zone (Codex "try again at Dec 23rd, 2026 10:40 AM" while `AGENT_CLI_TZ` is
+empty; "resets Mon 12:00am" without zone), a time-only phrase (Codex "try again at 10:40 AM"; Claude "resets 8pm
+(UTC)" when already past), ISO without offset, or a rolled-forward far date. An estimate NEVER pauses: the run uses
+the normal exponential backoff and the estimate stays visible as `reset_estimate` on `run.waiting_quota` and
+`run.failed`. Prod check 2026-12-18 (read-only): all 1,948 stored quota events (1,144 `run.waiting_quota`, 804
+`run.failed`, all `agent:codex`) carry the form "try again at Mon DDth, YYYY HH:MM AM" with no zone, so with
+`AGENT_CLI_TZ` empty they are all estimates; no Claude quota wording is stored. An unknown zone or invalid date
+gives no reset time, so the exponential backoff applies.
+
+Pool binding: quota events carry `pool_account_id` and `pool_capability`, frozen when the event is written
+(`park_for_quota` stamps them from the run row; `append_event` stamps `run.failed` quota_exhausted; the worker's
+deadline expiry copies them from the last waiting event). The retry runs on the SAME account and subscription route (the
 billing guard re-checks every attempt) and resumes this run's own session; usage adds up
 across attempts. Never an API/OpenRouter fallback, never another account (the only move of a
 queued run to another account or provider is [Quota failover](#quota-failover), when enabled).
@@ -552,7 +571,7 @@ status `failed` (its `turn.error`, else the last `error` notification without `w
 error reply to `turn/start`; or, when the App Server closes before `turn/completed`, its last such
 notification, else its stderr tail. Other turn failures stay `client_tool_protocol`. The frame shapes come
 from the public app-server protocol and are UNVERIFIED against a real run. Limitation (as for `codex exec`): when no reset
-time is parsed (`parse_reset_at` reads `|<epoch>`, "in N minutes/hours" and `resets ...` forms), the wait
+confirmed time is parsed (`parse_reset_at`; an estimate only shows as `reset_estimate`), the wait
 uses the backoff, and a subscription-first job fails at once without a time pause on the account
 (`accounts._reset_of` returns no pause).
 
@@ -608,6 +627,9 @@ claim and the move cannot both win. After the re-check, both rows are written wi
   `original_model` (the client's pin) and `hops`.
 - a `run.failover` event (`RunFailover`: from_capability, from_account_id, from_model, to_capability,
   to_account_id, to_model, reason, paused_until), non-terminal, written before the new route starts.
+- the run's earlier `run.waiting_quota` / `run.failed` events are stamped with the pool they happened on
+  (`accounts.stamp_pool`, in the same transaction), so the old pool stays paused and the new one is not
+  (`quota_resets` reads the stamp, review #12835).
 - audit action `agent_quota_failover` (actor `system:quota_failover`).
 - the job poll shows `evidence.failover` and the new route; see [api.md](api.md).
   The dashboard shows a `↩ <from provider>` pill on the moved agent row ([dashboard.md](dashboard.md)).
@@ -803,10 +825,30 @@ email, no token): `ClaudeCLI` reads only `authMethod` / `apiProvider` from the p
   (every such signal counts; lookback 8 days, so a weekly limit that resets days ahead still pauses the
   account; a deadline-expired wait keeps its reset in `reset_at`). If every
   candidate is paused, the one whose reset comes first is picked, and the job waits honestly there.
-  A quota signal (`run.waiting_quota`, `run.failed quota_exhausted`) counts for the pool (account + capability)
-  that emitted it: the `pool_account_id` / `pool_capability` stamped on the event if present, else the `from_*`
-  pool of the run's first `run.failover` written after the signal (`_signal_pools`, `_failover_hops`), else the
-  run row's pool. So after a quota failover the old pool stays paused, and the new pool is not paused by the old signals.
+  `quota_resets` counts a signal stamped with its pool (`pool_account_id`/`pool_capability`) for exactly that
+  pool, whatever the run row says now (a run that failed over keeps its old pool's pause on the old pool);
+  unstamped (legacy) events are judged by the run row (SQL: OR of the two cases).
+  `reported_reset(account, capability)` (`accounts`) is a thin wrapper over `reported_pause(account, capability)`,
+  which returns `(reset, CLI wording)` (wording = the event's `reason` or `message`): the latest still-future
+  reset the CLI actually reported (`run.waiting_quota` with `reset_reported`, or `run.failed` quota_exhausted with
+  `reset_at`); a backoff guess never counts. For `run.waiting_quota` the reset is `not_before` minus
+  `QUOTA_RESET_MARGIN_S` (5 s, constant in `accounts`), i.e. the CLI's own reset instant, because `not_before`
+  already includes the margin. It reads ONLY events stamped with exactly that pool (SQL on the payload fields,
+  no run-row join), so a run that later fails over to another pool (#259 Codex->Claude) never carries its old
+  pause; unstamped legacy events never count for it. Before the CLI starts, `execute_run` (`_known_account_pause`,
+  inside run ownership) checks it for the run's own account: if a reset is known, the run goes through
+  `_wait_for_quota` without starting the CLI, parked until that reset + `QUOTA_RESET_MARGIN_S` (once, not twice),
+  so runs of one pool that adopt each other's pause all wake at the same instant and do not push each other's
+  pause forward until the deadline (PR #263 review). Its message is "account <id> usage limit until <iso>",
+  followed by " (CLI: <original CLI wording>)" for diagnostics (an already-adopted wording is not nested).
+  Or it ends `quota_exhausted` with `reset_at` when it is past the job deadline; a subscription-first job is
+  handed back to the API walk at once. So a queue of runs on a limited account burns no limit error per run.
+  Since #267 (2026-12-19) every `run.failed` is stamped (`append_event`), not only `quota_exhausted`, so an
+  account-down pause and a Codex 401 stay with their pool when a subscription-first rotation
+  (`services/subscription_primary._fresh_run`, Codex -> Claude) rewrites the run row and keeps its event log.
+  `_fresh_run` and the quota failover (`agent/failover._move`, #259) both call `accounts.stamp_pool`, which stamps
+  the run's unstamped (pre-stamp) `run.waiting_quota` / `run.failed` events with the old pool before the row moves. `auth_health.codex_auth_available` also reads Codex 401 failures stamped
+  `agent:codex`/`owner` on runs whose row moved on.
 - **Account-down pause** (`ACCOUNT_DOWN_CODES`, `_reset_of`; 2026-10-21, `auth_refresh_failed` added 2026-10-28): a
   `run.failed` whose `error_code` is `subscription_disabled` ("organization has disabled Claude subscription access") or
   `auth_refresh_failed` ("Failed to refresh OAuth token") means the login cannot serve at all, which is not a usage

@@ -28,6 +28,7 @@ src/aibroker/
     image_service.py   run_image (the image lane), ImageOutcome, ImageFailed, ImagePaidTimeout, image_job_payload / image_request_from_job
     image_unknown.py   end_unknown_image, IMAGE_UNKNOWN, RESOLVED_BILLED, resolve_unknown_billed (a timed-out image call: job ends unknown, hold kept)
     media_dispatch.py  media receipts: resolve_unknown_without_submission, job_allows_resolution (resolves an unknown receipt with or without its job row)
+    subscription_chain.py  which subscription model takes a subscription-first job now: Candidate, Choice, choose, account_block, entry_models, lane_default_models, tried_models, request_problem (used by subscription_primary.py hand_off)
     speech_stream.py   run_speech_stream — the /v1/speech/stream key walk (rotation only before the first audio part), SpeechStreamOutcome, SpeechStreamFailed (reason = category: rate_limited / budget / cut_after_audio / provider_error)
     voice_reply.py     run_voice_reply — the sync /v1/voice/reply walk (paid gemini, hard timeout), VoiceReplyOutcome, VoiceReplyFailed (reason = category; GONE, TIMED_OUT), Abandoned (an attempt not sent: caller gone or no time left)
     attempt.py         the ONE key-attempt template (reserve→call→release→gate→record→affinity), may_be_billed (can a call on this key cost money: paid key, or free key on a charged model)
@@ -68,6 +69,7 @@ src/aibroker/
     notifier.py        Telegram alert + throttle
   scripts/
     bootstrap.py       create admin-ops project
+    reroute_to_batch.py  operator: move a project's pending agent:codex/agent:claude jobs to chat:batch (dry run by default; `--apply` writes)
   monitor.py           background health-probe loop (separate container)
 ```
 

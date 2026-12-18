@@ -373,6 +373,32 @@ docker exec -i aibroker-postgres psql -v ON_ERROR_STOP=1 -U aibroker aibroker \
 
 `infra/sql/init.sql` mirrors the DDL.
 
+### Route queues: migrations 039-040 (2026-12-18)
+
+Migration 039 (`039_route_queues.sql`) creates `route_queues` (name, kind, `active_version`, `owner_project_id`: NULL = shared; stored for the console (B2), not enforced in B1).
+Migration 040 (`040_route_queue_versions.sql`) creates `route_queue_versions` (one row per version: steps as
+JSONB, `deadline_ms`, `max_concurrency`, `json_required`, `data_policy`, status draft / active / retired).
+Both are new tables that nothing else reads; both are idempotent. Numbers 036-038 are reserved by open PRs.
+
+Apply 039, then 040, BEFORE deploying the code that reads them. Without the tables a `queue=` submit
+for a non-system queue answers 404; the system queues `chat-fast` and `chat-smart` fall back to their
+built-in version, so chat keeps working.
+
+```
+docker exec -i aibroker-postgres psql -v ON_ERROR_STOP=1 -U aibroker aibroker \
+  < /var/www/aibroker/infra/sql/migrations/039_route_queues.sql
+docker exec -i aibroker-postgres psql -v ON_ERROR_STOP=1 -U aibroker aibroker \
+  < /var/www/aibroker/infra/sql/migrations/040_route_queue_versions.sql
+```
+
+`infra/sql/init.sql` mirrors both DDLs. Rollback: deploy the previous code; the tables can stay.
+
+**Setting `ROUTE_QUEUES_ENABLED`** (default `false`, `config.py`: off until the owner turns it on; the tables above can be applied while it is off). `false` makes `POST /v1/jobs?queue=` answer
+`503` and keeps capability calls from reading the tables (they run the built-in system versions; a read error does the same). Leases need no migration: they
+live in Redis (`aib:qslot:<name>`) and are per process without it. Set it
+in the server `.env` and recreate the `api` and job workers, as for any `.env` change. See
+[routing.md](routing.md#route-queues-2026-12-18) for the queue rules. Turning it on is a separate owner decision: named queues then work for any project with the lane's scope.
+
 ### Removing the compare page (migration 034)
 
 Migration 034 (`034_drop_compare_tables.sql`) drops `compare_requests` and `compare_results`, the
@@ -684,7 +710,7 @@ runs are fully parallel. A two-run live canary is still worth doing as a smoke t
 
 ## Subscription-first chat lanes (2026-11-26)
 
-`SUBSCRIPTION_PRIMARY` (`config.py`, default `"{}"` = off) lists the projects whose chat lanes try a subscription first. Value: JSON `{"<project id>": {"model": "codex-sub/<verified model>", "capabilities": ["chat:smart"]}}`. Only the lanes listed in [routing.md](routing.md#subscription-first-chat-lanes-2026-11-26) are allowed, never `chat:deep`. Invalid JSON logs one error per raw value (parsed once and cached) and turns the feature off. Each entry may also set `max_concurrent` (the project's share of the codex lane, default 2) and `queue_timeout_s` (how long a handed-off run may wait for a codex slot before the API fallback, default 20). A handoff also needs all of these, otherwise the job goes straight to the API walk with a warning:
+`SUBSCRIPTION_PRIMARY` (`config.py`, default `"{}"` = off) lists the projects whose chat lanes try a subscription first (`"model"`, or an ordered `"models"` list of codex-sub and/or claude-sub models; the first that can serve takes the job). Value: JSON `{"<project id>": {"model": "codex-sub/<verified model>", "capabilities": ["chat:smart"]}}`. Only the lanes listed in [routing.md](routing.md#subscription-first-chat-lanes-2026-11-26) are allowed, never `chat:deep`. Invalid JSON logs one error per raw value (parsed once and cached) and turns the feature off. Each entry may also set `max_concurrent` (the project's share of the codex lane, default 2) and `queue_timeout_s` (how long a handed-off run may wait for a codex slot before the API fallback, default 20). A handoff also needs all of these, otherwise the job goes straight to the API walk with a warning:
 
 - `AGENT_SUBSCRIPTION_CODEX_ENABLED=true`;
 - the model in `AGENT_SUBSCRIPTION_VERIFIED_MODELS`;
@@ -740,6 +766,16 @@ Prerequisites, all needed on the target route:
 
 Rollback: set `AGENT_QUOTA_FAILOVER={}` and recreate `api`. Runs already moved keep their new route;
 they are not moved back.
+
+## chat:batch settings and reroute (2026-12-18)
+
+Settings (`config.py`, server `.env`; recreate the `api` and agent worker services after a change, as for any `.env` change):
+
+- `CHAT_BATCH_SUBSCRIPTION_MODELS` (JSON list, default `"[]"` = API walk only): the subscription order for the chat:batch lane when a project's `SUBSCRIPTION_PRIMARY` entry does not list the lane, e.g. `["codex-sub/gpt-6.1-sol","claude-sub/claude-sonnet-5-5"]`. Each model still needs its route enabled, its verified-model entry and its account's billing gate (`AGENT_CODEX_PAID_CONTINUATION_VERIFIED_OFF` or `AGENT_PAID_CONTINUATION_VERIFIED_OFF`). Invalid JSON logs one error and the lane goes straight to the API walk.
+- `CHAT_BATCH_MAX_CONCURRENT` (default 2): the project's share of each subscription lane for chat:batch (`max_concurrent`).
+- `CHAT_BATCH_SLOT_WAIT_S` (default 600): how long a job may be deferred (`subscription_lane_full`) while every usable subscription's share is full, before the API walk.
+
+Reroute of jobs already queued (operator, inside the api container). `python -m aibroker.scripts.reroute_to_batch --project 21` is a dry run: it prints counts and job ids only, never prompt text. `--apply` writes, and `--max-tokens` (default 8192) sets the API `max_tokens` of the moved jobs, since a subscription route forced 1024. The script function `reroute()` moves a project's jobs that are still `pending`, are `agent:codex` or `agent:claude`, and have no client tools, no attachments and no subscription-first mark. Each job keeps its id and becomes `chat:batch` in place; its request is one user message built by `batch_request()` from the stored agent prompt and the original `response_format`, with `retry_count` 0, priority `batch`, `result_meta.lane_since` (the batch slot wait counts from the move) and `agent_runs.quota_waits` 0. The temperature is `client_job.temperature` (stored at submit since 2026-12-19; older jobs get the default). An explicit `key_tier` of the client (`client_job.key_tier`, stored at submit since 2026-12-19 when not `auto`) is kept in the moved request: `free` never reaches the paid key, and any explicit tier keeps the job off the subscription leg. Project, `idempotency_key`, `payload_hash`, `trace_id` and `labels` do not change; the project's `$` cap applies to the API walk as for any job. The move re-reads the job under a row lock (`SELECT ... FOR UPDATE`, same project, still `pending`, no cancel requested), builds the request from that current row, and the UPDATE repeats the same conditions, so a claim, a cancel or a changed request between the steps leaves the job where it is. Run the dry run, check the counts, then `--apply`. Submit rules for the lane (400 on tools, tool history, non-text parts or a `model` pin) are `text_only_problem` in `providers/job_contract.py`; see [api.md](api.md#capabilities-for-v1jobs).
 
 ## Subscription live-test evidence (2026-10-13)
 
@@ -1348,6 +1384,7 @@ Obsolete `SIGNUP_*` variables (settings of the removed public registration) may 
 | `AGENT_SUBSCRIPTION_CLAUDE_TOOLS_VERIFIED_MODELS` | JSON list of exact `claude-sub/<id>` routes advertised with `supports_tools: true` after a live round-trip (default `[]`) |
 | `AGENT_SUBSCRIPTION_CLAUDE_TOOLS_CANARY_MODELS` | JSON list of exact `claude-sub/<id>` routes allowed for the canary projects only (`AGENT_SUBSCRIPTION_CODEX_TOOLS_CANARY_PROJECT_IDS`, default `[]`) |
 | `AGENT_ACCOUNT_DISABLED_PAUSE_S` | api (default 3600, `0` = off; compose passes it since 2026-10-28): after a Claude run fails with `subscription_disabled` or `auth_refresh_failed`, new-run account selection skips that account for this many seconds (`agent/accounts.py`, [account selection](agent-runs.md)) |
+| `AGENT_CLI_TZ` | agent workers (default empty = unknown; prod containers run UTC): IANA zone the subscription CLIs print local times in. Only then a zone-less dated/clock reset (Codex "try again at Dec 23rd, 2026 10:40 AM") is a confirmed pause; an invalid value logs an error and counts as unknown. See [agent-runs](agent-runs.md) (`parsers.cli_tz`) |
 | `AGENT_CLAUDE_EXCLUDED_ACCOUNTS` | api (comma-separated account ids, default empty): Claude accounts never picked for new `/v1/jobs` runs; when it leaves a project no candidate the submit gets 503. Owner decision, empty in prod (`excluded_accounts`, [account selection](agent-runs.md)) |
 | `AGENT_SUBSCRIPTION_TOOLS_ATTESTED_MODELS` | api (JSON list, default `["claude-sub/claude-sonnet-5-5"]`): canary routes with a recorded live client-tool round-trip; the catalog shows `supports_tools: true` for them to the canary projects. Add an id only with the job id of its live round-trip |
 | `AGENT_TOOL_REQUIRED_REMINDERS` | follow-up turns per run that tell the model to call the required client tool after it finished with plain text (default 1, range 0..3) |
@@ -1452,7 +1489,9 @@ The console sends the original string in `X-Console-Key` over HTTPS. Never use t
 project key or admin key, log this header or expose the credential to a browser.
 
 Set only the approved scopes as a comma-separated list. `projects:read` lists
-projects. `limits:write` allows edits. Empty or unrecognized scopes disable access.
+projects. `limits:write` allows edits. `usage:read` serves `GET /management/usage`, the owner usage
+report. Deploy the code before adding `usage:read` to prod: an older build treats it as
+unknown and answers 503 for the whole management API. Empty or unrecognized scopes disable access.
 Verify an uncredentialed GET is rejected and check the list through the authorized
 console. Test changes on fixtures only. To disable, unset the digest and scopes,
 recreate the API container and verify GET returns 503. No schema migration or

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from contextlib import asynccontextmanager
+from datetime import datetime
 
 import pytest
 from sqlalchemy.exc import SQLAlchemyError
@@ -29,13 +30,18 @@ async def test_cached_auth_health_does_not_query(monkeypatch, value: bool) -> No
     ([], True),
 ])
 async def test_latest_terminal_run_sets_auth_health(monkeypatch, rows, expected: bool) -> None:
+    queries = iter([[(*r, datetime(2026, 12, 19)) for r in rows], []])
+
     class Result:
+        def __init__(self, found):
+            self.found = found
+
         def all(self):
-            return rows
+            return self.found
 
     class Session:
         async def execute(self, _query):
-            return Result()
+            return Result(next(queries, []))
 
     @asynccontextmanager
     async def session():

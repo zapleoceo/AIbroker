@@ -169,6 +169,8 @@ services/attempt.py        ONE key attempt: reserve → decrypt → call → rel
   ├─ providers/provider_errors.py  sign tables (scoped signs come from the specs) + verdicts
   ├─ providers/public_errors.py    client-facing text of a failed provider call (scrubbed; full text stays in the log)
   ├─ routing/chains.py             capability → provider ORDER + scope (policy)
+  ├─ routing/queues.py             route queues: QueueVersion / QueueStep, problems + validated (rules, policy only)
+  ├─ services/route_queues.py      route queues at run time: resolve (submit cache; the worker reads fresh and gets QueueUnavailable on a read error), queue_slot (Redis leases via lease_acquire / lease_release), route_payload; tables in db/queue_models.py (RouteQueueRow, RouteQueueVersionRow)
   ├─ routing/selector.py           key pick (SKIP LOCKED), record_usage, only_key_id
   ├─ routing/affinity.py           key pin + route pin (shared_state, fail-open)
   ├─ routing/cooldown.py, circuit.py, cost_guard.py, shared_state.py
@@ -272,7 +274,9 @@ broker finishes its fallback chain). See `docs/api.md`.
   `services/deep_jobs.submit_job` inserts one `pending` row in `deep_jobs` and
   returns a `job_id` immediately. That's it — a cheap durable INSERT that
   always succeeds, whatever the provider pool is doing. (`/v1/deep` is a
-  backward-compatible alias for `capability=chat:deep`.)
+  backward-compatible alias for `capability=chat:deep`.) `POST /v1/jobs?queue=<name>` runs the job on a
+  route queue (`routing/queues.py`, `services/route_queues.py`): the queue's steps replace the capability
+  walk, the job stores `request.queue`, and the poll returns `route`. See [routing.md](routing.md#route-queues-2026-12-18).
 - **Dispatcher = drain.** `services/job_queue.py`'s `dispatcher_loop` runs once
   per uvicorn worker (started from the app lifespan). Woken instantly by
   submit's `pg_notify('aib_jobs')` via a dedicated asyncpg LISTEN connection

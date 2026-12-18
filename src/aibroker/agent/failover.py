@@ -47,7 +47,12 @@ from sqlalchemy import select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from aibroker.agent.accounts import excluded_accounts, quota_resets, unfinished_runs
+from aibroker.agent.accounts import (
+    excluded_accounts,
+    quota_resets,
+    stamp_pool,
+    unfinished_runs,
+)
 from aibroker.agent.billing import paid_continuation_refusal
 from aibroker.agent.constants import AGENT_CAPABILITIES, project_allowed
 from aibroker.agent.events import RunFailover
@@ -311,6 +316,8 @@ async def _move(job: DeepJobRow, run: AgentRunRow, target: str, account: str, re
             record = {**hop, "original_model": prior.get("original_model") or client.get("model"),
                       "hops": [*(prior.get("hops") or []), hop]}
             from_cap, from_account, seq = row.capability, row.account_id, row.last_seq + 1
+            # the run's older quota / failure events keep the pool they happened on (#12835)
+            await stamp_pool(s, row)
             # Written as compare-and-set UPDATEs on the version just checked: on Postgres the row
             # locks already make them unconditional, on a database without row locks (SQLite in
             # tests) they are the arbiter; the (run_id, seq) key of the event is the last one.

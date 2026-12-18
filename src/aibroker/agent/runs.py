@@ -350,6 +350,12 @@ async def append_event(run_id: int, event: AnyEvent, lease: Lease | None = None,
         run.last_seq += 1
         run.last_event_at = now
         payload = event.model_dump(mode="json")
+        if event.type == "run.failed":
+            # the pool the failure belongs to, frozen now: the run row may move pools later
+            # (subscription rotation), so a quota or account-down pause and a Codex 401
+            # (auth_health) stay with this pool
+            payload["pool_account_id"] = payload.get("pool_account_id") or run.account_id
+            payload["pool_capability"] = payload.get("pool_capability") or run.capability
         if event.type == "run.completed":
             # Keep the event stream metadata-only. Full PNG bytes are returned
             # through the job result, whose retention follows the job purge.
@@ -547,7 +553,8 @@ async def requeue_run(run_id: int, delay_s: float) -> int:
 
 
 async def park_for_quota(run_id: int, not_before: datetime, reset_reported: bool = False,
-                         lease: Lease | None = None, reason: str = "") -> int:
+                         lease: Lease | None = None, reason: str = "",
+                         reset_estimate: str | None = None) -> int:
     """The CLI hit its usage limit: record `run.waiting_quota`, put the run back to pending
     until `not_before`, and resume THIS run's own session on the retry. Same account, same
     billing route -> number of quota waits so far. Fenced like append_event."""
@@ -563,7 +570,8 @@ async def park_for_quota(run_id: int, not_before: datetime, reset_reported: bool
         run.last_event_at = now
         s.add(AgentRunEventRow(
             run_id=run_id, seq=run.last_seq, ts=now, type="run.waiting_quota",
-            payload=_waiting_payload(not_before, run.quota_waits, reset_reported, reason)))
+            payload=_waiting_payload(not_before, run.quota_waits, reset_reported, reason,
+                                     reset_estimate, run.account_id, run.capability)))
         if run.session_id:
             run.resume_session_id = run.session_id
         job.status = "pending"
@@ -576,10 +584,14 @@ async def park_for_quota(run_id: int, not_before: datetime, reset_reported: bool
 
 
 def _waiting_payload(not_before: datetime, attempt: int, reset_reported: bool,
-                     reason: str = "") -> dict[str, Any]:
+                     reason: str = "", reset_estimate: str | None = None,
+                     account_id: str | None = None,
+                     capability: str | None = None) -> dict[str, Any]:
     return RunWaitingQuota(not_before=not_before.replace(tzinfo=UTC).isoformat(),
                            attempt=attempt, reset_reported=reset_reported,
-                           reason=reason[:300]).model_dump(mode="json")
+                           reason=reason[:300], reset_estimate=reset_estimate,
+                           pool_account_id=account_id,
+                           pool_capability=capability).model_dump(mode="json")
 
 
 async def get_attestation(run_id: int) -> dict[str, Any] | None:
