@@ -748,17 +748,24 @@ email, no token): `ClaudeCLI` reads only `authMethod` / `apiProvider` from the p
   (every such signal counts; lookback 8 days, so a weekly limit that resets days ahead still pauses the
   account; a deadline-expired wait keeps its reset in `reset_at`). If every
   candidate is paused, the one whose reset comes first is picked, and the job waits honestly there.
-  `quota_resets` skips events stamped with another pool (`_same_pool`: `pool_account_id`/`pool_capability`
-  name a different account or lane); unstamped legacy events are judged by the run row as before.
-  `reported_reset(account, capability)` (`accounts`) gives the latest still-future reset the CLI actually
-  reported (`run.waiting_quota` with `reset_reported`, or `run.failed` quota_exhausted with `reset_at`); a
-  backoff guess never counts. It reads ONLY events stamped with exactly that pool (SQL on the payload fields,
+  `quota_resets` counts a signal stamped with its pool (`pool_account_id`/`pool_capability`) for exactly that
+  pool, whatever the run row says now (a run that failed over keeps its old pool's pause on the old pool);
+  unstamped events (legacy, or account-down failures) are judged by the run row (SQL: OR of the two cases).
+  `reported_reset(account, capability)` (`accounts`) is a thin wrapper over `reported_pause(account, capability)`,
+  which returns `(reset, CLI wording)` (wording = the event's `reason` or `message`): the latest still-future
+  reset the CLI actually reported (`run.waiting_quota` with `reset_reported`, or `run.failed` quota_exhausted with
+  `reset_at`); a backoff guess never counts. For `run.waiting_quota` the reset is `not_before` minus
+  `QUOTA_RESET_MARGIN_S` (5 s, constant in `accounts`), i.e. the CLI's own reset instant, because `not_before`
+  already includes the margin. It reads ONLY events stamped with exactly that pool (SQL on the payload fields,
   no run-row join), so a run that later fails over to another pool (#259 Codex->Claude) never carries its old
-  pause; unstamped legacy events never count for it. Before the CLI starts, `execute_run` (`_known_account_pause`, inside run
-  ownership) checks it for the run's own account: if a reset is known, the run goes through `_wait_for_quota`
-  without starting the CLI, parked until that reset (+5 s), or ended `quota_exhausted` with `reset_at` when it
-  is past the job deadline; a subscription-first job is handed back to the API walk at once. So a queue of runs
-  on a limited account burns no limit error per run.
+  pause; unstamped legacy events never count for it. Before the CLI starts, `execute_run` (`_known_account_pause`,
+  inside run ownership) checks it for the run's own account: if a reset is known, the run goes through
+  `_wait_for_quota` without starting the CLI, parked until that reset + `QUOTA_RESET_MARGIN_S` (once, not twice),
+  so runs of one pool that adopt each other's pause all wake at the same instant and do not push each other's
+  pause forward until the deadline (PR #263 review). Its message is "account <id> usage limit until <iso>",
+  followed by " (CLI: <original CLI wording>)" for diagnostics (an already-adopted wording is not nested).
+  Or it ends `quota_exhausted` with `reset_at` when it is past the job deadline; a subscription-first job is
+  handed back to the API walk at once. So a queue of runs on a limited account burns no limit error per run.
 - **Account-down pause** (`ACCOUNT_DOWN_CODES`, `_reset_of`; 2026-10-21, `auth_refresh_failed` added 2026-10-28): a
   `run.failed` whose `error_code` is `subscription_disabled` ("organization has disabled Claude subscription access") or
   `auth_refresh_failed` ("Failed to refresh OAuth token") means the login cannot serve at all, which is not a usage

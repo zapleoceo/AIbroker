@@ -208,13 +208,29 @@ def test_claude_parser_error_result_and_quota():
 _WEEKLY = "You've hit your weekly limit \u00b7 resets Oct 15, 8pm (UTC)"
 
 
-def test_claude_parser_weekly_limit_result_is_quota_with_reset():
+@pytest.mark.parametrize("now,reset_at,estimate", [
+    ("2026-10-12T10:00:00", "2026-10-15T20:00:00+00:00", None),
+    # "Oct 15" read in December is a stale date: rolled a year on, an estimate, never a pause
+    ("2026-12-18T10:00:00", None, "2027-10-15T20:00:00+00:00"),
+])
+def test_claude_parser_weekly_limit_result_is_quota_with_reset(monkeypatch, now, reset_at,
+                                                                estimate):
+    from datetime import UTC, datetime
+
+    from aibroker.agent import parsers
+
+    frozen = datetime.fromisoformat(now).replace(tzinfo=UTC)
+
+    class _Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return frozen if tz is not None else frozen.replace(tzinfo=None)
+
+    monkeypatch.setattr(parsers, "datetime", _Clock)
     out = _feed(ClaudeParser(), [{"type": "result", "subtype": "success", "is_error": True,
                                   "result": _WEEKLY, "num_turns": 1, "usage": {}}])
     assert out[-1].type == "run.failed" and out[-1].error_class == "quota_exhausted"
-    # "Oct 15" read in December is a stale date: kept as an estimate, never as a pause
-    assert out[-1].reset_at is None or out[-1].reset_at.endswith("-10-15T20:00:00+00:00")
-    assert (out[-1].reset_at or out[-1].reset_estimate or "").endswith("-10-15T20:00:00+00:00")
+    assert (out[-1].reset_at, out[-1].reset_estimate) == (reset_at, estimate)
     fin = ClaudeParser().finish(1, _WEEKLY)
     assert fin.error_class == "quota_exhausted"
 

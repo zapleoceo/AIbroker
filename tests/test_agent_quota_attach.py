@@ -127,8 +127,36 @@ async def test_known_account_reset_parks_next_run_without_starting_the_cli(cfg):
     assert await execute_run(second, cfg) == "waiting_quota"
     assert fake.started is None
     run, job = await _row(second)
-    assert run.quota_waits == 1 and 600 < (job.run_after - _now()).total_seconds() <= 611
-    assert (await list_events(second))[-1].payload["reset_reported"] is True
+    _, first_job = await _row(first)
+    # the same instant as the run that got the wording: reset + one margin, not two
+    assert abs((job.run_after - first_job.run_after).total_seconds()) < 1
+    assert run.quota_waits == 1 and 600 < (job.run_after - _now()).total_seconds() <= 606
+    last = (await list_events(second))[-1].payload
+    assert last["reset_reported"] is True
+    assert "(CLI: usage limit reached)" in last["reason"]          # the CLI's own wording kept
+
+
+async def test_runs_of_one_pool_do_not_push_each_others_pause(cfg, monkeypatch):
+    """X got the reset from the CLI, Y adopted it; when X wakes after both pauses it starts the
+    CLI instead of adopting Y's pause (+5 s each round until the deadline: #263 review)."""
+    from aibroker.agent import accounts
+    x = await _run(deadline_s=3600)
+    reset = datetime.now(UTC) + timedelta(minutes=10)
+    register_adapter("agent:claude", lambda: FakeAgentCLI([_quota(reset_at=reset.isoformat())]))
+    assert await execute_run(x, cfg) == "waiting_quota"
+    y = await _run(deadline_s=3600)
+    idle = FakeAgentCLI([ev.RunCompleted(final_text="never")])
+    register_adapter("agent:claude", lambda: idle)
+    assert await execute_run(y, cfg) == "waiting_quota" and idle.started is None
+    wake = max((await _row(x))[1].run_after, (await _row(y))[1].run_after)
+    later = wake + timedelta(seconds=1)
+    monkeypatch.setattr(executor, "_now", lambda: later)
+    monkeypatch.setattr(accounts, "_now", lambda: later)
+    for rid in (x, y):
+        await _again(rid)
+        fake = FakeAgentCLI([ev.RunCompleted(final_text="ok")])
+        register_adapter("agent:claude", lambda f=fake: f)
+        assert await execute_run(rid, cfg) == "completed" and fake.started is not None
 
 
 async def test_known_account_reset_past_deadline_fails_without_starting_the_cli(cfg):
@@ -174,6 +202,7 @@ async def test_codex_reset_does_not_follow_a_run_that_failed_over_to_claude(cfg)
         row.capability, row.account_id = "agent:claude", "acc"
     assert await reported_reset("acc", "agent:claude") is None
     assert "acc" not in await quota_resets(["acc"], "agent:claude")
+    assert "owner" in await quota_resets(["owner"], "agent:codex")    # stays with its own pool
     assert await reported_reset("owner", "agent:codex") is not None
     nxt = await _run(deadline_s=3600)            # a new Claude run on "acc" starts normally
     fake = FakeAgentCLI([ev.RunCompleted(final_text="ok")])

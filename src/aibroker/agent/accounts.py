@@ -11,7 +11,7 @@ from __future__ import annotations
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
-from sqlalchemy import func, select
+from sqlalchemy import and_, func, or_, select
 
 from aibroker.agent.job_status import STATUS_ERROR, error_code
 from aibroker.config import get_settings
@@ -19,6 +19,11 @@ from aibroker.db import get_session
 from aibroker.db.models import AgentRunEventRow, AgentRunRow, DeepJobRow
 
 _UNFINISHED = ("pending", "queued", "running")
+
+# A run parked on a confirmed reset waits until reset + this margin (`run.waiting_quota`
+# not_before); `reported_reset` subtracts it again so a run that adopts another run's pause
+# lands on the same instant instead of adding a second margin on top (#263 review).
+QUOTA_RESET_MARGIN_S = 5.0
 
 # Bounds the scan of the event log. A session limit resets within hours, but a WEEKLY limit
 # (run.failed quota_exhausted / run.waiting_quota with its reset days ahead) must still pause
@@ -78,41 +83,48 @@ async def quota_resets(accounts: list[str], capability: str,
     """{account: when its CURRENT pause ends}; accounts without an active pause are absent.
     One query: the run.waiting_quota / run.failed events of the last QUOTA_LOOKBACK for these
     accounts. Every signal whose reset (`_reset_of`: quota reset, or account-down failure + pause)
-    is still in the future counts; the account stays paused until the latest of those resets."""
+    is still in the future counts; the account stays paused until the latest of those resets.
+    A signal stamped with its pool (pool_account_id, pool_capability) counts for exactly that
+    pool, whatever the run row says now (a run that failed over keeps its old pool's pause
+    there); an unstamped (older, or account-down) one is judged by the run row."""
     now = now or _now()
+    stamped_account = AgentRunEventRow.payload["pool_account_id"].as_string()
+    stamped_capability = AgentRunEventRow.payload["pool_capability"].as_string()
     async with get_session() as s:
         rows = (await s.execute(
-            select(AgentRunRow.account_id, AgentRunEventRow.type, AgentRunEventRow.payload,
-                   AgentRunEventRow.ts)
+            select(stamped_account, AgentRunRow.account_id, AgentRunEventRow.type,
+                   AgentRunEventRow.payload, AgentRunEventRow.ts)
             .join(AgentRunEventRow, AgentRunEventRow.run_id == AgentRunRow.run_id)
-            .where(AgentRunRow.account_id.in_(accounts), AgentRunRow.capability == capability,
+            .where(or_(and_(stamped_account.in_(accounts), stamped_capability == capability),
+                       and_(stamped_account.is_(None), AgentRunRow.account_id.in_(accounts),
+                            AgentRunRow.capability == capability)),
                    AgentRunEventRow.ts >= now - QUOTA_LOOKBACK,
                    AgentRunEventRow.type.in_(("run.waiting_quota", "run.failed")))
         )).all()
     paused: dict[str, datetime] = {}
-    for account, event_type, payload, ts in rows:
-        if not _same_pool(payload or {}, account, capability):
-            continue          # the run moved pools after this signal: it is not this pool's
+    for stamped, row_account, event_type, payload, ts in rows:
+        account = stamped or row_account
         reset = _reset_of(event_type, payload or {}, ts)
         if reset is not None and reset > now and (account not in paused or reset > paused[account]):
             paused[account] = reset
     return paused
 
 
-def _same_pool(payload: dict[str, Any], account: str, capability: str) -> bool:
-    """A quota signal stamped with its pool counts only for that pool; an unstamped (older)
-    one is judged by the run row, as before."""
-    stamped = payload.get("pool_account_id"), payload.get("pool_capability")
-    return stamped == (None, None) or stamped == (account, capability)
-
-
 async def reported_reset(account: str, capability: str,
                          now: datetime | None = None) -> datetime | None:
-    """When this pool's usage limit ends, if a CONFIRMED reset time (`run.waiting_quota` with
+    """When this pool's confirmed usage limit ends (see `reported_pause`), or None."""
+    pause = await reported_pause(account, capability, now)
+    return pause[0] if pause else None
+
+
+async def reported_pause(account: str, capability: str,
+                         now: datetime | None = None) -> tuple[datetime, str] | None:
+    """(reset, the CLI's limit wording) when this pool's usage limit ends, if a CONFIRMED reset time (`run.waiting_quota` with
     reset_reported, or `run.failed` quota_exhausted carrying reset_at) stamped with exactly this
     pool (pool_account_id, pool_capability: frozen when the event was written) is still ahead;
     None otherwise. The run row is not consulted: a run that failed over to another pool never
-    carries its old pause along. A backoff guess or an unconfirmed estimate never counts."""
+    carries its old pause along. A backoff guess or an unconfirmed estimate never counts.
+    The reset is the CLI's own instant: a waiting run's not_before minus QUOTA_RESET_MARGIN_S."""
     now = now or _now()
     async with get_session() as s:
         rows = (await s.execute(
@@ -122,7 +134,7 @@ async def reported_reset(account: str, capability: str,
                    AgentRunEventRow.ts >= now - QUOTA_LOOKBACK,
                    AgentRunEventRow.type.in_(("run.waiting_quota", "run.failed")))
         )).all()
-    latest: datetime | None = None
+    latest: tuple[datetime, str] | None = None
     for event_type, payload in rows:
         payload = payload or {}
         if event_type == "run.waiting_quota" and not payload.get("reset_reported"):
@@ -130,8 +142,10 @@ async def reported_reset(account: str, capability: str,
         if event_type == "run.failed" and payload.get("error_class") != "quota_exhausted":
             continue
         reset = _reset_of(event_type, payload)
-        if reset is not None and reset > now and (latest is None or reset > latest):
-            latest = reset
+        if reset is not None and event_type == "run.waiting_quota":
+            reset -= timedelta(seconds=QUOTA_RESET_MARGIN_S)   # not_before = reset + margin
+        if reset is not None and reset > now and (latest is None or reset > latest[0]):
+            latest = reset, str(payload.get("reason") or payload.get("message") or "")
     return latest
 
 
