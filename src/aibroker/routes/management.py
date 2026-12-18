@@ -9,12 +9,14 @@ from typing import Annotated
 from fastapi import APIRouter, Depends, HTTPException, Path, Query, Request, Response
 
 from aibroker.config import get_settings
+from aibroker.services import project_limits as projects
 from aibroker.services import provider_keys
 from aibroker.services.project_limits import LimitsPatch, management_projects, update_project_limits
 
 router = APIRouter(prefix="/management", include_in_schema=False)
-_SCOPES = {"projects:read", "limits:write", "keys:read", "keys:write"}
-_KEY_ID = Annotated[int, Path(gt=0, le=2**63 - 1)]
+_SCOPES = {"projects:read", "projects:write", "limits:write", "keys:read", "keys:write"}
+_ID = Annotated[int, Path(gt=0, le=2**63 - 1)]
+_VERSION = Annotated[str, Query(pattern=r"^[0-9a-f]{64}$")]
 
 
 def _require(scope: str):
@@ -45,6 +47,37 @@ async def console_limits(project_id: Annotated[int, Path(gt=0, le=2**63 - 1)], b
     return await update_project_limits(project_id, body)
 
 
+@router.get("/settings", dependencies=[_require("projects:read")])
+async def console_settings() -> dict:
+    return projects.instance_settings()
+
+
+@router.post("/projects", status_code=201, dependencies=[_require("projects:write")])
+async def console_project_create(body: projects.ProjectCreate) -> dict:
+    return await projects.create_project(body)
+
+
+@router.get("/projects/{project_id}", dependencies=[_require("projects:read")])
+async def console_project(project_id: _ID) -> dict:
+    return await projects.project_detail(project_id)
+
+
+@router.patch("/projects/{project_id}", dependencies=[_require("projects:write")])
+async def console_project_update(project_id: _ID, body: projects.ProjectPatch) -> dict:
+    return await projects.update_project(project_id, body)
+
+
+@router.post("/projects/{project_id}/rotate-key", dependencies=[_require("projects:write")])
+async def console_project_rotate(project_id: _ID, version: _VERSION) -> dict:
+    return await projects.rotate_project_key(project_id, version)
+
+
+@router.delete("/projects/{project_id}", status_code=204, dependencies=[_require("projects:write")])
+async def console_project_delete(project_id: _ID, version: _VERSION) -> Response:
+    await projects.delete_project(project_id, version)
+    return Response(status_code=204, headers={"Cache-Control": "no-store"})
+
+
 @router.get("/keys/catalogue", dependencies=[_require("keys:read")])
 async def console_key_catalogue() -> list[dict]:
     return provider_keys.key_catalogue()
@@ -61,17 +94,17 @@ async def console_key_create(body: provider_keys.KeyCreate) -> dict:
 
 
 @router.patch("/keys/{key_id}", dependencies=[_require("keys:write")])
-async def console_key_update(key_id: _KEY_ID, body: provider_keys.KeyPatch) -> dict:
+async def console_key_update(key_id: _ID, body: provider_keys.KeyPatch) -> dict:
     return await provider_keys.update_key(key_id, body)
 
 
 @router.delete("/keys/{key_id}", status_code=204, dependencies=[_require("keys:write")])
-async def console_key_delete(key_id: _KEY_ID,
+async def console_key_delete(key_id: _ID,
                              version: Annotated[str, Query(pattern=provider_keys.VERSION)]) -> Response:
     await provider_keys.delete_key(key_id, version)
     return Response(status_code=204, headers={"Cache-Control": "no-store"})
 
 
 @router.post("/keys/{key_id}/test", dependencies=[_require("keys:write")])
-async def console_key_test(key_id: _KEY_ID) -> dict:
+async def console_key_test(key_id: _ID) -> dict:
     return await provider_keys.test_key(key_id)

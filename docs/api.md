@@ -1684,6 +1684,42 @@ missing scope 403, absent project 404, stale version 409 and invalid changes 422
 After a conflict or uncertain response, reload before explicitly retrying.
 See the server-only setup in [deploy-ops](deploy-ops.md).
 
+### Project settings, one-time key and removal (2026-12-18)
+
+Owner request 2026-12-18: create, edit, re-key and delete projects from the console,
+as the retired dashboard did. `services/project_limits.py` serves these routes:
+
+| Method | Path | Scope | Route |
+|---|---|---|---|
+| `GET` | `/management/settings` | `projects:read` | `console_settings` → `instance_settings` |
+| `POST` | `/management/projects` | `projects:write` | `console_project_create` → `create_project` (`ProjectCreate`) |
+| `GET` | `/management/projects/{project_id}` | `projects:read` | `console_project` → `project_detail` |
+| `PATCH` | `/management/projects/{project_id}` | `projects:write` | `console_project_update` → `update_project` (`ProjectPatch`) |
+| `POST` | `/management/projects/{project_id}/rotate-key?version=` | `projects:write` | `console_project_rotate` → `rotate_project_key` |
+| `DELETE` | `/management/projects/{project_id}?version=` | `projects:write` | `console_project_delete` → `delete_project` |
+
+* Create needs `name`, `allowed_scopes` and `daily_cost_cap_usd`. `allowed_scopes` must come from
+  `project_scopes` (the routed scopes plus `llm:agent` and `llm:video:heygen`); empty or unknown
+  scopes give 422. `daily_cost_cap_usd` is required: `0` means free calls only, never unlimited by default.
+  Optional: `owner_email`, `monthly_cost_cap_usd` and `total_request_cap`.
+* Create answers 201 with `{"project", "key"}`. The key (`aib_prj_…`) is in that one response only.
+  The broker keeps only its hash. The key is never in list or detail responses, logs or audit rows,
+  not even its prefix.
+* Rotate replaces the key at once, so the old key stops working, and returns the new key once,
+  in the same `{"project", "key"}` shape.
+* `ProjectPatch` changes only the fields sent: `name`, `owner_email`, `allowed_scopes`. Limits stay on
+  the limits route. An empty patch is rejected.
+* Patch, rotate and delete need the current `version`: 409 when stale, 404 when absent,
+  422 when invalid, and 409 for a duplicate name.
+* Delete is a hard delete, as in the old dashboard: the key stops at once, usage history keeps
+  `project_id`, and queued `deep_jobs` cascade.
+* The detail view is the limits view plus `owner_email`, `allowed_scopes`, `self_signup` and `created_at`.
+  It never holds the key, its hash or its prefix.
+* `GET /management/settings` returns `version`, `public_host`, `global_daily_cap_usd`,
+  `usage_retention_days` and `project_scopes`: the facts of the old Settings page, read-only.
+* Audit events use actor `console:owner`: `project.create`, `project.edit`, `project.rotate_token`
+  and `project.delete`, target `project:<id>`. None carries the key.
+
 ### Provider keys (2026-12-18)
 
 Owner request 2026-12-18: add provider keys (ElevenLabs, Vivix and the rest) from the console,
