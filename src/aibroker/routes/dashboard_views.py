@@ -365,7 +365,7 @@ def _model_view(spec: Any, provider: str, observed: Mapping[tuple[str, str], Map
         "group_labels": [labels.get(g, (g.capitalize(), g.capitalize())) for g in groups],
         "routed": routed, "rotation": spec.id in rotation_ids,
         "price_in": pin, "price_out": pout, "per_minute": price.get("usd_per_minute"),
-        "free": kind in ("free", "local") or (pin == 0 and pout in (0, None)),
+        "free": kind == "free" or (pin == 0 and pout in (0, None)),
         "calls": obs.get("calls", 0), "success": obs.get("success"), "p50": obs.get("p50"),
         "cooling_keys": cooling.get(spec.id, 0),
     }

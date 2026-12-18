@@ -22,11 +22,9 @@ import logging
 import os
 from datetime import UTC, datetime, timedelta
 
-import httpx
 from sqlalchemy import case, select, text, update
 
 from aibroker.agent.login_alerts import check_subscription_logins
-from aibroker.config import get_settings
 from aibroker.crypto import decrypt
 from aibroker.db import close_engine, get_session, init_engine
 from aibroker.db.models import ApiKeyRow
@@ -289,44 +287,17 @@ async def tick(sweep: int = 0) -> None:
 
 
 # ─── Stack checks beyond key liveness (2026-09-07 review) ────────────────────
-# Three blind spots the review found: api's /healthz stays green while
-# vision-local is down (the chain just falls through to the
-# cloud tier), nothing watches the job queue, and the nightly dump is made by
-# ANOTHER project's script (vera3's vera-backup.sh) that this stack never
-# verified. Each check is keyed for notifier's alert/recover pair, so a fix
-# clears itself.
+# Two blind spots the review found: nothing watches the job queue, and the
+# nightly dump is made by ANOTHER project's script (vera3's vera-backup.sh) that
+# this stack never verified. Each check is keyed for notifier's alert/recover
+# pair, so a fix clears itself. (The self-hosted vision probe went with the
+# vision-local service, 2026-12-18.)
 
-_LOCAL_SERVICES = (
-    # (alert key, settings attr, health path)
-    ("local:vision", "VISION_LOCAL_URL", "/health"),
-)
 # A job waiting longer than this is a wedged dispatcher, not a slow provider:
 # the chat walk itself is capped at 18 min and stale-running reclaim at 25.
 _QUEUE_STUCK_MIN = int(os.environ.get("MONITOR_QUEUE_STUCK_MIN", "30"))
 # Dumps land nightly; 36h tolerates one missed run plus the NAS pull window.
 _BACKUP_MAX_AGE_H = float(os.environ.get("MONITOR_BACKUP_MAX_AGE_H", "36"))
-
-
-async def check_local_services() -> None:
-    """Probe the self-hosted vision/ASR services. Unset URL = not deployed here."""
-    settings = get_settings()
-    for key, attr, path in _LOCAL_SERVICES:
-        base = getattr(settings, attr, "")
-        if not base:
-            continue
-        try:
-            async with httpx.AsyncClient(timeout=10) as client:
-                r = await client.get(f"{base}{path}")
-            ok = r.status_code == 200
-            detail = f"HTTP {r.status_code}"
-        except httpx.HTTPError as e:
-            ok, detail = False, type(e).__name__
-        if ok:
-            await recover(key, f"{key} reachable again")
-        else:
-            await alert(key, f"{key} unreachable ({detail}) — vision/ASR traffic is "
-                             "silently falling through to the cloud tier",
-                        throttle_min=60)
 
 
 def backup_is_fresh(newest_mtime: float | None, now: float, max_age_h: float) -> bool:
@@ -404,7 +375,7 @@ async def main() -> None:  # pragma: no cover — process entrypoint loop
                 await tick(sweep)
             except Exception as e:
                 log.exception("monitor tick failed: %s", e)
-            for check in (check_local_services, check_queue_backlog, check_backup_freshness):
+            for check in (check_queue_backlog, check_backup_freshness):
                 try:
                     await check()
                 except Exception as e:  # noqa: BLE001 — one check must not stop the others

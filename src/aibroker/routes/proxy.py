@@ -80,7 +80,7 @@ from aibroker.providers.vivix_inputs import VivixJobRequest
 from aibroker.routes.jobs_control import idempotency_conflict, known_job_id
 from aibroker.routing import chain_for, pin_chain_for, scope_for
 from aibroker.routing.key_tier import KeyTier, paid_lane
-from aibroker.services import job_wait, speech_jobs, transcription_jobs
+from aibroker.services import job_wait, speech_jobs, subscription_primary, transcription_jobs
 from aibroker.services.deep_jobs import (
     AUDIO_FIELD,
     VIDEO_MCP_WORKFLOW,
@@ -686,14 +686,12 @@ class DeepJobResponse(BaseModel):
     mime_type: str | None = Field(
         None, description="video / image jobs only, e.g. video/mp4, image/jpeg")
     video_s: float | None = Field(None, description="video jobs only: clip length, seconds")
-    # Vision only, and only when the self-hosted `local` provider answered:
-    # what the image was, and what shape `text` is in. Additive on purpose —
-    # `text` stays prose for every provider, so a client that only reads `text`
-    # sees no difference whether local or gemini served the call.
+    # Deprecated, always null since 2026-12-18: only the retired self-hosted vision
+    # model filled them. Kept so existing clients that read the keys do not break.
     vision_type: str | None = Field(
-        None, description="vision: detected image kind (чек, переписка, …)")
+        None, description="deprecated, always null (was: detected image kind)")
     vision_format: str | None = Field(
-        None, description="vision: shape of `text` — text | markdown | json")
+        None, description="deprecated, always null (was: shape of `text`)")
     poll_after_s: int | None = Field(
         None, description="present only while status=pending"
     )
@@ -880,8 +878,6 @@ def _job_response(row: Any, files: Any = _SYNC_FILES) -> DeepJobResponse:
         cost_usd=meta.get("cost_usd"), latency_ms=meta.get("latency_ms"),
         billing_type=meta.get("billing_type"),
         key_label=meta.get("key_label"), request_id=meta.get("request_id"),
-        vision_type=meta.get("vision_type"),
-        vision_format=meta.get("vision_format"),
         tool_calls=meta.get("tool_calls"), finish_reason=meta.get("finish_reason"),
         refusal=meta.get("refusal"),
         files=live_files(meta.get("files")) if files is _SYNC_FILES else files,
@@ -897,6 +893,13 @@ def _require_agent_read_access(ctx: ProjectCtx, row: Any) -> None:
     if row.capability == "speech":
         raise HTTPException(404, "job not found")
     if not row.capability.startswith("agent:"):
+        return
+    client_job = (row.request or {}).get("client_job") if isinstance(row.request, dict) else None
+    if subscription_primary.is_broker_vision_run(client_job):
+        # The broker routed the caller's own vision job to a subscription: the caller asked for
+        # `vision` (llm:vision, checked at submit and here), not for an agent run.
+        if not ctx.has_scope(scope_for("vision")):
+            raise HTTPException(403, f"project lacks scope: {scope_for('vision')}")
         return
     if not ctx.has_scope(AGENT_SCOPE):
         raise HTTPException(403, f"project lacks scope: {AGENT_SCOPE}")

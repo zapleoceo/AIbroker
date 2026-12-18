@@ -212,3 +212,15 @@ Documentation drafted by the Haiku subscription subagent, Broker job `623380`:
 A chat job can be answered by a subscription model even though the client asked for a normal chat capability. This happens only for a project listed in `SUBSCRIPTION_PRIMARY` ([routing.md](routing.md#subscription-first-chat-lanes-2026-11-26)). The subscription run never gets a shell (`no_shell`), because third-party chat text must not drive one. Its limits are short: wall 180 s, idle 120 s, deadline 300 s from job creation. Before the handoff the account must also be able to serve: the billing gate is on, the login is not reported logged out, and no quota or account-down pause is running. If not, the job stays on the API walk at once.
 
 If the subscription answers, the job finishes as a normal subscription job. If it fails (quota exhausted, 429, CLI or worker error, invalid JSON, timeout), the same job id goes back to the project's normal API walk. Subscription-first runs never wait for a quota reset; they fall back at once. The client-facing contract is in [api.md](api.md#subscription-first-projects-2026-11-26).
+
+## Vision lane (2026-12-18)
+
+Unpinned `capability=vision` jobs try subscription models before the Gemini walk, for every project. The models and their order come from `VISION_SUBSCRIPTION` (JSON: `models`, `max_concurrent`, `queue_timeout_s`; default `"{}"` = off), not from `SUBSCRIPTION_PRIMARY`. Every listed model must be in `AGENT_SUBSCRIPTION_VISION_VERIFIED_MODELS`, which is the input-vision evidence described above. Full routing rules: [routing.md](routing.md#vision-lane-2026-12-18); settings: [deploy-ops.md](deploy-ops.md#vision-subscription-lane-2026-12-18).
+
+Code in `services/subscription_primary.py`:
+
+- `candidate_models(project_id, capability)` returns the models that serve a capability first, in order: the `VISION_SUBSCRIPTION` list for `vision`, the single `SUBSCRIPTION_PRIMARY` model for a listed chat lane, otherwise an empty list.
+- `is_broker_vision_run(client_job)` is true for a vision job that the broker itself handed to a subscription (`subscription_first` set and `fallback_capability` = `vision`). Such a run needs no `llm:agent` scope and no agent policy: the executor and the poll gate (`_require_agent_read_access`) skip the agent access check for it, and polling needs `llm:vision`.
+- `fallback_trail(req, skipped=None)` collects why the subscription routes did not serve the job: the `subscription_trail` of earlier failed runs plus this dispatch's skips (`hand_off(row, project, req, skipped=None)` adds to it). A done job from the Gemini walk stores it as `result_meta.subscription_fallback`, a list of `{model, outcome, error}`; `None` when there is nothing to report.
+
+A job is not handed to a subscription when it has remote image URLs, an image format other than PNG, JPEG, WebP or GIF, or a `key_tier`. A model without `vision` in its catalog capabilities is skipped with the reason `is not verified for input vision`. Each skip and failure is logged and recorded in the trail.

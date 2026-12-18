@@ -29,8 +29,8 @@ def test_every_routable_model_has_a_price(model):
     map, a register_model entry, or the per-minute ASR table) blinds the cost
     caps for it. Free models must be registered at 0.0, not left out."""
     spec = model_spec(model)
-    if spec.pricing in ("local", "per_minute"):
-        return  # self-hosted, or priced per audio minute (ModelSpec.usd_per_minute)
+    if spec.pricing == "per_minute":
+        return  # priced per audio minute (ModelSpec.usd_per_minute)
     assert is_priced(model), f"{model} has no pricing - register it (see docs/pricing.md)"
 
 

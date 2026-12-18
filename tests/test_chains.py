@@ -20,7 +20,7 @@ JSON_UNRELIABLE_PROVIDERS = providers_with_json("unreliable")
 
 KNOWN_PAID = {"deepseek", "openai", "anthropic"}
 KNOWN_FREE = {"cerebras", "groq", "gemini", "openrouter", "sambanova",
-              "nvidia", "mistral", "cohere", "voyage", "zai", "local", "cloudflare"}
+              "nvidia", "mistral", "cohere", "voyage", "zai", "cloudflare"}
 
 
 @pytest.mark.parametrize("capability", list(CAPABILITY_CHAINS.keys()))
@@ -152,48 +152,16 @@ def test_vision_only_vision_providers():
     assert not (set(chain) & forbidden)
 
 
-def test_vision_excludes_anthropic_keeps_openai_fallback():
-    """anthropic removed from vision (2026-07-01): it 400'd on Vera's image
-    URLs. openai is the paid fallback when the free tiers are exhausted.
-
-    2026-08-31: gemini is no longer chain[0] — self-hosted `local` leads (see
-    test_vision_leads_with_local). gemini keeps its place as the FIRST CLOUD
-    provider, which is what this regression is really about: the anthropic
-    removal must not have promoted anything else ahead of it."""
-    chain = chain_for("vision")
-    assert "anthropic" not in chain
-    assert chain[chain.index("local") + 1] == "gemini"
-    assert "openai" in chain
-
-
-def test_vision_leads_with_local():
-    """2026-08-31: self-hosted Qwen3-VL (services: vision-local) heads the
-    vision chain. Vision was running an 8% success rate — 1762 ok against
-    ~20000 CapBlock/RateLimit errors over 14 days — so the cloud providers are
-    precisely the ones not answering. Local is unmetered; the cloud tail stays
-    for peak-hour overflow and for images passed by remote URL, which the local
-    provider deliberately does not fetch.
-
-    Transcription has no local tier any more (self-hosted whisper was retired);
-    vision still has no free-and-fast cloud alternative."""
-    chain = chain_for("vision")
-    assert chain[0] == "local"
-    assert chain[1:] == ["gemini", "sambanova", "openrouter", "deepseek", "openai"]
-
-
-def test_vision_free_pools_precede_the_paid_tail():
-    """2026-09-12: sambanova (free gemma-4-31B-it) joins the free cloud pool
-    after gemini; deepseek-flash (native vision, paid, ~$0.0002/image) becomes
-    the FIRST paid provider that actually holds keys — openai never had a
-    vision key, so the old "paid fallback" was a no-op. Free-first must hold:
-    every free provider ahead of every paid one, and has_paid_tail flips on
-    so the job queue's final-retry paid_only escalation can reach it."""
-    chain = chain_for("vision")
-    last_free = max(chain.index(p) for p in chain if p in KNOWN_FREE)
-    first_paid = min(chain.index(p) for p in chain if p in KNOWN_PAID)
-    assert last_free < first_paid
-    assert chain.index("sambanova") < chain.index("deepseek")
-    assert has_paid_tail("vision") is True
+def test_vision_is_gemini_only():
+    """Owner decision 2026-12-18: the self-hosted Qwen3-VL (`local`, ~4.6 GB on the 8 GB
+    host) is retired. Subscription models take vision first (services/subscription_primary.py,
+    VISION_SUBSCRIPTION), then Gemini: free keys first, the paid key after them in the same
+    walk. No other API provider is walked."""
+    assert chain_for("vision") == ["gemini"]
+    assert "local" not in {p for chain in CAPABILITY_CHAINS.values() for p in chain}
+    # Gemini's paid key is a key tier, not a paid provider: the walk itself reaches it
+    # (free keys first), so there is no final-retry paid_only escalation for vision.
+    assert has_paid_tail("vision") is False
 
 
 def test_mistral_is_chained_nowhere():
@@ -204,19 +172,6 @@ def test_mistral_is_chained_nowhere():
     the owner re-activates La Plateforme. The default_models() entry stays."""
     for capability, chain in CAPABILITY_CHAINS.items():
         assert "mistral" not in chain, capability
-
-
-def test_vision_has_free_openrouter_fallback():
-    """REGRESSION (2026-07-11): vision was [gemini, openai] only. Under load all
-    gemini keys cooled at once and there's no openai vision key, so vision jobs
-    starved ('no provider available') and hung. openrouter (free llama-3.2-vision,
-    a separate key pool) must sit between them. NB cloudflare llava was tried
-    first but returned empty completions (0 tokens) — unusable — and anthropic
-    400s on image URLs, so neither is eligible."""
-    chain = chain_for("vision")
-    assert "openrouter" in chain
-    assert chain.index("gemini") < chain.index("openrouter")
-    assert "cloudflare" not in chain
 
 
 def test_transcription_has_gemini_fallback():
@@ -493,38 +448,17 @@ def test_usable_scopes_match_chain_and_model_for_key_providers():
     assert usable_scopes_for_provider("nope-not-real") == frozenset()
 
 
-# ─── vision walks free providers only (2026-09-12) ───────────────────────────
-
-
-def test_free_first_walk_strips_paid_tail_for_vision_until_the_final_retry():
-    """Owner: "пусть будет долго, но бесплатно". vision is vera's bulk
-    backfill — a busy local slot or a dry free pool must mean "retry later",
-    never "pay deepseek now". The paid tail is reachable ONLY through the job
-    queue's final paid_only attempt; every other capability is untouched."""
-    from aibroker.routing.chains import FREE_WALK_CAPABILITIES, free_first_walk
-    chain = chain_for("vision")
-    walk = free_first_walk("vision", chain, paid_only=False)
-    assert not (set(walk) & KNOWN_PAID)
-    assert walk == [p for p in chain if p in KNOWN_FREE]      # order kept
-    assert free_first_walk("vision", chain, paid_only=True) == chain
-    assert has_paid_tail("vision") is True                      # final retry
-    smart = chain_for("chat:smart")
-    assert free_first_walk("chat:smart", smart, paid_only=False) == smart
-    assert {"vision"} == FREE_WALK_CAPABILITIES
-
-
 def test_dead_providers_pruned_2026_10_02():
     """2026-10-02 (usage_log, 7d): cohere command-r7b was 1 ok / 66 err on
     chat:fast and 9 / 1136 on structured (trial keys at the 1000 calls/month
     cap + InvalidJSON); openrouter's :free gemma was 0 ok / 101 and 0 / 1744
     (all 429 - 50 req/day per ACCOUNT). Neither may drift back into a lane they
-    cannot serve. cohere stays on embedding; openrouter on vision/chat:code."""
+    cannot serve. cohere stays on embedding; openrouter on chat:code."""
     for cap in ("chat:fast", "structured", "prefilter", "translate"):
         assert "cohere" not in chain_for(cap), cap
     for cap in ("chat:fast", "structured"):
         assert "openrouter" not in chain_for(cap), cap
     assert "cohere" in chain_for("embedding")
-    assert "openrouter" in chain_for("vision")
     assert "openrouter" in chain_for("chat:code")
 
 

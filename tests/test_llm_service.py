@@ -2193,59 +2193,23 @@ async def test_run_chat_retries_same_provider_free_after_a_cap_block(monkeypatch
     assert ("gemini", "free") in picked
 
 
-# ─── vision: paid providers only on the final paid_only retry (2026-09-12) ──
-
-
-async def _vision_walk(monkeypatch, *, paid_only: bool) -> list[str]:
-    from types import SimpleNamespace
-
-    import aibroker.services.llm_service as svc
-
-    picked: list[str] = []
-
-    async def fake_pick(provider, scope, **kw):
-        picked.append(provider)
-
-    monkeypatch.setattr(svc, "pick_and_reserve", fake_pick)
-    monkeypatch.setattr(svc, "chain_for",
-                        lambda cap: ["local", "gemini", "deepseek", "openai"])
-    await svc.run_chat(
-        project=SimpleNamespace(id=2, name="vera"), capability="vision",
-        messages=[{"role": "user", "content": "x"}], model=None, max_tokens=400,
-        temperature=0.1, response_format=None, workflow="media_vision",
-        paid_only=paid_only,
-    )
-    return picked
-
-
-async def test_vision_regular_walk_never_reaches_a_paid_provider(monkeypatch):
-    assert await _vision_walk(monkeypatch, paid_only=False) == ["local", "gemini"]
-
-
-async def test_vision_final_retry_still_reaches_the_paid_tail(monkeypatch):
-    """paid_only keeps the full chain; the free providers ahead of deepseek
-    are skipped at KEY selection (pick_and_reserve's tier predicate), which
-    this fake pick does not model — so assert reachability, not position."""
-    walk = await _vision_walk(monkeypatch, paid_only=True)
-    assert "deepseek" in walk and "openai" in walk
-
-
 # ─── finish-by gate: an attempt must END before stale-reclaim, not just START ─
 
 
-async def test_run_chat_does_not_start_a_local_vision_attempt_it_cannot_finish(monkeypatch):
+async def test_run_chat_does_not_start_an_attempt_it_cannot_finish(monkeypatch):
     """2026-09-12 (preventive, no incident — 7 days of vision jobs peaked at
-    312s): a local vision call may take 570s (queue wait + model), so the old
-    "may I still START" gate could begin at 17:59 an attempt ending at 27:29,
-    past job_queue's 25-min reclaim, and the job would run twice. The walk must
-    refuse an attempt whose own timeout ends after the finish-by moment."""
+    312s): a slow call (the retired local vision model took up to 570s) could
+    begin at 17:59 and end at 27:29, past job_queue's 25-min reclaim, and the
+    job would run twice. The walk must refuse an attempt whose own timeout ends
+    after the finish-by moment."""
     from types import SimpleNamespace
 
     import aibroker.services.llm_service as svc
 
+    monkeypatch.setattr(svc, "_call_timeout", lambda capability, provider=None: 570.0)
     picks: list[str] = []
     clock = {"t": 0.0}
-    local_timeout = svc._call_timeout("vision", "local")
+    local_timeout = svc._call_timeout("vision", "gemini")
     assert local_timeout > 300          # the premise: a long call, not 60s
 
     def fake_now() -> float:
@@ -2256,9 +2220,9 @@ async def test_run_chat_does_not_start_a_local_vision_attempt_it_cannot_finish(m
 
     monkeypatch.setattr(svc, "_now", fake_now)
     monkeypatch.setattr(svc, "pick_and_reserve", fake_pick)
-    monkeypatch.setattr(svc, "chain_for", lambda cap: ["local"])
+    monkeypatch.setattr(svc, "chain_for", lambda cap: ["gemini"])
 
-    # elapsed such that a 60s call would still fit but a local call would not
+    # elapsed such that a 60s call would still fit but this slow call would not
     clock["t"] = svc._CHAT_WALL_DEADLINE_S - local_timeout + 1
     # finish_by is computed at entry, so pin the clock BEFORE calling and let
     # the gate see the same instant: entry at t0 → finish_by = t0 + 18min; we

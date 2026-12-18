@@ -21,7 +21,7 @@ from typing import Any, Literal
 from aibroker.providers.adapters import ProviderAdapter
 
 JsonReliability = Literal["reliable", "unreliable", "incapable"]
-Pricing = Literal["litellm", "override", "per_minute", "free", "local", "subscription"]
+Pricing = Literal["litellm", "override", "per_minute", "free", "subscription"]
 AuthStyle = Literal["bearer", "anthropic", "gemini", "gemini_key"]
 
 DEFAULT_COOLDOWN_S = 300
@@ -46,7 +46,7 @@ class ModelSpec:
     explicitly marked: "litellm" (litellm's pricing map knows it), "override"
     (our own per-token list price, registered into litellm when `register`),
     "per_minute" (audio), "free" (free by construction / no usable meter) or
-    "local" (self-hosted, no bill).
+    "subscription" (flat-rate subscription route, never billed per call).
     """
     id: str                                    # routing id, provider prefix included
     provider: str                              # registry provider that serves it
@@ -117,7 +117,7 @@ class ProviderSpec:
     max_keys: int = DEFAULT_MAX_KEYS           # keys tried before falling to the next provider
     paid: bool = False                         # billed per token (paid-tier tail)
     rank: int = 1000                           # deterministic order among providers of one model
-    empty_is_failure: bool = False             # an empty body is never a real answer (local)
+    empty_is_failure: bool = False             # an empty body is never a real answer
     native_tools: bool = False                  # Broker may forward native tool calls
     transport_factories: Mapping[str, str] = field(default_factory=dict)
     defaults: Mapping[str, str] = field(default_factory=dict)       # capability -> model id

@@ -317,7 +317,7 @@ downgraded from `json_schema` to `json_object` (deepseek, cerebras).
 `vision` accepts OpenAI-style multimodal `content`: a `ChatMessage.content`
 may be a plain string **or** a list of blocks, e.g.
 `[{"type":"text","text":"что на фото?"}, {"type":"image_url","image_url":{"url":"data:image/jpeg;base64,…"}}]`.
-LiteLLM forwards both shapes to vision-capable models (see the vision chain
+LiteLLM forwards both shapes to Gemini vision models (see the vision chain
 below). Pass
 images as base64 data URLs — anthropic was removed from the vision chain because
 it 400s on fetch-gated image URLs.
@@ -444,6 +444,7 @@ For a project the owner listed in `SUBSCRIPTION_PRIMARY`, a chat job on an allow
 - `max_tokens` and `temperature` are not applied on the subscription leg, because the CLI cannot set them. A client that needs exact values on every call should not rely on this lane.
 - If the subscription fails, the same `job_id` is answered later by the normal API walk. Keep polling: the job does not fail because of the subscription error. A subscription-first run that no codex worker slot claims within 20 s (`queue_timeout_s`, the default; lane full or worker down) is timed out, and the answer comes from the API walk within about 20-30 s with the default 20 s (`queue_timeout_s` plus up to ~10 s of sweep and dispatcher delay). A project's share of the codex lane is capped too (`max_concurrent`, default 2): when that share is full, the job goes straight to the API walk without queueing. The same happens when the subscription account is known to be logged out or paused on quota (see [routing.md](routing.md#subscription-first-chat-lanes-2026-11-26)); the job is still answered, from the API walk.
 - A request that sets `key_tier` explicitly, or pins an API `model`, keeps its API path and is never sent to the subscription. Tool requests, client tool history and image input on a model without vision also stay on the API path.
+- The vision lane (2026-12-18) is separate: an unpinned `capability=vision` job tries the models in `VISION_SUBSCRIPTION` first, for every project, and needs no `llm:agent` scope or agent policy. Polling still needs `llm:vision`. See [routing.md](routing.md#vision-lane-2026-12-18).
 
 #### Priority (migration 023)
 
@@ -1153,10 +1154,15 @@ message whose `content` is a block list —
 `[{"type":"text",...},{"type":"image_url","image_url":{"url":...}}]`, i.e. an
 image plus a prompt.
 
-Chain: `local` (self-hosted Qwen3-VL, see below) → `gemini` → `sambanova` →
-`openrouter` → `deepseek` → `openai`. The regular walk is **free-only**
-(`free_first_walk`, `FREE_WALK_CAPABILITIES`): the paid providers (`deepseek`,
-`openai`) are tried only on the job queue's final retry (`paid_only`).
+Chain (2026-12-18): a subscription lane first, then `gemini` only. An unpinned
+vision job is handed to the first model in `VISION_SUBSCRIPTION` whose account can
+serve now (Codex or Claude subscription; see [routing.md](routing.md#vision-lane-2026-12-18)
+and [subscription-models.md](subscription-models.md#vision-lane-2026-12-18)). When none
+can serve, or that run fails, the job takes the Gemini walk in one pass: free Gemini
+keys first, then the paid Gemini key (normal `key_tier` auto behaviour; budget caps
+apply). No other provider serves `vision`. A `model` pin that the vision chain does not
+serve is `400` ("not served by any provider of the vision chain"). Remote image URLs and
+image formats other than PNG, JPEG, WebP and GIF stay on the Gemini walk.
 
 #### Inline video and PDF (2026-11-21)
 
@@ -1169,53 +1175,17 @@ Limits: each attachment is at most 20 MB decoded, and all video and PDF bytes of
 
 Gate (`routes/proxy.py` `_require_image_access`): any `video_url` block, or a `file` block with video, needs `llm:vision` (`403` without it) and `capability=vision` (`400` otherwise). Validation is `inline_media_problem` (`services/vision_payload.py`, `400`). A pinned `model` must read the media (`_validate_media_pin`, `400` "does not read inline ..."). `inline_image_problem` now hints "send video as a video_url block" or "send a PDF as a file block" when an `image_url` block actually holds a video or PDF.
 
-Routing (`services/llm_service.run_chat`): when a request carries video or PDF, the walk keeps only the models whose `ModelSpec.media_inputs` cover those kinds (`reads_media`, `providers/registry.py`). Today that is the gemini vision models only: gemini-2.5-flash, gemini-3.5-flash-lite, gemini-3.5-flash and gemini-3.1-flash-lite (`GEMINI_MEDIA_INPUTS`). `local` (Qwen3-VL), sambanova, openrouter, deepseek and openai are skipped. Free gemini keys go first, as for every vision job; the paid gemini key is used only on the final retry. Image-only vision requests are unchanged and still start at `local`. `GET /v1/models` shows the gemini vision models with `"modalities": ["text","image","video","pdf"]`.
+Routing (`services/llm_service.run_chat`): when a request carries video or PDF, the walk keeps only the models whose `ModelSpec.media_inputs` cover those kinds (`reads_media`, `providers/registry.py`). Today that is the gemini vision models only: gemini-2.5-flash, gemini-3.5-flash-lite, gemini-3.5-flash and gemini-3.1-flash-lite (`GEMINI_MEDIA_INPUTS`). Free gemini keys go first, then the paid gemini key in the same walk (since 2026-12-18; before, the paid key was used only on the final retry). The subscription lane takes images only, so a video or PDF request goes straight to the Gemini walk. `GET /v1/models` shows the gemini vision models with `"modalities": ["text","image","video","pdf"]`.
 
 Gemini adapter: `gemini_media_messages` (`providers/media_inputs.py`) rewrites `video_url` blocks into litellm `file` blocks inside `_GeminiAdapter.prepare` (`providers/adapters.py`). It works on a copy and never mutates the stored request. The leaf helpers in that module are `data_url_of`, `declared_mime`, `block_kind`, `media_kinds` and `media_chars`; `media_chars` is the token proxy that `estimate_prompt_tokens` uses (about 1000 tokens per MB of video, 4000 per MB of PDF, at least 1000). The constants are `VIDEO_MIMES`, `PDF_MIME`, `GEMINI_MEDIA_INPUTS` and `MEDIA_BLOCK_TYPES`.
 
 Live-verified 2026-11-21 with the paid gemini key through litellm 1.103.2 on gemini-3.5-flash-lite: an mp4 sent as a `video_url` block (converted to `file`), an mp4 sent as an `image_url` block, and a PDF sent as a `file` block were all answered correctly.
 
-#### `local` — self-hosted Qwen3-VL-4B (2026-08-31)
+#### Retired: self-hosted `local` vision (2026-12-18)
 
-Chain-FIRST. Free, private, unmetered — added because the cloud vision tier was
-answering only ~8% of calls (see `docs/deploy-ops.md` "Local vision" for the
-error breakdown and the measured latency/RSS numbers). Backed by upstream
-`llama-server` in the `vision-local` compose service; reached over plain HTTP by
-`_describe_via_local_vision` / `_post_local_vision`, never through LiteLLM —
-`local/` is a routing label, not a LiteLLM provider.
+The self-hosted Qwen3-VL-4B model (the `local` provider behind the `vision-local` compose service) was retired on 2026-12-18 to free about 4.6 GB of RAM on the 8 GB host. Vision requests no longer reach it. The subscription lane and the Gemini walk replace it (see the chain above).
 
-Two conditions hand the request straight on to the cloud tail instead:
-
-- **the image is a remote URL, not inline base64** — the cloud providers can
-  fetch it; llama-server would have to egress from our host to do the same, and
-  deliberately does not.
-- **an empty body** — a 4B model on CPU that produced nothing is not a real
-  answer. Booked as `EmptyBody`/502 and escalated to the next provider (not the
-  next key: `local` is one process, so re-asking it is deterministic).
-
-**Response shape is unchanged.** `text` carries PROSE for every provider on
-this chain, `local` included — the local model answers under a JSON grammar
-internally, and the adapter unwraps it before returning. This matters because
-`local` leads the chain and any cloud provider can serve the very next call: a
-provider-dependent shape would break callers precisely on fallback.
-
-Two OPTIONAL fields ride alongside, populated only when `local` answered and
-`null` otherwise:
-
-| field | meaning |
-|---|---|
-| `vision_type` | detected kind — `чек`, `накладная`, `банковский экран`, `переписка`, `постер`, `документ`, `таблица`, `фото`, `другое` |
-| `vision_format` | shape of `text` — `text`, `markdown`, `json` |
-
-Both are classified on the *same single pass* that answers the caller's prompt
-(a second pass would double the CPU cost of an already ~69s call). A client
-reading only `text` is unaffected.
-
-Timeout is `VISION_LOCAL_TIMEOUT_S` (300 s per HTTP call), not the 60s every
-other provider gets; the whole attempt, including the wait for the single local
-slot (`VISION_LOCAL_QUEUE_WAIT_S`), is bounded at 570 s: one image measured 69s and a dense document 192s on this hardware, so the
-flat ceiling would abort every call, cool the key, and fall through to the
-rate-limited cloud providers — burning CPU for nothing.
+`GET /v1/jobs/{id}` still returns the fields `vision_type` and `vision_format` for older clients, but they are deprecated and always `null`. The `text` field is unchanged: prose from every provider.
 
 ### `/v1/transcribe` (audio → text)
 
@@ -1295,8 +1265,8 @@ Every response that names a model carries two fields:
 
 | field | what it is |
 |---|---|
-| `model` | the **routing** name the broker asked for — `deepseek/deepseek-flash`, `local/qwen3vl`. Prices the call, keys the dashboard's by-model aggregates, stable. |
-| `model_served` | the **exact** model that answered, when that says more: `DeepSeek-V4.1-Flash` behind the DeepSeek family alias, the loaded gguf behind `local/qwen3vl`. `null` when the routing name is already the exact model id (most cloud models), so a client reading only `model` sees no change. |
+| `model` | the **routing** name the broker asked for — `deepseek/deepseek-flash`, `gemini/gemini-3.5-flash-lite`. Prices the call, keys the dashboard's by-model aggregates, stable. |
+| `model_served` | the **exact** model that answered, when that says more: `DeepSeek-V4.1-Flash` behind the DeepSeek family alias. `null` when the routing name is already the exact model id (most cloud models), so a client reading only `model` sees no change. |
 
 Present on `GET /v1/jobs/{id}` / `GET /v1/deep/{id}` (done jobs), `POST
 /v1/embed` and `POST /v1/transcribe`. Derived by
@@ -1422,7 +1392,7 @@ new registry entry shows up here with no other change.
 ```
 
 `price.kind`: `litellm` (litellm's map), `override` (our list price), `per_minute`
-(`usd_per_minute`), `free`, `local`, `subscription`, or `unknown` (not priced anywhere —
+(`usd_per_minute`), `free`, `subscription`, or `unknown` (not priced anywhere —
 a bug the registry test catches). A subscription price has
 `input_usd_per_mtok: 0`, `output_usd_per_mtok: 0`, and
 `subscription_fee_excluded: true`: token usage has no variable API charge, while

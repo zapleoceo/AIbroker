@@ -64,11 +64,11 @@ def bills_on_free_key(model: str | None) -> bool:
 def has_known_price(model: str) -> bool:
     """False when a call on `model` would book $0 only because nobody priced it.
 
-    A declared $0 (registry pricing "free" / "local") is a price. A LiteLLM entry
+    A declared $0 (registry pricing "free") is a price. A LiteLLM entry
     with both token rates at 0 is not: for an unknown model of a known provider
     `get_model_info` answers 0/0 instead of failing."""
     spec = model_spec(model)
-    if spec and spec.pricing in ("free", "local"):
+    if spec and spec.pricing == "free":
         return True
     if spec and spec.pricing == "per_minute":
         return bool(spec.usd_per_minute)
@@ -195,7 +195,5 @@ def estimate_transcription_cost(model: str, n_bytes: int) -> float:
     spec = model_spec(model)
     if spec and spec.pricing == "per_minute":
         return whisper_cost(model, audio_s)
-    if spec and spec.pricing == "local":
-        return 0.0
     tokens_in = int(audio_s * GEMINI_AUDIO_TOKENS_PER_S)
     return estimate_llm_cost(model, tokens_in, 2048, audio_input_tokens=tokens_in)

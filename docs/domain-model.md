@@ -83,7 +83,7 @@ Billing + analytics; rows are never updated, only deleted by retention (120 days
 | `project_id` | FK, NULL after project delete |
 | `lease_id` | FK, historical (vending mode, removed 2026-07-12) |
 | `provider` | Denormalized for fast queries |
-| `model` | The **routing** name the broker asked for (e.g. `deepseek/deepseek-flash`, `local/qwen3vl`); prices the call and keys the by-model aggregates. The exact model that answered is in `model_served` |
+| `model` | The **routing** name the broker asked for (e.g. `deepseek/deepseek-flash`, `gemini/gemini-3.5-flash-lite`); prices the call and keys the by-model aggregates. The exact model that answered is in `model_served` |
 | `model_served` | Exact served model id (migration 011), nullable — `NULL` when the routing name already is the exact id. Derived by `providers/model_identity.py:served_model`; see [api.md](api.md#model-vs-model_served-2026-09-13) |
 | `capability` | `chat:fast`, `chat:smart`, ... |
 | `workflow` | Optional caller-provided tag (e.g. `triage`, `search`) |

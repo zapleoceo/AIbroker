@@ -712,6 +712,27 @@ Activation for vera (project 2) on prod, all chat lanes (owner decision 2026-11-
 
 Rollback: set `SUBSCRIPTION_PRIMARY={}` and recreate the same services. A handed-off run that a codex worker has claimed finishes there, or falls back to the API walk if it fails. One still `pending` after the default 20 s goes back to the API walk, unless its project is inactive or missing: then it ends with `project_disabled`. The fallback is recorded on each job.
 
+## Vision subscription lane (2026-12-18)
+
+Unpinned `capability=vision` jobs try subscription models first, for every project, then the Gemini walk (free keys, then the paid key). Behaviour: [routing.md](routing.md#vision-lane-2026-12-18). Config: `VISION_SUBSCRIPTION` (`config.py`, default `"{}"` = off), set in the server `.env`; `docker-compose.yml` passes it to the `api` service:
+
+    VISION_SUBSCRIPTION={"models":["codex-sub/gpt-6-luna","claude-sub/claude-haiku-5-5"],"max_concurrent":2,"queue_timeout_s":60}
+
+- `models`: ordered. The first one whose account can serve now takes the job. Each must be verified for input vision: list it in `AGENT_SUBSCRIPTION_VISION_VERIFIED_MODELS`.
+- `max_concurrent` (default 2): the vision share of subscription runs, global across projects and separate from the `SUBSCRIPTION_PRIMARY` shares.
+- `queue_timeout_s` (default 60): how long a handed-off vision run may wait for a worker slot before the job goes back to the Gemini walk.
+
+Invalid JSON logs an error and turns the lane off. The billing preflight flags still apply: `AGENT_CODEX_PAID_CONTINUATION_VERIFIED_OFF=true` for codex and `AGENT_PAID_CONTINUATION_VERIFIED_OFF=true` for claude. No `llm:agent` scope or agent policy is needed for these runs; polling still needs `llm:vision`.
+
+Rollout (2026-12-18):
+
+1. Confirm the listed models are verified for input vision (`AGENT_SUBSCRIPTION_VISION_VERIFIED_MODELS`) and that their accounts are logged in.
+2. Add the `VISION_SUBSCRIPTION` line to `/var/www/aibroker/.env` (mode 600; no secrets in it).
+3. Deploy. The deploy's `docker compose up -d --remove-orphans` recreates `api` with the new value and removes the `aibroker-vision-local` container, which is no longer defined.
+4. Check a vision job: its `result_meta` names the route that served it, and `subscription_fallback` lists any route that was skipped or failed and why. Skips are logged as `subscription-first ... skipped`.
+
+Rollback: remove the line (or set `VISION_SUBSCRIPTION={}`) and recreate `api`. Vision then goes straight to Gemini. A run already claimed finishes, or falls back to Gemini if it fails.
+
 ## Subscription live-test evidence (2026-10-13)
 
 `AGENT_SUBSCRIPTION_TESTED_MODELS` is read by the `api` service only (not the workers). It is a JSON
@@ -841,7 +862,7 @@ That was blind in two directions, and both bit us:
    success — nothing but `api` was ever checked.
 2. **A container could keep running a STALE config.** After a manual
    `docker run` during a measurement, `docker compose up -d` left
-   `aibroker-vision-local` on its previous `-c 8192 --sleep-idle-seconds 900`
+   a container left on its previous `-c 8192 --sleep-idle-seconds 900`
    command; `docker ps` reported `healthy` throughout. **Container status says
    nothing about which config a container was started with.**
 
@@ -859,14 +880,10 @@ command does not see them. Exit 12.
 **Health gate.** Waits up to 180s for every service listed by `docker compose ps -a`,
 not just `api`, so an exited container fails it. An owner-stopped agent worker is
 skipped. Only `monitor` has its healthcheck disabled, so it only has to be
-`running`; postgres, pgbouncer, redis, vision-local and api
+`running`; postgres, pgbouncer, redis and api
 must be `healthy`. An active agent worker has no healthcheck and must be
 `running`. On failure it dumps `compose ps` plus
 the last 30 log lines of each offending service. Exit 11.
-
-On success it prints the resolved `args` of `vision-local`, so
-the deploy log records *which configuration* actually started — the question
-the old script left unanswerable.
 
 ## Quality gates, reconciled (2026-09-07)
 
@@ -892,9 +909,9 @@ the old script left unanswerable.
 **Every aibroker container now has a memory ceiling.** api 1024m, postgres
 1024m, monitor 256m, redis 128m, pgbouncer 128m — headroom over measured use,
 not reservations. A plain `mem_limit` is durable under the systemd cgroup
-driver (only the SWAP limit needs the slice trick used for vision-local), and
+driver (only the SWAP limit needed the slice trick, which vision-local used until its retirement on 2026-12-18), and
 these five deliberately keep swap: small, mostly-idle processes are what swap
-is for on a host where the vision model pins 4GB. Before this, any of them was
+is for on a host where the vision model pinned 4GB until 2026-12-18. Before this, any of them was
 an eligible victim of a host-wide OOM. `redis` and `pgbouncer` also gained
 healthchecks (so only `monitor` is still checked as merely `running`).
 
@@ -907,11 +924,10 @@ Batched like the jobs sweep, so the first pass over the 1.9M-row backlog cannot
 hold a lock; it catches up over several ticks. Before this the only retention
 in the codebase was the one written for `deep_jobs` after it reached 1.6GB.
 
-**The monitor now checks three things key liveness never covered:**
+**The monitor now checks two things key liveness never covered:**
 
 | check | alert key | why |
 |---|---|---|
-| `check_local_services` — GET `VISION_LOCAL_URL/health` | `local:vision` | api's `/healthz` stays green while it is down; the chain falls through to the cloud tier silently |
 | `check_queue_backlog` — jobs pending/running past `MONITOR_QUEUE_STUCK_MIN` (30) | `queue:backlog` | a wedged dispatcher was invisible until a client complained |
 | `check_backup_freshness` — **not active once this change is deployed**: the monitor service in `docker-compose.yml` no longer sets `MONITOR_BACKUP_DIR` (owner request of 2026-10-25), so it returns immediately. When `MONITOR_BACKUP_DIR` is set, it checks the newest `*.dump` under that directory against `MONITOR_BACKUP_MAX_AGE_H` (36h); the age decision is the pure `backup_is_fresh` | `backup:stale` (not raised once deployed) | see below |
 
@@ -952,252 +968,21 @@ rather than a false alarm.
 Historical: the first live tick without that group paged a false `backup:stale`
 ("none found", 2026-09-07).
 
-## Local vision (2026-08-31)
+## Local vision retired (2026-12-18)
 
-`vision-local` runs **upstream `llama-server`** (`ghcr.io/ggml-org/llama.cpp:server`)
-serving **Qwen3-VL-4B-Instruct Q4_K_M** on CPU. Container
-`aibroker-vision-local`; `api` reaches it at `VISION_LOCAL_URL` (default
-`http://aibroker-vision-local:8080`). Unset or unreachable degrades safely to
-`gemini -> sambanova -> openrouter` (free) `-> deepseek -> openai` (paid, final
-job-queue retry only).
+The self-hosted vision model was retired on 2026-12-18 to free about 4.6 GB of RAM on the 8 GB prod host. It was `vision-local` (upstream `llama-server` serving Qwen3-VL-4B on CPU) behind the `local` provider. Removed from the code: the `local` provider and its transport, the `VISION_LOCAL_*` settings, the `vision-local` compose service, the monitor check `local:vision`, the `aibroker-vision.slice` host unit and its installer `infra/install-host-units.sh`. Vision now uses the subscription lane and Gemini: see [Vision subscription lane](#vision-subscription-lane-2026-12-18) and [routing.md](routing.md#vision-lane-2026-12-18). The measurements and incident notes of 2026-08-31 to 2026-09-05 are in git history, not kept here.
 
-**Why it exists.** Vision was running an 8% success rate: over 14 days, 1762 ok
-against ~20000 errors (12102 `CapBlock`, 3828 gemini `RateLimitError`, 4053
-openrouter `RateLimitError`), essentially all of it one client's traffic at
-240-300 distinct images/day.
+The deploy's `docker compose up -d --remove-orphans` removes the `aibroker-vision-local` container. Nothing else is required for the code to run.
 
-**We write no service code.** `llama-server` already
-provides everything a hand-rolled wrapper would have to build: an OpenAI-shaped
-`/v1/chat/completions` that accepts `image_url`, `--sleep-idle-seconds` for
-idle unload, `/health` that is exempt from the idle timer (so the compose
-healthcheck cannot keep the model awake), and `response_format: json_schema`
-for grammar-constrained output. All broker-side logic lives in
-`providers/local_vision._describe_via_local_vision`.
+**Optional cleanup afterwards** (compose does not remove images, volumes, database rows or host files):
 
-**Model is MOUNTED, not baked into an image.** Deploys build on the production
-host inside a 10-minute CI step (`/usr/local/bin/aibroker-deploy`); pulling
-3.3GB of weights into a layer on every Dockerfile touch would put that budget
-at risk for nothing. One-time host setup:
-
-    mkdir -p /var/lib/aibroker-vision/model && cd /var/lib/aibroker-vision/model
-    curl -fLO https://huggingface.co/Qwen/Qwen3-VL-4B-Instruct-GGUF/resolve/main/Qwen3VL-4B-Instruct-Q4_K_M.gguf
-    curl -fLO https://huggingface.co/Qwen/Qwen3-VL-4B-Instruct-GGUF/resolve/main/mmproj-Qwen3VL-4B-Instruct-F16.gguf
-    # then rename to qwen3-vl-4b-Q4_K_M.gguf / qwen3-vl-4b-mmproj-F16.gguf,
-    # or point VISION_MODEL_DIR elsewhere.
-
-### Measured on this host, 2026-08-31
-
-| | |
-|---|---|
-| model load | 22s |
-| chat screenshot, model resident | **69s** |
-| dense document | up to 192s |
-| one-shot CLI (reloads model per call) | 81-192s, median 163s |
-| **peak RSS** | **5105MB** -> `mem_limit: 5600m` |
-
-Peak RSS climbs 4781 -> 5105MB across consecutive runs and then plateaus:
-most of it is page cache for the mmap'd weights, which the kernel reclaims
-under pressure. Composition: 2.5GB weights + 0.84GB mmproj (F16) + 1.13GB f16
-KV cache at `-c 8192` + compute buffers.
-
-**Images MUST be downscaled to 1024px on the long edge** — done broker-side in
-`_downscale` (Pillow), governed by `VISION_LOCAL_MAX_PX`. This is load-bearing,
-not an optimization: at native resolution the vision encoder does not fit in
-memory here.
-Guards in `local_vision`: images over 20 MB are refused by size; images over 40 megapixels are refused on the header check, before decoding. A refused image escalates to the next provider in the chain.
-
-### Two failed configurations, recorded so they aren't retried
-
-**Native-resolution input + `--memory=3800m` + quantized KV cache (`--cache-type-k/v q8_0`):**
-a single image ran past **600s without ever completing**, at 179-190% CPU — it
-was not hung, it was thrashing. At 3.51GB against a 3.8GB cap with swap
-disabled, the page cache for the 2.5GB mmap'd GGUF was being evicted and
-re-read from disk continuously. The same image at 1024px with a 5600m limit
-took 69s. **A too-small memory cap on an mmap-backed model does not OOM — it
-silently runs ~10x slower.**
-
-**`response_format: {"type":"json_schema","schema":{...}}`** — the flat form —
-is accepted by llama-server and **silently ignored**: it answers with
-free-form JSON whose keys have nothing to do with the schema. Caught in
-production on the first live image, which came back with a `vision_type`
-that is not in the enum at all. Only the OpenAI-style nesting,
-`{"type":"json_schema","json_schema":{"schema":{...}}}`, actually constrains
-decoding — verified by probing a single-value enum against the running
-server: constrained under the nested form, invented keys under the flat one.
-There is no error and no warning, so this can only be caught by asserting on
-output, never by watching for a failure.
-
-**`--parallel 2`** was not adopted: a second slot buys a second KV cache
-(~1.1GB) this host does not have the RAM for.
-
-### 2026-09-02: seven host-wide OOM kills in 24h, and what fixed what
-
-llama-server was killed 7 times in 24h at 4.4-5.5GB anon-rss. Crucially these
-were **global** OOM kills (`constraint=CONSTRAINT_NONE`, `global_oom`), NOT the
-container's cgroup limit — it died below its own 5.47GiB cap because the HOST
-ran out. `docker inspect` reports `OOMKilled: false` for exactly this reason.
-The kernel picked llama-server every time on merit: its `oom_score` is 922
-against 666-680 for everything else on the box, so tuning `oom_score_adj` would
-change nothing.
-
-**Where the memory actually is.** Measured under load: `RssAnon 3446MB` vs
-`RssFile 595MB`. The main GGUF *is* mmap'd, but only ~455-591MB of its 2.36GB
-stays resident and it thrashes (`workingset_refault_file` 979688 against 10847
-for anon). The mmproj has **no mapping at all** — llama.cpp's multimodal loader
-reads it into the heap, so all 836MB is unconditionally anonymous. On top of
-that `--repack` (default: enabled) converts Q4_K tensors into AVX-friendly
-layouts at load time, which means copying them into fresh anonymous buffers.
-Hence `file-rss: 0kB` in the OOM records: by kill time there was no reclaimable
-page cache left anywhere on the host.
-
-**Adopted, both measured:**
-- `-c 8192` -> `6144`. Returns ~288MB of KV cache. NOT 4096: across 183 real
-  calls `tokens_in` was p50=851 / p90=979 / p99=1235 / **max=4451**, and
-  `tokens_out` peaked at 341 — 4096 would truncate the largest document we have
-  actually served.
-- `--sleep-idle-seconds 900` -> `120`. Real gaps between bursts are 28-37 min,
-  so the model already slept before nearly every burst; 900 bought almost no
-  avoided reloads (16 sleeps against 8 reloads in one window; a wake costs
-  ~16s) while holding ~5GB through idle windows on a host with ~1.4GB free.
-
-**Rejected, and why — do not retry without new evidence:**
-- `--no-repack`. It is the most direct fix for the mechanism above: the weights
-  would stay as reclaimable file-backed mmap instead of ~3.3GB of anonymous
-  private-dirty copies. But on the same image it ran **310s against 203s,
-  +53%**. Against the 300s call timeout that aborts nearly every request.
-  Repacking is bought with memory and sold as speed, and at a 130s average we
-  have no speed to sell.
-- mmproj F16 -> Q8_0 would save 364MiB straight out of anonymous memory, which
-  is the right kind of memory to attack. But **no Q8_0 mmproj exists on the
-  host** — it has to be produced first, and its accuracy cost on receipts and
-  bank screens is unmeasured. Open, not rejected.
-- Raising swap / tuning `vm.swappiness` (currently 10): no. The 4-5GB is
-  anonymous memory actively read during inference; forcing it to swap trades an
-  OOM for multi-second per-page stalls.
-- Trimming other containers: nothing to take. All ~34 others total 1.8-2.2GB,
-  postgres configs are stock, no restart loops, no duplicate services.
-
-**Open question.** One real image (1920x2560 portrait document, 768x1024 after
-downscale, ~768 vision tokens) failed to complete in 900s AND again in 700s,
-while neighbours at 589824 pixels finished in 94-203s. A 4x+ time difference
-for 33% more pixels is not explained by size. Unresolved; it is part of why
-`local` books ~35 TimeoutErrors, which correctly fall through to gemini.
-
-### 2026-09-04: the actual root cause — Docker was handing out host swap
-
-The 09-02 note above got the mechanism right and the reason wrong. It said the
-cgroup cap "never fired" without explaining why. Here is why:
-
-**`mem_limit` without `memswap_limit` grants the container TWICE the limit in
-swap.** Confirmed on the running container: `Memory=5872025600`,
-`MemorySwap=11744051200` — exactly 2x. So llama-server honestly stayed inside
-its 5600m of RAM (the cgroup was right to stay silent) while quietly draining
-all 4GB of **host** swap. Only once that was gone did the kernel run out
-globally and start picking victims across the whole box — 27 kills over 02-03.09,
-with postgres as eligible a victim as llama-server.
-
-`memswap_limit: 5600m` (equal to `mem_limit`) denies swap entirely. The cgroup
-then reclaims its own page cache under pressure, and an over-limit request is
-killed **inside its own cgroup**: one image fails, the container restarts, the
-rest of the host is untouched. Verified live over 4 hours on 09-03:
-
-| | before | after |
-|---|---|---|
-| host available RAM | 754 MB | **3562 MB** |
-| host swap | 4095/4095 | 2539/4095, draining |
-| OOM kills, host | 27 in 48h | **0** |
-| OOM kills, cgroup | — | 0 |
-
-**`mem_limit` is deliberately NOT lowered with it.** A limit is a ceiling, not
-a reservation — the host is pressured by what the container actually uses
-(~4.3GB), so trimming the ceiling frees nothing and only makes a cgroup kill
-more likely. 3800m was already measured to thrash.
-
-### 2026-09-04: mmproj F16 -> Q8_0
-
-The vision encoder is a separate file from the language weights and llama.cpp's
-multimodal loader **never mmaps it** — all 836MB lands in anonymous,
-unreclaimable memory, precisely the memory that gets a process OOM-killed.
-Halving its precision takes that back from the right pocket.
-
-A/B over 10 real production images, same prompt and schema:
-
-| | F16 | Q8_0 |
-|---|---|---|
-| peak RSS | 4.736 GiB | **4.289 GiB** (-447 MiB) |
-| latency, mean | 192.4s | 183.8s (no real difference) |
-| printed numbers | — | **identical on every image** |
-
-Receipt 559,00 RUB, refund 1.207.152d, transactions 49,000.00, showtimes
-18:00/20:00 — all matched, and neither model invented a number. 5 of 10 answers
-were word-for-word identical.
-
-Q8_0 is measurably coarser on **handwriting and fine print only**: a handwritten
-"Вера" became "Вераида", and "Налог — 0,00 руб" was clipped to "Нал -". On one
-image it was *better*, recovering a status line and shop name F16 missed.
-Accepted because memory is the acute problem and printed figures — what this
-provider exists to read — were untouched. `VISION_MMPROJ` switches back to the
-F16 file without touching anything else.
-
-Both models share one real defect, unrelated to quantisation: they read
-Vietnamese dong `₫` as roubles `₽`.
-
-### 2026-09-05: `memswap_limit` was real but did not SURVIVE
-
-Swap was back at 99% two days later, with llama-server holding 1.5GB of it.
-The setting had not been undone by any deploy — it was undone by systemd.
-
-With the systemd cgroup driver, docker hands systemd the MEMORY limit as a
-systemd property but writes the SWAP limit straight into the cgroup file,
-behind systemd's back. `systemctl show` on the container scope shows the split
-exactly:
-
-    MemoryMax=5872025600        <- systemd knows it
-    MemorySwapMax=infinity      <- systemd has never heard of it
-
-Any `systemctl daemon-reload` then rewrites the attributes systemd manages and
-resets the ones it does not, so `memory.swap.max` silently returns to `max`.
-Proven directly on this host with a throwaway container:
-
-    before daemon-reload:  memory.swap.max = 0
-    after  daemon-reload:  memory.swap.max = max
-
-Three reloads fired at 06:44 that morning — the kind any package install
-triggers — and by 14:00 the swap alerts were back.
-
-**The durable fix is a systemd slice.** `infra/aibroker-vision.slice` carries
-`MemorySwapMax=0`; a slice is a real unit with a file on disk, so systemd owns
-the property and restores it on every reload. cgroup v2 enforces swap limits
-hierarchically — a descendant can never exceed an ancestor — so the container
-cannot swap no matter what its own file says. `cgroup_parent` in compose puts
-it there. Verified across a reload: the slice's `swap.max` stayed 0 both before
-and after, while the container's own value drifted as before and no longer
-mattered.
-
-Install with `bash /var/www/aibroker/infra/install-host-units.sh`. It is not
-part of the deploy on purpose — a deploy key must not be able to write systemd
-units. If the slice is missing the container still starts; it simply falls back
-to the fragile `memswap_limit`.
-
-**General lesson for this box:** a container-level limit that docker writes
-directly to a cgroup is not durable under the systemd driver. Anything that
-must survive belongs on a systemd unit. Verify with `systemctl show <scope> -p
-MemorySwapMax`, not with `docker inspect` — docker will happily report a limit
-the kernel is no longer enforcing.
-
-### While it runs
-
-Available RAM drops to ~1.5GB and load average to ~3.5 on 4 cores. At
-240-300 images/day that is 11-14h/day in that state. `mem_limit` is mandatory:
-without one the kernel may pick postgres as the OOM victim rather than the
-model.
-
-### Peak-hour overflow is expected and correct
-
-Distinct images per hour: median 10, p90 21, **peak 162** (00:00 UTC, every
-day). One serialized worker clears ~50/hour, so in the peak hour the cloud tail
-of the chain takes the overflow. That is the design, not a failure — `local`
-returning nothing simply walks the chain to `gemini`.
+```
+# in psql against the broker database: deactivate the retired local key rows
+UPDATE api_keys SET is_active=false WHERE provider='local';
+docker image rm ghcr.io/ggml-org/llama.cpp:server
+rm -rf /var/lib/aibroker-vision/model
+systemctl stop aibroker-vision.slice; rm /etc/systemd/system/aibroker-vision.slice; systemctl daemon-reload
+```
 
 ## Local ASR retired (2026-10-04)
 
@@ -1207,7 +992,7 @@ and the chat:fast proofreading pass that only served it. After a 15-clip
 bake-off on real voice notes it was the slowest (16-84 s, one 180 s timeout)
 and the worst in quality, while `gemini-3.5-transcribe` (1-3.4 s, most
 faithful) now leads the transcription chain with groq as the fallback — see
-`docs/routing.md`. Only `vision-local` stays self-hosted.
+`docs/routing.md`. The self-hosted vision model was retired on 2026-12-18 as well, so no self-hosted model service remains (see [Local vision retired](#local-vision-retired-2026-12-18)).
 
 **One-time server cleanup after the deploy** (compose does not remove the
 orphan container or image by itself):
@@ -1322,6 +1107,7 @@ Obsolete `SIGNUP_*` variables (settings of the removed public registration) may 
 | `AGENT_CLAUDE_EXCLUDED_ACCOUNTS` | api (comma-separated account ids, default empty): Claude accounts never picked for new `/v1/jobs` runs; when it leaves a project no candidate the submit gets 503. Owner decision, empty in prod (`excluded_accounts`, [account selection](agent-runs.md)) |
 | `AGENT_SUBSCRIPTION_TOOLS_ATTESTED_MODELS` | api (JSON list, default `["claude-sub/claude-sonnet-5-5"]`): canary routes with a recorded live client-tool round-trip; the catalog shows `supports_tools: true` for them to the canary projects. Add an id only with the job id of its live round-trip |
 | `AGENT_TOOL_REQUIRED_REMINDERS` | follow-up turns per run that tell the model to call the required client tool after it finished with plain text (default 1, range 0..3) |
+| `VISION_SUBSCRIPTION` | api (JSON, default `"{}"` = off; compose passes it since 2026-12-18): the vision lane's subscription models in order, plus `max_concurrent` (default 2) and `queue_timeout_s` (default 60). Each model must be verified for input vision. See [Vision subscription lane](#vision-subscription-lane-2026-12-18) |
 
 ### GitHub Actions secrets (`zapleoceo/AIbroker`)
 

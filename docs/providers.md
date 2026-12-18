@@ -82,17 +82,16 @@ computed and discarded:
 
 | Provider | chat:fast | chat:smart | chat:sales | chat:code | vision | embedding |
 |---|---|---|---|---|---|---|
-| local (self-hosted, this host) | — | — | — | — | **Qwen3-VL-4B Q4_K_M via llama.cpp — leads the vision chain** | — |
 | **cerebras** (keys inactive; no `prefilter`/`translate` since 2026-10-02) | gpt-oss-120b | gpt-oss-120b | — | gpt-oss-120b | — | — |
 | **groq** | openai/gpt-oss-120b | openai/gpt-oss-120b | — | openai/gpt-oss-120b | — | — |
 | **gemini** | gemini-2.5-flash | gemini-2.5-flash | gemini-2.5-flash | gemini-2.5-flash | gemini-2.5-flash (+ rotation 3.5-flash-lite / 3.5-flash / 3.1-flash-lite, 2026-09-12) | — |
-| **deepseek** | deepseek-flash | deepseek-flash | deepseek-flash | deepseek-flash | deepseek-flash (paid tail, 2026-09-12) | — |
-| **openrouter** (not in `chat:fast`/`structured` chains since 2026-10-02) | google/gemma-4-31b-it:free | google/gemma-4-31b-it:free | — | google/gemma-4-31b-it:free | google/gemma-4-31b-it:free | — |
+| **deepseek** | deepseek-flash | deepseek-flash | deepseek-flash | deepseek-flash | — (not in the vision chain since 2026-12-18; was the paid tail from 2026-09-12) | — |
+| **openrouter** (not in `chat:fast`/`structured` chains since 2026-10-02) | google/gemma-4-31b-it:free | google/gemma-4-31b-it:free | — | google/gemma-4-31b-it:free | — (not in the vision chain since 2026-12-18) | — |
 | **anthropic** | claude-haiku-4-5 | claude-sonnet-5 | **claude-sonnet-5** | claude-sonnet-5 | claude-sonnet-5 | — |
-| **openai** | gpt-5-mini | gpt-5 | — | gpt-5 | gpt-5-mini | — |
+| **openai** | gpt-5-mini | gpt-5 | — | gpt-5 | — (not in the vision chain since 2026-12-18) | — |
 | **mistral** (chained nowhere since 2026-09-12 — free tier at 0 RPM) | mistral-small-latest | mistral-medium-latest (2026-11-21: `mistral-large-latest` is gone upstream) | — | codestral-latest | — | — |
 | **cohere** (chained only for `embedding` since 2026-10-02; the chat models are known but not chained) | command-r7b-12-2024 | command-r7b-12-2024 | — | command-r7b-12-2024 | — | embed-english-v3.0 |
-| **sambanova** (all 9 keys deleted 2026-10-02 — revoked by SambaNova, `401 invalid_api_key` since 2026-09-28; still chained, holds no keys) | gemma-4-31B-it | DeepSeek-V3.2 | DeepSeek-V3.2 | DeepSeek-V3.2 | gemma-4-31B-it | — |
+| **sambanova** (all 9 keys deleted 2026-10-02 — revoked by SambaNova, `401 invalid_api_key` since 2026-09-28; still chained, holds no keys) | gemma-4-31B-it | DeepSeek-V3.2 | DeepSeek-V3.2 | DeepSeek-V3.2 | — (not in the vision chain since 2026-12-18) | — |
 | **cloudflare** | @cf/openai/gpt-oss-120b | @cf/openai/gpt-oss-120b | — | @cf/openai/gpt-oss-120b | @cf/google/gemma-4-26b-a4b-it (2026-11-21: llava is gone from the Workers AI catalog) | — |
 | **nvidia** | — (chat:deep only: nemotron-3-ultra-550b-a55b) | — | — | — | — | — |
 | **zai** | glm-5.3-flash (2026-11-21: glm-4.7-flash left the free key's list) | — | — | — | — | — |
@@ -100,16 +99,18 @@ computed and discarded:
 | **heygen** (`video` lane only: heygen-video-1, paid, per-project opt-in; see [heygen-video.md](heygen-video.md)) | — | — | — | — | — | — |
 | **vivix** (disabled: no routable model, see [vivix.md](vivix.md)) | — | — | — | — | — | — |
 
+2026-12-18 — vision: the chain is the subscription lane (Codex / Claude, `VISION_SUBSCRIPTION`), then **gemini only**. The self-hosted `local` provider (Qwen3-VL) is retired and was removed from the code; deepseek, openrouter, openai and sambanova are no longer in the `vision` chain. See [routing.md](routing.md#vision-lane-2026-12-18).
+
 2026-09-12 — model refresh from a live `/models` inventory on our own keys
 (details and every measurement in `docs/routing.md`, "2026-09-12"):
 
 - **deepseek → `deepseek-flash`** (DeepSeek-V4.1-Flash, 09-10): the only flash
   model DeepSeek lists on our keys; v4-pro is retired 09-14. Half the price,
-  native vision — deepseek is now the paid tail of `vision`. Pricing is
+  native vision — deepseek was the paid tail of `vision` (until 2026-12-18). Pricing is
   registered from the registry (`providers/cost.py`; litellm's map lacks the name) at the
   off-peak rate; peak pricing is now weekdays only. The v4-pro big-JSON
   escalation is removed (pro empties the same way on the real prompt).
-- **sambanova → `gemma-4-31B-it`** on chat:fast / prefilter / vision: the only
+- **sambanova → `gemma-4-31B-it`** on chat:fast / prefilter / vision (vision until 2026-12-18): the only
   free model there that is not 429 "high demand" (0 ok / 2087 err in 7 days
   on Llama). JSON (json_object + json_schema) and images verified live.
   **Vision needs `_SambanovaAdapter`** (`providers/adapters.py`): litellm's
@@ -175,7 +176,7 @@ every call) — all its chat lanes + vision moved to
 ## Which model actually answered (2026-09-13)
 
 `usage_log.model`, the dashboard's model column and the client's `model` field
-all carried the **routing** name — `deepseek/deepseek-flash`, `local/qwen3vl`.
+all carried the **routing** name — `deepseek/deepseek-flash`, and (until 2026-12-18) `local/qwen3vl`.
 That is the right key for pricing and for every by-model aggregate, but the
 owner could not tell from it which model ran, and sometimes it is not even
 true:
@@ -184,8 +185,8 @@ true:
   `deepseek-v4-flash` and (from 2026-09-14) `deepseek-v4-pro` with
   **DeepSeek-V4.1-Flash**, so a row saying `v4-pro` after that date names a
   model that did not run.
-- `local/qwen3vl` is a label this broker invented for routing; it never leaves
-  the process. The real model is whichever gguf llama-server has loaded.
+- `local/qwen3vl` (retired 2026-12-18) was a label this broker invented for routing; it never left
+  the process. The real model was whichever gguf the self-hosted llama-server had loaded.
 
 `providers/model_identity.py:served_model(routed, reported)` answers "what
 exactly served this call?" from two sources, in order of authority:
@@ -196,9 +197,9 @@ exactly served this call?" from two sources, in order of authority:
    log, so `deepseek-v4-pro` is deliberately absent: it was a different model
    before 09-14 and V4.1-Flash after, and one entry would mislabel one side.
 2. the name the **provider itself reported**, when it says more than the
-   routing name did. llama-server returns the gguf path (`/models/
-   qwen3-vl-4b-Q4_K_M.gguf` → `qwen3-vl-4b-Q4_K_M`), which means a model swap
-   shows up in the log with no code change. Measured 2026-09-13: every cloud
+   routing name did. The self-hosted llama-server (retired 2026-12-18) returned the gguf path (`/models/
+   qwen3-vl-4b-Q4_K_M.gguf` → `qwen3-vl-4b-Q4_K_M`), which meant a model swap
+   showed up in the log with no code change. Measured 2026-09-13: every cloud
    provider simply echoes the name we asked for, and their routing name is
    already the exact model id — an echo is dropped rather than duplicated.
 

@@ -66,7 +66,6 @@ from aibroker.routing import (
     pin_chain_for,
     scope_for,
 )
-from aibroker.routing.chains import free_first_walk
 from aibroker.routing.model_cooldown import cooled_models
 from aibroker.routing.selector import has_free_key
 from aibroker.services import response_cache
@@ -159,8 +158,7 @@ def _attempt_budget(chain: list[str]) -> int:
 
 def _call_timeout(capability: str, provider: str | None = None) -> float:
     """Per-call ceiling: chat:deep gets the long rope; otherwise the provider's
-    transport may ask for its own (self-hosted vision runs minutes on CPU and
-    cannot rack up a bill by being slow); default 60s."""
+    transport may ask for its own; default 60s."""
     if capability == "chat:deep":
         return _DEEP_CALL_TIMEOUT_S
     model = model_for(provider, capability) if provider else None
@@ -201,11 +199,6 @@ class ChatOutcome:
     # The EXACT model that answered when it says more than `model` (the routing
     # name) does — see providers/model_identity.py. None when they are the same.
     model_served: str | None = None
-    # Vision extras: populated only by the self-hosted `local` provider, which
-    # classifies the image on the same pass; `text` keeps its meaning for EVERY
-    # provider so a mid-chain fallback cannot change the response shape.
-    vision_type: str | None = None
-    vision_format: str | None = None
     tool_calls: list[dict[str, Any]] | None = None
     finish_reason: str | None = None
     refusal: str | None = None
@@ -367,13 +360,11 @@ async def _with_affinity(
 
 
 def _shape_chain(
-    chain: list[str], *, capability: str, paid_only: bool,
-    response_format: dict[str, Any] | None, messages: list[dict[str, Any]],
+    chain: list[str], *, response_format: dict[str, Any] | None, messages: list[dict[str, Any]],
     at: datetime | None,
 ) -> list[str]:
-    """Order the capability chain for this request (free-first walk, JSON
-    reliability, deepseek savings)."""
-    chain = free_first_walk(capability, chain, paid_only=paid_only)
+    """Order the capability chain for this request (JSON reliability, deepseek
+    savings)."""
     # JSON requests: JSON-reliable providers first, incapable ones dropped — cuts
     # InvalidJSON at the source, not after the wasted call.
     if _wants_json(response_format):
@@ -400,7 +391,6 @@ def _chat_outcome(provider: str, key_label: str, res: AttemptResult) -> ChatOutc
         key_label=key_label, request_id=res.usage_id or 0,
         cache_read_tokens=meta.get("cache_read_tokens", 0),
         cache_write_tokens=meta.get("cache_write_tokens", 0),
-        vision_type=meta.get("vision_type"), vision_format=meta.get("vision_format"),
         tool_calls=meta.get("tool_calls"), finish_reason=meta.get("finish_reason"),
         refusal=meta.get("refusal"),
     )
@@ -477,8 +467,7 @@ async def run_chat(
         wanted = await _size_filtered([t.provider for t in targets], est_tokens, capability)
         steps = _pinned_steps([t for t in targets if t.provider in wanted], paid_only=paid_only)
     else:
-        chain = _shape_chain(chain_for(capability), capability=capability,
-                             paid_only=paid_only, response_format=response_format,
+        chain = _shape_chain(chain_for(capability), response_format=response_format,
                              messages=messages, at=at)
         if tools:
             chain = [p for p in chain if p in TOOL_PROVIDERS
