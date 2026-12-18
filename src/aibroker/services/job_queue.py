@@ -46,7 +46,6 @@ from aibroker.db.resilience import retry_stale_statement
 from aibroker.providers.catalog import UnknownModel
 from aibroker.routing.chains import has_paid_tail
 from aibroker.routing.key_tier import normalize as normalize_key_tier
-from aibroker.routing.queues import may_use
 from aibroker.services import route_queues, speech_jobs, subscription_primary
 from aibroker.services.attempt import PaidCall, paid_call
 from aibroker.services.deep_jobs import AUDIO_FIELD, JOBS_CHANNEL, _finish
@@ -567,20 +566,17 @@ _QUEUE_NO_RETRY_DEADLINE_MS = 60_000
 
 async def _job_queue_version(row: DeepJobRow, req: dict[str, Any]):
     """(queue version, error): the route queue the job runs on — `request.queue` for a
-    `?queue=` job, the system queue of a chat:fast / chat:smart job, else None. A `?queue=`
-    job is checked again here, FRESH (no cache): the queue may have been changed, retired or
-    taken away from the project since the submit. A queue that cannot be read now raises
-    route_queues.QueueUnavailable (the caller requeues the job)."""
+    `?queue=` job reads its queue FRESH here (no cache), so it runs the version active now.
+    A queue that cannot be read now raises route_queues.QueueUnavailable (the caller requeues
+    the job)."""
     name = req.get("queue")
     if not name:
         return await route_queues.for_capability(row.capability), None
     if not get_settings().ROUTE_QUEUES_ENABLED:
         return None, "route queues are switched off (ROUTE_QUEUES_ENABLED)"
     queue = await route_queues.resolve(name, fresh=True)
-    if queue is None or not may_use(queue, row.project_id):
+    if queue is None:
         return None, f"unknown route queue {name!r}"
-    if queue.capability != row.capability:
-        return None, f"route queue {name!r} now serves {queue.capability}, not {row.capability}"
     return queue, None
 
 

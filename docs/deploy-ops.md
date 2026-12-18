@@ -375,7 +375,7 @@ docker exec -i aibroker-postgres psql -v ON_ERROR_STOP=1 -U aibroker aibroker \
 
 ### Route queues: migrations 039-040 (2026-12-18)
 
-Migration 039 (`039_route_queues.sql`) creates `route_queues` (name, kind, `active_version`, `owner_project_id`: NULL = shared).
+Migration 039 (`039_route_queues.sql`) creates `route_queues` (name, kind, `active_version`, `owner_project_id`: NULL = shared; stored for the console (B2), not enforced in B1).
 Migration 040 (`040_route_queue_versions.sql`) creates `route_queue_versions` (one row per version: steps as
 JSONB, `deadline_ms`, `max_concurrency`, `json_required`, `data_policy`, status draft / active / retired).
 Both are new tables that nothing else reads; both are idempotent. Numbers 036-038 are reserved by open PRs.

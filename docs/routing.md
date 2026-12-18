@@ -2325,7 +2325,7 @@ version). `services/route_queues.py` reads and runs them: `resolve(name, fresh=)
 cached at submit, read fresh by the worker; `QueueUnavailable` when a non-system queue cannot be read
 at that moment), `for_capability` (the system queue of `chat:fast` / `chat:smart`), `clear_cache`,
 `queue_slot(queue, deadline_at)` (the concurrency lease) and `route_payload` (the `route` object of a job).
-`routing/queues.py` also has `may_use` (project binding). `services/job_queue.py` `_walk_on_queue` runs
+`services/job_queue.py` `_walk_on_queue` runs
 the walk under the lease and under the one deadline.
 `services/llm_service.py` `run_chat(queue=, trace=, deadline_at=)` walks a queue; `routes/proxy.py` and
 `services/job_queue.py` take `queue=` on submit and set `route` on the job.
@@ -2360,24 +2360,20 @@ holder's own expiry in Redis server time. `lease_acquire` (`routing/shared_state
 another holder took. A worker that dies holding a lease frees it when its own lease expires (remaining
 deadline + 30 s). With Redis off or failing, leases are kept per process.
 
-**Project binding.** `owner_project_id` set = only that project may use the queue (`may_use`); another
-project gets the same `404` as for an unknown queue at submit, so existence is not disclosed. NULL =
-shared. The worker applies the same check on its fresh read.
+**Owner.** `owner_project_id` is stored for the console (B2) and is not enforced in B1: any project with the lane's scope may submit to any queue, and the worker does not check it either. NULL = shared.
 
 **Rules checked on read.** A version is refused when any rule fails: name pattern (lowercase, digits,
 `.`, `_`, `-`, at most 64), capability in the job lanes except `chat:deep`, steps 1..5, steps 2-3
 distinct providers, models that serve the capability, JSON-capable providers when `json_required`,
 `timeout_ms` at least 200, and sum(`timeout_ms`) at most `deadline_ms`. `hedge_after_ms` is refused
-(not executed yet). A version with `data_policy` other than `personal_ok`, or with `budget_usd_day` set, is refused ("not enforced yet"): the walk does not execute them yet. Subscription steps (`codex-sub`, `claude-sub`) are refused for now (not executed by
+(not executed yet). `data_policy` and `budget_usd_day` are stored but not enforced by the B1 walk. Subscription steps (`codex-sub`, `claude-sub`) are refused for now (not executed by
 queues until the subscription chain is wired in after PR #267), and a subscription step may never lead
 a queue with a deadline under 30 s. A refused active row makes a non-system queue unknown; a system
 queue falls back to its built-in version (logged as an error).
 
 **Tables and rollout.** Migration 039 creates `route_queues`, migration 040 `route_queue_versions`
 (036-038 are reserved by open PRs). Apply both before deploying the code; see
-[deploy-ops.md](deploy-ops.md#route-queues-migrations-039-040-2026-12-18). Submit reads are cached for 10 s per process. The worker reads the queue fresh before each walk, so a
-queue revoked from the project, retired, or changed since the submit fails the job (`unknown route queue`,
-or `now serves X`). A read error serves the built-in version of a system queue; for any other queue,
+[deploy-ops.md](deploy-ops.md#route-queues-migrations-039-040-2026-12-18). Submit reads are cached for 10 s per process. The worker reads the queue fresh before each walk and runs the version active now; a retired or unknown queue fails the job (`unknown route queue`). A read error serves the built-in version of a system queue; for any other queue,
 submit answers 404 and the worker requeues the job (`QueueUnavailable`), never running it on a guess. `ROUTE_QUEUES_ENABLED` (default `true`) turns the feature off: `queue=` answers `503` and
 capability calls never read the tables. A read error on a system queue also runs built-in version 0
 (the route before this feature).

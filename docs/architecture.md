@@ -169,7 +169,7 @@ services/attempt.py        ONE key attempt: reserve → decrypt → call → rel
   ├─ providers/provider_errors.py  sign tables (scoped signs come from the specs) + verdicts
   ├─ providers/public_errors.py    client-facing text of a failed provider call (scrubbed; full text stays in the log)
   ├─ routing/chains.py             capability → provider ORDER + scope (policy)
-  ├─ routing/queues.py             route queues: QueueVersion / QueueStep, problems + validated (rules, policy only; `may_use` for project binding)
+  ├─ routing/queues.py             route queues: QueueVersion / QueueStep, problems + validated (rules, policy only)
   ├─ services/route_queues.py      route queues at run time: resolve (submit cache; the worker reads fresh and gets QueueUnavailable on a read error), queue_slot (Redis leases via lease_acquire / lease_release), route_payload; tables in db/queue_models.py (RouteQueueRow, RouteQueueVersionRow)
   ├─ routing/selector.py           key pick (SKIP LOCKED), record_usage, only_key_id
   ├─ routing/affinity.py           key pin + route pin (shared_state, fail-open)

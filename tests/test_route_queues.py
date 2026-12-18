@@ -257,10 +257,10 @@ async def test_submit_checks_queue_capability_and_model(monkeypatch):
     from aibroker.routes.proxy import _queue_capability
 
     await _store("agent.triage", [{"provider": "groq", "timeout_ms": 1000}])
-    assert await _queue_capability("agent.triage", None, None, 1) == "chat:fast"
-    assert await _queue_capability("chat-smart", None, None, 1) == "chat:smart"
-    for args, code in [(("nope", None, None, 1), 404), (("agent.triage", "chat:smart", None, 1), 400),
-                       (("agent.triage", None, "gemini-3.1-flash-lite", 1), 400)]:
+    assert await _queue_capability("agent.triage", None, None) == "chat:fast"
+    assert await _queue_capability("chat-smart", None, None) == "chat:smart"
+    for args, code in [(("nope", None, None), 404), (("agent.triage", "chat:smart", None), 400),
+                       (("agent.triage", None, "gemini-3.1-flash-lite"), 400)]:
         with pytest.raises(HTTPException) as e:
             await _queue_capability(*args)
         assert e.value.status_code == code
@@ -302,12 +302,6 @@ async def test_http_submit_on_queue_stores_it_and_poll_returns_route():
 
 
 # ─── edge branches ──────────────────────────────────────────────────────────
-
-
-def test_rules_refuse_policies_that_are_not_enforced():
-    found = " | ".join(problems(_three_steps(data_policy="no_personal", budget_usd_day=1.0)))
-    assert "data_policy no_personal is not enforced yet" in found
-    assert "budget_usd_day is not enforced yet" in found
 
 
 def test_rules_report_every_header_problem():
@@ -415,39 +409,6 @@ async def test_job_queue_resolves_the_queue_of_a_job(monkeypatch):
 
 
 # ─── review fixes: project binding, one deadline, flag-off / read-error parity ─
-
-
-async def _store_owned(name: str, owner: int) -> None:
-    async with get_session() as s:
-        s.add(RouteQueueRow(name=name, kind="agent", active_version=1, owner_project_id=owner))
-        await s.flush()
-        s.add(RouteQueueVersionRow(name=name, version=1, status="active", capability="chat:fast",
-                                   steps=[{"provider": "groq", "timeout_ms": 1000}],
-                                   deadline_ms=5000))
-
-
-async def test_owned_queue_is_unknown_to_other_projects_at_submit_and_on_worker(monkeypatch):
-    from aibroker.db.models import ProjectRow
-    from aibroker.routes.proxy import _queue_capability
-    from aibroker.services import job_queue
-
-    async with get_session() as s:
-        s.add(ProjectRow(id=41, name="owner41", project_key_hash="h41", project_key_prefix="p41",
-                         allowed_scopes=["llm:chat"], is_active=True, notes=""))
-    await _store_owned("agent.private", 41)
-    assert await _queue_capability("agent.private", None, None, 41) == "chat:fast"
-    with pytest.raises(HTTPException) as e:
-        await _queue_capability("agent.private", None, None, 42)
-    assert e.value.status_code == 404
-    req = {"queue": "agent.private"}
-    assert (await job_queue._job_queue_version(SimpleNamespace(capability="chat:fast",
-                                                               project_id=41), req))[1] is None
-    # Revoked after the submit: the worker's fresh read refuses it, the cache is not consulted.
-    async with get_session() as s:
-        (await s.get(RouteQueueRow, "agent.private")).owner_project_id = 99
-    error = (await job_queue._job_queue_version(SimpleNamespace(capability="chat:fast",
-                                                                project_id=41), req))[1]
-    assert error == "unknown route queue 'agent.private'"
 
 
 async def test_worker_requeues_when_a_queue_cannot_be_read(monkeypatch):
