@@ -22,7 +22,7 @@ from aibroker.providers.adapters import ProviderAdapter
 
 JsonReliability = Literal["reliable", "unreliable", "incapable"]
 Pricing = Literal["litellm", "override", "per_minute", "free", "local", "subscription"]
-AuthStyle = Literal["bearer", "anthropic", "gemini", "gemini_key"]
+AuthStyle = Literal["bearer", "anthropic", "gemini", "gemini_key", "elevenlabs"]
 
 DEFAULT_COOLDOWN_S = 300
 DEFAULT_MAX_KEYS = 5
@@ -87,6 +87,8 @@ class ProbeSpec:
             headers = {"content-type": "application/json", "x-goog-api-key": key}
         elif self.auth == "gemini_key":
             headers = {"x-goog-api-key": key}      # key in a header, never the URL
+        elif self.auth == "elevenlabs":
+            headers = {"xi-api-key": key}
         else:
             headers = {"Authorization": f"Bearer {key}", "content-type": "application/json"}
         method = "POST" if self.body is not None else "GET"

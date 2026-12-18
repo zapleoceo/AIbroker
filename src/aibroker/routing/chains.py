@@ -75,8 +75,8 @@ CAPABILITY_CHAINS: dict[Capability, list[str]] = {
     "embedding": ["voyage", "cohere"],
     # Typed decisions: OpenRouter is the only host, PAID keys only (see run_decision).
     "decision": ["openrouter"],
-    # Text-to-speech: Gemini TTS on PAID keys only (see run_speech).
-    "speech": ["gemini"],
+    # Text-to-speech: Gemini TTS, then ElevenLabs, PAID keys only (see run_speech).
+    "speech": ["gemini", "elevenlabs"],
     # Real-time speech-to-speech (phone calls): Gemini Live, PAID keys only (see run_live).
     "live": ["gemini"],
     # Short video clips: Gemini Omni Flash, PAID keys only, async job (see run_video).

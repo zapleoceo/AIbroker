@@ -11,6 +11,7 @@ from aibroker.providers.provider_specs import (
     cloudflare,
     cohere,
     deepseek,
+    elevenlabs,
     gemini,
     groq,
     heygen,
@@ -43,3 +44,4 @@ register(anthropic.SPEC)
 register(openai.SPEC)
 register(vivix.SPEC)
 register(heygen.SPEC)
+register(elevenlabs.SPEC)

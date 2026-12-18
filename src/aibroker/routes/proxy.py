@@ -54,6 +54,7 @@ from aibroker.config import get_settings
 from aibroker.providers import catalog
 from aibroker.providers.catalog import UnknownModel
 from aibroker.providers.decisions import DecisionRequestInvalid, validate_questions
+from aibroker.providers.elevenlabs_tts import is_elevenlabs_voice
 from aibroker.providers.gemini_tts import is_replicated_voice
 from aibroker.providers.gemini_video import VIDEO_MAX_S, VIDEO_MIN_S, VideoRequest
 from aibroker.providers.job_contract import (
@@ -502,8 +503,10 @@ SPEECH_MAX_CHARS = 5000
 
 class SpeechRequest(BaseModel):
     text: str = Field(min_length=1, max_length=SPEECH_MAX_CHARS)
-    voice: str = Field("Kore", description="Gemini prebuilt voice name, e.g. Kore, Aoede, or a "
-                                            "replicated voice id of the project (voice_…).")
+    voice: str = Field("Kore", description="Gemini prebuilt voice name, e.g. Kore, Aoede, a "
+                                            "replicated voice id of the project (voice_…), or "
+                                            "an ElevenLabs voice (elevenlabs:<voice_id>, "
+                                            "/v1/speech only).")
     style: str | None = Field(None, max_length=300,
                               description="Delivery hint, e.g. 'warmly, calm pace'.")
     model: str | None = Field(None, description="override the lane model "
@@ -527,8 +530,9 @@ class SpeechRequest(BaseModel):
     @field_validator("voice")
     @classmethod
     def _known_voice(_cls, v: str) -> str:
-        if v not in SPEECH_VOICES and not is_replicated_voice(v):
-            raise ValueError(f"unknown voice {v!r}; a replicated voice id (voice_…) or one of: "
+        if v not in SPEECH_VOICES and not is_replicated_voice(v) and not is_elevenlabs_voice(v):
+            raise ValueError(f"unknown voice {v!r}; a replicated voice id (voice_…), "
+                             f"elevenlabs:<voice_id>, or one of: "
                              f"{', '.join(sorted(SPEECH_VOICES))}")
         return v
 
@@ -569,7 +573,7 @@ async def speech_endpoint(
     if outcome is None:
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail="no paid gemini key carries llm:speech",
+            detail="no paid speech key carries llm:speech",
         )
     return SpeechResponse(
         audio_base64=base64.b64encode(outcome.audio).decode(), mime_type=outcome.mime_type,
@@ -579,6 +583,14 @@ async def speech_endpoint(
         cost_usd=outcome.cost_usd, latency_ms=outcome.latency_ms,
         key_label=outcome.key_label, request_id=outcome.request_id,
     )
+
+
+def gemini_only_speech(body: SpeechRequest) -> None:
+    """Queued and streamed speech run on Gemini TTS only: an ElevenLabs voice or pin is a 4xx
+    there, never a job or stream that cannot be served."""
+    if is_elevenlabs_voice(body.voice):
+        raise HTTPException(422, "ElevenLabs voices are served by POST /v1/speech only")
+    _validate_pin(body.model, "speech", ["gemini"])
 
 
 # ─── chat:deep — async job API (see services/deep_jobs.py for why) ─────────
@@ -1025,7 +1037,7 @@ async def speech_job_submit(
     if not get_settings().ASYNC_SPEECH_ADMISSION_ENABLED:
         raise HTTPException(503, "speech admission disabled", headers=_SPEECH_PRIVATE)
     key = _speech_key(idempotency_key)
-    _validate_pin(body.model, "speech")
+    gemini_only_speech(body)
     if speech_jobs._queued_speech_model(body.model) is None:
         raise HTTPException(400 if body.model else 503, "unsupported queued speech model",
                             headers=_SPEECH_PRIVATE)

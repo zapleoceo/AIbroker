@@ -210,7 +210,7 @@ routing name in the tooltip.
 
 ## Gemini text-to-speech (speech, 2026-11-11)
 
-`gemini` is the only provider in the `speech` chain. Default model `gemini/gemini-3.8-flash-tts`, the newest non-preview TTS model in the `ListModels` of our keys on 2026-11-11; `gemini/gemini-3.8-flash-lite-tts` is pinnable with `model` as the cheaper option. Transport `gemini_tts` (`providers/gemini_tts.py`, raw HTTP, not LiteLLM): `generateContent` with `responseModalities: ["AUDIO"]` and `speechConfig.voiceConfig.prebuiltVoiceConfig.voiceName` for a prebuilt voice, or `speechConfig.voiceConfig.voice` for a replicated (cloned) voice id `voice_…` (`voice_config` / `is_replicated_voice` in the transport); the output is WAV, 24 kHz mono 16-bit PCM (verified live 2026-11-11). Paid keys only; the decision is recorded in [history/provider-choices.md](history/provider-choices.md). An answered reply with no audio books the usage Google reported, else `$0`.
+`gemini` leads the `speech` chain; `elevenlabs` is its paid fallback (see the next section). Default Gemini model `gemini/gemini-3.8-flash-tts`, the newest non-preview TTS model in the `ListModels` of our keys on 2026-11-11; `gemini/gemini-3.8-flash-lite-tts` is pinnable with `model` as the cheaper option. Transport `gemini_tts` (`providers/gemini_tts.py`, raw HTTP, not LiteLLM): `generateContent` with `responseModalities: ["AUDIO"]` and `speechConfig.voiceConfig.prebuiltVoiceConfig.voiceName` for a prebuilt voice, or `speechConfig.voiceConfig.voice` for a replicated (cloned) voice id `voice_…` (`voice_config` / `is_replicated_voice` in the transport); the output is WAV, 24 kHz mono 16-bit PCM (verified live 2026-11-11). Paid keys only; the decision is recorded in [history/provider-choices.md](history/provider-choices.md). An answered reply with no audio books the usage Google reported, else `$0`.
 
 Queued speech (`/v1/speech/jobs`) treats a direct Google HTTP refusal (400, 401, 402, 403, 404,
 413, 422, 429) as unbilled: the attempt books $0, applies the ordinary key penalty and the job
@@ -218,6 +218,30 @@ ends with `speech_request_refused`, with no retry on another key. Other failures
 hold; see [api.md](api.md). Synchronous `/v1/speech` and the stream are unchanged.
 
 **Not live until the owner approves** (not part of the code change): add scope `llm:speech` to the paid gemini key labelled `demoniwwwe` and to the consuming project (SIM), optionally with a daily cost cap on that key. Until then `/v1/speech` returns `503`.
+
+## ElevenLabs text-to-speech (speech fallback, 2026-12-18)
+
+Owner request 2026-12-18: add ElevenLabs to the Broker with keys added from the console.
+`elevenlabs` (`provider_specs/elevenlabs.py`, `paid=True`) is the second provider of the
+`speech` chain. `run_speech` walks the chain in order: Gemini paid keys first, then ElevenLabs paid
+keys, when Gemini has no usable key or every Gemini key failed. A spent budget stops the walk.
+
+* Models: `elevenlabs/eleven_multilingual_v2` (default), `elevenlabs/eleven_v3` and
+  `elevenlabs/eleven_flash_v2_5` (pins). All three speak Russian.
+* Transport `elevenlabs_tts` (`providers/elevenlabs_tts.py`, `ElevenLabsTtsTransport`, raw HTTP):
+  `POST https://api.elevenlabs.io/v1/text-to-speech/{voice_id}?output_format=mp3_44100_128`,
+  header `xi-api-key`, body `{text, model_id}`. The reply is MP3 (`audio/mpeg`). `style` is not sent.
+* Voice: `elevenlabs:<voice_id>` (`ELEVENLABS_VOICE`, `is_elevenlabs_voice`) names a library voice and
+  skips Gemini. A Gemini voice name is spoken by `ELEVENLABS_DEFAULT_VOICE_ID` (`voice_id`).
+* Cost: ElevenLabs bills characters. The call books `len(text)` as `tokens_in`, priced per million
+  characters (`elevenlabs_cost`, `estimate_elevenlabs_cost`); see [pricing.md](pricing.md).
+* Errors keep the HTTP status (`unbilled_rejection` for refusals). A 401 `quota_exceeded` cools the key
+  to the next month (`monthly_signs`); `invalid_api_key` marks it dead.
+* Probe: `GET /v1/user/subscription` with auth style `elevenlabs` (free, reports the character quota).
+* Queued (`/v1/speech/jobs`) and streamed (`/v1/speech/stream`) speech stay Gemini-only:
+  `gemini_only_speech` answers `422` for an ElevenLabs voice and `400` for an ElevenLabs pin.
+
+Activation: add an ElevenLabs key with tier `paid` and scope `llm:speech` in the console.
 
 ## Gemini Live (live, 2026-11-13)
 

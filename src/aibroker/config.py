@@ -82,6 +82,10 @@ class Settings(BaseSettings):
     GEMINI_ASR_TIMEOUT_S: float = 60.0
     # Gemini TTS (/v1/speech): a voice note of a few sentences renders in ~3-10 s.
     GEMINI_TTS_TIMEOUT_S: float = 60.0
+    # ElevenLabs TTS, the speech lane's fallback after Gemini. A request voice that is a
+    # Gemini name is spoken by this premade voice; `elevenlabs:<voice_id>` picks one.
+    ELEVENLABS_TTS_TIMEOUT_S: float = 60.0
+    ELEVENLABS_DEFAULT_VOICE_ID: str = "JBFqnCBsd6RMkjVDRZzb"
     # POST /v1/voice/reply (SIM's cloned voice in calls): off until it is released on purpose,
     # so the route answers 404 and nothing is spent (Dot #9631).
     VOICE_REPLY_ENABLED: bool = False

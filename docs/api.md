@@ -809,7 +809,7 @@ returns a `DecisionOutcome` (answers, cost, latency, key label).
 
 Synchronous text → audio. Gemini TTS: `gemini/gemini-3.8-flash-tts` (default), called raw over
 `generateContent` with `responseModalities: ["AUDIO"]` and one of the 30 Gemini prebuilt voices or a replicated voice id. Chain:
-`gemini` only (`chains.CAPABILITY_CHAINS["speech"]`). Scope `llm:speech`.
+`gemini`, then `elevenlabs` (`chains.CAPABILITY_CHAINS["speech"]`, 2026-12-18). Scope `llm:speech`. The response `provider` and `mime_type` tell which one answered (`audio/wav` from Gemini, `audio/mpeg` from ElevenLabs).
 
 ```json
 POST /v1/speech
@@ -818,9 +818,9 @@ POST /v1/speech
 ```
 
 - `text` (required): 1–5000 characters, not blank.
-- `voice`: one of the 30 prebuilt voices (`SPEECH_VOICES` in `routes/proxy.py`), default `Kore`; or a replicated (cloned) voice id `voice_…` (`voice_[a-z0-9]{4,64}`, e.g. `voice_o5dxpbotuar3`), sent as `voiceConfig.voice`. The replicated voice is created once outside the Broker (Google `POST /v1beta/voices`); it works on the TTS models from paid tier 1 and expires one year after last use. An unknown voice is `422`.
+- `voice`: one of the 30 prebuilt voices (`SPEECH_VOICES` in `routes/proxy.py`), default `Kore`; or a replicated (cloned) voice id `voice_…` (`voice_[a-z0-9]{4,64}`, e.g. `voice_o5dxpbotuar3`), sent as `voiceConfig.voice`. The replicated voice is created once outside the Broker (Google `POST /v1beta/voices`); it works on the TTS models from paid tier 1 and expires one year after last use. An ElevenLabs voice is `elevenlabs:<voice_id>` (20 letters/digits); it is served by ElevenLabs only and only on `/v1/speech`. A Gemini voice name falls back to the default ElevenLabs voice when ElevenLabs answers. An unknown voice is `422`.
 - `style` (optional): a delivery hint of at most 300 characters, sent to the model as `style: text`.
-- `model` (optional): a pin, as for the other lanes. Must be a speech model: `gemini/gemini-3.8-flash-tts` or the cheaper `gemini/gemini-3.8-flash-lite-tts`; a pin to a model that does not serve speech is `400`.
+- `model` (optional): a pin, as for the other lanes. Must be a speech model: `gemini/gemini-3.8-flash-tts` or the cheaper `gemini/gemini-3.8-flash-lite-tts`; ElevenLabs pins: `elevenlabs/eleven_multilingual_v2`, `elevenlabs/eleven_v3`, `elevenlabs/eleven_flash_v2_5` (`/v1/speech` only). A pin to a model that does not serve speech is `400`.
 - `workflow` (optional): the usual tag.
 
 Response: `{audio_base64, mime_type, voice, audio_s, provider, model, model_served, tokens_in, tokens_out,
@@ -828,11 +828,11 @@ cost_usd, latency_ms, key_label, request_id}`. `mime_type` is `audio/wav` (24 kH
 live 2026-11-11); `audio_s` is the duration in seconds.
 
 - **`key_tier`** (optional): `auto` or `paid`; `free` is `422` because speech runs on paid keys only. See [Key tier](#key-tier-2026-11-21). `/v1/speech/jobs` takes the same field.
-- **Paid keys only.** The lane rotates gemini keys with `tier='paid'` and scope `llm:speech` (`run_speech`). A free key is never picked.
+- **Paid keys only.** The lane rotates gemini keys, then elevenlabs keys, with `tier='paid'` and scope `llm:speech` (`run_speech`). A free key is never picked.
 - **Caps apply.** The reservation goes through `run_attempt` like the other lanes. A spent project or global daily cap returns `502` with the cap message (not `503`).
 - **Price.** `gemini-3.8-flash-tts`: $0.50 per million text tokens in, $9.00 per million audio tokens out (25 audio tokens per second, about $0.0135 per minute of speech). Google list price through 2026-12-31; it doubles from 2027-01-01. The lite model is $0.50 / $6.00 per million (about $0.009 per minute). See [pricing.md](pricing.md).
 - **No audio.** A `200` reply with no audio (blocked or empty) is a failed attempt. If Google reported `usageMetadata`, that attempt books the reported tokens and their cost (the same price as a successful call); without it, `$0`.
-- **Timeout.** `GEMINI_TTS_TIMEOUT_S` (default 60 s).
+- **Timeout.** `GEMINI_TTS_TIMEOUT_S` (default 60 s); `ELEVENLABS_TTS_TIMEOUT_S` (default 60 s) for the ElevenLabs call.
 - **Bad key.** Only a 400 whose JSON body has `error.details[].reason` `API_KEY_INVALID` marks the key as bad (expired keys too); the walk then tries the next paid key. Other HTTP 400 responses are not read as a bad key.
 - **Errors.** `403` without `llm:speech`; `422` invalid body or unknown voice; `400` pinned model that does not serve speech; `503` no paid key carries `llm:speech`; `502` every key failed, or a spent cap.
 
