@@ -147,3 +147,34 @@ async def set_saturated(ids: frozenset[int], ttl: float) -> None:
         await client.setex(_SAT_KEY, max(1, int(ttl)), json.dumps(sorted(ids)))
     except Exception as e:
         _trip(e)
+
+
+async def slot_acquire(key: str, limit: int, ttl_s: float) -> bool | None:
+    """Take one of `limit` shared slots under `key` (a counter with a TTL safety net, so a
+    worker that died holding a slot frees it after `ttl_s`). True = taken, False = full,
+    None = store disabled (caller falls back to its in-process counter)."""
+    client = _get_client()
+    if client is None:
+        return None
+    try:
+        taken = await client.incr(key)
+        await client.expire(key, max(1, int(ttl_s)))
+        if taken > limit:
+            await client.decr(key)
+            return False
+        return True
+    except Exception as e:
+        _trip(e)
+        return None
+
+
+async def slot_release(key: str) -> None:
+    """Give back a slot taken by slot_acquire; never below zero."""
+    client = _get_client()
+    if client is None:
+        return
+    try:
+        if await client.decr(key) < 0:
+            await client.set(key, 0)
+    except Exception as e:
+        _trip(e)

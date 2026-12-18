@@ -80,7 +80,7 @@ from aibroker.providers.vivix_inputs import VivixJobRequest
 from aibroker.routes.jobs_control import idempotency_conflict, known_job_id
 from aibroker.routing import chain_for, pin_chain_for, scope_for
 from aibroker.routing.key_tier import KeyTier, paid_lane
-from aibroker.services import job_wait, speech_jobs, transcription_jobs
+from aibroker.services import job_wait, route_queues, speech_jobs, transcription_jobs
 from aibroker.services.deep_jobs import (
     AUDIO_FIELD,
     VIDEO_MCP_WORKFLOW,
@@ -675,6 +675,9 @@ class DeepJobResponse(BaseModel):
     tool_calls: list[dict[str, Any]] | None = None
     finish_reason: str | None = None
     refusal: str | None = None
+    route: dict[str, Any] | None = Field(
+        None, description="chat jobs: {queue, version, steps: [{provider, model, ms, outcome}], "
+                          "chosen} — the route queue that ran and every step tried")
     files: list[dict[str, Any]] | None = None
     video_base64: str | None = Field(
         None, description="video jobs only: the finished clip (base64); `text` stays null")
@@ -835,7 +838,7 @@ def _job_response(row: Any, files: Any = _SYNC_FILES) -> DeepJobResponse:
         return DeepJobResponse(job_id=row.id, status="error", error=row.error_message,
                                requested_model=requested_model, account_id=account_id,
                                evidence=_job_evidence(row.result_meta or {}, request, "failed"),
-                               **tags)
+                               route=meta.get("route"), **tags)
     if row.status == "cancelled":
         return DeepJobResponse(job_id=row.id, status="cancelled",
                                requested_model=requested_model, account_id=account_id,
@@ -883,7 +886,7 @@ def _job_response(row: Any, files: Any = _SYNC_FILES) -> DeepJobResponse:
         vision_type=meta.get("vision_type"),
         vision_format=meta.get("vision_format"),
         tool_calls=meta.get("tool_calls"), finish_reason=meta.get("finish_reason"),
-        refusal=meta.get("refusal"),
+        refusal=meta.get("refusal"), route=meta.get("route"),
         files=live_files(meta.get("files")) if files is _SYNC_FILES else files,
         **tags,
     )
@@ -939,7 +942,7 @@ class JobSubmitResponse(BaseModel):
     labels: dict[str, str] | None = None
 
 
-def _client_request(body: ChatRequest) -> dict[str, Any]:
+def _client_request(body: ChatRequest, queue: str | None = None) -> dict[str, Any]:
     """The client payload as the plain path stores it (== the plain payload_hash input). Subscription
     jobs hash THIS too, with or without an Idempotency-Key: the broker-picked account must neither
     cause a 409 nor let one request run twice past the in-flight dedup."""
@@ -953,7 +956,9 @@ def _client_request(body: ChatRequest) -> dict[str, Any]:
                 **({"terminal_tools": body.terminal_tools} if body.terminal_tools else {})}
                if body.tools else {}) | ({"no_shell": True} if body.no_shell else {})
         # only when not "auto", so payload hashes of existing clients do not change
-        | ({"key_tier": body.key_tier} if body.key_tier != "auto" else {}))
+        | ({"key_tier": body.key_tier} if body.key_tier != "auto" else {})
+        # only for `?queue=` jobs, so payload hashes of capability jobs do not change
+        | ({"queue": queue} if queue else {}))
 
 
 async def _replay(ctx: ProjectCtx, job_id: int) -> JSONResponse:
@@ -1088,6 +1093,22 @@ async def speech_job_result(job_id: int, ctx: ProjectCtx = Depends(require_proje
     })
 
 
+async def _queue_capability(name: str, capability: str | None, model: str | None) -> str:
+    """The lane of route queue `name` for a `?queue=` submit; HTTP errors for a switched-off
+    feature, an unknown queue, a conflicting `capability` or a model pin."""
+    if not get_settings().ROUTE_QUEUES_ENABLED:
+        raise HTTPException(503, "route queues are switched off")
+    version = await route_queues.resolve(name)
+    if version is None:
+        raise HTTPException(404, f"unknown route queue {name!r}")
+    if capability is not None and capability != version.capability:
+        raise HTTPException(400, f"queue {name!r} serves {version.capability}, "
+                                 f"not capability={capability}")
+    if model:
+        raise HTTPException(400, "model and queue are exclusive: the queue chooses the models")
+    return version.capability
+
+
 @router.post("/jobs", response_model=JobSubmitResponse, status_code=status.HTTP_202_ACCEPTED,
              responses={200: {"model": DeepJobResponse,
                               "description": "Idempotent-Replay: same Idempotency-Key + payload"},
@@ -1095,7 +1116,8 @@ async def speech_job_result(job_id: int, ctx: ProjectCtx = Depends(require_proje
 async def jobs_submit(
     body: ChatRequest,
     response: Response,
-    capability: str = Query("chat:fast"),
+    capability: str | None = Query(None, description="chat lane; default chat:fast"),
+    queue: str | None = Query(None, description="route queue name (replaces `capability`)"),
     idempotency_key: Annotated[str | None, Header(
         description="<=128 chars [A-Za-z0-9._:-]; same key + payload returns the same job")] = None,
     x_trace_id: Annotated[str | None, Header(description="alternative to body `trace_id`")] = None,
@@ -1103,7 +1125,12 @@ async def jobs_submit(
 ) -> JobSubmitResponse | JSONResponse:
     """Submit any chat `capability` as an async job. Returns a job_id
     immediately — poll GET /v1/jobs/{job_id}. Takes the same body shape as the
-    removed sync chat (incl. response_format), but never holds the connection."""
+    removed sync chat (incl. response_format), but never holds the connection.
+    `queue=<name>` runs the job on a route queue (routing/queues.py) instead: the queue fixes
+    the lane and the models, so `model` is refused and `capability`, if given, must match."""
+    if queue is not None:
+        capability = await _queue_capability(queue, capability, body.model)
+    capability = capability or "chat:fast"
     if capability not in _JOB_CAPABILITIES:
         raise HTTPException(
             400,
@@ -1120,7 +1147,7 @@ async def jobs_submit(
         raise HTTPException(422, str(exc)) from exc
     priority = resolve_priority(body.priority, body.labels)
     subscription = subscription_model(body.model)
-    client_hash = (payload_hash(ctx.project.id, capability, _client_request(body))
+    client_hash = (payload_hash(ctx.project.id, capability, _client_request(body, queue))
                    if idempotency_key or subscription else None)
     if body.no_shell and subscription is None:
         raise HTTPException(400, "unsupported_for_subscription_model: no_shell")
@@ -1216,7 +1243,8 @@ async def jobs_submit(
             extra=(({"tools": [t.model_dump(exclude_none=True) for t in body.tools],
                      "tool_choice": body.tool_choice} if body.tools else {})
                    # only when not "auto": the payload hash of existing clients is unchanged
-                   | ({"key_tier": body.key_tier} if body.key_tier != "auto" else {})) or None,
+                   | ({"key_tier": body.key_tier} if body.key_tier != "auto" else {})
+                   | ({"queue": queue} if queue else {})) or None,
             trace_id=trace_id, labels=body.labels, idempotency_key=idempotency_key,
             priority=priority, charge_request=True,
         )
