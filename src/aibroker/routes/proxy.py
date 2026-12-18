@@ -1128,6 +1128,9 @@ async def jobs_submit(
     removed sync chat (incl. response_format), but never holds the connection.
     `queue=<name>` runs the job on a route queue (routing/queues.py) instead: the queue fixes
     the lane and the models, so `model` is refused and `capability`, if given, must match."""
+    # A direct call (tests, internal callers) gets the Query() defaults themselves, not None.
+    queue = queue if isinstance(queue, str) else None
+    capability = capability if isinstance(capability, str) else None
     if queue is not None:
         capability = await _queue_capability(queue, capability, body.model)
     capability = capability or "chat:fast"
