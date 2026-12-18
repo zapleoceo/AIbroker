@@ -195,6 +195,10 @@ class Settings(BaseSettings):
     # Each model must be verified for input vision (AGENT_SUBSCRIPTION_VISION_VERIFIED_MODELS).
     # "{}" = off (straight to Gemini).
     VISION_SUBSCRIPTION: str = "{}"
+    # IANA zone the subscription CLIs print local times in (the worker containers' TZ, prod
+    # "UTC"). Codex says "try again at Dec 23rd, 2026 10:40 AM" without a zone: only with this
+    # set is such a dated reset a confirmed pause; empty = an estimate, the short backoff applies.
+    AGENT_CLI_TZ: str = ""
     AGENT_SUBSCRIPTION_CODEX_ENABLED: bool = False
     AGENT_SUBSCRIPTION_CODEX_TOOLS_ENABLED: bool = False
     AGENT_SUBSCRIPTION_CODEX_TOOLS_VERIFIED_MODELS: str = "[]"

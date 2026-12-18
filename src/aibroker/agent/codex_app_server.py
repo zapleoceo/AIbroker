@@ -19,7 +19,7 @@ from aibroker.agent.client_tools import (
     take_result,
 )
 from aibroker.agent.codex_cli import CONFIG_OVERRIDES, permission_overrides
-from aibroker.agent.parsers import classify_failure, parse_reset_at
+from aibroker.agent.parsers import classify_failure, parse_reset_at, parse_reset_estimate
 from aibroker.config import get_settings
 
 log = logging.getLogger(__name__)
@@ -129,7 +129,8 @@ def _quota_failure(error: Any) -> ev.RunFailed | None:
         return None
     return ev.RunFailed(error_class="quota_exhausted",
                         message=message[:2000] or "Codex usage limit reached",
-                        reset_at=parse_reset_at(message))
+                        reset_at=parse_reset_at(message),
+                        reset_estimate=parse_reset_estimate(message))
 
 
 def _spent(thread_usage: dict[str, Any] | None) -> list[ev.Usage]:
