@@ -447,7 +447,7 @@ For a project the owner listed in `SUBSCRIPTION_PRIMARY`, a chat job on an allow
 - `max_tokens` and `temperature` are not applied on the subscription leg, because the CLI cannot set them. A client that needs exact values on every call should not rely on this lane.
 - If the subscription fails, the same `job_id` is answered later by the normal API walk. Keep polling: the job does not fail because of the subscription error. A subscription-first run that no codex worker slot claims within 20 s (`queue_timeout_s`, the default; lane full or worker down) is timed out, and the answer comes from the API walk within about 20-30 s with the default 20 s (`queue_timeout_s` plus up to ~10 s of sweep and dispatcher delay). A project's share of the codex lane is capped too (`max_concurrent`, default 2): when that share is full, the job goes straight to the API walk without queueing. The same happens when the subscription account is known to be logged out or paused on quota (see [routing.md](routing.md#subscription-first-chat-lanes-2026-11-26)); the job is still answered, from the API walk.
 - A request that sets `key_tier` explicitly, or pins an API `model`, keeps its API path and is never sent to the subscription. Tool requests, client tool history and image input on a model without vision also stay on the API path.
-- The vision lane (2026-12-18) is separate: an unpinned `capability=vision` job tries the models in `VISION_SUBSCRIPTION` first, for every project, and needs no `llm:agent` scope or agent policy. Polling still needs `llm:vision`. See [routing.md](routing.md#vision-lane-2026-12-18).
+- The vision lane (2026-12-18) is separate: an unpinned `capability=vision` job tries the models in `VISION_SUBSCRIPTION` first, for every project, and needs `llm:vision` instead of `llm:agent`. The project still needs an allowlist entry and an agent policy entry (models and accounts) to use subscriptions; otherwise the job goes to Gemini. Polling still needs `llm:vision`. See [routing.md](routing.md#vision-lane-2026-12-18).
 
 #### Priority (migration 023)
 
@@ -525,7 +525,7 @@ field tells what actually happened:
 attempt (and before a requeued job runs), never in the middle of a provider call. A call already sent to a
 provider keeps running and **may still be billed**; cancel only prevents the next attempts. `agent:*` and
 subscription jobs reuse the agent run's own cancel (`POST /v1/agent/runs/{id}/cancel` semantics) and need the
-`llm:agent` scope (`403` otherwise; the body names the missing scope, `project lacks scope: <scope>`). A broker-routed vision run (see [routing.md](routing.md#vision-lane-2026-12-18)) needs `llm:vision` instead. A cancelled agent run polls as `status: "cancelled"` like any other job
+`llm:agent` scope (`403` otherwise; the body names the missing scope, `project lacks scope: <scope>`). A broker-routed vision run (see [routing.md](routing.md#vision-lane-2026-12-18)) needs `llm:vision` instead (cancel checks the scope only, as on master). A cancelled agent run polls as `status: "cancelled"` like any other job
 (it used to report `error: "run.cancelled"`; the run's own `GET /v1/agent/runs/{id}` status was already `cancelled`).
 
 `POST /v1/jobs/cancel` cancels **all non-terminal jobs of your project** matching exactly one selector —

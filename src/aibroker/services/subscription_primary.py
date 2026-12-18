@@ -40,11 +40,12 @@ The vision lane (owner decision 2026-12-18, replacing the self-hosted Qwen3-VL):
 (JSON) lists subscription models in order, for EVERY project, e.g.
 `{"models": ["codex-sub/gpt-6-luna", "claude-sub/claude-haiku-5-5"], "max_concurrent": 2}`.
 An unpinned vision job goes to the first listed model whose account can serve now (Codex: its one
-login; Claude: the least-loaded login that is not excluded, logged out, paused or billing-gated);
-the rotation above applies, and the API walk is Gemini free keys, then the paid key. Each model
-must be verified for input vision; no llm:agent scope, AGENT_ALLOWED_PROJECT_IDS entry or agent
-policy is needed, because the broker itself chose the route (`is_broker_vision_run`). The lane's
-share (`max_concurrent`) is global across projects.
+login; Claude: the least-loaded login of the project's policy that is not excluded, logged out,
+paused or billing-gated); the rotation above applies, and the API walk is Gemini free keys, then
+the paid key. Each model must be verified for input vision. The project needs llm:vision instead
+of llm:agent (the client asked for `vision`, `is_broker_vision_run`); the allowlist, the agent
+policy and the billing gates apply as for a chat lane (subscription_chain, broker_lane). The
+lane's share (`max_concurrent`) is global across projects.
 """
 from __future__ import annotations
 

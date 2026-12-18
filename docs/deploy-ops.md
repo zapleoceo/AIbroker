@@ -748,11 +748,11 @@ Unpinned `capability=vision` jobs try subscription models first, for every proje
 - `max_concurrent` (default 2): the vision share of subscription runs, global across projects and separate from the `SUBSCRIPTION_PRIMARY` shares.
 - `queue_timeout_s` (default 60): how long a handed-off vision run may wait for a worker slot before the job goes back to the Gemini walk.
 
-Invalid JSON logs an error and turns the lane off. The billing preflight flags still apply: `AGENT_CODEX_PAID_CONTINUATION_VERIFIED_OFF=true` for codex and `AGENT_PAID_CONTINUATION_VERIFIED_OFF=true` for the owner's claude login and `AGENT_CLAUDE2_PAID_CONTINUATION_VERIFIED_OFF=true` for `claude-2` (`docker-compose.yml` passes both to the `api` service). No `llm:agent` scope or agent policy is needed for these runs; polling still needs `llm:vision`.
+Invalid JSON logs an error and turns the lane off. The billing preflight flags still apply: `AGENT_CODEX_PAID_CONTINUATION_VERIFIED_OFF=true` for codex and `AGENT_PAID_CONTINUATION_VERIFIED_OFF=true` for the owner's claude login and `AGENT_CLAUDE2_PAID_CONTINUATION_VERIFIED_OFF=true` for `claude-2` (`docker-compose.yml` passes both to the `api` service). These runs need `llm:vision` instead of `llm:agent`. Each vision project that should use subscriptions also needs an allowlist entry and an agent policy entry (models and accounts); the others go to Gemini. Polling still needs `llm:vision`.
 
 Rollout (2026-12-18):
 
-1. Confirm the listed models are verified for input vision (`AGENT_SUBSCRIPTION_VISION_VERIFIED_MODELS`) and that their accounts are logged in.
+1. Confirm the listed models are verified for input vision (`AGENT_SUBSCRIPTION_VISION_VERIFIED_MODELS`) and that their accounts are logged in. For each vision project that should use subscriptions, add it to `AGENT_ALLOWED_PROJECT_IDS` (or enable it on the dashboard) and add a policy entry listing the vision models and accounts. Other projects go to Gemini.
 2. Add the `VISION_SUBSCRIPTION` line to `/var/www/aibroker/.env` (mode 600; no secrets in it).
 3. Deploy. The deploy's `docker compose up -d --remove-orphans` recreates `api` with the new value and removes the `aibroker-vision-local` container, which is no longer defined.
 4. Check a vision job: its `result_meta` names the route that served it, and `routing` lists the failed subscription runs (`subscription_tried`), the last failure and the skips (`skipped`). Skips are logged as `subscription-first ... skipped`.
@@ -763,7 +763,7 @@ Rollback: remove the line (or set `VISION_SUBSCRIPTION={}`) and recreate `api`. 
 
 Settings (`config.py`, server `.env`; recreate the `api` and agent worker services after a change, as for any `.env` change):
 
-- `CHAT_BATCH_SUBSCRIPTION_MODELS` (JSON list, default `"[]"` = API walk only): the subscription order for the chat:batch lane when a project's `SUBSCRIPTION_PRIMARY` entry does not list the lane, e.g. `["codex-sub/gpt-6.1-sol","claude-sub/claude-sonnet-5-5"]`. Each model still needs its route enabled, its verified-model entry and its login's billing gate: `AGENT_CODEX_PAID_CONTINUATION_VERIFIED_OFF` for codex-sub, `AGENT_CLAUDE2_PAID_CONTINUATION_VERIFIED_OFF` for `claude-2`, `AGENT_PAID_CONTINUATION_VERIFIED_OFF` for other Claude logins. Invalid JSON logs one error and the lane goes straight to the API walk.
+- `CHAT_BATCH_SUBSCRIPTION_MODELS` (JSON list, default `"[]"` = API walk only): the subscription order for the chat:batch lane when a project's `SUBSCRIPTION_PRIMARY` entry does not list the lane, e.g. `["codex-sub/gpt-6.1-sol","claude-sub/claude-sonnet-5-5"]`. Each model still needs its route enabled, its verified-model entry and its provider's billing gate: `AGENT_CODEX_PAID_CONTINUATION_VERIFIED_OFF` for codex-sub, `AGENT_PAID_CONTINUATION_VERIFIED_OFF` for claude-sub. chat:batch uses only these two flags; the `claude-2` flag is not checked on this lane. Invalid JSON logs one error and the lane goes straight to the API walk.
 - `CHAT_BATCH_MAX_CONCURRENT` (default 2): the project's share of each subscription lane for chat:batch (`max_concurrent`).
 - `CHAT_BATCH_SLOT_WAIT_S` (default 600): how long a job may be deferred (`subscription_lane_full`) while every usable subscription's share is full, before the API walk.
 

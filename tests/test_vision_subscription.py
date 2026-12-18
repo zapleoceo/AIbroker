@@ -52,7 +52,16 @@ def vision_on(monkeypatch):
     monkeypatch.setattr(s, "AGENT_PAID_CONTINUATION_VERIFIED_OFF", True)
     monkeypatch.setattr(s, "AGENT_CLAUDE2_PAID_CONTINUATION_VERIFIED_OFF", True)
     monkeypatch.setattr(s, "AGENT_CLAUDE_EXCLUDED_ACCOUNTS", "")
+    # The real allowlist and policy (no stand-ins): the vision lane obeys both.
+    monkeypatch.setattr(s, "AGENT_ALLOWED_PROJECT_IDS", str(PID))
+    _policy(monkeypatch, ["gpt-6-luna", "claude-haiku-5-5"], ["owner", "claude-2"])
     monkeypatch.setattr(subscription_primary, "wake_worker", AsyncMock())
+
+
+def _policy(monkeypatch, models: list[str], accounts: list[str]) -> None:
+    """AGENT_PROJECT_POLICY for PID: which subscription models and logins the project may use."""
+    monkeypatch.setattr(get_settings(), "AGENT_PROJECT_POLICY",
+                        json.dumps({str(PID): {"models": models, "accounts": accounts}}))
 
 
 def _paused(*providers: str):
@@ -170,7 +179,7 @@ async def test_excluded_claude_accounts_are_never_picked(vision_on, monkeypatch)
     skipped: list = []
     assert not await subscription_primary.hand_off(row, project, dict(_REQ), skipped)
     assert (await _job(990974)).capability == "vision"
-    assert f"{CLAUDE}: no account may take new runs" in skipped[0]
+    assert f"{CLAUDE}: no account in the project policy" in skipped[0]
 
 
 @pytest.mark.parametrize("block", ["quota", "billing", "state_unavailable", "not_vision"])
@@ -201,18 +210,120 @@ async def test_every_blocked_subscription_means_the_gemini_walk(vision_on, monke
 
 
 @pytest.mark.parametrize(("owner_off", "claude2_off", "expected"), [
-    (True, False, "owner"), (False, True, "claude-2")])
-async def test_each_claude_login_has_its_own_billing_gate(vision_on, monkeypatch, owner_off,
-                                                          claude2_off, expected):
-    """The claude-2 worker checks AGENT_CLAUDE2_PAID_CONTINUATION_VERIFIED_OFF (docker-compose):
-    a login whose worker would refuse the run is never picked."""
+    (True, True, None),            # both gates set: either login may serve
+    (True, False, "owner"),        # claude-2's own worker gate is off: never claude-2
+    (False, True, "none"),         # the general Claude gate is off: no Claude login at all
+    (False, False, "none"),
+])
+async def test_vision_job_never_lands_on_a_billing_gated_claude_login(
+        vision_on, monkeypatch, owner_off, claude2_off, expected):
+    """AGENT_PAID_CONTINUATION_VERIFIED_OFF gates every Claude login (as on master), and the
+    claude-2 worker additionally needs AGENT_CLAUDE2_PAID_CONTINUATION_VERIFIED_OFF: the vision
+    lane never picks a login whose worker would accept paid continuation or refuse the run."""
     monkeypatch.setattr(get_settings(), "VISION_SUBSCRIPTION", json.dumps({"models": [CLAUDE]}))
     monkeypatch.setattr(get_settings(), "AGENT_PAID_CONTINUATION_VERIFIED_OFF", owner_off)
     monkeypatch.setattr(get_settings(), "AGENT_CLAUDE2_PAID_CONTINUATION_VERIFIED_OFF",
                         claude2_off)
     project = await _project()
-    assert await subscription_primary.hand_off(await _running_job(990990), project, dict(_REQ))
-    assert (await _job(990990)).request["account_id"] == expected
+    skipped: list = []
+    handed = await subscription_primary.hand_off(await _running_job(990990), project,
+                                                 dict(_REQ), skipped)
+    job = await _job(990990)
+    if expected == "none":
+        assert not handed and job.capability == "vision" and "billing gate" in skipped[0]
+    else:
+        assert handed and job.capability == "agent:claude"
+        assert job.request["account_id"] == expected or expected is None
+
+
+async def test_vision_job_never_lands_on_claude2_alone_when_its_gate_is_off(vision_on,
+                                                                           monkeypatch):
+    monkeypatch.setattr(get_settings(), "VISION_SUBSCRIPTION", json.dumps({"models": [CLAUDE]}))
+    monkeypatch.setattr(get_settings(), "AGENT_CLAUDE2_PAID_CONTINUATION_VERIFIED_OFF", False)
+    _policy(monkeypatch, ["claude-haiku-5-5"], ["claude-2"])
+    project = await _project()
+    skipped: list = []
+    assert not await subscription_primary.hand_off(await _running_job(990989), project,
+                                                   dict(_REQ), skipped)
+    assert (await _job(990989)).capability == "vision"
+
+
+# --- access contract (docs/routing.md, vision lane) ----------------------------------------------
+
+
+async def test_project_without_llm_vision_cannot_reach_the_vision_lane(vision_on):
+    """llm:vision is checked at submit: without it no vision job exists to hand off."""
+    from fastapi.testclient import TestClient
+
+    from aibroker.main import app
+    from tests.test_routes_proxy import _make_project
+
+    plain, _ = await _make_project(["llm:chat", "llm:agent"])
+    r = TestClient(app).post("/v1/jobs?capability=vision", headers={"X-Project-Key": plain},
+                             json={"messages": _REQ["messages"]})
+    assert r.status_code == 403 and "llm:vision" in r.text
+
+
+async def test_vision_lane_obeys_the_agent_allowlist(vision_on, monkeypatch):
+    monkeypatch.setattr(get_settings(), "AGENT_ALLOWED_PROJECT_IDS", "")
+    project = await _project()
+    skipped: list = []
+    assert not await subscription_primary.hand_off(await _running_job(990960), project,
+                                                   dict(_REQ), skipped)
+    assert (await _job(990960)).capability == "vision"
+    assert skipped[0].count("project may not use agent runs") == 2
+    subscription_primary.wake_worker.assert_not_awaited()
+
+
+async def test_vision_lane_obeys_the_policy_models(vision_on, monkeypatch):
+    """Codex is not in the project's policy: the job skips it and goes to Claude."""
+    _policy(monkeypatch, ["claude-haiku-5-5"], ["owner", "claude-2"])
+    project = await _project()
+    assert await subscription_primary.hand_off(await _running_job(990961), project, dict(_REQ))
+    assert (await _job(990961)).capability == "agent:claude"
+
+
+async def test_vision_lane_obeys_the_policy_accounts(vision_on, monkeypatch):
+    """Only claude-2 is allowed: Codex (login `owner`) and Claude `owner` are never used."""
+    _policy(monkeypatch, ["gpt-6-luna", "claude-haiku-5-5"], ["claude-2"])
+    project = await _project()
+    assert await subscription_primary.hand_off(await _running_job(990962), project, dict(_REQ))
+    job = await _job(990962)
+    assert (job.capability, job.request["account_id"]) == ("agent:claude", "claude-2")
+
+
+async def test_vision_lane_needs_a_policy_entry(vision_on, monkeypatch):
+    monkeypatch.setattr(get_settings(), "AGENT_PROJECT_POLICY", "")
+    project = await _project()
+    skipped: list = []
+    assert not await subscription_primary.hand_off(await _running_job(990963), project,
+                                                   dict(_REQ), skipped)
+    assert (await _job(990963)).capability == "vision"
+
+
+async def test_non_vision_lanes_keep_masters_checks(vision_on, monkeypatch):
+    """broker_lane=False is master's code path: llm:agent is required, and the claude-2 worker
+    gate is not added to the chat lanes."""
+    from aibroker.services import subscription_chain
+
+    async def room(capability):
+        return True
+
+    vision_only = await _project()                                    # llm:vision, no llm:agent
+    chat = await subscription_chain.choose(vision_only, (CODEX,), frozenset(), room)
+    assert chat.candidate is None and "project may not use agent runs" in chat.skipped[0]
+    broker = await subscription_chain.choose(vision_only, (CODEX,), frozenset(), room,
+                                             broker_lane=True)
+    assert broker.candidate is not None and broker.candidate.account_id == "owner"
+
+    monkeypatch.setattr(get_settings(), "AGENT_CLAUDE2_PAID_CONTINUATION_VERIFIED_OFF", False)
+    _policy(monkeypatch, ["claude-haiku-5-5"], ["claude-2"])
+    vision_only.allowed_scopes = ["llm:vision", "llm:agent"]
+    chat = await subscription_chain.choose(vision_only, (CLAUDE,), frozenset(), room)
+    assert chat.candidate is not None and chat.candidate.account_id == "claude-2"  # as master
+    broker = await subscription_chain.choose(vision_only, (CLAUDE,), frozenset(), room,
+                                             broker_lane=True)
+    assert broker.candidate is None
 
 
 async def test_an_old_job_still_gets_the_full_subscription_budget(vision_on):
@@ -330,17 +441,24 @@ async def test_a_vision_run_waiting_too_long_for_a_slot_goes_to_gemini(vision_on
     assert (await _job(990983)).capability == "vision"
 
 
-async def test_the_executor_does_not_ask_for_agent_access(vision_on, monkeypatch):
+async def test_the_executor_rechecks_allowlist_and_policy_for_a_vision_run(vision_on,
+                                                                            monkeypatch):
+    """The worker's access check is master's, unchanged: a vision run whose project left the
+    allowlist or the policy while it was queued stops before the CLI starts."""
     from aibroker.agent import executor
 
-    monkeypatch.setattr(executor, "project_allowed", lambda pid: False)
     project = await _project()
     assert await subscription_primary.hand_off(await _running_job(990984), project, dict(_REQ))
     job = await _job(990984)
     assert subscription_primary.is_broker_vision_run(job.request["client_job"])
     async with get_session() as s:
         run = await s.get(AgentRunRow, 990984)
-    assert executor._access_problem(run) is not None      # an ordinary agent run would stop
+    assert executor._access_problem(run) is None
+    monkeypatch.setattr(get_settings(), "AGENT_ALLOWED_PROJECT_IDS", "")
+    assert executor._access_problem(run)[0] == "project_not_allowed"
+    monkeypatch.setattr(get_settings(), "AGENT_ALLOWED_PROJECT_IDS", str(PID))
+    _policy(monkeypatch, ["claude-haiku-5-5"], ["owner"])
+    assert executor._access_problem(run)[0] == "model_not_allowed"
 
 
 # --- the dispatcher --------------------------------------------------------------------------------
@@ -429,19 +547,29 @@ async def test_an_ordinary_agent_job_still_needs_llm_agent_to_cancel():
 # --- poll access --------------------------------------------------------------------------------
 
 
-def test_poll_of_a_broker_vision_run_needs_llm_vision_not_llm_agent():
+def test_poll_of_a_broker_vision_run_swaps_only_the_scope(vision_on, monkeypatch):
+    """llm:vision replaces llm:agent; the allowlist and policy checks still apply."""
     from fastapi import HTTPException
 
+    from aibroker.agent.constants import AgentProjectNotAllowed
+    from aibroker.agent.policy import AgentPolicyViolation
     from aibroker.routes.proxy import _require_agent_read_access
 
-    row = SimpleNamespace(capability="agent:codex", request={"model": "gpt-6-luna", "client_job": {
-        "subscription_first": True, "fallback_capability": "vision"}})
-    vision = SimpleNamespace(has_scope=lambda s: s == "llm:vision", project=SimpleNamespace(id=1))
+    row = SimpleNamespace(capability="agent:codex", request={
+        "model": "gpt-6-luna", "account_id": "owner", "client_job": {
+            "subscription_first": True, "fallback_capability": "vision"}})
+    vision = SimpleNamespace(has_scope=lambda s: s == "llm:vision", project=SimpleNamespace(id=PID))
     _require_agent_read_access(vision, row)            # no llm:agent needed
-    other = SimpleNamespace(has_scope=lambda s: False, project=SimpleNamespace(id=1))
+    other = SimpleNamespace(has_scope=lambda s: False, project=SimpleNamespace(id=PID))
     with pytest.raises(HTTPException) as e:
         _require_agent_read_access(other, row)
     assert e.value.status_code == 403
+    _policy(monkeypatch, ["claude-haiku-5-5"], ["owner"])
+    with pytest.raises(AgentPolicyViolation):
+        _require_agent_read_access(vision, row)
+    monkeypatch.setattr(get_settings(), "AGENT_ALLOWED_PROJECT_IDS", "")
+    with pytest.raises(AgentProjectNotAllowed):
+        _require_agent_read_access(vision, row)
 
 
 def test_compose_gives_the_dispatcher_the_vision_settings():

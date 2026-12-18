@@ -52,7 +52,6 @@ from aibroker.providers.subscriptions import (
 )
 from aibroker.services.job_meta import log_tag
 from aibroker.services.project_gate import is_disabled, project_enabled
-from aibroker.services.subscription_primary import is_broker_vision_run
 
 log = logging.getLogger(__name__)
 
@@ -164,9 +163,7 @@ async def execute_run(run_id: int, cfg: ExecConfig) -> str | None:
         return await _finish(run_id, ev.RunFailed(
             error_class="route_disabled", message="client tools are not verified"), {})
     totals: dict[str, int | None] = {}
-    # A vision job the broker itself routed here needs no agent access (subscription_primary).
-    broker_lane = is_broker_vision_run(req.get("client_job"))
-    problem = None if broker_lane else _access_problem(run)   # access removed while queued
+    problem = _access_problem(run)          # access removed while the run was queued
     if problem is not None:
         # The dashboard snapshot can be REFRESH_S old (a box ticked a moment ago): confirm against
         # the database before a terminal failure.
