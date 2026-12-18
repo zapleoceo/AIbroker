@@ -1,8 +1,8 @@
 # Providers
 
-Vivix has a [disabled asynchronous video transport foundation](vivix.md), with no
-routable models or automatic probes. Personal workspace access and billing remain
-unverified; this is not a live video capability or a free provider tier.
+Vivix A1 avatar video (`vivix-a1`) is off unless `VIVIX_A1_ENABLED` is set; W1 stays disabled
+(see [vivix.md](vivix.md)). Vivix has no chain-routable models or automatic probes. A1 cost comes
+from the owner's price table, not a verified public rate; this is not a free provider tier.
 
 LiteLLM SDK does the per-provider HTTP. Our config maps capabilities to
 default models.
@@ -98,7 +98,7 @@ computed and discarded:
 | **zai** | glm-5.3-flash (2026-11-21: glm-4.7-flash left the free key's list) | — | — | — | — | — |
 | **voyage** | — | — | — | — | — | voyage-4 |
 | **heygen** (`video` lane only: heygen-video-1, paid, per-project opt-in; see [heygen-video.md](heygen-video.md)) | — | — | — | — | — | — |
-| **vivix** (disabled: no routable model, see [vivix.md](vivix.md)) | — | — | — | — | — | — |
+| **vivix** (A1 video only with `VIVIX_A1_ENABLED`; no chain routing, see [vivix.md](vivix.md)) | — | — | — | — | — | — |
 
 2026-09-12 — model refresh from a live `/models` inventory on our own keys
 (details and every measurement in `docs/routing.md`, "2026-09-12"):

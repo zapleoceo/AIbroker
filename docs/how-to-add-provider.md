@@ -91,7 +91,7 @@ For an asynchronous video transport foundation, see [Vivix](vivix.md). Its
 It implements the existing `VideoTransport.generate_video` entry point as a
 pre-network rejection while disabled; internal submit/poll helpers are mock-tested.
 An unpriced or unverified provider must not register routable models as free;
-Vivix remains disabled until video admission and cost accounting exist.
+Vivix stays off unless `VIVIX_A1_ENABLED` is set; A1 cost comes from the owner price table (see vivix.md).
 
 - `tests/test_registry.py` — consistency (chains, defaults, pricing, transports).
 - `tests/test_pin_resolution.py` — pins resolve and walk deterministically.

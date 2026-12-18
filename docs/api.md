@@ -1029,11 +1029,11 @@ Poll `GET /v1/jobs/{id}` as usual. A finished Gemini video job has `text: null` 
 
 The staged Vivix request shape is `{ "provider": "vivix", "model": "<exact model>",
 "inputs": { ...native A1/W1 fields... } }` with mandatory `Idempotency-Key` and
-`llm:video` project scope. It currently returns **503 disabled**: no trusted runtime
-or activation configuration is shipped. Quotes, credentials and account selection
-are never accepted from this request. When a future authorized runtime is wired,
-the separate durable Vivix branch returns a settled `video_url` and
-`billing_status`, not `video_base64`; unknown billing stays null while pending.
+`llm:video` project scope. It returns **503 disabled** while `VIVIX_A1_ENABLED` is off. Quotes, credentials and account selection
+are never accepted from this request. With the flag on, the A1 branch returns a `video_url` and
+`billing_status`, not `video_base64`: `settled` with `cost_usd` once the owner's price table is set.
+Until then the job finishes with `cost_usd: null`, `cost_unknown: true`, `billing_status: "unpriced"`
+and its hold kept (see [vivix.md](vivix.md#a1-activation-2026-12-18)).
 See [Vivix integration and remaining gates](vivix.md).
 
 - **Paid keys only.** `run_video` rotates the chosen provider's keys with `tier='paid'` and scope `llm:video`; a free key is never picked. With no such key the job is requeued like any job with no capacity.

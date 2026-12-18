@@ -69,8 +69,7 @@ personal key or a bare model name. No ITStep credentials or credits are used.
 
 ### Local lifecycle and accounting stage
 
-`VivixService` is internal; the public route is guarded by `get_runtime()`, which
-unconditionally returns `None` in shipped code. `prepare` admits an exact
+`VivixService` is internal; the public route is guarded by `get_runtime()`, which returns `None` unless `VIVIX_A1_ENABLED` is on (see A1 activation). `prepare` admits an exact
 account/model/request only with a nonexpired `VivixQuote`: a positive USD ceiling,
 request digest, account identity, provenance, and explicit inclusion of reference
 fees. The quote is a trusted internal input, never a public client assertion.
@@ -130,15 +129,15 @@ can refund an unsubmitted request or finish accounting for a submitted one.
 
 A successful settled Vivix poll returns `video_url` and `billing_status: settled`;
 it does not download the video or encode it as base64. Unknown acceptance reports
-reconciliation required and retains the hold. A terminal job without a receipt
-stays pending with unknown cost, never reported as free. Credential values and
+reconciliation required and retains the hold. A terminal job without a receipt finishes with `cost_usd: null`, `cost_unknown: true` and
+`billing_status: unpriced` while its hold stays reserved (see A1 activation); it is never reported as free. Credential values and
 raw provider error bodies are not persisted. The ledger contains private request
 inputs/result URLs and must retain access restrictions and unresolved holds.
 
 Remaining gates: an authorized implementation of `VivixRuntime` backed by verified
 permission/media/quote/receipt sources, PostgreSQL migration/concurrency tests,
-Haiku docs review and authorized release. No runtime, activation flag, new key,
-price table or discovery call is supplied. `tests/test_vivix_postgres.py` explicitly
+Haiku docs review and authorized release. The A1 runtime, the `VIVIX_A1_ENABLED` flag and the price table are supplied (see A1 activation);
+no key or discovery call is. `tests/test_vivix_postgres.py` explicitly
 skips without a guarded PostgreSQL `TEST_DATABASE_URL`; the local SQLite mock
 route/dispatcher/accounting suite does not substitute for those checks.
 
@@ -155,7 +154,7 @@ public request shape. `MediaEvidence` contains trusted inspection facts and
 `validate_media` checks them against exact requested URLs and material limits.
 `Authorization` binds a Broker key/account to permissions, quote and media evidence;
 `Receipt` supplies final verified cost. `VivixRuntime` is the trusted provider of
-those facts; `get_runtime` currently returns no implementation. `VivixDisabled`
+those facts; `get_runtime` returns no implementation unless `VIVIX_A1_ENABLED` is on. `VivixDisabled`
 is the explicit refusal, and `vivix_jobs.submit` / `execute` bridge standard jobs.
 `BrokerVivixStore` uses `held`, `spent` and `check` for existing Broker budgets.
 `VivixLedgerLock` serializes admissions and `VivixJobRow` persists job/hold state;
@@ -182,7 +181,7 @@ The previous three strict XFAIL reproductions now require correct budget rejecti
 Both paths serialize admission and monetary transitions, and ordinary booking
 atomically replaces its hold with actual usage, including billed rejection.
 PostgreSQL validation and migration rollout remain release gates; Vivix stays
-unconditionally disabled. No production migration or provider call was made.
+disabled by default (`VIVIX_A1_ENABLED`). No production migration or provider call was made.
 
 ## A1 activation (2026-12-18)
 
