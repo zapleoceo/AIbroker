@@ -66,7 +66,7 @@ from aibroker.routing import (
     pin_chain_for,
     scope_for,
 )
-from aibroker.routing.chains import free_first_walk
+from aibroker.routing.chains import FREE_THEN_PAID_CAPABILITIES, free_first_walk
 from aibroker.routing.model_cooldown import cooled_models
 from aibroker.routing.selector import has_free_key
 from aibroker.services import response_cache
@@ -209,6 +209,7 @@ class ChatOutcome:
     tool_calls: list[dict[str, Any]] | None = None
     finish_reason: str | None = None
     refusal: str | None = None
+    key_tier: str | None = None    # tier of the key that answered (free / trial / paid)
 
 
 class _BudgetExhausted:
@@ -332,6 +333,14 @@ class _Step:
     free_only: bool = False        # affinity leg must not spend where free-first walks
 
 
+def _free_then_paid_steps(chain: list[str], *, paid_only: bool) -> list[_Step]:
+    """Every free-tier key of the chain first, then the paid keys (chat:batch): a mixed provider
+    such as gemini must not pick its paid key while a free one can still answer."""
+    paid = paid_providers()
+    free_pass = [] if paid_only else [_Step(p, None, "free") for p in chain if p not in paid]
+    return free_pass + [_Step(p, None, "paid") for p in chain]
+
+
 def _pinned_steps(targets: list[PinTarget], *, paid_only: bool) -> list[_Step]:
     """Deterministic walk for a pinned model: FREE-tier keys of every candidate
     first (providers in fixed rank order), then paid keys — never shuffled."""
@@ -390,9 +399,11 @@ def _shape_chain(
     return deprioritize_deepseek_for_savings(chain, should_defer=should_defer_deepseek)
 
 
-def _chat_outcome(provider: str, key_label: str, res: AttemptResult) -> ChatOutcome:
+def _chat_outcome(provider: str, key_label: str, res: AttemptResult,
+                  key_tier: str | None = None) -> ChatOutcome:
     meta = res.meta
     return ChatOutcome(
+        key_tier=key_tier,
         text=res.payload, provider=provider, model=meta["model"],
         model_served=meta.get("model_served"),
         tokens_in=meta["tokens_in"], tokens_out=meta["tokens_out"],
@@ -486,7 +497,8 @@ async def run_chat(
         if media:
             chain = [p for p in chain if _media_pool(p, capability, None, media)]
         chain = await _size_filtered(chain, est_tokens, capability)
-        steps = [_Step(p) for p in chain]
+        steps = (_free_then_paid_steps(chain, paid_only=paid_only)
+                 if capability in FREE_THEN_PAID_CAPABILITIES else [_Step(p) for p in chain])
     if tools:
         est_tokens += len(json.dumps(tools, ensure_ascii=False)) // 3 + 1
     # Sizes the money hold only; routing and size learning keep est_tokens.
@@ -611,7 +623,7 @@ async def run_chat(
                                         max_tokens=max_tokens, temperature=temperature,
                                         project_id=project.id,
                                         response_format=response_format)
-                return _chat_outcome(provider, key.label, res)
+                return _chat_outcome(provider, key.label, res, key.tier)
             if flow is Flow.BUDGET_EXHAUSTED:
                 if paid_only:
                     log.warning("chat:%s — paid tail budget-capped, no free "

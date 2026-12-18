@@ -66,6 +66,7 @@ from aibroker.providers.job_contract import (
     JOB_TEMPERATURE_MIN,
     subscription_prompt_problem,
     subscription_request_problem,
+    text_only_problem,
 )
 from aibroker.providers.media_inputs import media_kinds
 from aibroker.providers.provider_specs.heygen import HEYGEN_MODEL, HEYGEN_SCOPE
@@ -79,10 +80,12 @@ from aibroker.providers.subscriptions import (
 from aibroker.providers.vivix_inputs import VivixJobRequest
 from aibroker.routes.jobs_control import idempotency_conflict, known_job_id
 from aibroker.routing import chain_for, pin_chain_for, scope_for
+from aibroker.routing.chains import TEXT_ONLY_CAPABILITIES
 from aibroker.routing.key_tier import KeyTier, paid_lane
 from aibroker.services import job_wait, speech_jobs, transcription_jobs
 from aibroker.services.deep_jobs import (
     AUDIO_FIELD,
+    PRIORITY_BATCH,
     VIDEO_MCP_WORKFLOW,
     IdempotencyConflict,
     build_request,
@@ -1120,6 +1123,10 @@ async def jobs_submit(
         raise HTTPException(422, str(exc)) from exc
     priority = resolve_priority(body.priority, body.labels)
     subscription = subscription_model(body.model)
+    if capability in TEXT_ONLY_CAPABILITIES:
+        if problem := text_only_problem(body, subscription is not None):
+            raise HTTPException(400, problem)
+        priority = PRIORITY_BATCH     # mass analytics never jumps interactive work
     client_hash = (payload_hash(ctx.project.id, capability, _client_request(body))
                    if idempotency_key or subscription else None)
     if body.no_shell and subscription is None:

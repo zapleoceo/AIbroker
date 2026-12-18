@@ -558,6 +558,20 @@ async def _ended_after_send(row: DeepJobRow, walk: QueuedJob) -> bool:
     return True
 
 
+def routing_meta(req: dict[str, Any], skipped: list[str]) -> dict[str, Any] | None:
+    """The subscription legs a job went through before the API walk answered it: each tried
+    model with its outcome / error (`subscription_tried`) and why no further one took it.
+    None when the job never was a subscription-first candidate."""
+    last = req.get("subscription_tried")
+    tried = req.get("subscription_tried_models")
+    if not (last or tried or skipped):
+        return None
+    return {"subscription_tried": tried if isinstance(tried, list) else (
+                [last.get("model")] if isinstance(last, dict) else []),
+            "last_failure": last if isinstance(last, dict) else None,
+            "skipped": "; ".join(skipped)[:600] or None}
+
+
 async def _execute(row: DeepJobRow) -> None:  # pragma: no cover
     """Run one claimed job to a terminal state (done) or re-queue/fail it.
     Reached only from a real claimed row → Postgres-only via drain_once tests
@@ -616,9 +630,10 @@ async def _execute(row: DeepJobRow) -> None:  # pragma: no cover
     # no-op, so the final retry stays a normal walk instead.
     # Subscription-first projects (services/subscription_primary.py): the job goes to the
     # subscription before any API key; it comes back here only if the subscription failed.
+    skipped: list[str] = []
     if (row.capability not in ("transcription", "video", "image")
             and subscription_primary.wants_subscription(row.project_id, row.capability, req)
-            and await subscription_primary.hand_off(row, project, req)):
+            and await subscription_primary.hand_off(row, project, req, skipped)):
         return
     key_tier = normalize_key_tier(req.get("key_tier"))
     # key_tier "paid" is paid-only from the first attempt (run_chat), "free" never escalates.
@@ -762,6 +777,9 @@ async def _execute(row: DeepJobRow) -> None:  # pragma: no cover
             # Video only: what `result_text` (base64) decodes to, and its length.
             "mime_type": getattr(outcome, "mime_type", None),
             "video_s": getattr(outcome, "video_s", None),
+            "key_tier": getattr(outcome, "key_tier", None),
+            # Why the API answered a subscription-first job (None for every other job).
+            "routing": routing_meta(req, skipped),
         },
         expect_started_at=row.started_at,
     )

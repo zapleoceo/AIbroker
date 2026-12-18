@@ -684,7 +684,7 @@ runs are fully parallel. A two-run live canary is still worth doing as a smoke t
 
 ## Subscription-first chat lanes (2026-11-26)
 
-`SUBSCRIPTION_PRIMARY` (`config.py`, default `"{}"` = off) lists the projects whose chat lanes try a subscription first. Value: JSON `{"<project id>": {"model": "codex-sub/<verified model>", "capabilities": ["chat:smart"]}}`. Only the lanes listed in [routing.md](routing.md#subscription-first-chat-lanes-2026-11-26) are allowed, never `chat:deep`. Invalid JSON logs one error per raw value (parsed once and cached) and turns the feature off. Each entry may also set `max_concurrent` (the project's share of the codex lane, default 2) and `queue_timeout_s` (how long a handed-off run may wait for a codex slot before the API fallback, default 20). A handoff also needs all of these, otherwise the job goes straight to the API walk with a warning:
+`SUBSCRIPTION_PRIMARY` (`config.py`, default `"{}"` = off) lists the projects whose chat lanes try a subscription first (`"model"`, or an ordered `"models"` list of codex-sub and/or claude-sub models; the first that can serve takes the job). Value: JSON `{"<project id>": {"model": "codex-sub/<verified model>", "capabilities": ["chat:smart"]}}`. Only the lanes listed in [routing.md](routing.md#subscription-first-chat-lanes-2026-11-26) are allowed, never `chat:deep`. Invalid JSON logs one error per raw value (parsed once and cached) and turns the feature off. Each entry may also set `max_concurrent` (the project's share of the codex lane, default 2) and `queue_timeout_s` (how long a handed-off run may wait for a codex slot before the API fallback, default 20). A handoff also needs all of these, otherwise the job goes straight to the API walk with a warning:
 
 - `AGENT_SUBSCRIPTION_CODEX_ENABLED=true`;
 - the model in `AGENT_SUBSCRIPTION_VERIFIED_MODELS`;
@@ -711,6 +711,16 @@ Activation for vera (project 2) on prod, all chat lanes (owner decision 2026-11-
 5. Set `SUBSCRIPTION_PRIMARY={"2":{"model":"codex-sub/gpt-6.1-sol","capabilities":["chat:fast","chat:smart","chat:sales","chat:code","chat:edit","structured","prefilter","translate"],"max_concurrent":2,"queue_timeout_s":20}}` in the server `.env`, then recreate the services that read it, as for any `.env` change.
 
 Rollback: set `SUBSCRIPTION_PRIMARY={}` and recreate the same services. A handed-off run that a codex worker has claimed finishes there, or falls back to the API walk if it fails. One still `pending` after the default 20 s goes back to the API walk, unless its project is inactive or missing: then it ends with `project_disabled`. The fallback is recorded on each job.
+
+## chat:batch settings and reroute (2026-12-18)
+
+Settings (`config.py`, server `.env`; recreate the `api` and agent worker services after a change, as for any `.env` change):
+
+- `CHAT_BATCH_SUBSCRIPTION_MODELS` (JSON list, default `"[]"` = API walk only): the subscription order for the chat:batch lane when a project's `SUBSCRIPTION_PRIMARY` entry does not list the lane, e.g. `["codex-sub/gpt-6.1-sol","claude-sub/claude-sonnet-5-5"]`. Each model still needs its route enabled, its verified-model entry and its account's billing gate (`AGENT_CODEX_PAID_CONTINUATION_VERIFIED_OFF` or `AGENT_PAID_CONTINUATION_VERIFIED_OFF`). Invalid JSON logs one error and the lane goes straight to the API walk.
+- `CHAT_BATCH_MAX_CONCURRENT` (default 2): the project's share of each subscription lane for chat:batch (`max_concurrent`).
+- `CHAT_BATCH_SLOT_WAIT_S` (default 600): how long a job may be deferred (`subscription_lane_full`) while every usable subscription's share is full, before the API walk.
+
+Reroute of jobs already queued (operator, inside the api container). `python -m aibroker.scripts.reroute_to_batch --project 21` is a dry run: it prints counts and job ids only, never prompt text. `--apply` writes, and `--max-tokens` (default 8192) sets the API `max_tokens` of the moved jobs, since a subscription route forced 1024. The script function `reroute()` moves a project's jobs that are still `pending`, are `agent:codex` or `agent:claude`, and have no client tools, no attachments and no subscription-first mark. Each job keeps its id and becomes `chat:batch` in place; its request is one user message built by `batch_request()` from the stored agent prompt and the original `response_format`, with `retry_count` 0 and `agent_runs.quota_waits` 0. The update is guarded on `status = pending`, so a job a worker claims meanwhile is left alone. Run the dry run, check the counts, then `--apply`. Submit rules for the lane (400 on tools, tool history, non-text parts or a `model` pin) are `text_only_problem` in `providers/job_contract.py`; see [api.md](api.md#capabilities-for-v1jobs).
 
 ## Subscription live-test evidence (2026-10-13)
 
