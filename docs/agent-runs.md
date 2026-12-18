@@ -583,11 +583,20 @@ Only `pending` runs move. A `running` run keeps its route.
   route is enabled, the codex billing gate passes, client tools and image input are accepted there;
 - the project's agent policy allows the target model with the picked account (`project_allowed`, `policy_for`);
 - an account of the target provider is free now: listed by the policy, not excluded, no quota or
-  account-down pause, login verdict OK. The least-loaded one is picked.
+  account-down pause, and PROVEN able to serve: its worker reports the login OK; with login probes
+  off (`AGENT_LOGIN_ENABLED=false`), a run of that capability must have completed on that account
+  within `POOL_PROOF_WINDOW` (6 h). Otherwise it is not a target (logged). The least-loaded one is picked.
 
-**Exactly one executor.** The move is one compare-and-set update of the queue row (still `pending`,
-same capability, no cancel requested) together with the run row, before the new route is woken.
-A worker claim and the move cannot both win; a move that loses is skipped.
+**Exactly one executor.** The move is one transaction. It locks the queue row (`FOR UPDATE SKIP LOCKED`)
+and the run row (`FOR UPDATE`), then re-checks on the locked data: the run version the sweep read
+(`agent_runs.last_seq` + `deep_jobs.retry_count`), status still `pending` with no start, capability and
+account unchanged, cancel flags, the pin rules (`strict_reason`) and "did no work". Any change aborts
+the move (logged `quota failover aborted (...)`); the next sweep decides on a fresh read. A worker
+claim and the move cannot both win.
+- a worker claimed the run, wrote text and parked it again on the same capability: never moved
+  (`last_seq` changed);
+- a claim requeued before the CLI started: not moved by the stale sweep; moved later only if the
+  fresh read still qualifies.
 
 **What is recorded:**
 - `request.failover` on the job: from/to capability, provider, account and model, `reason`

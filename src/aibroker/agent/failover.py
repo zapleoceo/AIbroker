@@ -20,11 +20,15 @@ Which runs move (all must hold; anything else stays where the client put it):
 - the target model is verified, its route enabled, the project's agent policy allows it with the
   picked account, client tools / image input / the Codex billing gate are accepted there;
 - an account of the target provider is free now: listed by the project policy, not excluded, no
-  quota or account-down pause, its worker reports the login OK;
+  quota or account-down pause, and PROVEN able to serve: its worker reports the login OK, or, with
+  login probes off (AGENT_LOGIN_ENABLED=false), a run completed on it within POOL_PROOF_WINDOW;
 - the run has moved fewer than MAX_HOPS times.
 
-The move is one compare-and-set transaction (queue row still `pending` on the old capability), so
-a worker claim and the move can never both win: exactly one executor runs the job. It is recorded
+The move is one transaction that locks the queue row and the run row (FOR UPDATE) and re-checks,
+on the locked data, the run version seen by the sweep (agent_runs.last_seq + deep_jobs.retry_count),
+the cancel flags, the pin rules and "did no work"; anything changed (e.g. a worker claimed the run,
+emitted text and parked it again on the same capability) aborts the move. A worker claim and the
+move can never both win: exactly one executor runs the job. It is recorded
 in `request.failover`, as a `run.failover` event and in the audit log, and the job poll / dashboard
 show it. Runs in the LLM dispatcher (owner DB role); the agent workers' role cannot rewrite a
 run's capability, account or model.
@@ -38,7 +42,8 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Literal
 
-from sqlalchemy import select, update
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from aibroker.agent.accounts import excluded_accounts, quota_resets, unfinished_runs
 from aibroker.agent.billing import paid_continuation_refusal
@@ -63,6 +68,9 @@ log = logging.getLogger(__name__)
 # A pause that ends sooner than this is waited out on the same account.
 FAILOVER_MIN_PAUSE_S = 60.0
 MAX_HOPS = 2
+# With login probes off, a target account counts as able to serve only after a run completed on it
+# within this window.
+POOL_PROOF_WINDOW = timedelta(hours=6)
 # Candidates looked at per sweep (oldest first within priority).
 SCAN_LIMIT = 200
 # Events an attempt may have left and still count as "did no work".
@@ -153,14 +161,40 @@ def compatibility_problem(job: DeepJobRow, target: str) -> str | None:
     return None
 
 
-async def _did_work(run_id: int) -> bool:
-    """True when an earlier attempt left anything but lifecycle events."""
-    async with get_session() as s:
-        found = (await s.execute(
-            select(AgentRunEventRow.seq).where(
-                AgentRunEventRow.run_id == run_id,
-                AgentRunEventRow.type.not_in(LIFECYCLE_EVENTS)).limit(1))).first()
+async def _did_work(s: AsyncSession, run_id: int) -> bool:
+    """True when an earlier attempt left anything but lifecycle events (read in `s`)."""
+    found = (await s.execute(
+        select(AgentRunEventRow.seq).where(
+            AgentRunEventRow.run_id == run_id,
+            AgentRunEventRow.type.not_in(LIFECYCLE_EVENTS)).limit(1))).first()
     return found is not None
+
+
+async def _did_work_now(run_id: int) -> bool:
+    async with get_session() as s:
+        return await _did_work(s, run_id)
+
+
+def _changed(job: DeepJobRow, run: AgentRunRow, locked: DeepJobRow | None,
+             row: AgentRunRow | None) -> str | None:
+    """What changed between the sweep's snapshot and the locked rows (None: nothing).
+    The run version is (last_seq, retry_count): every event (a start, text, a tool call, a quota
+    park) bumps last_seq, every requeue before a start bumps retry_count, so a claim that ran
+    and came back to `pending` on the same capability never looks unchanged."""
+    if locked is None or row is None:
+        return "row gone or locked by a claim"
+    if locked.status != "pending" or locked.started_at is not None:
+        return f"queue row is {locked.status}"
+    if locked.cancel_requested or row.cancel_requested:
+        return "cancel requested"
+    if (locked.capability, row.capability, row.account_id) != (job.capability, run.capability,
+                                                               run.account_id):
+        return "route changed"
+    if row.outcome is not None:
+        return f"run ended ({row.outcome})"
+    if (row.last_seq, locked.retry_count) != (run.last_seq, job.retry_count):
+        return "run version changed"
+    return None
 
 
 @dataclass
@@ -177,14 +211,33 @@ class _State:
         return self.paused[key]
 
     async def login_ready(self, provider: str, account: str) -> bool:
-        if not get_settings().AGENT_LOGIN_ENABLED:
-            return True
+        """The target account is PROVEN able to serve: its worker reports the login OK. With
+        login probes off (AGENT_LOGIN_ENABLED=false) nothing reports it, so a run completed on
+        that account within POOL_PROOF_WINDOW is required instead; without either, no move."""
         key = (provider, account)
         if key not in self.login_ok:
-            async with get_session() as s:
-                row = await s.get(AgentLoginStatusRow, (provider, account))
-            self.login_ok[key] = verdict(row, None, None, self.now)[0] == OK
+            if get_settings().AGENT_LOGIN_ENABLED:
+                async with get_session() as s:
+                    row = await s.get(AgentLoginStatusRow, (provider, account))
+                self.login_ok[key] = verdict(row, None, None, self.now)[0] == OK
+            else:
+                self.login_ok[key] = await _recent_success(PROVIDERS[provider], account, self.now)
+                if not self.login_ok[key]:
+                    log.info("quota failover: %s/%s not used as a target (login probes off and "
+                             "no completed run within %s)", provider, account, POOL_PROOF_WINDOW)
         return self.login_ok[key]
+
+
+async def _recent_success(capability: str, account: str, now: datetime) -> bool:
+    """A run of this capability completed on this account within POOL_PROOF_WINDOW."""
+    async with get_session() as s:
+        found = (await s.execute(
+            select(AgentRunEventRow.seq)
+            .join(AgentRunRow, AgentRunRow.run_id == AgentRunEventRow.run_id)
+            .where(AgentRunRow.account_id == account, AgentRunRow.capability == capability,
+                   AgentRunEventRow.type == "run.completed",
+                   AgentRunEventRow.ts >= now - POOL_PROOF_WINDOW).limit(1))).first()
+    return found is not None
 
 
 async def _free_account(project_id: int, target: str, cli_model: str, st: _State) -> str | None:
@@ -214,40 +267,51 @@ async def _free_account(project_id: int, target: str, cli_model: str, st: _State
 
 async def _move(job: DeepJobRow, run: AgentRunRow, target: str, account: str, reason: Reason,
                 paused_until: datetime | None, now: datetime) -> bool:
-    """Compare-and-set the queue row onto the target route; False when someone else won."""
+    """Move the run onto the target route -> False when anything changed since the sweep read it.
+    One transaction: lock the queue row and the run row (FOR UPDATE; a row a worker is claiming
+    right now is skipped), re-check the run version, the cancel flags, the pin rules and "did no
+    work" on the LOCKED data, and only then rewrite both rows from that fresh state."""
     spec = subscription_model(target)
     assert spec is not None
     to_cap = PROVIDERS[spec.provider]
     cli_model = target.split("/", 1)[1]
-    req = dict(job.request or {})
-    client = dict(req.get("client_job") or {})
-    prior = dict(req.get("failover") or {})
-    hop = {"from_capability": job.capability, "from_provider": client.get("provider"),
-           "from_account_id": run.account_id, "from_model": client.get("model"),
-           "to_capability": to_cap, "to_provider": spec.provider, "to_account_id": account,
-           "to_model": target, "reason": reason, "at": now.isoformat() + "Z",
-           "paused_until": paused_until.isoformat() + "Z" if paused_until else None}
-    record = {**hop, "original_model": prior.get("original_model") or client.get("model"),
-              "hops": [*(prior.get("hops") or []), hop]}
-    new_request = {**req, "account_id": account, "model": cli_model, "session_id": None,
-                   "client_job": {**client, "provider": spec.provider, "model": target},
-                   "failover": record}
-    meta = {k: v for k, v in (job.result_meta or {}).items()
-            if k not in ("model_observations", "observations_truncated", "pending_reason")}
     async with get_session() as s:
-        moved = await s.execute(
-            update(DeepJobRow)
-            .where(DeepJobRow.id == job.id, DeepJobRow.status == "pending",
-                   DeepJobRow.capability == job.capability,
-                   DeepJobRow.cancel_requested.is_(False))
-            .values(capability=to_cap, request=new_request, result_meta=meta, run_after=now)
-            .execution_options(synchronize_session=False))
-        if not getattr(moved, "rowcount", 0):
-            return False
-        row = await s.get(AgentRunRow, job.id)
-        if row is None or row.outcome is not None or row.capability != job.capability:
+        locked = (await s.execute(
+            select(DeepJobRow).where(DeepJobRow.id == job.id)
+            .with_for_update(skip_locked=True))).scalar_one_or_none()
+        row = (await s.execute(
+            select(AgentRunRow).where(AgentRunRow.run_id == job.id)
+            .with_for_update())).scalar_one_or_none() if locked is not None else None
+        problem = _changed(job, run, locked, row)
+        if problem is None:
+            assert locked is not None and row is not None
+            problem = strict_reason(locked, row)
+        if problem is None and await _did_work(s, job.id):
+            problem = "an earlier attempt did work"
+        if problem is not None:
+            log.info("job %d: quota failover aborted (%s)", job.id, problem)
             await s.rollback()
             return False
+        assert locked is not None and row is not None
+        req = dict(locked.request or {})
+        client = dict(req.get("client_job") or {})
+        prior = dict(req.get("failover") or {})
+        hop = {"from_capability": locked.capability, "from_provider": client.get("provider"),
+               "from_account_id": row.account_id, "from_model": client.get("model"),
+               "to_capability": to_cap, "to_provider": spec.provider, "to_account_id": account,
+               "to_model": target, "reason": reason, "at": now.isoformat() + "Z",
+               "paused_until": paused_until.isoformat() + "Z" if paused_until else None}
+        record = {**hop, "original_model": prior.get("original_model") or client.get("model"),
+                  "hops": [*(prior.get("hops") or []), hop]}
+        locked.request = {**req, "account_id": account, "model": cli_model, "session_id": None,
+                          "client_job": {**client, "provider": spec.provider, "model": target},
+                          "failover": record}
+        locked.result_meta = {
+            k: v for k, v in (locked.result_meta or {}).items()
+            if k not in ("model_observations", "observations_truncated", "pending_reason")}
+        locked.capability = to_cap
+        locked.run_after = now
+        from_cap, from_account = row.capability, row.account_id
         row.capability = to_cap
         row.account_id = account
         row.model = cli_model
@@ -259,7 +323,7 @@ async def _move(job: DeepJobRow, run: AgentRunRow, target: str, account: str, re
         s.add(AgentRunEventRow(
             run_id=job.id, seq=row.last_seq, ts=now, type="run.failover",
             payload=RunFailover(
-                from_capability=job.capability, from_account_id=run.account_id,
+                from_capability=from_cap, from_account_id=from_account,
                 from_model=str(client.get("model") or ""), to_capability=to_cap,
                 to_account_id=account, to_model=target, reason=reason,
                 paused_until=hop["paused_until"]).model_dump(mode="json")))
@@ -293,7 +357,7 @@ async def failover_waiting_runs(now: datetime | None = None) -> int:
         if problem := compatibility_problem(job, target):
             log.info("job %d: quota failover to %s skipped (%s)", job.id, target, problem)
             continue
-        if await _did_work(job.id):
+        if await _did_work_now(job.id):
             continue
         account = await _free_account(job.project_id, target, target.split("/", 1)[1], st)
         if account is None:

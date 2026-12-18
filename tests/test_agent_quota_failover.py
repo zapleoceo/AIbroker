@@ -258,3 +258,88 @@ def test_poll_shows_the_failover_and_keeps_the_requested_pin():
     assert out.requested_model == CODEX
     assert out.evidence.failover["reason"] == "quota_wait"
     assert out.evidence.model_requested == HAIKU and out.account_id == "claude-2"
+
+
+def _race(monkeypatch, mutate):
+    """Run `mutate` right after the sweep checked "did no work", i.e. between its read and the
+    move (a worker claiming the run, working and parking it again)."""
+    original = failover._did_work_now
+
+    async def racing(run_id):
+        result = await original(run_id)
+        await mutate(run_id)
+        return result
+    monkeypatch.setattr(failover, "_did_work_now", racing)
+    return original
+
+
+async def _claim_work_park(run_id: int, *, output: bool) -> None:
+    """pending -> running -> pending on the SAME capability; `output`: the attempt wrote text."""
+    async with get_session() as s:
+        job = await s.get(DeepJobRow, run_id)
+        job.status, job.started_at = "running", _now()
+    async with get_session() as s:
+        job = await s.get(DeepJobRow, run_id)
+        run = await s.get(AgentRunRow, run_id)
+        if output:
+            run.last_seq += 1
+            s.add(AgentRunEventRow(run_id=run_id, seq=run.last_seq, ts=_now(),
+                                   type="message.delta", payload={"text": "half an answer"}))
+        else:
+            job.retry_count += 1          # requeued before the CLI started (session busy)
+        job.status, job.started_at = "pending", None
+        job.run_after = _now() + timedelta(minutes=30)
+
+
+async def test_race_claim_with_output_then_back_to_pending_never_moves(setup, monkeypatch):
+    await _job(20)
+
+    async def mutate(run_id):
+        await _claim_work_park(run_id, output=True)
+    original = _race(monkeypatch, mutate)
+    assert await failover.failover_waiting_runs() == 0
+    monkeypatch.setattr(failover, "_did_work_now", original)
+    assert await failover.failover_waiting_runs() == 0          # the work is seen now
+    job, run = await _rows(20)
+    assert (job.capability, run.account_id, run.model) == ("agent:codex", "owner", "gpt-6.1-sol")
+    assert "failover" not in job.request
+
+
+async def test_race_claim_without_output_moves_only_on_a_fresh_read(setup, monkeypatch):
+    await _job(21)
+
+    async def mutate(run_id):
+        await _claim_work_park(run_id, output=False)
+    original = _race(monkeypatch, mutate)
+    assert await failover.failover_waiting_runs() == 0          # stale version: aborted
+    assert (await _rows(21))[0].capability == "agent:codex"
+    monkeypatch.setattr(failover, "_did_work_now", original)
+    assert await failover.failover_waiting_runs() == 1          # fresh read, same state: moves
+    job, _ = await _rows(21)
+    assert job.capability == "agent:claude" and job.retry_count == 1
+
+
+async def test_race_cancel_after_the_read_aborts_the_move(setup, monkeypatch):
+    await _job(22)
+
+    async def mutate(run_id):
+        async with get_session() as s:
+            (await s.get(AgentRunRow, run_id)).cancel_requested = True
+    _race(monkeypatch, mutate)
+    assert await failover.failover_waiting_runs() == 0
+    assert (await _rows(22))[0].capability == "agent:codex"
+
+
+async def test_login_probes_off_needs_a_proven_target_pool(setup, monkeypatch):
+    monkeypatch.setattr(get_settings(), "AGENT_LOGIN_ENABLED", False)
+    await _job(23)
+    assert await failover.failover_waiting_runs() == 0          # nothing proves Claude can serve
+    async with get_session() as s:
+        s.add(DeepJobRow(id=24, project_id=PID, capability="agent:claude", status="done",
+                         request={}))
+        s.add(AgentRunRow(run_id=24, project_id=PID, capability="agent:claude", task_id="jobs",
+                          account_id="claude-2", last_seq=1, outcome="completed"))
+        s.add(AgentRunEventRow(run_id=24, seq=1, ts=_now() - timedelta(hours=1),
+                               type="run.completed", payload={}))
+    assert await failover.failover_waiting_runs() == 1
+    assert (await _rows(23))[1].account_id == "claude-2"

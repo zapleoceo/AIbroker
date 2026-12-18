@@ -734,7 +734,9 @@ Prerequisites, all needed on the target route:
   (`AGENT_SUBSCRIPTION_CODEX_ENABLED=true` for `codex-sub`);
 - the project's agent policy allows the target provider's accounts (`llm:agent` and the account list);
 - client tools are accepted on the target model (the tools gate), and image input is verified there;
-- at least one target-provider account has a login reported OK and no quota pause.
+- at least one target-provider account has a login reported OK and no quota pause. With login probes
+  off (`AGENT_LOGIN_ENABLED=false`), a run of that capability must have completed on the account within
+  6 h (`POOL_PROOF_WINDOW`); otherwise the account is not a target.
 
 Rollback: set `AGENT_QUOTA_FAILOVER={}` and recreate `api`. Runs already moved keep their new route;
 they are not moved back.
