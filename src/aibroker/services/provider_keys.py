@@ -242,7 +242,7 @@ async def _vivix_balance(token: str) -> tuple[str, int, str, list[dict[str, Any]
     rows = (data.get("data") or {}).get("balances") or []
     balances = [{"scope": str(b.get("scope"))[:8], "available": b.get("available")}
                 for b in rows if isinstance(b, dict)
-                and isinstance(b.get("available"), (int, float)) and not isinstance(b.get("available"), bool)]
+                and isinstance(b.get("available"), int | float) and not isinstance(b.get("available"), bool)]
     return "alive", 200, "", balances
 
 
