@@ -2,12 +2,12 @@
 {% import "_macros.html" as m with context %}
 {% block topbar_actions %}{% endblock %}
 {% block content %}
-<p class="muted">{{ t("These reservations count towards spending limits. Check the provider’s records. This page is read-only.", "Эти резервы учитываются в лимитах. Сверьте данные с провайдером. Страница доступна только для просмотра.") }}</p>
+<p class="muted">{{ t("Paid calls whose outcome at the provider is unknown. Each hold counts against every daily and monthly limit until you close it. Check the provider invoice first, then enter the amount it shows and its number: nothing is charged or refunded automatically.", "Платные вызовы с неизвестным исходом у провайдера. Каждый холд учитывается во всех дневных и месячных лимитах, пока вы его не закроете. Сначала проверьте счёт провайдера, затем введите сумму из него и его номер: автоматически ничего не списывается и не возвращается.") }}</p>
 <section class="card" aria-label="{{ 'Unknown holds' }}">
   {% if holds %}
   <p class="card-pad">{{ tn(holds|length, "open hold", "open holds", "открытый холд", "открытых холда", "открытых холдов") }} · <span class="mono">{{ total|money }}</span></p>
   <div class="table-wrap"><table class="table rtable">
-    <thead><tr><th>{{ t("Called", "Вызов") }}</th><th>{{ t("Project", "Проект") }}</th><th>{{ t("Model", "Модель") }}</th><th>{{ t("Amount", "Сумма") }}</th><th>{{ t("Provider reference", "ID у провайдера") }}</th><th>{{ t("Status", "Статус") }}</th><th>{{ t("Next step", "Что делать") }}</th></tr></thead>
+    <thead><tr><th>{{ t("Called", "Вызов") }}</th><th>{{ t("Project", "Проект") }}</th><th>{{ t("Model", "Модель") }}</th><th>{{ t("Amount", "Сумма") }}</th><th>{{ t("Provider reference", "ID у провайдера") }}</th><th>{{ t("Status", "Статус") }}</th><th>{{ t("Action", "Действие") }}</th></tr></thead>
     <tbody>
       {% for h in holds %}
       <tr>
@@ -22,14 +22,33 @@
           {% else %}<span class="chip warn">{{ t("held", "удержано") }}</span>{% endif %}
           {% if h.undetermined %}<span class="chip bad">{{ t("undetermined", "не определён") }}</span>{% endif %}
         </td>
-        <td data-label="Next step" class="full">
-          <div class="muted small">{{ t(h.guidance[0], h.guidance[1]) }}</div>
+        <td data-label="Action" class="full">
+          {% if h.charge_blocked and h.charge_blocked == h.refund_blocked %}
+          <div class="row"><button class="btn btn-sm" type="button" disabled>{{ t("Charge", "Списать") }}</button>
+            <button class="btn btn-sm" type="button" disabled>{{ t("Refund", "Вернуть") }}</button></div>
+          <div class="muted small">{{ t(h.charge_blocked[0], h.charge_blocked[1]) }}</div>
+          {% else %}
+          {% for action, blocked, en, ru in [("charge", h.charge_blocked, "Charge", "Списать"), ("refund", h.refund_blocked, "Refund", "Вернуть")] %}
+          {% if blocked %}
+          <div class="row"><button class="btn btn-sm" type="button" disabled>{{ t(en, ru) }}</button>
+            <span class="muted small">{{ t(blocked[0], blocked[1]) }}</span></div>
+          {% else %}
+          <form method="post" action="/dashboard/holds/{{ h.ref }}/{{ action }}" class="row-form" autocomplete="off"
+                data-confirm="{% if action == 'charge' %}Book the amount you entered as spend of {{ h.project }} (job {{ h.job_id }})?{% else %}Release the ${{ '%.4f'|format(h.amount) }} held for {{ h.project }} (job {{ h.job_id }})?{% endif %} This cannot be undone.">
+            <input name="amount" type="text" inputmode="decimal" required maxlength="20" {% if action == "charge" %}{{ ph("charged amount", "списанная сумма") }}{% else %}{{ ph("charged: 0", "списано: 0") }}{% endif %}>
+            <select name="currency" required><option value="">{{ "currency" }}</option><option value="USD">USD</option></select>
+            <input name="reference" type="text" required minlength="3" maxlength="40" {{ ph("invoice / ticket no.", "номер счёта / тикета") }}>
+            <button class="btn btn-sm" type="submit">{{ t(en, ru) }}</button>
+          </form>
+          {% endif %}
+          {% endfor %}
+          {% endif %}
         </td>
       </tr>
       {% endfor %}
     </tbody>
   </table></div>
   <p class="card-pad muted small">{{ t("After", "Через") }} {{ age_hours }} {{ t("h without confirmation a hold reads “estimate / not reconciled”. It stays in the limits; the label does not change what can be done with it.", "ч без подтверждения холд получает статус «оценка / не сверено». Он остаётся в лимитах; пометка не меняет того, что с ним можно делать.") }}</p>
-  {% else %}{{ m.empty("check", "No unknown holds", "Неясных холдов нет", "No unresolved reservations to show.", "Нет невыясненных резервов для отображения.") }}{% endif %}
+  {% else %}{{ m.empty("check", "No unknown holds", "Неясных холдов нет", "Every paid call has a confirmed outcome.", "У всех платных вызовов исход подтверждён.") }}{% endif %}
 </section>
 {% endblock %}

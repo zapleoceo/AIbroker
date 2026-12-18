@@ -56,7 +56,7 @@ call is cancelled. If that row cannot be written, the hold is released instead, 
 carries billed usage: then the hold is kept. The Gemini image and speech transports attach the reported usage to the error with `with_billed_usage`, and `services/attempt.py` reads it with `billed_usage_of` (both in `providers/provider_errors.py`). Only a
 full database outage can still leave such a hold, with no automatic expiry.
 
-An image call that times out with a possible charge (`ImagePaidTimeout`, `services/image_unknown.py`) is the exception: its usage row books $0 but does not settle the hold. The reservation stays `held`, tied to the job by a `media_dispatch` row in phase `unknown`, and counts against the key, project (daily and monthly) and global caps until an operator resolves it: released when Google did not bill (`resolve_unknown_without_submission`), or settled at the held estimate as spend when it did (`resolve_unknown_billed`, usage booked on the day of resolution). A held hold never expires, and it outlives the job row: the nightly retention script can delete the job (see deploy-ops.md, Retention), but the receipt and the hold survive and resolve without it.
+An image call that times out with a possible charge (`ImagePaidTimeout`, `services/image_unknown.py`) is the exception: its usage row books $0 but does not settle the hold. The reservation stays `held`, tied to the job by a `media_dispatch` row in phase `unknown`, and counts against the key, project (daily and monthly) and global caps until an operator resolves it: released after confirmation of zero cost, or settled at the confirmed USD amount on the day of resolution. A held hold never expires, and it outlives the job row: the nightly retention script can delete the job (see deploy-ops.md, Retention), but the receipt and the hold survive and resolve without it.
 
 Queued speech (`/v1/speech/jobs`): after the send fence, a direct Google HTTP
 refusal of the generate call (400, 401, 402, 403, 404, 413, 422 or 429) books $0 and settles
@@ -78,7 +78,9 @@ Operational limits and review gates:
   No rolling mix of old/new accounting implementations is supported.
 - No hold expiry or automatic crash refund. Process death and failed booking
   leave durable obligations for explicit reconciliation. There is no new public
-  reconciliation API or operator UI in this change. Do not purge held rows or
+  reconciliation API or operator UI in this change (later: the dashboard page
+  `/dashboard/holds` is the operator UI for unknown-outcome holds, see
+  [Unknown-outcome holds](#unknown-outcome-holds)). Do not purge held rows or
   settled idempotency records as ordinary job/usage retention.
 - The singleton serializes budget mutations across projects. PostgreSQL load,
   contention and concurrency validation remain required before release; local
@@ -162,7 +164,7 @@ a refusal). Its holds depend on whether a call was sent (see [api.md](api.md)):
   A failed sent call on the non-fenced lanes (and a job whose worker died mid-run) ends
   `sent_call_not_retried`, is not requeued, and keeps its request unit; its hold and usage follow the ordinary
   failed-attempt rule.
-- A sent speech call ends `speech_outcome_unknown`. A sent video generation keeps its existing reconciliation
+- A sent speech call ends `speech_outcome_unknown`; its hold can be charged or refunded by hand on `/dashboard/holds` (see [Unknown-outcome holds](#unknown-outcome-holds)). A sent video generation keeps its existing reconciliation
   state: with no receipt the media outcome is unknown; with a known receipt it is `reconciliation_required`,
   resumable by an admin after the project is re-enabled. A sent Vivix job ends with the error
   `VIVIX_UNRESOLVED` ("Vivix submission requires reconciliation") and its hold kept.
@@ -212,3 +214,170 @@ passed the cap check.
 These holds are still not strict upper bounds. Audio below 16 kbps (such as AMR
 or very low-bitrate Opus), very unusual text, and Live history re-billing can
 still exceed them.
+
+## Unknown-outcome holds
+
+Dashboard page `/dashboard/holds` (see [dashboard.md](dashboard.md)). Code:
+`services/unknown_holds.py` (list, ageing), `services/unknown_hold_references.py` (reconcile
+path or "undetermined" for a referenced hold), `services/unknown_hold_confirmation.py` (input
+rules, audit row), `services/unknown_hold_actions.py` (charge, refund),
+`routes/dashboard_holds.py`, `web/templates/holds.html`. Apply migration 036 before enabling settlement.
+Nothing on this page calls a provider, and nothing is charged or refunded
+automatically. Every action is an operator click.
+
+### What is listed
+
+`list_holds()`, oldest first:
+
+- Media (image, video, speech): a `media_dispatch` row in phase `unknown` or `submitted`,
+  whose reservation is `held`, and whose job row is absent or not `pending`/`running`.
+  Kind is the job's capability, else the receipt model's capability, else `unknown`.
+  A `submitted` receipt is listed whether or not the provider returned an id; with an
+  id, neither action is allowed (see below).
+- Vivix: a ledger row with a key and `reserved_usd > 0`, state `unknown` or `submitting`,
+  and no `pending`/`running` job. Ref is `vivix-<job id>`.
+
+### Ageing
+
+`AGE_AFTER` = 72 h. A hold is aged when `now - since >= 72 h`:
+
+- Media: `since` is the receipt's `claim` time. If the claim falls on a later day than
+  the admission day, the admission day's midnight is used instead.
+- Vivix: the job's `started_at`, else `created_at`. A Vivix hold whose job row is gone
+  has no `since` and counts as aged at once.
+
+Ageing is derived when the list is read. Nothing is stored on the hold, and the state stays
+`held`, so admission is unchanged. An aged hold reads "estimate / not reconciled" on the
+page, and the overview attention item turns `bad` (see [dashboard.md](dashboard.md)). It is
+not booked as spend, and there is no automatic refund or charge and no provider billing
+lookup. The label is the only effect of age: at 72 h nothing about what may be done with the
+hold changes. A hold with a provider reference stays blocked at any age.
+
+The transition is logged once per hold by the monitor. `mark_aged()` runs on every monitor
+pass (`MONITOR_INTERVAL_S`, default 600 s) and checks the audit log for an existing
+`hold.estimate_unreconciled` row with that hold ref. For each new one it writes a log
+warning and an audit row (actor `monitor`, target = hold ref, metadata `project_id`,
+`job_id`, `kind`, `amount_usd`). A failure in this check does not stop the other monitor
+checks.
+
+### What an open hold counts against
+
+A held hold keeps the UTC day and month it was admitted on (`day`, `month`,
+`debit_daily`, `debit_monthly`), but that stamp does not limit where it counts. Until it is
+closed, it counts against every current day's and month's key, project and global limit.
+`ordinary_held` sums all held rows regardless of date. `uncounted_key_holds` adds only the
+rows the key's current window counter does not already include: a row is skipped when its
+debit flag is set, the key's reset date equals the current window and the row's stamp equals
+it. Every other held row is added.
+
+- Charge books the usage row on the day of the charge (the charge's day and month), not
+  the call's day.
+- Refund subtracts from a key counter only while that counter is still the hold's own
+  window (`refund_debit`). A window already reset by then is left alone.
+
+### Operator input
+
+`confirm` (`services/unknown_hold_confirmation.py`) validates every input server-side,
+before the hold is looked up:
+
+- Operator: a session with a user id. An `X-Admin-Key` session is refused on these POSTs.
+- Currency: `USD` only, chosen explicitly.
+- Amount: a plain decimal, at most 9 integer and 8 fractional digits. Charge: above 0.
+  Refund: exactly 0 (the provider charged nothing).
+- Reference: the reconciliation number (invoice, ticket or line), matched by `_REFERENCE` in
+  `unknown_hold_confirmation.py`: 3 to 40 characters, at least one digit, no spaces, no more
+  than 8 letters in a row. Separators are `- _ . / #`; only the leading part may be letters
+  only, and every later part needs a digit. So it cannot carry prose from a letter or invoice.
+  The stored target is lower-cased.
+
+One reference closes one hold. `check_reference_free` checks a normalized key
+before processing. In the same transaction as settlement, `record` claims the
+unique `HoldReferenceKey` with an insert that must return one row. A collision
+rolls back the transaction, including any usage or refund. A replay after a
+lost acknowledgement is recognized by the usage row already written.
+
+Apply migration `036_hold_reference_keys.sql` before deploying this change.
+It backfills any retained confirmation targets and can run twice. A key is
+the SHA-256 digest of the trimmed, lower-case ASCII reference. It contains no
+operator, amount, invoice text or job id. It survives normal audit retention.
+Preserve the table across rollbacks. Previously purged references cannot be
+recovered from the audit. An invoice covering multiple calls needs distinct
+line references.
+
+**Upgrade boundary.** The old `media.resolve_no_submission` and
+`media.resolve_billed` events used free-form evidence and a job id as target.
+Neither field is a canonical reference. Migration 036 only imports structured
+`hold.charge` and `hold.refund` targets. Before enabling settlement, the operator
+must identify any historical reconciliation numbers that remain eligible for
+reuse and reserve their normalized digests. Never derive them by parsing
+free text or copying a job id. If a number cannot be established, keep
+settlement disabled until the operator defines the eligible period.
+The read-only dashboard has no migration prerequisite.
+
+Both admin resolution routes now require the admin key and a live signed
+owner cookie verified by `require_named_owner`, including the same origin
+and logout checks as the dashboard. The JSON `MediaResolution` contract
+requires integer `project_id` and strings `amount`, `currency`, `reference`.
+Old evidence-only requests cannot authorize a settlement. The URL and
+success response fields remain stable. Upgrade callers before rollout.
+
+### Charge
+
+`close_hold(ref, "charge")` books the CONFIRMED amount as spend, not the held estimate. It may
+be above or below the estimate and is recorded as entered. In one transaction under the budget
+lock: `record_usage` (status `error`, error kind `HoldCharged`, cost = confirmed amount,
+reservation = the hold) refunds the estimate and books the actual; the receipt moves to
+`settled`; a non-speech job's error message becomes `<capability> outcome resolved: billed`
+(tenant-visible, so it names no reference or amount); the `hold.charge` audit row, with the
+reference, amount and operator, is written. Vivix: `recover_submission` first if the state is
+`submitting`, then reconcile with actual = the confirmed amount; the evidence
+(`<reference>: <amount> USD`) goes to the ledger's `billing_evidence` (not shown to tenants),
+and the audit row is written in the ledger's settlement transaction.
+
+### Refusals
+
+Checked in this order, with nothing written. The rules apply to charge and refund alike
+unless noted:
+
+- Operator and input rules above (including `CHARGE_ZERO` / `REFUND_NONZERO`).
+- Hold not listed (closed, or its job running): "This hold is already closed, or its job is
+  still running." The listing is re-read under the budget lock before any write.
+- Kind unknown: no job row and the model does not name a kind.
+- Key deleted: the hold can only be settled by hand.
+- Project deleted: charge only, since spend cannot be booked to it.
+- A provider reference: a media receipt with a provider id, a Vivix `task_id`, or a kept provider
+  response showing acceptance (`video_id=` in the body, or a 2xx POST). The hold stays held at
+  any age and neither action is offered; the panel shows why and the next step
+  (`unknown_hold_references.py`). If the reconcile route would work, it names
+  `GET` then `POST /admin/media/jobs/<job id>/reconcile` (`reconcile_next`). Otherwise the hold
+  is shown as **undetermined** (`undetermined`) with the reason and the last step left:
+  job row gone, job not waiting for reconciliation, receipt mismatch, project disabled or
+  without video scope, original key gone, changed or disabled, accepted call with no stored
+  id, or a Vivix task id. Nothing closes such a hold from the panel.
+- Non-speech media whose job row is not `error` (or not in the receipt's project or capability):
+  "The job did not end in error, so the resolution path refuses it." Speech is exempt.
+- An error raised while moving the money (`MediaUnknown`, `VideoRejected`, `ValueError`) is
+  returned as the refusal text.
+- A reference already used by a closing row (see Operator input).
+
+Each refusal is audited as `hold.charge_refused` / `hold.refund_refused`: target = the hold
+ref, metadata `reason` only. The submitted input is never recorded, since it may be anything.
+
+### Refund
+
+`close_hold(ref, "refund")` (amount 0) releases the hold: state `released`, `refund_debit`
+against the hold's own window, no usage row. A non-speech job's error message becomes
+the `RESOLVED_NO_SUBMISSION` text with no reference or amount (tenant-visible), and
+`completed_at` is set if empty. The `hold.refund` audit row carries the reference and operator.
+Speech: the job message is unchanged and keeps `speech_outcome_unknown`. Vivix: reconcile with
+actual 0. The `hold.refund` audit row is written in the same transaction.
+
+### Audit record
+
+A success writes `hold.charge` / `hold.refund` in the same transaction as the money, under the
+budget lock. The row's `action` and `actor` (`tg:<telegram id>`; the admin key cannot close a
+hold) are columns. Its target is the reference, lower-cased. Its metadata holds only: `hold`
+(hold ref), `job_id`, `project_id`, `kind`, `amount_usd` (the confirmed amount), `currency`,
+`reference`, `operator`. No model, held amount, client IP or attempt id. These rows follow
+ordinary audit retention (`AUDIT_RETENTION_DAYS`, see [deploy-ops.md](deploy-ops.md)). See
+[dashboard.md](dashboard.md) for the POST contract.

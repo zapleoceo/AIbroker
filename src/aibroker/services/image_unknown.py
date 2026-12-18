@@ -96,7 +96,7 @@ async def resolve_unknown_billed(job_id: int, project_id: int, evidence: str) ->
             tokens_in=0, tokens_out=0, cost_usd=cost, latency_ms=None, status="error",
             error_kind="ImageTimedOut", http_status=None, request_id=job_request_id(job_id),
             reservation_id=hold.id,
-            media_dispatch=_Billed(job_id, f"{RESOLVED_BILLED} ({evidence[:200]})"))
+            media_dispatch=_Billed(job_id, RESOLVED_BILLED))
     except ValueError as exc:    # released meanwhile, or the hold's key is gone
         raise MediaUnknown(str(exc)) from exc
     return {"job_id": job_id, "status": "error", "reservation_id": hold.id,

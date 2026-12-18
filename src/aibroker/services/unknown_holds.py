@@ -1,6 +1,14 @@
-"""Read-only inventory of holds. Age is derived when rendering the dashboard."""
+"""Money holds whose provider outcome is unknown: the list and its ageing.
+
+Such a hold stays `held`, so every cap keeps counting it, until an operator charges or
+refunds it (unknown_hold_actions). Nothing here moves money. Ageing is a label only, derived
+and not stored: AGE_AFTER after the call a hold reads "estimate / not reconciled", and that
+transition is written to audit_log once. It never changes what may be done with the hold.
+docs/budget-reservations.md.
+"""
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass
 from datetime import UTC, datetime, time, timedelta
 from decimal import Decimal
@@ -10,7 +18,7 @@ from sqlalchemy import or_, select
 from aibroker.db.budget_models import BudgetReservationRow
 from aibroker.db.engine import get_session
 from aibroker.db.media_models import MediaDispatchRow
-from aibroker.db.models import ApiKeyRow, DeepJobRow, ProjectRow
+from aibroker.db.models import ApiKeyRow, AuditLogRow, DeepJobRow, ProjectRow
 from aibroker.db.vivix_models import VivixJobRow
 from aibroker.providers.registry import model_spec
 from aibroker.services.media_dispatch import (
@@ -23,8 +31,12 @@ from aibroker.services.unknown_hold_references import (
     reference_state,
     undetermined,
 )
+from aibroker.telemetry import audit
+
+log = logging.getLogger(__name__)
 
 AGE_AFTER = timedelta(hours=72)
+AGED_ACTION = "hold.estimate_unreconciled"
 _ACTIVE = ("pending", "running")
 _KINDS = ("image", "video", "speech")
 
@@ -40,9 +52,11 @@ NO_PROJECT: Reason = (
 JOB_NOT_FAILED: Reason = (
     "The job did not end in error, so the resolution path refuses it.",
     "Задача не завершилась ошибкой, поэтому закрытие отклоняется.")
-CHECK_PROVIDER: Reason = (
-    "Check the provider invoice for this call. Keep the reservation open while the outcome is unknown.",
-    "Проверьте вызов в счёте провайдера. Пока исход неизвестен, оставьте резерв открытым.")
+REFERENCED: Reason = (
+    "Cannot be charged or refunded here. The provider accepted this call: it needs "
+    "reconciliation. Reload the page for the next step.",
+    "Здесь нельзя ни списать, ни вернуть. Провайдер принял запрос: нужна сверка. "
+    "Обновите страницу, чтобы увидеть следующий шаг.")
 
 
 @dataclass(frozen=True)
@@ -57,7 +71,9 @@ class Hold:
     since: datetime | None       # naive UTC time of the call; None = older than job retention
     provider_ref: str | None
     aged: bool
-    guidance: Reason
+    key_id: int | None
+    charge_blocked: Reason | None = None
+    refund_blocked: Reason | None = None
     undetermined: bool = False   # referenced, and no working reconcile path
 
 
@@ -77,17 +93,17 @@ def _referenced(receipt: MediaDispatchRow, job: DeepJobRow | None) -> bool:
         job is not None and _provider_may_have_accepted(job.result_meta))
 
 
-def _guidance(receipt: MediaDispatchRow, job: DeepJobRow | None,
-              kind: str, project: ProjectRow | None, keys: set[int]) -> Reason:
+def media_block(receipt: MediaDispatchRow, job: DeepJobRow | None,
+                kind: str) -> Reason | None:
+    """Why this media hold can be neither charged nor refunded; None = it can. A provider
+    reference always blocks: such a call is reconciled, whatever its age."""
     if kind not in _KINDS:
         return UNIDENTIFIED
-    if receipt.key_id not in keys:
-        return NO_KEY
-    if project is None:
-        return NO_PROJECT
+    if _referenced(receipt, job):
+        return REFERENCED
     if kind != "speech" and not job_allows_resolution(job, receipt, kind):
         return JOB_NOT_FAILED
-    return CHECK_PROVIDER
+    return None
 
 
 async def _media_holds(projects: dict[int, ProjectRow], keys: set[int]) -> list[Hold]:
@@ -109,15 +125,17 @@ async def _media_holds(projects: dict[int, ProjectRow], keys: set[int]) -> list[
         project = projects.get(receipt.project_id)
         stuck = False
         if _referenced(receipt, job):    # said first: nothing else opens such a hold
-            stuck, guidance = await reference_state(receipt, job, hold, project)
+            stuck, refund = await reference_state(receipt, job, hold, project)
         else:
-            guidance = _guidance(receipt, job, kind, project, keys)
+            refund = media_block(receipt, job, kind) if receipt.key_id in keys else NO_KEY
+        charge = refund or (None if project is not None else NO_PROJECT)
         out.append(Hold(
             ref=hold.id, job_id=receipt.job_id, project_id=receipt.project_id,
             project=project.name if project else f"#{receipt.project_id}", kind=kind,
             undetermined=stuck,
             model=receipt.model, amount=hold.amount, since=since,
-            provider_ref=receipt.provider_id, aged=_is_aged(since), guidance=guidance))
+            provider_ref=receipt.provider_id, aged=_is_aged(since), key_id=receipt.key_id,
+            charge_blocked=charge, refund_blocked=refund))
     return out
 
 
@@ -142,13 +160,14 @@ async def _vivix_holds(projects: dict[int, ProjectRow], keys: set[int]) -> list[
         referenced = bool(r.body.get("task_id"))
         blocked = (undetermined(VIVIX) if referenced else
                    NO_KEY if r.api_key_id not in keys else
-                   CHECK_PROVIDER if project is not None else NO_PROJECT)
+                   None if project is not None else NO_PROJECT)
         out.append(Hold(
             ref=f"vivix-{r.id}", job_id=int(r.id), project_id=pid,
             project=project.name if project else f"#{pid}", kind="vivix",
             model=r.body.get("model"), undetermined=referenced,
             amount=r.reserved_usd, since=since, provider_ref=r.body.get("task_id"),
-            aged=_is_aged(since), guidance=blocked))
+            aged=_is_aged(since), key_id=r.api_key_id,
+            charge_blocked=blocked, refund_blocked=blocked))
     return out
 
 
@@ -159,3 +178,24 @@ async def list_holds() -> list[Hold]:
         keys = set((await s.scalars(select(ApiKeyRow.id))).all())
     holds = await _media_holds(projects, keys) + await _vivix_holds(projects, keys)
     return sorted(holds, key=lambda h: (h.since or datetime.min, h.ref))
+
+
+async def mark_aged() -> int:
+    """Log each hold's transition to "estimate / not reconciled" once; -> how many now."""
+    aged = [h for h in await list_holds() if h.aged]
+    if not aged:
+        return 0
+    async with get_session() as s:
+        logged = set((await s.scalars(select(AuditLogRow.target).where(
+            AuditLogRow.action == AGED_ACTION,
+            AuditLogRow.target.in_([h.ref for h in aged])))).all())
+    new = [h for h in aged if h.ref not in logged]
+    for h in new:
+        log.warning("hold %s (%s job %s, project %s, $%s) is unconfirmed for over %d h: "
+                    "estimate / not reconciled; it stays in the budget until charged or refunded",
+                    h.ref, h.kind, h.job_id, h.project_id, h.amount,
+                    AGE_AFTER // timedelta(hours=1))
+        await audit(actor="monitor", action=AGED_ACTION, target=h.ref, metadata={
+            "project_id": h.project_id, "job_id": h.job_id, "kind": h.kind,
+            "amount_usd": float(h.amount)})
+    return len(new)

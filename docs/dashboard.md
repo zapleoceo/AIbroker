@@ -40,15 +40,15 @@ remain available during migration.
 
 | Page | Route | Notes |
 |---|---|---|
-| Overview | `/dashboard` (`overview`) | KPI strip with sparklines and delta vs previous period, stacked usage-by-model chart (spend/calls), "needs attention" list, provider health grid, top projects, job queue summary whose tiles link to the filtered Requests page |
+| Overview | `/dashboard` (`overview`) | KPI strip with sparklines and delta vs previous period, stacked usage-by-model chart (spend/calls), "needs attention" list (an item for open unknown holds, `bad` when any is aged past 72 h, else `warn`; links to Unknown holds), provider health grid, top projects, job queue summary whose tiles link to the filtered Requests page |
 | Requests | `/dashboard/requests` (`requests_page`) | **one row per client request**, queued jobs included (the former Jobs page). Slim sticky live queue strip (`requests_queue_strip`, HTMX poll every 10 s: one line of chips for pending, running, failed 24 h, oldest pending; each chip is a filter link). The filter panel stays collapsed on phones; active filters show as removable chips under it. Columns: time, project · workflow, capability, final status, "N tries → provider/model", queue wait + response time (jobs wait; direct calls only respond), cost and tokens summed over the attempts. Filters: range picker, project, workflow, capability, provider and model (any attempt), status (`ok`/`failed`/`pending`/`running`/`cancelled`), type (`job`/`direct`), request-id search (`q`), "Only failed". Server-side sort and "load more"; CSV `/dashboard/requests.csv` (`requests_csv`, one row per request, capped, formula-injection safe) |
 | Request drawer | `/dashboard/requests/{ref}` (`request_drawer`) | `ref` is a usage_log id or `job-<id>`. Status, copyable request id, job block (queued at, waited, retries, final error), the attempt trail (provider, key, model served, latency, cost, tokens, cache) and totals; `?open=<ref>` deep-links |
 | Projects | `/dashboard/projects` (`projects_page`) | cards: today's spend vs daily cap, lifetime-request meter (`request_cap_view`, only when a cap is set), cache-hit badge, sparkline, a **self-signup** badge and a `?signup=1` filter chip for projects from the former public registration; "New project" drawer (`project_new_form`) |
 | Project detail | `/dashboard/projects/{id}?tab=usage\|models\|keys\|settings` (`project_detail`, `render_project_detail`; `render_projects` re-renders the list after create) | settings: edit (incl. **lifetime request cap**, blank = unlimited, with a used/limit progress bar), rotate token, delete |
 | Providers | `/dashboard/providers` (`providers_page`) | **Keys and Models merged into one page.** Toolbar: search (model id or provider), capability filter chips (`capability_filters`, derived from the registry: Chat, Structured, Vision, Voice (transcription and speech), Embeddings, Decisions), "Only with live keys", "Add key". Then one card per provider (`build_providers`; live keys first, then registry rank): free/paid badge, status dot, "N of M keys alive", paused / dead / disabled counts, aggregate quota-burn bar (`_quota_burn`), errors in the last hour. Two Alpine tabs per card, last tab (and collapsed state) remembered per provider in localStorage: **Models** (capability chips, copy-able pin id, price per token / per minute / free from `catalog.price_info`, 7-day p50 and success, `rotation` / `unrouted` hints, "N keys cooling") and **Keys** (status chip, cooldown countdown, a `model cooling` line per running `api_key_model_cooldowns` row, quota meters, last success/error; Test / Edit / Enable-Disable / Delete). Search or a capability filter shows only matching models and opens the Models tab; filters seed from `?q=&cap=&live=1`. Providers with no keys and no routed model fold under "Inactive providers". `/dashboard/keys` (`keys_page_moved`) and `/dashboard/models` (`models_page_moved`) answer 301 to it (query string kept, the old `provider` filter becomes `q`) |
 | Add/edit key drawer | `/dashboard/keys/new` (`key_new_form`), `/dashboard/keys/{id}/edit` (`key_edit_form`) | advanced quota overrides collapsed |
-| Unknown holds | `/dashboard/holds` (`holds_page`) | Read-only list of unresolved reservations, with reconciliation guidance |
 | Audit log | `/dashboard/audit` | `audit_log`, actor/action filters, keyset paging |
+| Unknown holds | `/dashboard/holds` (`holds_page`, `dashboard_holds.py`; nav key `holds`, in the "More" sheet on phones) | paid calls whose provider outcome is unknown and whose money is still held: amount, project, kind, provider reference, job link, and an "estimate / not reconciled" chip once aged past 72 h. Per hold, a **Charge** and a **Refund** form (amount, currency `USD`, invoice or ticket reference), or a disabled button with the reason when that action is blocked. A provider reference blocks both at any age. Rules and ageing: [budget-reservations.md](budget-reservations.md#unknown-outcome-holds). Nothing is closed automatically |
 | Settings | `/dashboard/settings` (`settings_page`) | version, caps, links to `/docs` and `/v1/health`, language, logout |
 
 The header range picker (today / 7d / 30d / all / custom from-to) is one `DateRange`
@@ -116,12 +116,10 @@ The overview and the detail page both call `list_holds` in
 `reconcile_next` guidance when reconciliation is available or an
 `undetermined` explanation with the remaining options.
 
-This page only reads local data. It cannot submit a call, start reconciliation,
-charge or release funds. For a provider receipt it shows whether the existing
-reconciliation route is available. Otherwise it explains what prevents the
-check. The existing admin API and retention rules are unchanged.
+The GET request reads only local data. Reconciliation and settlement are
+separate operations. See the operator requirements below.
 
-## Actions (POST, owner session or X-Admin-Key; unchanged semantics)
+## Actions (POST)
 
 `/dashboard/keys/create|{id}/edit|{id}/disable|{id}/delete`,
 `/dashboard/projects/create|{id}/edit|{id}/delete`. New: `/dashboard/keys/{id}/test`
@@ -129,6 +127,23 @@ check. The existing admin API and retention rules are unchanged.
 `/dashboard/projects/{id}/rotate-token` (`dash_rotate_project_token`: new key shown once,
 audited as `project.rotate_token`). Forms may send a hidden `next` (a plain `/dashboard…`
 path, else ignored) to land back on the page they came from.
+
+Unknown holds (`dashboard_holds.py`): `POST /dashboard/holds/{ref}/charge` and
+`POST /dashboard/holds/{ref}/refund`, where `ref` is the reservation id or `vivix-<job id>`.
+Owner session only: a request with `X-Admin-Key` is refused, since the operator must be identified
+(`tg:<id>`). Same-origin (CSRF) check as the other dashboard POSTs; both are in the CSRF test's
+unsafe list. Form fields: `amount`, `currency` (only `USD`), `reference`; all validated server-side.
+Each answers `303` back to `/dashboard/holds` with a flash message. The hold is looked up fresh, so
+a stale page cannot close a hold that is already settled. Audit rows, actor `tg:<telegram id>`:
+
+- `hold.charge` / `hold.refund`: on success, written in the same transaction as the money; target =
+  the reference (lower-cased); metadata holds the hold ref, job, project, kind, `amount_usd`,
+  currency, reference and operator. Nothing else (no model, held amount, IP or attempt id).
+- `hold.charge_refused` / `hold.refund_refused`: on refusal; target = the hold ref; metadata
+  `reason` only. The submitted input is not recorded.
+
+The refusal rules and what each action does are in
+[budget-reservations.md](budget-reservations.md#unknown-outcome-holds).
 
 ## Data layer
 
