@@ -759,6 +759,35 @@ Rollout (2026-12-18):
 
 Rollback: remove the line (or set `VISION_SUBSCRIPTION={}`) and recreate `api`. Vision then goes straight to Gemini. A run already claimed finishes, or falls back to Gemini if it fails.
 
+## Quota failover (AGENT_QUOTA_FAILOVER)
+
+`AGENT_QUOTA_FAILOVER` (`config.py`, default `"{}"` = off) lets a queued `/v1/jobs` subscription run
+whose account is out of quota move to the other subscription provider (`codex-sub` <-> `claude-sub`)
+when an account there has quota. Rules and guarantees: [agent-runs.md](agent-runs.md#quota-failover).
+Keys are project ids, or `"*"` for all projects; a project's own entry replaces `"*"`. Malformed JSON
+logs one error and turns it off.
+
+Enable in the `api` service env (server `.env`, then recreate `api`):
+
+```
+AGENT_QUOTA_FAILOVER={"21":{"codex-sub":"claude-sub/claude-haiku-5-5"}}
+```
+
+Set it on `api`, not the agent workers: the LLM dispatcher runs the sweep (`_sweep_quota_failover`,
+every 10 s), and the agent workers' DB role cannot rewrite a run's capability, account or model.
+
+Prerequisites, all needed on the target route:
+- the target model is in `AGENT_SUBSCRIPTION_VERIFIED_MODELS`, and its provider is enabled
+  (`AGENT_SUBSCRIPTION_CODEX_ENABLED=true` for `codex-sub`);
+- the project's agent policy allows the target provider's accounts (`llm:agent` and the account list);
+- client tools are accepted on the target model (the tools gate), and image input is verified there;
+- at least one target-provider account has a login reported OK and no quota pause. With login probes
+  off (`AGENT_LOGIN_ENABLED=false`), a run of that capability must have completed on the account within
+  6 h (`POOL_PROOF_WINDOW`); otherwise the account is not a target.
+
+Rollback: set `AGENT_QUOTA_FAILOVER={}` and recreate `api`. Runs already moved keep their new route;
+they are not moved back.
+
 ## chat:batch settings and reroute (2026-12-18)
 
 Settings (`config.py`, server `.env`; recreate the `api` and agent worker services after a change, as for any `.env` change):

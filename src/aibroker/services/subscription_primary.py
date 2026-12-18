@@ -57,12 +57,13 @@ from typing import Any
 
 from sqlalchemy import select, text, update
 
+from aibroker.agent.accounts import stamp_pool
 from aibroker.agent.rpc import wake_worker
 from aibroker.agent.subscription_input import subscription_messages
 from aibroker.agent.subscription_job import prompt_for_messages
 from aibroker.config import get_settings
 from aibroker.db.engine import get_session
-from aibroker.db.models import AgentRunEventRow, AgentRunRow, DeepJobRow, ProjectRow
+from aibroker.db.models import AgentRunRow, DeepJobRow, ProjectRow
 from aibroker.providers.job_contract import subscription_prompt_problem
 from aibroker.providers.subscriptions import PROVIDERS, subscription_model
 from aibroker.services import subscription_chain
@@ -335,7 +336,7 @@ async def _fresh_run(s: Any, run_id: int, project_id: int, cand: Candidate) -> N
         s.add(AgentRunRow(run_id=run_id, project_id=project_id, capability=cand.capability,
                           task_id="jobs", account_id=cand.account_id, model=cand.cli_model))
         return
-    await _stamp_pool(s, run)
+    await stamp_pool(s, run)
     run.capability, run.account_id, run.model, run.task_id = (
         cand.capability, cand.account_id, cand.cli_model, "jobs")
     run.outcome = run.session_id = run.resume_session_id = run.workspace = None
@@ -345,21 +346,6 @@ async def _fresh_run(s: Any, run_id: int, project_id: int, cand: Candidate) -> N
     run.billing_mode = run.usage_source = run.cost_usd = None
     run.usage_input_tokens = run.usage_output_tokens = None
     run.usage_cache_read_tokens = run.usage_turns = None
-
-
-async def _stamp_pool(s: Any, run: AgentRunRow) -> None:
-    """Pin the run's older quota / failure events (written before events carried their pool) to
-    the pool they happened on, before the row moves to another one (agent/accounts.quota_resets
-    reads the stamp)."""
-    events = (await s.scalars(
-        select(AgentRunEventRow).where(
-            AgentRunEventRow.run_id == run.run_id,
-            AgentRunEventRow.type.in_(("run.waiting_quota", "run.failed"))))).all()
-    for event in events:
-        payload = event.payload or {}
-        if not (payload.get("pool_account_id") or payload.get("pool_capability")):
-            event.payload = {**payload, "pool_account_id": run.account_id,
-                             "pool_capability": run.capability}
 
 
 async def _move(row: DeepJobRow, project: ProjectRow, req: dict[str, Any], cand: Candidate,

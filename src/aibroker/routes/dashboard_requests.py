@@ -106,10 +106,14 @@ _JOB_COLS = ("j.id AS job_id, j.status AS job_status, j.created_at AS job_create
              "j.retry_count AS job_retries, j.error_message AS job_error, "
              "j.labels ->> 'exam_run_id' AS lbl_exam, j.labels ->> 'run_id' AS lbl_run")
 # Same column count/order in both halves of the UNION: plain jobs carry NULLs.
-_AGENT_NONE = "0 AS is_agent, NULL AS agent_provider, NULL AS agent_model, NULL AS agent_served"
+_AGENT_NONE = ("0 AS is_agent, NULL AS agent_provider, NULL AS agent_model, NULL AS agent_served, "
+               "NULL AS failover_from, NULL AS failover_reason")
 _AGENT_COLS = (f"CASE WHEN {_AGENT_LIKE} THEN 1 ELSE 0 END AS is_agent, "
                f"{_AGENT_PROVIDER} AS agent_provider, ar.model AS agent_model, "
-               "j.result_meta ->> 'model_served' AS agent_served")
+               "j.result_meta ->> 'model_served' AS agent_served, "
+               # quota failover (agent/failover.py): the provider the run left, and why
+               "j.request -> 'failover' ->> 'from_provider' AS failover_from, "
+               "j.request -> 'failover' ->> 'reason' AS failover_reason")
 
 
 def parse_label(raw: str | None) -> tuple[str | None, str] | None:

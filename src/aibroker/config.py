@@ -195,6 +195,11 @@ class Settings(BaseSettings):
     # Each model must be verified for input vision (AGENT_SUBSCRIPTION_VISION_VERIFIED_MODELS).
     # "{}" = off (straight to Gemini).
     VISION_SUBSCRIPTION: str = "{}"
+    # Quota failover between subscription providers (agent/failover.py, docs/agent-runs.md):
+    # JSON {"<project id>"|"*": {"codex-sub": "claude-sub/<model>", "claude-sub": "codex-sub/<model>"}}.
+    # A queued /v1/jobs subscription run whose account is out of quota moves to the other
+    # provider's model when an account there has quota. "{}" = off.
+    AGENT_QUOTA_FAILOVER: str = "{}"
     # chat:batch (mass text analytics) lane default: ordered subscription models tried before the
     # gemini free -> gemini paid walk, for every project allowed agent runs (a project's own
     # SUBSCRIPTION_PRIMARY entry listing chat:batch overrides it). JSON list of catalog ids, e.g.

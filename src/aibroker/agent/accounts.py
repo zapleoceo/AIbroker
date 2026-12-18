@@ -117,6 +117,22 @@ async def quota_resets(accounts: list[str], capability: str,
     return paused
 
 
+async def stamp_pool(s: Any, run: AgentRunRow) -> None:
+    """Pin the run's older quota / failure events (written before events carried their pool) to
+    the pool they happened on, before the row moves to another one (agent/accounts.quota_resets
+    reads the stamp). Called by every move of a run row to another pool: the subscription-first
+    rotation (services/subscription_primary._fresh_run) and the quota failover (agent/failover._move)."""
+    events = (await s.scalars(
+        select(AgentRunEventRow).where(
+            AgentRunEventRow.run_id == run.run_id,
+            AgentRunEventRow.type.in_(("run.waiting_quota", "run.failed"))))).all()
+    for event in events:
+        payload = event.payload or {}
+        if not (payload.get("pool_account_id") or payload.get("pool_capability")):
+            event.payload = {**payload, "pool_account_id": run.account_id,
+                             "pool_capability": run.capability}
+
+
 async def reported_reset(account: str, capability: str,
                          now: datetime | None = None) -> datetime | None:
     """When this pool's confirmed usage limit ends (see `reported_pause`), or None."""
