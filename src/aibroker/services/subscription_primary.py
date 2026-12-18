@@ -76,6 +76,9 @@ log = logging.getLogger(__name__)
 PRIMARY_WALL_S = 180
 PRIMARY_IDLE_S = 120
 PRIMARY_DEADLINE_S = 300
+# A job older than PRIMARY_DEADLINE_S - MIN_DEADLINE_LEFT_S skips the subscription leg: the
+# deadline counts from job creation, so the run would time out before it could answer.
+MIN_DEADLINE_LEFT_S = 60
 # Per-project share of the shared codex lane and how long a handed-off job may wait for a
 # worker slot before it falls back to the API walk (both overridable per project entry).
 DEFAULT_MAX_CONCURRENT = 2
@@ -244,21 +247,27 @@ def _accounts(provider: str) -> tuple[str, ...]:
                  if c.provider == provider and c.account_id not in excluded)
 
 
-def _verified_off(provider: str) -> bool:
+def _verified_off(provider: str, account: str) -> bool:
+    """The paid-continuation confirmation the worker of this login checks (docker-compose: the
+    `claude-2` worker reads AGENT_CLAUDE2_PAID_CONTINUATION_VERIFIED_OFF)."""
     s = get_settings()
-    return (s.AGENT_CODEX_PAID_CONTINUATION_VERIFIED_OFF if provider == "codex-sub"
+    if provider == "codex-sub":
+        return s.AGENT_CODEX_PAID_CONTINUATION_VERIFIED_OFF
+    return (s.AGENT_CLAUDE2_PAID_CONTINUATION_VERIFIED_OFF if account == "claude-2"
             else s.AGENT_PAID_CONTINUATION_VERIFIED_OFF)
 
 
 async def _pick_account(provider: str, capability: str) -> tuple[str | None, str | None]:
     """(account that can serve a run now, None) or (None, why none can). Read-only; a check that
     cannot be answered counts as a block, so job submission never depends on it."""
-    # A handed-off run is autonomous and accepts no paid-continuation risk (see `request` below).
-    if paid_continuation_refusal("autonomous", False, _verified_off(provider)):
-        return None, f"billing gate: {provider} paid continuation not verified off"
     accounts = _accounts(provider)
     if not accounts:
         return None, f"no {provider} account may take new runs"
+    # A handed-off run is autonomous and accepts no paid-continuation risk (see `request` below).
+    accounts = tuple(a for a in accounts if not paid_continuation_refusal(
+        "autonomous", False, _verified_off(provider, a)))
+    if not accounts:
+        return None, f"billing gate: {provider} paid continuation not verified off"
     now = datetime.now(UTC).replace(tzinfo=None)
     try:
         async with get_session() as s:
@@ -303,6 +312,12 @@ async def hand_off(row: DeepJobRow, project: ProjectRow, req: dict[str, Any],
     candidates = candidate_models(project.id, row.capability)
     if not candidates:
         return False
+    if row.created_at is not None:
+        age = (datetime.now(UTC).replace(tzinfo=None) - row.created_at).total_seconds()
+        if PRIMARY_DEADLINE_S - age < MIN_DEADLINE_LEFT_S:
+            _skip(row.id, None, f"job is {int(age)} s old: too little of the "
+                  f"{PRIMARY_DEADLINE_S} s subscription deadline left", skipped)
+            return False
     try:
         messages, attachments = subscription_messages(list(req.get("messages") or []))
     except ValueError as exc:

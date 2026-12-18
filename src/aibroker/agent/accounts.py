@@ -33,6 +33,10 @@ QUOTA_LOOKBACK = timedelta(days=8)
 # 2026-10-27..28, owner: job 588602 and others).
 ACCOUNT_DOWN_CODES = frozenset({"subscription_disabled", "auth_refresh_failed"})
 
+# A quota failure for which the CLI gave no reset time still pauses the account, for this long from
+# the failure (the executor's quota backoff cap), so new runs stop landing on a spent login.
+QUOTA_NO_RESET_PAUSE = timedelta(minutes=30)
+
 
 def excluded_accounts() -> frozenset[str]:
     """Accounts the operator took out of new-run selection (AGENT_CLAUDE_EXCLUDED_ACCOUNTS,
@@ -60,13 +64,15 @@ def _naive_utc(value: object) -> datetime | None:
 def _reset_of(event_type: str, payload: dict[str, Any],
               ts: datetime | None = None) -> datetime | None:
     """When the pause signalled by this event ends, or None if it pauses nothing: a quota signal
-    carries its own reset; an account-down failure at `ts` pauses for AGENT_ACCOUNT_DISABLED_PAUSE_S."""
+    carries its own reset (a quota failure at `ts` without one pauses for QUOTA_NO_RESET_PAUSE); an
+    account-down failure at `ts` pauses for AGENT_ACCOUNT_DISABLED_PAUSE_S."""
     if event_type == "run.waiting_quota":
         return _naive_utc(payload.get("not_before"))
     if event_type != "run.failed":
         return None
     if payload.get("error_class") == "quota_exhausted":
-        return _naive_utc(payload.get("reset_at"))
+        reset = _naive_utc(payload.get("reset_at"))
+        return reset if reset is not None or ts is None else ts + QUOTA_NO_RESET_PAUSE
     code = error_code(STATUS_ERROR, payload.get("error_class"), payload.get("message"))
     if ts is not None and code in ACCOUNT_DOWN_CODES:
         return ts + timedelta(seconds=get_settings().AGENT_ACCOUNT_DISABLED_PAUSE_S)

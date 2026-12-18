@@ -475,7 +475,11 @@ async def run_chat(
         if media:
             chain = [p for p in chain if _media_pool(p, capability, None, media)]
         chain = await _size_filtered(chain, est_tokens, capability)
-        steps = [_Step(p) for p in chain]
+        if capability == "vision" and not paid_only and not free_only:
+            # Vision lane (docs/routing.md): free keys first, the paid key only after them.
+            steps = [_Step(p, tier=t) for t in ("free", "paid") for p in chain]
+        else:
+            steps = [_Step(p) for p in chain]
     if tools:
         est_tokens += len(json.dumps(tools, ensure_ascii=False)) // 3 + 1
     # Sizes the money hold only; routing and size learning keep est_tokens.

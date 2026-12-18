@@ -15,6 +15,7 @@ from pydantic import BaseModel, Field, field_validator, model_validator
 from aibroker.agent.constants import AGENT_SCOPE, AgentProjectNotAllowed, project_allowed
 from aibroker.agent.policy import AgentPolicyViolation
 from aibroker.auth import ProjectCtx, require_project
+from aibroker.routing.chains import scope_for
 from aibroker.services.deep_jobs import IdempotencyConflict, replayed_job_id
 from aibroker.services.job_control import AgentCancelForbidden, cancel_job, cancel_matching
 from aibroker.services.job_list import DEFAULT_LIMIT, MAX_LIMIT, decode_cursor, list_jobs
@@ -83,7 +84,8 @@ async def jobs_cancel_bulk(
 ) -> BulkCancelResponse:
     """Cancel every non-terminal job of this project matching `trace_id` or `labels`."""
     out = await cancel_matching(ctx.project.id, trace_id=body.trace_id, labels=body.labels,
-                                agent_allowed=ctx.has_scope(AGENT_SCOPE))
+                                agent_allowed=ctx.has_scope(AGENT_SCOPE),
+                                vision_allowed=ctx.has_scope(scope_for("vision")))
     return BulkCancelResponse(cancelled=out.cancelled, cancel_requested=out.cancel_requested,
                               already_terminal=out.already_terminal)
 
@@ -92,9 +94,10 @@ async def jobs_cancel_bulk(
 async def jobs_cancel(job_id: int, ctx: ProjectCtx = Depends(require_project)) -> CancelResponse:
     """Cancel one job (idempotent). 404 when it is not this project's."""
     try:
-        res = await cancel_job(job_id, ctx.project.id, agent_allowed=ctx.has_scope(AGENT_SCOPE))
+        res = await cancel_job(job_id, ctx.project.id, agent_allowed=ctx.has_scope(AGENT_SCOPE),
+                               vision_allowed=ctx.has_scope(scope_for("vision")))
     except AgentCancelForbidden as exc:
-        raise HTTPException(403, f"project lacks scope: {AGENT_SCOPE}") from exc
+        raise HTTPException(403, f"project lacks scope: {exc.scope}") from exc
     if res is None:
         raise HTTPException(404, "job not found")
     return CancelResponse(job_id=job_id, state=res.state, status=res.status)  # type: ignore[arg-type]

@@ -522,7 +522,7 @@ field tells what actually happened:
 attempt (and before a requeued job runs), never in the middle of a provider call. A call already sent to a
 provider keeps running and **may still be billed**; cancel only prevents the next attempts. `agent:*` and
 subscription jobs reuse the agent run's own cancel (`POST /v1/agent/runs/{id}/cancel` semantics) and need the
-`llm:agent` scope (`403` otherwise); a cancelled agent run polls as `status: "cancelled"` like any other job
+`llm:agent` scope (`403` otherwise; the body names the missing scope, `project lacks scope: <scope>`). A broker-routed vision run (see [routing.md](routing.md#vision-lane-2026-12-18)) needs `llm:vision` instead. A cancelled agent run polls as `status: "cancelled"` like any other job
 (it used to report `error: "run.cancelled"`; the run's own `GET /v1/agent/runs/{id}` status was already `cancelled`).
 
 `POST /v1/jobs/cancel` cancels **all non-terminal jobs of your project** matching exactly one selector —

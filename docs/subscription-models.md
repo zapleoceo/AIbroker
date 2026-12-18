@@ -40,7 +40,7 @@ deadline)` if the request deadline (`deadline_s`, default 6 h) falls first.
 For `claude-sub`, the account is chosen once at submit from the project's effective policy:
 provider-filtered account-only choices, or the legacy dashboard/env account list. Among eligible
 accounts without an active quota pause, the least busy is picked; ties keep policy order. If all
-are paused, the one whose pause ends first is picked. The poll response reports the bare worker id
+are paused, the one whose pause ends first is picked. A quota failure with no reset time pauses the account for 30 minutes from the failure (2026-12-18). The poll response reports the bare worker id
 as `account_id`. A started run never changes account; see
 [agent-runs.md](agent-runs.md#multiple-claude-subscription-accounts).
 
@@ -209,7 +209,7 @@ Documentation drafted by the Haiku subscription subagent, Broker job `623380`:
 
 ## Subscription-first chat jobs (2026-11-26)
 
-A chat job can be answered by a subscription model even though the client asked for a normal chat capability. This happens only for a project listed in `SUBSCRIPTION_PRIMARY` ([routing.md](routing.md#subscription-first-chat-lanes-2026-11-26)). The subscription run never gets a shell (`no_shell`), because third-party chat text must not drive one. Its limits are short: wall 180 s, idle 120 s, deadline 300 s from job creation. Before the handoff the account must also be able to serve: the billing gate is on, the login is not reported logged out, and no quota or account-down pause is running. If not, the job stays on the API walk at once.
+A chat job can be answered by a subscription model even though the client asked for a normal chat capability. This happens only for a project listed in `SUBSCRIPTION_PRIMARY` ([routing.md](routing.md#subscription-first-chat-lanes-2026-11-26)). The subscription run never gets a shell (`no_shell`), because third-party chat text must not drive one. Its limits are short: wall 180 s, idle 120 s, deadline 300 s from job creation. Before the handoff the account must also be able to serve: the billing gate is on, the login is not reported logged out, and no quota or account-down pause is running. If not, the job stays on the API walk at once. A job too old for a useful subscription run (less than 60 s of its 300 s deadline left) also skips the subscription leg at once (2026-12-18).
 
 If the subscription answers, the job finishes as a normal subscription job. If it fails (quota exhausted, 429, CLI or worker error, invalid JSON, timeout), the same job id goes back to the project's normal API walk. Subscription-first runs never wait for a quota reset; they fall back at once. The client-facing contract is in [api.md](api.md#subscription-first-projects-2026-11-26).
 

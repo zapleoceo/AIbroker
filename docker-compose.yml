@@ -122,8 +122,9 @@ services:
       VISION_SUBSCRIPTION: ${VISION_SUBSCRIPTION:-}
       # Read by that handoff only: it skips the subscription while the worker would refuse the run.
       AGENT_CODEX_PAID_CONTINUATION_VERIFIED_OFF: ${AGENT_CODEX_PAID_CONTINUATION_VERIFIED_OFF:-false}
-      # Same check for the Claude accounts the vision lane may hand a job to.
+      # Same check for the Claude accounts the vision lane may hand a job to (owner, claude-2).
       AGENT_PAID_CONTINUATION_VERIFIED_OFF: ${AGENT_PAID_CONTINUATION_VERIFIED_OFF:-false}
+      AGENT_CLAUDE2_PAID_CONTINUATION_VERIFIED_OFF: ${AGENT_CLAUDE2_PAID_CONTINUATION_VERIFIED_OFF:-false}
       AGENT_FILES_IN_TABLE: ${AGENT_FILES_IN_TABLE:-false}   # migration 025 rollout flag (docs/deploy-ops.md)
       # Per-project model/account policy (JSON, fail-closed); the agent-worker re-checks it.
       AGENT_PROJECT_POLICY: ${AGENT_PROJECT_POLICY:-}

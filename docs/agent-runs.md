@@ -283,7 +283,7 @@ Rules enforced at submit:
   `cancel_requested` for the worker (C2); a finished one is returned unchanged. Jobs submitted
   through `POST /v1/jobs` (subscription pins) are cancelled with `POST /v1/jobs/{id}/cancel` /
   `POST /v1/jobs/cancel` (by `trace_id` / `labels`), which call this same `cancel_run` and need
-  `llm:agent`; see [api.md](api.md#cancel-migration-020).
+  `llm:agent` (`llm:vision` for a broker-routed vision run); see [api.md](api.md#cancel-migration-020).
 
 ## Events (schema_version 1)
 
@@ -706,7 +706,7 @@ email, no token): `ClaudeCLI` reads only `authMethod` / `apiProvider` from the p
 - **Separate billing confirmation:** `agent-worker-claude2` reads `AGENT_CLAUDE2_PAID_CONTINUATION_VERIFIED_OFF`
   from the compose `.env` (default false); the container still sees the standard name
   `AGENT_PAID_CONTINUATION_VERIFIED_OFF`. The owner's confirmation for the first account never covers
-  the second one.
+  the second one. The `api` service reads the same variable too, for the vision-lane handoff (`docker-compose.yml`).
 - **Containers:** `agent-worker` = `owner`, `agent-worker-claude2` = `claude-2` (a neutral technical id).
   Each has its own named auth volume: `agent_claude_auth` and `agent_claude2_auth`. **One login per
   worker.** Two containers on one login would refresh the OAuth token concurrently, which is a real
@@ -728,7 +728,7 @@ email, no token): `ClaudeCLI` reads only `authMethod` / `apiProvider` from the p
   `run.waiting_quota` / `run.failed quota_exhausted` signal whose stored reset time is still in the future
   (every such signal counts; lookback 8 days, so a weekly limit that resets days ahead still pauses the
   account; a deadline-expired wait keeps its reset in `reset_at`). If every
-  candidate is paused, the one whose reset comes first is picked, and the job waits honestly there.
+  candidate is paused, the one whose reset comes first is picked, and the job waits honestly there. A `run.failed` `quota_exhausted` with no usable reset time pauses its account for `QUOTA_NO_RESET_PAUSE` (30 min) from the event time (`_reset_of`, 2026-12-18), so new runs stop landing on a spent login.
 - **Account-down pause** (`ACCOUNT_DOWN_CODES`, `_reset_of`; 2026-10-21, `auth_refresh_failed` added 2026-10-28): a
   `run.failed` whose `error_code` is `subscription_disabled` ("organization has disabled Claude subscription access") or
   `auth_refresh_failed` ("Failed to refresh OAuth token") means the login cannot serve at all, which is not a usage

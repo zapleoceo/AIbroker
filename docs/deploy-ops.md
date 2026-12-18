@@ -722,7 +722,7 @@ Unpinned `capability=vision` jobs try subscription models first, for every proje
 - `max_concurrent` (default 2): the vision share of subscription runs, global across projects and separate from the `SUBSCRIPTION_PRIMARY` shares.
 - `queue_timeout_s` (default 60): how long a handed-off vision run may wait for a worker slot before the job goes back to the Gemini walk.
 
-Invalid JSON logs an error and turns the lane off. The billing preflight flags still apply: `AGENT_CODEX_PAID_CONTINUATION_VERIFIED_OFF=true` for codex and `AGENT_PAID_CONTINUATION_VERIFIED_OFF=true` for claude. No `llm:agent` scope or agent policy is needed for these runs; polling still needs `llm:vision`.
+Invalid JSON logs an error and turns the lane off. The billing preflight flags still apply: `AGENT_CODEX_PAID_CONTINUATION_VERIFIED_OFF=true` for codex and `AGENT_PAID_CONTINUATION_VERIFIED_OFF=true` for the owner's claude login and `AGENT_CLAUDE2_PAID_CONTINUATION_VERIFIED_OFF=true` for `claude-2` (`docker-compose.yml` passes both to the `api` service). No `llm:agent` scope or agent policy is needed for these runs; polling still needs `llm:vision`.
 
 Rollout (2026-12-18):
 

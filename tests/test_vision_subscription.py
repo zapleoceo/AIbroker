@@ -50,6 +50,7 @@ def vision_on(monkeypatch):
     monkeypatch.setattr(s, "AGENT_SUBSCRIPTION_CODEX_ENABLED", True)
     monkeypatch.setattr(s, "AGENT_CODEX_PAID_CONTINUATION_VERIFIED_OFF", True)
     monkeypatch.setattr(s, "AGENT_PAID_CONTINUATION_VERIFIED_OFF", True)
+    monkeypatch.setattr(s, "AGENT_CLAUDE2_PAID_CONTINUATION_VERIFIED_OFF", True)
     monkeypatch.setattr(s, "AGENT_CLAUDE_EXCLUDED_ACCOUNTS", "")
     monkeypatch.setattr(subscription_primary, "wake_worker", AsyncMock())
 
@@ -182,6 +183,7 @@ async def test_every_blocked_subscription_means_the_gemini_walk(vision_on, monke
     elif block == "billing":
         monkeypatch.setattr(get_settings(), "AGENT_CODEX_PAID_CONTINUATION_VERIFIED_OFF", False)
         monkeypatch.setattr(get_settings(), "AGENT_PAID_CONTINUATION_VERIFIED_OFF", False)
+        monkeypatch.setattr(get_settings(), "AGENT_CLAUDE2_PAID_CONTINUATION_VERIFIED_OFF", False)
     elif block == "state_unavailable":
         async def boom(*a, **k):
             raise RuntimeError("store down")
@@ -196,6 +198,57 @@ async def test_every_blocked_subscription_means_the_gemini_walk(vision_on, monke
     assert (await _job(990975)).capability == "vision"
     assert [s["model"] for s in skipped] == [CODEX, CLAUDE]
     subscription_primary.wake_worker.assert_not_awaited()
+
+
+@pytest.mark.parametrize(("owner_off", "claude2_off", "expected"), [
+    (True, False, "owner"), (False, True, "claude-2")])
+async def test_each_claude_login_has_its_own_billing_gate(vision_on, monkeypatch, owner_off,
+                                                          claude2_off, expected):
+    """The claude-2 worker checks AGENT_CLAUDE2_PAID_CONTINUATION_VERIFIED_OFF (docker-compose):
+    a login whose worker would refuse the run is never picked."""
+    monkeypatch.setattr(get_settings(), "VISION_SUBSCRIPTION", json.dumps({"models": [CLAUDE]}))
+    monkeypatch.setattr(get_settings(), "AGENT_PAID_CONTINUATION_VERIFIED_OFF", owner_off)
+    monkeypatch.setattr(get_settings(), "AGENT_CLAUDE2_PAID_CONTINUATION_VERIFIED_OFF",
+                        claude2_off)
+    project = await _project()
+    assert await subscription_primary.hand_off(await _running_job(990990), project, dict(_REQ))
+    assert (await _job(990990)).request["account_id"] == expected
+
+
+@pytest.mark.parametrize(("age_s", "handed"), [(10, True), (280, False)])
+async def test_an_old_job_skips_the_subscription_leg(vision_on, age_s, handed):
+    """The subscription deadline counts from job creation: a job with too little of it left
+    goes straight to the Gemini walk instead of taking a lane slot only to time out."""
+    project = await _project()
+    row = await _running_job(990991)
+    row.created_at = datetime.now(UTC).replace(tzinfo=None) - timedelta(seconds=age_s)
+    skipped: list = []
+    assert await subscription_primary.hand_off(row, project, dict(_REQ), skipped) is handed
+    assert (await _job(990991)).capability == ("agent:codex" if handed else "vision")
+    if not handed:
+        assert skipped[0]["model"] is None and "deadline left" in skipped[0]["error"]
+        subscription_primary.wake_worker.assert_not_awaited()
+
+
+async def test_a_quota_failure_without_reset_time_still_pauses_the_account(vision_on,
+                                                                          monkeypatch):
+    monkeypatch.setattr(get_settings(), "VISION_SUBSCRIPTION", json.dumps({"models": [CODEX]}))
+    project = await _project()
+    assert await subscription_primary.hand_off(await _running_job(990992), project, dict(_REQ))
+    await append_event(990992, RunFailed(error_class="quota_exhausted", message="limit"))
+    skipped: list = []
+    assert not await subscription_primary.hand_off(await _running_job(990993), project,
+                                                   dict(_REQ), skipped)
+    assert "paused" in skipped[0]["error"]
+
+
+def test_a_quota_failure_without_reset_time_pauses_for_a_while_from_the_failure():
+    from aibroker.agent.accounts import QUOTA_NO_RESET_PAUSE, _reset_of
+
+    ts = datetime(2026, 12, 18, 12, 0)
+    payload = {"error_class": "quota_exhausted"}
+    assert _reset_of("run.failed", payload, ts) == ts + QUOTA_NO_RESET_PAUSE
+    assert _reset_of("run.failed", payload) is None
 
 
 async def test_a_full_vision_share_goes_to_gemini(vision_on, monkeypatch):
@@ -331,6 +384,44 @@ async def test_dispatcher_result_has_no_trail_without_a_vision_lane():
     assert finish.await_args.kwargs["result_meta"]["subscription_fallback"] is None
 
 
+# --- cancel ---------------------------------------------------------------------------------------
+
+
+async def test_a_vision_only_project_cancels_its_job_in_the_subscription_leg(vision_on):
+    from aibroker.services.job_control import (
+        CANCEL_REQUESTED,
+        CANCELLED,
+        AgentCancelForbidden,
+        cancel_job,
+        cancel_matching,
+    )
+
+    project = await _project()                         # llm:vision only, no llm:agent
+    assert await subscription_primary.hand_off(await _running_job(990994), project, dict(_REQ))
+    assert await subscription_primary.hand_off(await _running_job(990995), project, dict(_REQ))
+    with pytest.raises(AgentCancelForbidden) as e:
+        await cancel_job(990994, PID, agent_allowed=False, vision_allowed=False)
+    assert e.value.scope == "llm:vision"
+    res = await cancel_job(990994, PID, agent_allowed=False, vision_allowed=True)
+    assert res is not None and res.state in (CANCELLED, CANCEL_REQUESTED)
+    out = await cancel_matching(PID, agent_allowed=False, vision_allowed=True)
+    assert 990995 in out.cancelled + out.cancel_requested
+
+
+async def test_an_ordinary_agent_job_still_needs_llm_agent_to_cancel():
+    from aibroker.services.job_control import AgentCancelForbidden, cancel_job, cancel_matching
+
+    await _project()
+    async with get_session() as s:
+        s.add(DeepJobRow(id=990996, project_id=PID, capability="agent:codex", status="pending",
+                         retry_count=0, request={"client_job": {"capability": "chat:smart"}}))
+    with pytest.raises(AgentCancelForbidden) as e:
+        await cancel_job(990996, PID, agent_allowed=False, vision_allowed=True)
+    assert e.value.scope == "llm:agent"
+    out = await cancel_matching(PID, agent_allowed=False, vision_allowed=True)
+    assert out == ([], [], 0)
+
+
 # --- poll access --------------------------------------------------------------------------------
 
 
@@ -360,6 +451,8 @@ def test_compose_gives_the_dispatcher_the_vision_settings():
     assert "\n      VISION_SUBSCRIPTION: ${VISION_SUBSCRIPTION:-}\n" in api.group(1)
     assert ("\n      AGENT_PAID_CONTINUATION_VERIFIED_OFF: "
             "${AGENT_PAID_CONTINUATION_VERIFIED_OFF:-false}\n") in api.group(1)
+    assert ("\n      AGENT_CLAUDE2_PAID_CONTINUATION_VERIFIED_OFF: "
+            "${AGENT_CLAUDE2_PAID_CONTINUATION_VERIFIED_OFF:-false}\n") in api.group(1)
     assert "vision-local" not in text and "VISION_LOCAL" not in text
 
 
@@ -367,18 +460,26 @@ def test_compose_gives_the_dispatcher_the_vision_settings():
 
 
 def _gemini_walk(monkeypatch, failures: dict[int, Exception]):
-    """Keys offered free, free, paid (the selector's free-first order); `failures` maps a key id
-    to the error its call raises. Returns the list of key ids called."""
+    """Keys 1, 2 free and 3 paid. The fake selector honours `require_tier` like the real one and
+    otherwise offers the PAID key first (its ORDER BY ignores the tier), so only the walk's own
+    free pass keeps paid out while free keys work. `failures` maps a key id to the error its
+    call raises. Returns the list of key ids called; the requested tiers are in `called.tiers`."""
     import aibroker.services.llm_service as svc
 
     keys = [SimpleNamespace(id=i, label=f"{tier}-{i}", tier=tier, provider="gemini",
                             token_encrypted="x", account_id=None)
-            for i, tier in ((1, "free"), (2, "free"), (3, "paid"))]
-    offered = iter(keys)
-    called: list[int] = []
+            for i, tier in ((3, "paid"), (1, "free"), (2, "free"))]
+    offered: set[int] = set()
+    called = _Called()
 
     async def pick(provider, scope, **kw):
-        return next(offered, None)
+        tier = kw.get("require_tier")
+        called.tiers.append(tier)
+        for key in keys:
+            if key.id not in offered and (tier is None or key.tier == tier):
+                offered.add(key.id)
+                return key
+        return None
 
     async def call(**kw):
         key_id = int(kw["api_key"].rsplit("-", 1)[1])
@@ -413,6 +514,12 @@ def _gemini_walk(monkeypatch, failures: dict[int, Exception]):
     return svc, called
 
 
+class _Called(list):
+    def __init__(self) -> None:
+        super().__init__()
+        self.tiers: list[str | None] = []
+
+
 async def _vision_call(svc):
     return await svc.run_chat(project=SimpleNamespace(id=PID, name="vera"), capability="vision",
                               messages=_REQ["messages"], model=None, max_tokens=400,
@@ -424,6 +531,7 @@ async def test_a_working_free_key_means_no_paid_call(monkeypatch):
     out = await _vision_call(svc)
     assert out is not None and out.provider == "gemini" and out.key_label == "free-1"
     assert called == [1]
+    assert called.tiers == ["free"]                  # the paid key was never even offered
 
 
 @pytest.mark.parametrize("error", [
@@ -435,3 +543,4 @@ async def test_free_keys_failing_fall_through_to_the_paid_key(monkeypatch, error
     out = await _vision_call(svc)
     assert out is not None and out.key_label == "paid-3"
     assert called == [1, 2, 3]
+    assert set(called.tiers[:-1]) == {"free"} and called.tiers[-1] == "paid"

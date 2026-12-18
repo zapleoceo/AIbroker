@@ -133,6 +133,9 @@ class Settings(BaseSettings):
     # Separate owner confirmation for the Codex account. Claude's confirmation never
     # authorizes an autonomous Codex run.
     AGENT_CODEX_PAID_CONTINUATION_VERIFIED_OFF: bool = False
+    # The same confirmation for the second Claude seat (`claude-2`). Its worker reads it as its own
+    # AGENT_PAID_CONTINUATION_VERIFIED_OFF; the api reads it here for the vision-lane handoff.
+    AGENT_CLAUDE2_PAID_CONTINUATION_VERIFIED_OFF: bool = False
     # After a gated Codex run proves the login works at the current `last_refresh`, new runs skip
     # the start-up auth gate for this long (agent/codex_refresh_proof.py). 0 = always gate when due.
     AGENT_CODEX_REFRESH_PROOF_S: float = Field(1800.0, ge=0, le=3600)

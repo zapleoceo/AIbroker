@@ -4,7 +4,8 @@ A pending plain job becomes terminal `cancelled` at once, except submitted media
 which must retain its reconciliation path. A running one only gets
 `cancel_requested`: the dispatcher checks the flag at attempt boundaries (llm_service.run_chat) and
 ends the job `cancelled` — a provider call already in flight may still be billed. `agent:*` jobs go
-through the agent run's own cancel (agent/runs.cancel_run).
+through the agent run's own cancel (agent/runs.cancel_run). A vision job the broker routed to a
+subscription (`is_broker_vision_run`) is cancelled with `llm:vision`, as it is polled.
 """
 from __future__ import annotations
 
@@ -13,11 +14,14 @@ from typing import NamedTuple
 
 from sqlalchemy import select
 
+from aibroker.agent.constants import AGENT_SCOPE
 from aibroker.agent.runs import RunConflict, cancel_run, get_run
 from aibroker.db import get_session
 from aibroker.db.media_models import MediaDispatchRow
 from aibroker.db.models import DeepJobRow
+from aibroker.routing.chains import scope_for
 from aibroker.services.deep_jobs import AUDIO_FIELD, _generic_job_visible, get_job
+from aibroker.services.subscription_primary import is_broker_vision_run
 
 IN_FLIGHT = ("pending", "running")
 CANCELLED = "cancelled"
@@ -26,7 +30,11 @@ ALREADY_TERMINAL = "already_terminal"
 
 
 class AgentCancelForbidden(Exception):
-    """The caller's project lacks the agent scope needed to cancel an `agent:*` job."""
+    """The caller's project lacks the scope needed to cancel an `agent:*` job (`scope`)."""
+
+    def __init__(self, job_id: int, scope: str) -> None:
+        super().__init__(job_id, scope)
+        self.scope = scope
 
 
 class CancelResult(NamedTuple):
@@ -96,41 +104,59 @@ async def _cancel_agent(job_id: int, project_id: int, status: str) -> CancelResu
     return CancelResult(job_id, CANCEL_REQUESTED, job.status)
 
 
-async def cancel_job(job_id: int, project_id: int, *, agent_allowed: bool = True) -> CancelResult | None:
+def _client_job(request: object) -> dict | None:
+    return request.get("client_job") if isinstance(request, dict) else None
+
+
+def _agent_cancel_scope(client_job: object, agent_allowed: bool,
+                        vision_allowed: bool) -> str | None:
+    """The scope the caller lacks to cancel this `agent:*` job (None: it may). A broker-routed
+    vision run needs `llm:vision` (the caller asked for vision), any other run `llm:agent`."""
+    if is_broker_vision_run(client_job if isinstance(client_job, dict) else None):
+        return None if vision_allowed else scope_for("vision")
+    return None if agent_allowed else AGENT_SCOPE
+
+
+async def cancel_job(job_id: int, project_id: int, *, agent_allowed: bool = True,
+                     vision_allowed: bool = True) -> CancelResult | None:
     """Cancel one job of `project_id` (idempotent); None when it is not that project's."""
     row = await get_job(job_id, project_id, generic=True)
     if row is None:
         return None
     if row.capability.startswith("agent:"):
-        if not agent_allowed:
-            raise AgentCancelForbidden(job_id)
+        if lacking := _agent_cancel_scope(_client_job(row.request), agent_allowed,
+                                          vision_allowed):
+            raise AgentCancelForbidden(job_id, lacking)
         return await _cancel_agent(job_id, project_id, row.status)
     return await _cancel_plain(job_id, project_id)
 
 
 async def cancel_matching(
     project_id: int, *, trace_id: str | None = None, labels: dict[str, str] | None = None,
-    agent_allowed: bool = True,
+    agent_allowed: bool = True, vision_allowed: bool = True,
 ) -> BulkCancel:
     """Cancel every NON-terminal job of the project whose trace_id equals `trace_id` / whose labels
     contain all of `labels`. `already_terminal` counts matches that finished before their cancel landed.
-    Agent jobs are left alone when the project lacks the agent scope."""
-    stmt = select(DeepJobRow.id, DeepJobRow.labels).where(
+    Agent jobs are left alone when the project lacks the scope to cancel them (`_agent_cancel_scope`)."""
+    stmt = select(DeepJobRow.id, DeepJobRow.labels, DeepJobRow.capability,
+                  DeepJobRow.request["client_job"]).where(
         DeepJobRow.project_id == project_id, DeepJobRow.status.in_(IN_FLIGHT),
         _generic_job_visible())
     if trace_id is not None:
         stmt = stmt.where(DeepJobRow.trace_id == trace_id)
-    if not agent_allowed:
-        stmt = stmt.where(~DeepJobRow.capability.like("agent:%"))
     async with get_session() as s:
         rows = (await s.execute(stmt.order_by(DeepJobRow.id))).all()
     # Labels are matched here, not with JSONB `@>`: the in-flight set is small and this stays one
     # portable path (SQLite tests included).
-    wanted = [r[0] for r in rows
-              if labels is None or all((r[1] or {}).get(k) == v for k, v in labels.items())]
+    wanted = [job_id for job_id, job_labels, capability, client_job in rows
+              if (labels is None or all((job_labels or {}).get(k) == v
+                                        for k, v in labels.items()))
+              and not (capability.startswith("agent:")
+                       and _agent_cancel_scope(client_job, agent_allowed, vision_allowed))]
     out = BulkCancel([], [], 0)
     for job_id in wanted:
-        res = await cancel_job(job_id, project_id, agent_allowed=agent_allowed)
+        res = await cancel_job(job_id, project_id, agent_allowed=agent_allowed,
+                               vision_allowed=vision_allowed)
         if res is None or res.state == ALREADY_TERMINAL:
             out = out._replace(already_terminal=out.already_terminal + 1)
         elif res.state == CANCELLED:
