@@ -1754,11 +1754,7 @@ and `Cache-Control: no-store` as above. Viewing and validating (the reads and `c
   it will need its own right, an explicitly chosen test project and a cost limit.
 - `POST /management/queues/{name}/versions/{v}/activate` makes the version active. Rules are
   checked again (422 on failure) and the previous active version is retired.
-- `POST /management/queues/{name}/rollback` takes an optional body `{"to": <version>}`. Without
-  it, the version that was active just before the current one (read from the journal, so
-  re-activating an older version and rolling back returns to where it came from) becomes active.
-  `to` must name a version that was active before; a never-active draft gives 409. A system queue
-  with nothing earlier returns to its built-in chain; a non-system queue gives 409.
+- `POST /management/queues/{name}/rollback` takes the body `{"expected_current": <version>, "to": <version>}` (`0` means a system queue's built-in chain). The console reads the target from `rollback_to` in the queue view, which is the version that was active just before the current one (from the journal). If `to` is already active the call is a retry: 200 with the same view, nothing written. If `expected_current` is not the active version, 409. `to` must be a version that was active before (a never-active draft gives 409). Undoing a rollback is a new request with the other version as `to`.
 - The system queues `chat-fast` and `chat-smart` carry every project's plain chat. Drafting or
   activating them here gives 409; only `rollback` (back to the built-in chain) works on them.
   `kind: "system"` for any other name gives 422.

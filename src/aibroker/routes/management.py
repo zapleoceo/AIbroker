@@ -8,7 +8,7 @@ from datetime import UTC, date, datetime
 from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, HTTPException, Path, Query, Request, Response
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 
 from aibroker.config import get_settings
 from aibroker.services import queue_admin
@@ -64,7 +64,8 @@ _NAME = Path(pattern=r"^[a-z0-9][a-z0-9._-]{0,63}$")
 
 class _Rollback(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
-    to: int | None = None
+    expected_current: int = Field(ge=0)   # the version the caller saw as active (0: built-in)
+    to: int = Field(ge=0)                 # explicit target (0: a system queue's built-in chain)
 
 
 @router.get("/queues", dependencies=[_require("queues:read")])
@@ -98,8 +99,8 @@ async def console_queue_activate(name: Annotated[str, _NAME], version: Annotated
 
 
 @router.post("/queues/{name}/rollback", dependencies=[_require("queues:write")])
-async def console_queue_rollback(name: Annotated[str, _NAME], body: _Rollback | None = None) -> dict:
-    return await queue_admin.rollback(name, body.to if body else None)
+async def console_queue_rollback(name: Annotated[str, _NAME], body: _Rollback) -> dict:
+    return await queue_admin.rollback(name, body.expected_current, body.to)
 
 
 @router.get("/health", dependencies=[_require("queues:read")])

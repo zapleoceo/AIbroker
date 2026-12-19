@@ -22,6 +22,10 @@ def _body(**over):
     return {**body, **over}
 
 
+def _rb(console, name, expected, to):
+    return console.post(f"{PATH}/{name}/rollback", json={"expected_current": expected, "to": to})
+
+
 @pytest.fixture
 async def console(writable_audit_log, monkeypatch):
     key = secrets.token_hex(32)
@@ -66,11 +70,12 @@ async def test_draft_activate_rollback_cycle(console):
     assert {v["version"]: v["status"] for v in q["versions"]} == {1: "retired", 2: "active"}
     assert (await route_queues.resolve("agent.t", fresh=True)).version == 2
 
-    back = (await console.post(f"{PATH}/agent.t/rollback")).json()
-    assert back["active_version"] == 1
+    assert (await console.get(f"{PATH}/agent.t")).json()["rollback_to"] == 1
+    back = (await _rb(console, "agent.t", 2, 1)).json()
+    assert back["active_version"] == 1 and back["rollback_to"] == 2
     assert (await route_queues.resolve("agent.t", fresh=True)).version == 1
-    # rolling back again undoes the rollback (v2 was active before v1 came back)
-    assert (await console.post(f"{PATH}/agent.t/rollback")).json()["active_version"] == 2
+    # undoing the rollback is a NEW request with the other version as the target
+    assert (await _rb(console, "agent.t", 1, 2)).json()["active_version"] == 2
 
     async with get_session() as db:
         actions = [a.action for a in await db.scalars(select(AuditLogRow).order_by(AuditLogRow.id))]
@@ -103,7 +108,8 @@ async def test_system_queues_are_locked_but_can_still_return_to_builtin(console)
         db.add(RouteQueueVersionRow(name="chat-fast", version=1, status="active", capability="chat:fast",
                                     steps=[{"provider": "groq", "timeout_ms": 5_000}], deadline_ms=30_000))
     route_queues.clear_cache()
-    back = (await console.post(f"{PATH}/chat-fast/rollback")).json()
+    assert (await console.get(f"{PATH}/chat-fast")).json()["rollback_to"] == 0
+    back = (await _rb(console, "chat-fast", 1, 0)).json()
     assert back["active_version"] == 0
     assert (await route_queues.resolve("chat-fast", fresh=True)).legacy
 
@@ -120,17 +126,42 @@ async def test_rollback_follows_what_was_active_not_the_version_number(console):
     await console.post(f"{PATH}/agent.t/versions/1/activate")
     await console.post(f"{PATH}/agent.t/versions/3/activate")
     await console.post(f"{PATH}/agent.t/versions/2/activate")
-    assert (await console.post(f"{PATH}/agent.t/rollback")).json()["active_version"] == 3   # not 1
+    assert (await console.get(f"{PATH}/agent.t")).json()["rollback_to"] == 3                  # not 1
+    assert (await _rb(console, "agent.t", 2, 3)).json()["active_version"] == 3
     # a never-active draft is not a rollback target
     await console.post(f"{PATH}/agent.t/versions", json=_body())
-    assert (await console.post(f"{PATH}/agent.t/rollback", json={"to": 4})).status_code == 409
+    assert (await _rb(console, "agent.t", 3, 4)).status_code == 409
     assert (await console.get(f"{PATH}/agent.t")).json()["active_version"] == 3
 
 
 async def test_activate_unknown_and_rollback_without_active(console):
     assert (await console.post(f"{PATH}/agent.none/versions/1/activate")).status_code == 404
     await console.post(f"{PATH}/agent.t/versions", json=_body())
-    assert (await console.post(f"{PATH}/agent.t/rollback")).status_code == 409
+    assert (await _rb(console, "agent.t", 0, 1)).status_code == 409
+    assert (await _rb(console, "agent.none", 1, 2)).status_code == 404
+
+
+async def test_rollback_retry_is_a_noop_and_a_stale_current_is_refused(console):
+    for i in (1, 2, 3):
+        await console.post(f"{PATH}/agent.t/versions", json=_body(deadline_ms=10_000 * (i + 1)))
+    for v in (1, 3, 2):
+        await console.post(f"{PATH}/agent.t/versions/{v}/activate")
+    first = await _rb(console, "agent.t", 2, 3)
+    async with get_session() as db:
+        journal = len(list(await db.scalars(select(AuditLogRow))))
+    # a network retry of the same request: same answer, nothing written, nothing flipped back
+    again = await _rb(console, "agent.t", 2, 3)
+    assert first.status_code == again.status_code == 200 and again.json() == first.json()
+    assert (await route_queues.resolve("agent.t", fresh=True)).version == 3
+    async with get_session() as db:
+        assert len(list(await db.scalars(select(AuditLogRow)))) == journal
+    # someone switched the queue meanwhile: the caller's "current" is stale
+    await console.post(f"{PATH}/agent.t/versions/1/activate")
+    stale = await _rb(console, "agent.t", 2, 3)
+    assert stale.status_code == 409
+    assert (await route_queues.resolve("agent.t", fresh=True)).version == 1
+    # an intentional undo is a new request with its own target
+    assert (await _rb(console, "agent.t", 1, 3)).json()["active_version"] == 3
 
 
 async def test_check_is_static_no_provider_no_spend_no_journal(console, monkeypatch):
@@ -211,7 +242,7 @@ async def test_viewing_and_checking_need_read_only_changes_need_write(console, m
     assert (await console.get("/management/health")).status_code == 200
     assert (await console.post(f"{PATH}/agent.t/versions/1/check")).status_code == 200   # validating
     for url, body in ((f"{PATH}/agent.t/versions", _body()), (f"{PATH}/agent.t/versions/1/activate", None),
-                      (f"{PATH}/agent.t/rollback", {})):
+                      (f"{PATH}/agent.t/rollback", {"expected_current": 1, "to": 0})):
         assert (await console.post(url, json=body)).status_code == 403
     monkeypatch.setattr(settings, "CONSOLE_MANAGEMENT_SCOPES", "queues:write")
     assert (await console.get(PATH)).status_code == 403
@@ -233,7 +264,7 @@ async def test_queue_scopes_reach_no_project_route_and_back(console, monkeypatch
     monkeypatch.setattr(settings, "CONSOLE_MANAGEMENT_SCOPES", "projects:read,limits:write,usage:read")
     for path in (PATH, "/management/health", f"{PATH}/agent.t/stats"):
         assert (await console.get(path)).status_code == 403
-    assert (await console.post(f"{PATH}/agent.t/rollback", json={})).status_code == 403
+    assert (await _rb(console, "agent.t", 1, 0)).status_code == 403
 
 
 async def test_rollback_restores_the_previous_configuration_exactly(console):
@@ -247,7 +278,7 @@ async def test_rollback_restores_the_previous_configuration_exactly(console):
     await console.post(f"{PATH}/agent.t/versions", json=_body(steps=[{"provider": "groq", "timeout_ms": 1_000}], deadline_ms=5_000))
     await console.post(f"{PATH}/agent.t/versions/2/activate")
     assert (await route_queues.resolve("agent.t", fresh=True)).steps != before.steps
-    await console.post(f"{PATH}/agent.t/rollback")
+    await _rb(console, "agent.t", 2, 1)
     after = await route_queues.resolve("agent.t", fresh=True)
     assert after == before                        # same steps, deadline, concurrency, JSON, data policy
     q = (await console.get(f"{PATH}/agent.t")).json()
@@ -278,11 +309,11 @@ async def test_changes_leave_other_projects_and_queues_untouched(console):
     await console.post(f"{PATH}/agent.t/versions/1/activate")
     await console.post(f"{PATH}/agent.t/versions", json=_body(deadline_ms=20_000))
     await console.post(f"{PATH}/agent.t/versions/2/activate")
-    await console.post(f"{PATH}/agent.t/rollback")
+    await _rb(console, "agent.t", 2, 1)
     for name in ("chat-fast", "chat-smart"):                       # plain chat of every project
         await console.post(f"{PATH}/{name}/versions", json=_body(kind=None))
         await console.post(f"{PATH}/{name}/versions/1/activate")
-        await console.post(f"{PATH}/{name}/rollback")
+        await _rb(console, name, 1, 0)                              # refused: system queue is locked
         assert (await route_queues.resolve(name, fresh=True)).legacy       # routing unchanged
     assert await snapshot() == projects
     assert (await console.get(f"{PATH}/agent.other")).json() == other

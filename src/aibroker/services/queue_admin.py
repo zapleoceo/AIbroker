@@ -102,7 +102,8 @@ async def _versions(db, name: str) -> list[RouteQueueVersionRow]:
                                  .order_by(RouteQueueVersionRow.version)))
 
 
-def _queue_view(q: RouteQueueRow | None, name: str, versions: list[RouteQueueVersionRow]) -> dict[str, Any]:
+def _queue_view(q: RouteQueueRow | None, name: str, versions: list[RouteQueueVersionRow],
+                rollback_to: int | None = None) -> dict[str, Any]:
     kind = q.kind if q else "system"
     views = [_version_view(name, kind, v) for v in versions]
     if is_system(name):
@@ -110,7 +111,8 @@ def _queue_view(q: RouteQueueRow | None, name: str, versions: list[RouteQueueVer
     active = q.active_version if q else None
     return {"name": name, "kind": kind, "active_version": active if active is not None else
             (0 if is_system(name) else None),
-            "owner_project_id": q.owner_project_id if q else None, "versions": views}
+            "owner_project_id": q.owner_project_id if q else None, "rollback_to": rollback_to,
+            "versions": views}
 
 
 async def list_queues() -> list[dict[str, Any]]:
@@ -121,10 +123,11 @@ async def list_queues() -> list[dict[str, Any]]:
             for v in await db.scalars(select(RouteQueueVersionRow).order_by(
                     RouteQueueVersionRow.name, RouteQueueVersionRow.version)):
                 versions.setdefault(v.name, []).append(v)
+            names = sorted(set(rows) | {"chat-fast", "chat-smart"})
+            return [_queue_view(rows.get(n), n, versions.get(n, []),
+                                await _rollback_to(db, n, rows.get(n), versions.get(n, []))) for n in names]
     except SQLAlchemyError as exc:
         raise HTTPException(503, _UNAVAILABLE) from exc
-    names = sorted(set(rows) | {"chat-fast", "chat-smart"})
-    return [_queue_view(rows.get(n), n, versions.get(n, [])) for n in names]
 
 
 async def get_queue(name: str) -> dict[str, Any]:
@@ -133,7 +136,8 @@ async def get_queue(name: str) -> dict[str, Any]:
             q = await db.get(RouteQueueRow, name)
             if q is None and not is_system(name):
                 raise HTTPException(404, "Queue not found")
-            return _queue_view(q, name, await _versions(db, name))
+            versions = await _versions(db, name)
+            return _queue_view(q, name, versions, await _rollback_to(db, name, q, versions))
     except SQLAlchemyError as exc:
         raise HTTPException(503, _UNAVAILABLE) from exc
 
@@ -173,7 +177,8 @@ async def create_version(name: str, body: VersionIn) -> dict[str, Any]:
             db.add(row)
             await db.flush()
             _audit(db, "queue.draft", name, version=row.version)
-            return _queue_view(q, name, await _versions(db, name))
+            versions = await _versions(db, name)
+            return _queue_view(q, name, versions, await _rollback_to(db, name, q, versions))
     except SQLAlchemyError as exc:
         raise HTTPException(503, "Could not persist queue") from exc
 
@@ -193,7 +198,8 @@ async def activate(name: str, version: int) -> dict[str, Any]:
                 raise HTTPException(409, _SYSTEM_LOCKED)
             q, v = await _load_for_change(db, name, version)
             if q.active_version == version and v.status == "active":
-                return _queue_view(q, name, await _versions(db, name))
+                versions = await _versions(db, name)
+                return _queue_view(q, name, versions, await _rollback_to(db, name, q, versions))
             found = _problems(name, q.kind, v, version)
             if found:
                 raise HTTPException(422, {"problems": found})
@@ -205,7 +211,8 @@ async def activate(name: str, version: int) -> dict[str, Any]:
             q.active_version = version
             await db.flush()
             _audit(db, "queue.activate", name, version=version, previous=previous)
-            view = _queue_view(q, name, await _versions(db, name))
+            versions = await _versions(db, name)
+            view = _queue_view(q, name, versions, await _rollback_to(db, name, q, versions))
     except SQLAlchemyError as exc:
         raise HTTPException(503, "Could not persist queue") from exc
     route_queues.clear_cache()
@@ -225,33 +232,45 @@ async def _was_active_before(db, name: str, current: int, versions) -> int | Non
     return prev if isinstance(prev, int) and prev in known and prev != current else None
 
 
-async def rollback(name: str, to: int | None = None) -> dict[str, Any]:
-    """Back to version `to`, else to the version that was ACTIVE before the current one (from the
-    journal, so re-activating an older version and rolling back returns to where it came from).
-    A system queue with nothing before returns to its built-in chain. A version that was never
-    active (a draft) cannot be rolled back to."""
+async def _rollback_to(db, name: str, q: RouteQueueRow | None, versions) -> int | None:
+    """Where a rollback of this queue would go now (None: nowhere); the console sends it back."""
+    current = (q.active_version or 0) if q else 0
+    if current == 0:
+        return None
+    prev = await _was_active_before(db, name, current, versions)
+    if prev is not None and any(v.version == prev and v.status == "retired" for v in versions):
+        return prev
+    return 0 if is_system(name) else None
+
+
+async def rollback(name: str, expected_current: int, to: int) -> dict[str, Any]:
+    """Move the queue from `expected_current` to the explicit target `to` (0 = a system queue's
+    built-in chain). A retry of the same request is harmless: if `to` is already active nothing
+    is written and the same view comes back. A stale `expected_current` gives 409. Undoing a
+    rollback is a new request with the other version as the target. A version that was never
+    active (a draft) cannot be a target."""
     try:
         async with get_session() as db:
             q = await db.get(RouteQueueRow, name, with_for_update=True)
-            if q is None or q.active_version is None:
-                raise HTTPException(409, "Queue has no active version")
+            if q is None:
+                raise HTTPException(404, "Queue not found")
             versions = await _versions(db, name)
-            current = q.active_version
-            if to is None:
-                to = await _was_active_before(db, name, current, versions)
-            if to is None:
-                if not is_system(name):
+            current = q.active_version or 0
+            if to == current:                                   # a retry: already there
+                return _queue_view(q, name, versions, await _rollback_to(db, name, q, versions))
+            if expected_current != current:
+                raise HTTPException(409, "The queue changed in the meantime; reload and try again")
+            if to == 0:
+                if not is_system(name) or current == 0:
                     raise HTTPException(409, "No earlier version to roll back to")
                 for v in versions:
                     if v.status == "active":
                         v.status = "retired"
                 q.active_version = None
                 _audit(db, "queue.rollback", name, from_version=current, to_version=0)
-                await db.flush()
-                view = _queue_view(q, name, versions)
             else:
                 target = next((v for v in versions if v.version == to), None)
-                if target is None or to == current:
+                if target is None:
                     raise HTTPException(404, "Version not found")
                 if target.status != "retired":
                     raise HTTPException(409, "Only a version that was active before can be rolled back to")
@@ -263,9 +282,9 @@ async def rollback(name: str, to: int | None = None) -> dict[str, Any]:
                         v.status = "retired"
                 target.status = "active"
                 q.active_version = to
-                await db.flush()
                 _audit(db, "queue.rollback", name, from_version=current, to_version=to)
-                view = _queue_view(q, name, versions)
+            await db.flush()
+            view = _queue_view(q, name, versions, await _rollback_to(db, name, q, versions))
     except SQLAlchemyError as exc:
         raise HTTPException(503, "Could not persist queue") from exc
     route_queues.clear_cache()
