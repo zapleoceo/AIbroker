@@ -262,6 +262,7 @@ services:
       # Read by that handoff only: it skips the subscription while the worker would refuse the run.
       AGENT_CODEX_PAID_CONTINUATION_VERIFIED_OFF: ${AGENT_CODEX_PAID_CONTINUATION_VERIFIED_OFF:-false}
       AGENT_FILES_IN_TABLE: ${AGENT_FILES_IN_TABLE:-false}   # migration 025 rollout flag (docs/deploy-ops.md)
+      ROUTE_QUEUES_ENABLED: ${ROUTE_QUEUES_ENABLED:-false}   # route queues (B1): off until the owner turns it on, docs/deploy-ops.md
       # Per-project model/account policy (JSON, fail-closed); the agent-worker re-checks it.
       AGENT_PROJECT_POLICY: ${AGENT_PROJECT_POLICY:-}
       # "default" retains the Settings default without nesting JSON in Compose interpolation.

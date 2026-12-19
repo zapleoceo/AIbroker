@@ -396,7 +396,7 @@ docker exec -i aibroker-postgres psql -v ON_ERROR_STOP=1 -U aibroker aibroker \
 **Setting `ROUTE_QUEUES_ENABLED`** (default `false`, `config.py`: off until the owner turns it on; the tables above can be applied while it is off). `false` makes `POST /v1/jobs?queue=` answer
 `503` and keeps capability calls from reading the tables (they run the built-in system versions; a read error does the same). Leases need no migration: they
 live in Redis (`aib:qslot:<name>`) and are per process without it. Set it
-in the server `.env` and recreate the `api` and job workers, as for any `.env` change. See
+in the server `.env` and recreate `api` (`docker-compose.yml` passes it to `api` only; the route queue dispatcher runs there), as for any `.env` change. See
 [routing.md](routing.md#route-queues-2026-12-18) for the queue rules. Turning it on is a separate owner decision: named queues then work for any project with the lane's scope.
 
 ### Removing the compare page (migration 034)
