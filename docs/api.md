@@ -1732,3 +1732,11 @@ missing scope 403, absent project 404, stale version 409 and invalid changes 422
 After a conflict or uncertain response, reload before explicitly retrying.
 See the server-only setup in [deploy-ops](deploy-ops.md).
 
+A second, separate key serves Vera's MCP hub connector `aib/broker` (muai, T1 §18.2):
+`HUB_MANAGEMENT_KEY_SHA256` and `HUB_MANAGEMENT_SCOPES`, sent in the same `X-Console-Key`
+header. It may hold only `usage:read`, `queues:read` and `queues:write` (`_HUB_SCOPES`); the
+connector needs only the two read scopes. `projects:read` or `limits:write` there, an empty list,
+or a digest equal to the console digest makes the hub key answer 503 and leaves the console key
+as it was. `management_clients` lists both configured keys; each request is matched to one key
+and checked against that key's own scopes only.
+

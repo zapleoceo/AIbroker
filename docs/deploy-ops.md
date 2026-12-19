@@ -1496,3 +1496,11 @@ Verify an uncredentialed GET is rejected and check the list through the authoriz
 console. Test changes on fixtures only. To disable, unset the digest and scopes,
 recreate the API container and verify GET returns 503. No schema migration or
 dashboard change is required. Never restore counters or limits from a deployment backup.
+
+The MCP hub of Vera gets its own key, never the console key: `HUB_MANAGEMENT_KEY_SHA256`
+(SHA-256 of a separate 64-hex value) and `HUB_MANAGEMENT_SCOPES`, also API-container only.
+Grant only `usage:read,queues:read`. The routes `/management/queues*` and `/management/health`
+arrive with B2 (#272); before that build the hub's queue and health tools get 404.
+`projects:read` and `limits:write` are refused for this key (503). The raw value is stored only
+as the encrypted secret of the hub upstream `aib/broker`, never in a file or a message. To
+disable, unset both variables and recreate the API container; the console key is unaffected.

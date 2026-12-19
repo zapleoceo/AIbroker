@@ -139,3 +139,35 @@ async def test_usage_report_scope_and_parity(console, monkeypatch):
         assert (await owner.get("/dashboard/usage", params=window)).json() == got.json()
     console.headers["X-Console-Key"] = secrets.token_hex(32)
     assert (await console.get("/management/usage")).status_code == 401
+
+
+async def test_hub_key_reads_only_its_own_scopes(console, monkeypatch):
+    """Vera's MCP hub has its own key (T1 §18.2): it reads usage, never projects or limits, and
+    a write scope or a reused console digest disables it instead of widening anything."""
+    settings = get_settings()
+    console_key = console.headers["X-Console-Key"]
+    hub_key = secrets.token_hex(32)
+    monkeypatch.setattr(settings, "HUB_MANAGEMENT_KEY_SHA256", hashlib.sha256(hub_key.encode()).hexdigest())
+    monkeypatch.setattr(settings, "HUB_MANAGEMENT_SCOPES", "usage:read")
+    hub = {"X-Console-Key": hub_key}
+    window = {"from": "2026-11-01", "to": "2026-11-03"}
+    assert (await console.get("/management/usage", params=window, headers=hub)).status_code == 200
+    assert (await console.get(PATH, headers=hub)).status_code == 403
+    row = (await console.get(PATH)).json()[0]
+    change = {"version": row["version"], "daily_cost_cap_usd": 0}
+    assert (await console.patch(EDIT, json=change, headers=hub)).status_code == 403
+    # the console key keeps exactly its own grant
+    assert (await console.get("/management/usage", params=window)).status_code == 403
+    for scopes in ("usage:read,limits:write", "projects:read", "admin"):
+        monkeypatch.setattr(settings, "HUB_MANAGEMENT_SCOPES", scopes)
+        assert (await console.get("/management/usage", params=window, headers=hub)).status_code == 503
+        assert (await console.get(PATH)).status_code == 200
+    monkeypatch.setattr(settings, "HUB_MANAGEMENT_SCOPES", "usage:read")
+    monkeypatch.setattr(settings, "HUB_MANAGEMENT_KEY_SHA256", settings.CONSOLE_MANAGEMENT_KEY_SHA256)
+    assert (await console.get("/management/usage", params=window)).status_code == 403
+    monkeypatch.setattr(settings, "CONSOLE_MANAGEMENT_KEY_SHA256", "")
+    monkeypatch.setattr(settings, "HUB_MANAGEMENT_KEY_SHA256", hashlib.sha256(hub_key.encode()).hexdigest())
+    assert (await console.get("/management/usage", params=window, headers=hub)).status_code == 200
+    assert (await console.get(PATH, headers={"X-Console-Key": console_key})).status_code == 401
+    monkeypatch.setattr(settings, "HUB_MANAGEMENT_SCOPES", "")
+    assert (await console.get("/management/usage", params=window, headers=hub)).status_code == 503
