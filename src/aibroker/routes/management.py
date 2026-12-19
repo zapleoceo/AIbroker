@@ -62,10 +62,16 @@ async def console_usage(from_: Annotated[date | None, Query(alias="from")] = Non
 _NAME = Path(pattern=r"^[a-z0-9][a-z0-9._-]{0,63}$")
 
 
+class _Activate(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    op: str = Field(min_length=8, max_length=64, pattern=r"^[A-Za-z0-9_-]+$")
+
+
 class _Rollback(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
     expected_current: int = Field(ge=0)   # the version the caller saw as active (0: built-in)
     to: int = Field(ge=0)                 # explicit target (0: a system queue's built-in chain)
+    op: str = Field(min_length=8, max_length=64, pattern=r"^[A-Za-z0-9_-]+$")   # operation id, one per click
 
 
 @router.get("/queues", dependencies=[_require("queues:read")])
@@ -94,13 +100,14 @@ async def console_queue_check(name: Annotated[str, _NAME], version: Annotated[in
 
 
 @router.post("/queues/{name}/versions/{version}/activate", dependencies=[_require("queues:write")])
-async def console_queue_activate(name: Annotated[str, _NAME], version: Annotated[int, Path(gt=0)]) -> dict:
-    return await queue_admin.activate(name, version)
+async def console_queue_activate(name: Annotated[str, _NAME], version: Annotated[int, Path(gt=0)],
+                                 body: _Activate | None = None) -> dict:
+    return await queue_admin.activate(name, version, body.op if body else None)
 
 
 @router.post("/queues/{name}/rollback", dependencies=[_require("queues:write")])
 async def console_queue_rollback(name: Annotated[str, _NAME], body: _Rollback) -> dict:
-    return await queue_admin.rollback(name, body.expected_current, body.to)
+    return await queue_admin.rollback(name, body.expected_current, body.to, body.op)
 
 
 @router.get("/health", dependencies=[_require("queues:read")])

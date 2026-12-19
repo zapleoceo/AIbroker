@@ -22,8 +22,12 @@ def _body(**over):
     return {**body, **over}
 
 
-def _rb(console, name, expected, to):
-    return console.post(f"{PATH}/{name}/rollback", json={"expected_current": expected, "to": to})
+_OPS = iter(range(10_000))
+
+
+def _rb(console, name, expected, to, op=None):
+    op = op or f"op-test-{next(_OPS):06d}"
+    return console.post(f"{PATH}/{name}/rollback", json={"expected_current": expected, "to": to, "op": op})
 
 
 @pytest.fixture
@@ -146,18 +150,18 @@ async def test_rollback_retry_is_a_noop_and_a_stale_current_is_refused(console):
         await console.post(f"{PATH}/agent.t/versions", json=_body(deadline_ms=10_000 * (i + 1)))
     for v in (1, 3, 2):
         await console.post(f"{PATH}/agent.t/versions/{v}/activate")
-    first = await _rb(console, "agent.t", 2, 3)
+    first = await _rb(console, "agent.t", 2, 3, op="op-first")
     async with get_session() as db:
         journal = len(list(await db.scalars(select(AuditLogRow))))
     # a network retry of the same request: same answer, nothing written, nothing flipped back
-    again = await _rb(console, "agent.t", 2, 3)
+    again = await _rb(console, "agent.t", 2, 3, op="op-first")
     assert first.status_code == again.status_code == 200 and again.json() == first.json()
     assert (await route_queues.resolve("agent.t", fresh=True)).version == 3
     async with get_session() as db:
         assert len(list(await db.scalars(select(AuditLogRow)))) == journal
     # someone switched the queue meanwhile: the caller's "current" is stale
     await console.post(f"{PATH}/agent.t/versions/1/activate")
-    stale = await _rb(console, "agent.t", 2, 3)
+    stale = await _rb(console, "agent.t", 2, 3)          # a new operation with an old view
     assert stale.status_code == 409
     assert (await route_queues.resolve("agent.t", fresh=True)).version == 1
     # an intentional undo is a new request with its own target
@@ -242,7 +246,7 @@ async def test_viewing_and_checking_need_read_only_changes_need_write(console, m
     assert (await console.get("/management/health")).status_code == 200
     assert (await console.post(f"{PATH}/agent.t/versions/1/check")).status_code == 200   # validating
     for url, body in ((f"{PATH}/agent.t/versions", _body()), (f"{PATH}/agent.t/versions/1/activate", None),
-                      (f"{PATH}/agent.t/rollback", {"expected_current": 1, "to": 0})):
+                      (f"{PATH}/agent.t/rollback", {"expected_current": 1, "to": 0, "op": "op-test-0000"})):
         assert (await console.post(url, json=body)).status_code == 403
     monkeypatch.setattr(settings, "CONSOLE_MANAGEMENT_SCOPES", "queues:write")
     assert (await console.get(PATH)).status_code == 403
@@ -333,3 +337,24 @@ async def test_repeat_activate_changes_nothing_and_responses_hold_no_secrets(con
     for resp in (first, (await console.get(PATH)).json(), (await console.get("/management/health")).json()):
         text = str(resp).lower()
         assert "api_key" not in text and "secret" not in text and "token" not in text
+
+
+async def test_a_delayed_retry_of_an_applied_operation_writes_nothing_even_when_versions_match_again(console):
+    for i in (1, 2, 3):
+        await console.post(f"{PATH}/agent.t/versions", json=_body(deadline_ms=10_000 * (i + 1)))
+    for v in (1, 3):
+        await console.post(f"{PATH}/agent.t/versions/{v}/activate", json={"op": f"act-{v}-aaaa"})
+    assert (await _rb(console, "agent.t", 3, 1, op="op-A-0001")).json()["active_version"] == 1      # op A
+    assert (await _rb(console, "agent.t", 1, 3, op="op-B-0001")).json()["active_version"] == 3      # switch back
+    async with get_session() as db:
+        journal = len(list(await db.scalars(select(AuditLogRow))))
+    # the current is 3 again, exactly what op A expected: the old retry must still do nothing
+    late = await _rb(console, "agent.t", 3, 1, op="op-A-0001")
+    assert late.status_code == 200 and late.json()["active_version"] == 3
+    assert (await route_queues.resolve("agent.t", fresh=True)).version == 3
+    async with get_session() as db:
+        assert len(list(await db.scalars(select(AuditLogRow)))) == journal
+    # the same holds for an activation retried late
+    again = await console.post(f"{PATH}/agent.t/versions/1/activate", json={"op": "act-1-aaaa"})
+    assert again.status_code == 200 and again.json()["active_version"] == 3
+    assert (await _rb(console, "agent.t", 3, 1, op="op-C-0001")).json()["active_version"] == 1     # a new op works

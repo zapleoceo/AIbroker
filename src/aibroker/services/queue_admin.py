@@ -191,12 +191,15 @@ async def _load_for_change(db, name: str, version: int) -> tuple[RouteQueueRow, 
     return q, v
 
 
-async def activate(name: str, version: int) -> dict[str, Any]:
+async def activate(name: str, version: int, op: str | None = None) -> dict[str, Any]:
     try:
         async with get_session() as db:
             if is_system(name):
                 raise HTTPException(409, _SYSTEM_LOCKED)
             q, v = await _load_for_change(db, name, version)
+            if await _already_applied(db, name, op):
+                versions = await _versions(db, name)
+                return _queue_view(q, name, versions, await _rollback_to(db, name, q, versions))
             if q.active_version == version and v.status == "active":
                 versions = await _versions(db, name)
                 return _queue_view(q, name, versions, await _rollback_to(db, name, q, versions))
@@ -210,7 +213,7 @@ async def activate(name: str, version: int) -> dict[str, Any]:
             v.status = "active"
             q.active_version = version
             await db.flush()
-            _audit(db, "queue.activate", name, version=version, previous=previous)
+            _audit(db, "queue.activate", name, version=version, previous=previous, op=op)
             versions = await _versions(db, name)
             view = _queue_view(q, name, versions, await _rollback_to(db, name, q, versions))
     except SQLAlchemyError as exc:
@@ -232,6 +235,15 @@ async def _was_active_before(db, name: str, current: int, versions) -> int | Non
     return prev if isinstance(prev, int) and prev in known and prev != current else None
 
 
+async def _already_applied(db, name: str, op: str | None) -> bool:
+    if not op:
+        return False
+    rows = await db.scalars(select(AuditLogRow).where(
+        AuditLogRow.target == f"queue:{name}",
+        AuditLogRow.action.in_(("queue.activate", "queue.rollback"))).order_by(AuditLogRow.id.desc()).limit(500))
+    return any((r.metadata_ or {}).get("op") == op for r in rows)
+
+
 async def _rollback_to(db, name: str, q: RouteQueueRow | None, versions) -> int | None:
     """Where a rollback of this queue would go now (None: nowhere); the console sends it back."""
     current = (q.active_version or 0) if q else 0
@@ -243,12 +255,13 @@ async def _rollback_to(db, name: str, q: RouteQueueRow | None, versions) -> int 
     return 0 if is_system(name) else None
 
 
-async def rollback(name: str, expected_current: int, to: int) -> dict[str, Any]:
+async def rollback(name: str, expected_current: int, to: int, op: str) -> dict[str, Any]:
     """Move the queue from `expected_current` to the explicit target `to` (0 = a system queue's
     built-in chain). A retry of the same request is harmless: if `to` is already active nothing
     is written and the same view comes back. A stale `expected_current` gives 409. Undoing a
     rollback is a new request with the other version as the target. A version that was never
-    active (a draft) cannot be a target."""
+    active (a draft) cannot be a target. `op` is the caller's operation id: one already applied to
+    this queue writes nothing, however the versions have moved since."""
     try:
         async with get_session() as db:
             q = await db.get(RouteQueueRow, name, with_for_update=True)
@@ -256,6 +269,8 @@ async def rollback(name: str, expected_current: int, to: int) -> dict[str, Any]:
                 raise HTTPException(404, "Queue not found")
             versions = await _versions(db, name)
             current = q.active_version or 0
+            if await _already_applied(db, name, op):            # a delayed retry, whatever is active now
+                return _queue_view(q, name, versions, await _rollback_to(db, name, q, versions))
             if to == current:                                   # a retry: already there
                 return _queue_view(q, name, versions, await _rollback_to(db, name, q, versions))
             if expected_current != current:
@@ -267,7 +282,7 @@ async def rollback(name: str, expected_current: int, to: int) -> dict[str, Any]:
                     if v.status == "active":
                         v.status = "retired"
                 q.active_version = None
-                _audit(db, "queue.rollback", name, from_version=current, to_version=0)
+                _audit(db, "queue.rollback", name, from_version=current, to_version=0, op=op)
             else:
                 target = next((v for v in versions if v.version == to), None)
                 if target is None:
@@ -282,7 +297,7 @@ async def rollback(name: str, expected_current: int, to: int) -> dict[str, Any]:
                         v.status = "retired"
                 target.status = "active"
                 q.active_version = to
-                _audit(db, "queue.rollback", name, from_version=current, to_version=to)
+                _audit(db, "queue.rollback", name, from_version=current, to_version=to, op=op)
             await db.flush()
             view = _queue_view(q, name, versions, await _rollback_to(db, name, q, versions))
     except SQLAlchemyError as exc:
