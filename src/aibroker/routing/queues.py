@@ -121,6 +121,28 @@ def parse_steps(raw: Any) -> tuple[QueueStep, ...]:
     return tuple(steps)
 
 
+def _subscription_step_problems(i: int, s: QueueStep, v: QueueVersion, *, leading: bool) -> list[str]:
+    """Rules of a flat-rate subscription step (codex-sub / claude-sub). It does not run in the API
+    walk: the job queue hands the job to the subscription run first (services/subscription_primary.py)
+    and the API steps after it answer only when the subscription did not."""
+    from aibroker.providers.subscriptions import subscription_model
+    from aibroker.services.subscription_primary import PRIMARY_CAPABILITIES
+
+    out: list[str] = []
+    if i == 1 and v.deadline_ms < SUBSCRIPTION_MIN_DEADLINE_MS:
+        out.append(f"step {i}: a subscription step cannot lead a queue with a deadline "
+                   f"under {SUBSCRIPTION_MIN_DEADLINE_MS} ms")
+    if not leading:
+        out.append(f"step {i}: subscription steps come first, before every API step")
+    if v.capability not in PRIMARY_CAPABILITIES:
+        out.append(f"step {i}: capability {v.capability} has no subscription route")
+    spec = subscription_model(s.model)
+    if spec is None or spec.provider != s.provider:
+        out.append(f"step {i}: a {s.provider} step needs a model of that subscription (model: "
+                   f"'{s.provider}/<id>')")
+    return out
+
+
 def problems(v: QueueVersion) -> list[str]:
     """Every rule `v` breaks (empty = valid). Checked on save (B2) and again on read, so a row
     edited by hand is refused instead of half-run."""
@@ -155,13 +177,8 @@ def problems(v: QueueVersion) -> list[str]:
             out.append(f"step {i}: provider {s.provider} is already used by an earlier step")
         seen.append(s.provider)
         if s.provider in SUBSCRIPTION_PROVIDERS:
-            # T1 §5.1 allows them behind an explicit flag, never leading a queue with a deadline
-            # under 30 s; the API walk cannot run them, they go through the subscription chain
-            # (services/subscription_chain.py, PR #267). Refused until that is wired in.
-            if i == 1 and v.deadline_ms < SUBSCRIPTION_MIN_DEADLINE_MS:
-                out.append(f"step {i}: a subscription step cannot lead a queue with a deadline "
-                           f"under {SUBSCRIPTION_MIN_DEADLINE_MS} ms")
-            out.append(f"step {i}: subscription steps are not executed by queues yet")
+            out.extend(_subscription_step_problems(i, s, v, leading=all(
+                p in SUBSCRIPTION_PROVIDERS for p in seen[:-1])))
             continue
         if s.model:
             try:

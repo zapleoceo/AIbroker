@@ -2371,10 +2371,10 @@ deadline + 30 s). With Redis off or failing, leases are kept per process.
 `.`, `_`, `-`, at most 64), capability in the job lanes except `chat:deep`, steps 1..6, steps 2-3
 distinct providers, models that serve the capability, JSON-capable providers when `json_required`,
 `timeout_ms` at least 200, and sum(`timeout_ms`) at most `deadline_ms`. `hedge_after_ms` is refused
-(not executed yet). `data_policy` and `budget_usd_day` are stored but not enforced by the B1 walk. Subscription steps (`codex-sub`, `claude-sub`) are refused for now (not executed by
-queues until the subscription chain is wired in after PR #267), and a subscription step may never lead
-a queue with a deadline under 30 s. A refused active row makes a non-system queue unknown; a system
+(not executed yet). `data_policy` and `budget_usd_day` are stored but not enforced by the B1 walk. Subscription steps (`codex-sub`, `claude-sub`) are checked by `_subscription_step_problems` (see "Subscription steps" below). A refused active row makes a non-system queue unknown; a system
 queue falls back to its built-in version (logged as an error).
+
+**Subscription steps.** A step with provider `codex-sub` or `claude-sub` must carry a `model` of its own subscription (for example `codex-sub/gpt-6.2-astra` or `claude-sub/claude-sonnet-5-5`). `_subscription_step_problems` (`routing/queues.py`) enforces these rules: subscription steps form a leading block before every API step; the queue's capability must have a subscription route (`subscription_primary.PRIMARY_CAPABILITIES`); and a queue whose first step is a subscription step needs `deadline_ms` of at least 30000. A queue with subscription steps saves and activates, but the subscription part is not yet executed. The API walk (`_queue_steps`, `services/llm_service.py`) skips each subscription step and records it in the `route` trace as `outcome: "skipped:subscription"`, then walks the API steps. Running the subscription steps through the job-queue hand-off is a later change; until then a queue job skips that hand-off, as described under "Deadline" above.
 
 **Tables and rollout.** Migration 039 creates `route_queues`, migration 040 `route_queue_versions`
 (036-038 are reserved by open PRs). Apply both before deploying the code; see

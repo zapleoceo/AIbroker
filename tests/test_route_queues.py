@@ -93,13 +93,43 @@ def test_rules_refuse_repeat_provider_sum_over_deadline_and_bad_model():
         validated(bad)
 
 
-def test_rules_refuse_subscription_steps_and_hedging():
-    v = _three_steps(steps=(QueueStep("codex-sub", model="codex-sub/x", timeout_ms=1000),),
-                     hedge_after_ms=500)
-    found = " | ".join(problems(v))
-    assert "cannot lead a queue with a deadline under 30000" in found
-    assert "not executed by queues yet" in found
-    assert "hedge_after_ms" in found
+def test_rules_refuse_hedging():
+    assert any("hedge_after_ms" in p for p in problems(_three_steps(hedge_after_ms=500)))
+
+
+def _office(**kw) -> QueueVersion:
+    steps = (QueueStep("codex-sub", model="codex-sub/gpt-6.2-astra", timeout_ms=20_000),
+             QueueStep("claude-sub", model="claude-sub/claude-sonnet-5-5", timeout_ms=20_000),
+             QueueStep("gemini", tier="free", timeout_ms=20_000),
+             QueueStep("gemini", tier="paid", timeout_ms=20_000))
+    base = {"name": "agent.office", "version": 1, "capability": "chat:smart", "steps": steps,
+            "deadline_ms": 300_000, "kind": "agent"}
+    return QueueVersion(**{**base, **kw})
+
+
+def test_subscription_steps_lead_a_queue_and_api_steps_follow():
+    assert problems(_office()) == []
+
+
+def test_subscription_step_rules():
+    api = QueueStep("gemini", tier="free", timeout_ms=20_000)
+    sub = QueueStep("codex-sub", model="codex-sub/gpt-6.2-astra", timeout_ms=20_000)
+    assert any("come first" in p for p in problems(_office(steps=(api, sub))))
+    assert any("needs a model" in p for p in problems(_office(steps=(QueueStep("codex-sub", timeout_ms=20_000), api))))
+    wrong = QueueStep("codex-sub", model="claude-sub/claude-sonnet-5-5", timeout_ms=20_000)
+    assert any("needs a model" in p for p in problems(_office(steps=(wrong, api))))
+    assert any("no subscription route" in p for p in problems(_office(capability="vision")))
+    assert any("deadline under 30000" in p for p in problems(_office(deadline_ms=20_000)))
+
+
+async def test_the_api_walk_skips_subscription_steps_and_says_so(monkeypatch):
+    from aibroker.services.llm_service import _queue_steps
+
+    trace: list = []
+    steps = await _queue_steps(_office(), tools=None, media=frozenset(), response_format=None,
+                               est_tokens=10, paid_only=False, free_only=False, trace=trace)
+    assert [(s.provider, s.tier) for s in steps] == [("gemini", "free"), ("gemini", "paid")]
+    assert [t["outcome"] for t in trace] == ["skipped:subscription"] * 2
 
 
 def test_parse_steps_shape_errors():
