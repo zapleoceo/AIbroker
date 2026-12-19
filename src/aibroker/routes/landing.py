@@ -181,7 +181,7 @@ _HTML = """<!doctype html>
       "codeRepository": "https://github.com/zapleoceo/AIbroker",
       "programmingLanguage": "Python",
       "featureList": [
-        "Free-tier-first routing across {n_providers} LLM providers",
+        "Free-tier-first routing across {n_providers} AI providers",
         "Adaptive per-provider cooldowns with exponential backoff and jitter",
         "Per-key, per-project and global daily cost caps",
         "Atomic SELECT FOR UPDATE SKIP LOCKED key selection",
@@ -772,7 +772,7 @@ _SITEMAP_XML = """<?xml version="1.0" encoding="UTF-8"?>
 _LLMS_TXT = """# AIbroker
 
 > Self-hosted centralized LLM key broker. One API endpoint routes calls across
-> @@N@@ LLM providers (@@PROVIDERS@@; `local` is a self-hosted provider
+> @@N@@ AI providers (@@PROVIDERS@@; `local` is a self-hosted provider
 > for vision and a transcription fallback) with free-tier-first ordering, paid fallback,
 > per-key and per-project cost caps, automatic health probing, and
 > Fernet-encrypted token storage at rest. Self-host on any VPS.

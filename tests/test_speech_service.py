@@ -66,8 +66,8 @@ async def _run(**kw):
 # ─── wiring ──────────────────────────────────────────────────────────────
 
 
-def test_speech_is_its_own_paid_gemini_lane():
-    assert CAPABILITY_CHAINS["speech"] == ["gemini"]
+def test_speech_is_its_own_paid_lane_gemini_then_elevenlabs():
+    assert CAPABILITY_CHAINS["speech"] == ["gemini", "elevenlabs"]
     assert scope_for("speech") == "llm:speech"
 
 
@@ -228,3 +228,76 @@ async def test_route_takes_a_replicated_voice_by_its_id():
                         json={"text": "Привет", "voice": "voice_o5dxpbotuar3"})
     assert r.status_code == 200
     assert run.await_args.kwargs["voice"] == "voice_o5dxpbotuar3"
+
+
+# ─── ElevenLabs fallback ─────────────────────────────────────────────────
+
+
+def _eleven_key(kid=9):
+    return SimpleNamespace(id=kid, label=f"el{kid}", tier="paid",
+                           provider="elevenlabs", token_encrypted="x")
+
+
+def _picks_by_provider(monkeypatch, keys, synth):
+    """pick_and_reserve answers per provider, each key once."""
+    calls = _wire(monkeypatch, picks=[], synth=synth)
+    pools = {p: list(ks) for p, ks in keys.items()}
+
+    async def fake_pick(provider, scope, **kw):
+        calls["pick"].append({"provider": provider, "scope": scope, **kw})
+        pool = pools.get(provider) or []
+        return pool.pop(0) if pool else None
+    monkeypatch.setattr(svc, "pick_and_reserve", fake_pick)
+    return calls
+
+
+async def test_falls_back_to_elevenlabs_without_a_gemini_key(monkeypatch):
+    meta = _meta() | {"model": "elevenlabs/eleven_multilingual_v2", "mime_type": "audio/mpeg"}
+    synth = AsyncMock(return_value=(b"ID3", meta))
+    calls = _picks_by_provider(monkeypatch, {"elevenlabs": [_eleven_key()]}, synth)
+    out = await _run()
+    assert [c["provider"] for c in calls["pick"]] == ["gemini", "elevenlabs"]
+    assert calls["pick"][1]["models"] == ["elevenlabs/eleven_multilingual_v2"]
+    assert (out.provider, out.mime_type, out.key_label) == ("elevenlabs", "audio/mpeg", "el9")
+
+
+async def test_falls_back_to_elevenlabs_when_gemini_keys_fail(monkeypatch):
+    async def synth(**kw):
+        if kw["model"].startswith("gemini/"):
+            raise RuntimeError("gemini-tts 503: overloaded")
+        return b"ID3", _meta()
+    _picks_by_provider(monkeypatch, {"gemini": [_paid_key()], "elevenlabs": [_eleven_key()]}, synth)
+    assert (await _run()).provider == "elevenlabs"
+
+
+async def test_an_elevenlabs_voice_skips_gemini(monkeypatch):
+    synth = AsyncMock(return_value=(b"ID3", _meta()))
+    calls = _picks_by_provider(monkeypatch, {"gemini": [_paid_key()],
+                                             "elevenlabs": [_eleven_key()]}, synth)
+    await _run(voice="elevenlabs:" + "A" * 20)
+    assert [c["provider"] for c in calls["pick"]] == ["elevenlabs"]
+
+
+async def test_an_elevenlabs_pin_uses_only_elevenlabs(monkeypatch):
+    synth = AsyncMock(return_value=(b"ID3", _meta()))
+    calls = _picks_by_provider(monkeypatch, {"gemini": [_paid_key()],
+                                             "elevenlabs": [_eleven_key()]}, synth)
+    out = await _run(model="elevenlabs/eleven_flash_v2_5")
+    assert [c["provider"] for c in calls["pick"]] == ["elevenlabs"]
+    assert out.model == "elevenlabs/eleven_flash_v2_5"
+
+
+async def test_route_accepts_an_elevenlabs_voice():
+    plain, _ = await _make_project(["llm:speech"])
+    with patch("aibroker.routes.proxy.run_speech", AsyncMock(return_value=_outcome())) as run:
+        r = client.post("/v1/speech", headers={"X-Project-Key": plain},
+                        json={"text": "hi", "voice": "elevenlabs:" + "b" * 20})
+    assert r.status_code == 200
+    assert run.await_args.kwargs["voice"] == "elevenlabs:" + "b" * 20
+
+
+async def test_stream_rejects_an_elevenlabs_voice():
+    plain, _ = await _make_project(["llm:speech"])
+    r = client.post("/v1/speech/stream", headers={"X-Project-Key": plain},
+                    json={"text": "hi", "voice": "elevenlabs:" + "b" * 20})
+    assert r.status_code == 422

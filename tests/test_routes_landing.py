@@ -266,10 +266,11 @@ def test_landing_provider_count_is_consistent_with_tiles():
     tiles = re.findall(r'<div class="prov">', page)
     from aibroker.routes.landing import wired_providers
     n = len(wired_providers())
-    assert len(tiles) == n == 14
+    assert len(tiles) == n == 15
     assert f"{n} providers" in page
-    assert "Fifteen" not in page and "15 providers" not in page
-    assert "15 LLM providers" not in page and "15 LLM providers" not in llms
+    assert '<div class="prov">elevenlabs ' in page
+    assert "Fifteen" not in page
+    assert "LLM providers" not in page and "LLM providers" not in llms  # ElevenLabs is not an LLM
     for text in (page, llms):
         assert "GitHub Models" not in text
         assert "mistral" not in text.lower()

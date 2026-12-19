@@ -28,7 +28,7 @@ from fastapi.responses import Response, StreamingResponse
 
 from aibroker.auth import ProjectCtx, require_project
 from aibroker.providers.gemini_tts_stream import PCM_MIME, PCM_RATE_HZ, StopStream
-from aibroker.routes.proxy import SpeechRequest, _require_capability_scope, _validate_pin
+from aibroker.routes.proxy import SpeechRequest, _require_capability_scope, gemini_only_speech
 from aibroker.routing import scope_for
 from aibroker.services.request_cap import admit_request
 from aibroker.services.speech_stream import (
@@ -182,7 +182,7 @@ async def speech_stream_endpoint(
 ) -> Response:
     """Text → raw 24 kHz PCM, streamed. Same lane, keys and caps as /v1/speech."""
     _require_capability_scope(ctx, scope_for("speech"))
-    _validate_pin(body.model, "speech")
+    gemini_only_speech(body)
     await admit_request(ctx.project)
     relay = Relay()
     task = asyncio.create_task(_produce(
