@@ -1755,8 +1755,13 @@ and `Cache-Control: no-store` as above. Viewing and validating (the reads and `c
 - `POST /management/queues/{name}/versions/{v}/activate` makes the version active. Rules are
   checked again (422 on failure) and the previous active version is retired.
 - `POST /management/queues/{name}/rollback` takes an optional body `{"to": <version>}`. Without
-  it, the previous retired version becomes active. A system queue with nothing earlier returns to
-  its built-in chain. A non-system queue with nothing earlier gives 409.
+  it, the version that was active just before the current one (read from the journal, so
+  re-activating an older version and rolling back returns to where it came from) becomes active.
+  `to` must name a version that was active before; a never-active draft gives 409. A system queue
+  with nothing earlier returns to its built-in chain; a non-system queue gives 409.
+- The system queues `chat-fast` and `chat-smart` carry every project's plain chat. Drafting or
+  activating them here gives 409; only `rollback` (back to the built-in chain) works on them.
+  `kind: "system"` for any other name gives 422.
 - `GET /management/health` reports per provider: keys `usable`, `cooldown` and `dead`, `spend_today_usd`,
   and `calls_1h` and `errors_1h`.
 

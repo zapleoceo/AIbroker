@@ -69,11 +69,12 @@ async def test_draft_activate_rollback_cycle(console):
     back = (await console.post(f"{PATH}/agent.t/rollback")).json()
     assert back["active_version"] == 1
     assert (await route_queues.resolve("agent.t", fresh=True)).version == 1
-    assert (await console.post(f"{PATH}/agent.t/rollback")).status_code == 409   # nothing earlier
+    # rolling back again undoes the rollback (v2 was active before v1 came back)
+    assert (await console.post(f"{PATH}/agent.t/rollback")).json()["active_version"] == 2
 
     async with get_session() as db:
         actions = [a.action for a in await db.scalars(select(AuditLogRow).order_by(AuditLogRow.id))]
-    assert actions == ["queue.draft", "queue.activate", "queue.draft", "queue.activate", "queue.rollback"]
+    assert actions == ["queue.draft", "queue.activate", "queue.draft", "queue.activate", "queue.rollback", "queue.rollback"]
 
 
 async def test_invalid_draft_lists_every_problem_and_saves_nothing(console):
@@ -87,13 +88,43 @@ async def test_invalid_draft_lists_every_problem_and_saves_nothing(console):
     assert (await console.post(f"{PATH}/agent.t/versions", json=_body(extra=1))).status_code == 422
 
 
-async def test_system_queue_rolls_back_to_builtin(console):
+async def test_system_queues_are_locked_but_can_still_return_to_builtin(console):
+    """chat-fast/chat-smart carry every project's plain chat: B2 neither drafts nor activates them."""
     body = _body(kind=None, steps=[{"provider": "groq", "timeout_ms": 5_000}])
-    assert (await console.post(f"{PATH}/chat-fast/versions", json=body)).status_code == 200
-    assert (await console.post(f"{PATH}/chat-fast/versions/1/activate")).json()["active_version"] == 1
+    for name in ("chat-fast", "chat-smart"):
+        assert (await console.post(f"{PATH}/{name}/versions", json=body)).status_code == 409
+        assert (await console.post(f"{PATH}/{name}/versions/1/activate")).status_code == 409
+        assert (await route_queues.resolve(name, fresh=True)).legacy
+    # one switched on outside B2 (e.g. by hand) can still be put back to the built-in chain
+    from aibroker.db.queue_models import RouteQueueRow, RouteQueueVersionRow
+    async with get_session() as db:
+        db.add(RouteQueueRow(name="chat-fast", kind="system", active_version=1))
+        await db.flush()
+        db.add(RouteQueueVersionRow(name="chat-fast", version=1, status="active", capability="chat:fast",
+                                    steps=[{"provider": "groq", "timeout_ms": 5_000}], deadline_ms=30_000))
+    route_queues.clear_cache()
     back = (await console.post(f"{PATH}/chat-fast/rollback")).json()
     assert back["active_version"] == 0
     assert (await route_queues.resolve("chat-fast", fresh=True)).legacy
+
+
+async def test_kind_system_refused_for_a_normal_name(console):
+    res = await console.post(f"{PATH}/agent.t/versions", json=_body(kind="system"))
+    assert res.status_code == 422 and "system" in str(res.json())
+    assert (await console.get(f"{PATH}/agent.t")).status_code == 404       # nothing created
+
+
+async def test_rollback_follows_what_was_active_not_the_version_number(console):
+    for i in (1, 2, 3):
+        await console.post(f"{PATH}/agent.t/versions", json=_body(deadline_ms=10_000 * (i + 1)))
+    await console.post(f"{PATH}/agent.t/versions/1/activate")
+    await console.post(f"{PATH}/agent.t/versions/3/activate")
+    await console.post(f"{PATH}/agent.t/versions/2/activate")
+    assert (await console.post(f"{PATH}/agent.t/rollback")).json()["active_version"] == 3   # not 1
+    # a never-active draft is not a rollback target
+    await console.post(f"{PATH}/agent.t/versions", json=_body())
+    assert (await console.post(f"{PATH}/agent.t/rollback", json={"to": 4})).status_code == 409
+    assert (await console.get(f"{PATH}/agent.t")).json()["active_version"] == 3
 
 
 async def test_activate_unknown_and_rollback_without_active(console):
@@ -248,9 +279,11 @@ async def test_changes_leave_other_projects_and_queues_untouched(console):
     await console.post(f"{PATH}/agent.t/versions", json=_body(deadline_ms=20_000))
     await console.post(f"{PATH}/agent.t/versions/2/activate")
     await console.post(f"{PATH}/agent.t/rollback")
-    await console.post(f"{PATH}/chat-fast/versions", json=_body(kind=None))
-    await console.post(f"{PATH}/chat-fast/versions/1/activate")
-    await console.post(f"{PATH}/chat-fast/rollback")
+    for name in ("chat-fast", "chat-smart"):                       # plain chat of every project
+        await console.post(f"{PATH}/{name}/versions", json=_body(kind=None))
+        await console.post(f"{PATH}/{name}/versions/1/activate")
+        await console.post(f"{PATH}/{name}/rollback")
+        assert (await route_queues.resolve(name, fresh=True)).legacy       # routing unchanged
     assert await snapshot() == projects
     assert (await console.get(f"{PATH}/agent.other")).json() == other
     assert (await route_queues.resolve("agent.other", fresh=True)).version == 1

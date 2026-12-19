@@ -1,6 +1,6 @@
 """Route-queue management for the owner console (Office redesign T1 §5.3, part B2).
 
-List, draft, dry-run check, activate and roll back a queue WITHOUT a deploy. Rules live in
+List, draft, statically check, activate and roll back a queue WITHOUT a deploy. Rules live in
 routing/queues.py (`problems`); the database side of reading a queue is services/route_queues.py.
 Every change is one transaction with an audit_log row (the journal), like project_limits.
 """
@@ -32,6 +32,8 @@ from aibroker.services import route_queues
 log = logging.getLogger(__name__)
 ACTOR = "console:owner"
 _UNAVAILABLE = "Queues unavailable"
+_SYSTEM_LOCKED = ("System queues (chat-fast, chat-smart) carry every project's plain chat and cannot be "
+                  "changed or activated here")
 
 
 class StepIn(BaseModel):
@@ -145,10 +147,14 @@ async def create_version(name: str, body: VersionIn) -> dict[str, Any]:
     refused with the full list — nothing half-saved."""
     if not NAME_RE.match(name):
         raise HTTPException(422, {"problems": ["name: lowercase letters, digits, '.', '_' or '-', at most 64"]})
+    if is_system(name):
+        raise HTTPException(409, _SYSTEM_LOCKED)
+    if body.kind == "system":
+        raise HTTPException(422, {"problems": ["kind: 'system' is reserved for the built-in system queues"]})
     try:
         async with get_session() as db:
             q = await db.get(RouteQueueRow, name, with_for_update=True)
-            kind = q.kind if q else ("system" if is_system(name) else (body.kind or "request_type"))
+            kind = q.kind if q else (body.kind or "request_type")
             found = _problems(name, kind, body, 0)
             if found:
                 raise HTTPException(422, {"problems": found})
@@ -183,6 +189,8 @@ async def _load_for_change(db, name: str, version: int) -> tuple[RouteQueueRow, 
 async def activate(name: str, version: int) -> dict[str, Any]:
     try:
         async with get_session() as db:
+            if is_system(name):
+                raise HTTPException(409, _SYSTEM_LOCKED)
             q, v = await _load_for_change(db, name, version)
             if q.active_version == version and v.status == "active":
                 return _queue_view(q, name, await _versions(db, name))
@@ -204,10 +212,24 @@ async def activate(name: str, version: int) -> dict[str, Any]:
     return view
 
 
+async def _was_active_before(db, name: str, current: int, versions) -> int | None:
+    """The version that was ACTIVE just before `current` took over, from the journal (the last
+    activate/rollback row that made `current` active). None: nothing, or the built-in chain."""
+    rows = await db.scalars(select(AuditLogRow).where(
+        AuditLogRow.target == f"queue:{name}",
+        AuditLogRow.action.in_(("queue.activate", "queue.rollback"))).order_by(AuditLogRow.id.desc()).limit(1))
+    last = next(iter(rows), None)
+    meta = (last.metadata_ if last else None) or {}
+    prev = meta.get("previous") if last and last.action == "queue.activate" else meta.get("from_version")
+    known = {v.version for v in versions}
+    return prev if isinstance(prev, int) and prev in known and prev != current else None
+
+
 async def rollback(name: str, to: int | None = None) -> dict[str, Any]:
-    """Back to version `to`, else to the version that was active before the current one (the
-    highest retired version below it). A system queue with nothing before returns to its
-    built-in chain."""
+    """Back to version `to`, else to the version that was ACTIVE before the current one (from the
+    journal, so re-activating an older version and rolling back returns to where it came from).
+    A system queue with nothing before returns to its built-in chain. A version that was never
+    active (a draft) cannot be rolled back to."""
     try:
         async with get_session() as db:
             q = await db.get(RouteQueueRow, name, with_for_update=True)
@@ -216,8 +238,7 @@ async def rollback(name: str, to: int | None = None) -> dict[str, Any]:
             versions = await _versions(db, name)
             current = q.active_version
             if to is None:
-                earlier = [v.version for v in versions if v.version < current and v.status == "retired"]
-                to = max(earlier) if earlier else None
+                to = await _was_active_before(db, name, current, versions)
             if to is None:
                 if not is_system(name):
                     raise HTTPException(409, "No earlier version to roll back to")
@@ -232,6 +253,8 @@ async def rollback(name: str, to: int | None = None) -> dict[str, Any]:
                 target = next((v for v in versions if v.version == to), None)
                 if target is None or to == current:
                     raise HTTPException(404, "Version not found")
+                if target.status != "retired":
+                    raise HTTPException(409, "Only a version that was active before can be rolled back to")
                 found = _problems(name, q.kind, target, to)
                 if found:
                     raise HTTPException(422, {"problems": found})
