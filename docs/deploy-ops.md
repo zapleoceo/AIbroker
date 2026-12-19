@@ -1494,7 +1494,9 @@ report. Deploy the code before adding `usage:read` to prod: an older build treat
 unknown and answers 503 for the whole management API. Empty or unrecognized scopes disable access.
 Verify an uncredentialed GET is rejected and check the list through the authorized
 console. Test changes on fixtures only. To disable, unset the digest and scopes,
-recreate the API container and verify GET returns 503. No schema migration or
+recreate the API container and verify GET returns 503. While the hub key below is still
+configured, the old console key gets 401 instead (the API is not off, that key is just unknown).
+No schema migration or
 dashboard change is required. Never restore counters or limits from a deployment backup.
 
 The MCP hub of Vera gets its own key, never the console key: `HUB_MANAGEMENT_KEY_SHA256`

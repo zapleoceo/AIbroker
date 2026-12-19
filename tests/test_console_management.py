@@ -171,3 +171,15 @@ async def test_hub_key_reads_only_its_own_scopes(console, monkeypatch):
     assert (await console.get(PATH, headers={"X-Console-Key": console_key})).status_code == 401
     monkeypatch.setattr(settings, "HUB_MANAGEMENT_SCOPES", "")
     assert (await console.get("/management/usage", params=window, headers=hub)).status_code == 503
+
+
+async def test_hub_key_accepts_usage_with_queues_write(console, monkeypatch):
+    """Accepted grant: queues:write is allowed for the hub key and does not disable it."""
+    settings = get_settings()
+    hub_key = secrets.token_hex(32)
+    monkeypatch.setattr(settings, "HUB_MANAGEMENT_KEY_SHA256", hashlib.sha256(hub_key.encode()).hexdigest())
+    monkeypatch.setattr(settings, "HUB_MANAGEMENT_SCOPES", "usage:read,queues:write")
+    got = await console.get("/management/usage", params={"from": "2026-11-01", "to": "2026-11-03"},
+                            headers={"X-Console-Key": hub_key})
+    assert got.status_code == 200 and got.headers["cache-control"] == "no-store"
+    assert (await console.get(PATH, headers={"X-Console-Key": hub_key})).status_code == 403

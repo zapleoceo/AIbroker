@@ -1,7 +1,7 @@
 """Server-to-server management. Disabled until a dedicated digest and scopes are set.
 
 Two separate keys: the owner console (`CONSOLE_MANAGEMENT_*`) and Vera's MCP hub connector
-(`HUB_MANAGEMENT_*`, read scopes only). Both are sent in `X-Console-Key`."""
+(`HUB_MANAGEMENT_*`, no projects/limits scopes). Both are sent in `X-Console-Key`."""
 from __future__ import annotations
 
 import hashlib
