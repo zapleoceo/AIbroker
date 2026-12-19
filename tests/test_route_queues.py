@@ -61,6 +61,8 @@ async def test_queues_are_off_by_default_and_capability_keeps_its_route(monkeypa
     r = TestClient(app).post("/v1/jobs?queue=chat-fast", headers={"X-Project-Key": key},
                              json={"messages": MSGS, "max_tokens": 64})
     assert r.status_code == 503
+    assert r.json() == {"detail": "route queues are switched off",
+                        "error": {"type": "queues_off", "stage": "before_job"}}
 
 
 def _three_steps(**kw) -> QueueVersion:
@@ -316,8 +318,10 @@ async def test_http_submit_on_queue_stores_it_and_poll_returns_route():
         row.status, row.result_text, row.result_meta = "done", "hi", {"route": route}
     polled = client.get(f"/v1/jobs/{job_id}", headers={"X-Project-Key": key}).json()
     assert polled["route"] == route
-    assert client.post("/v1/jobs?queue=nope", headers={"X-Project-Key": key},
-                       json=body).status_code == 404
+    gone = client.post("/v1/jobs?queue=nope", headers={"X-Project-Key": key}, json=body)
+    assert gone.status_code == 404
+    assert gone.json() == {"detail": "unknown route queue 'nope'",
+                           "error": {"type": "queue_absent", "stage": "before_job"}}
     plain = client.post("/v1/jobs", headers={"X-Project-Key": key},
                         json={**body, "messages": [{"role": "user", "content": "other"}]})
     assert plain.status_code == 202
@@ -333,7 +337,7 @@ def test_rules_report_every_header_problem():
     v = _three_steps(name="Bad Name", kind="other", steps=(), data_policy="x", deadline_ms=0,
                      max_concurrency=0)
     found = " | ".join(problems(v))
-    for part in ("name:", "kind must", "1..5 steps", "data_policy", "deadline_ms must",
+    for part in ("name:", "kind must", "1..6 steps", "data_policy", "deadline_ms must",
                  "max_concurrency"):
         assert part in found
     assert "capability must" in problems(_three_steps(capability="chat:deep"))[0]
@@ -513,3 +517,11 @@ async def test_slot_wait_and_walk_share_one_deadline(monkeypatch):
     assert await job_queue._walk_on_queue(v, trace, project=PROJECT, capability="chat:fast") is None
     await hogger
     assert "left" not in seen and trace[-1]["outcome"] == "queue_busy"
+
+
+def test_a_queue_may_have_six_steps_but_not_seven():
+    six = ("groq", "gemini", "cerebras", "sambanova", "openrouter", "cloudflare")
+    steps = tuple(QueueStep(p, timeout_ms=500) for p in six)
+    assert not any("steps" in p for p in problems(_three_steps(steps=steps, deadline_ms=5000)))
+    seven = steps + (QueueStep("zai", timeout_ms=500),)
+    assert any("1..6 steps" in p for p in problems(_three_steps(steps=seven, deadline_ms=5000)))

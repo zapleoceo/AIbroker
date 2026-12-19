@@ -158,7 +158,7 @@ lookup (migration 010), a partial UNIQUE `(project_id, idempotency_key) WHERE id
 
 Route queues (2026-12-18): `RouteQueueRow` (`route_queues`: `name` PK, `kind` `request_type` / `agent` /
 `system`, `active_version`, `owner_project_id`: NULL = shared; stored for the console (B2), not enforced in B1) and `RouteQueueVersionRow` (`route_queue_versions`: PK
-`(name, version)`, `status` draft / active / retired, `capability`, `steps` JSONB of 1..5 steps,
+`(name, version)`, `status` draft / active / retired, `capability`, `steps` JSONB of 1..6 steps,
 `deadline_ms`, `max_concurrency`, `json_required`, `data_policy`, `budget_usd_day`). A queue is read through its
 `active_version`; the rules are checked again on every read (`routing/queues.py`, see
 [routing.md](routing.md#route-queues-2026-12-18)). `data_policy` and `budget_usd_day` are stored but not enforced by the B1 walk. The system queues `chat-fast` and `chat-smart` need no

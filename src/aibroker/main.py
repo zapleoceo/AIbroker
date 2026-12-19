@@ -36,6 +36,7 @@ from aibroker.routes import (
     video_mcp,
     voice_reply,
 )
+from aibroker.routes.queue_refusal import QueueRefused
 from aibroker.services import job_wait
 from aibroker.services.job_queue import dispatcher_loop
 from aibroker.services.request_cap import RequestCapExhausted
@@ -189,6 +190,12 @@ class _RequestIdMiddleware:
 
 app.add_middleware(_SecurityHeadersMiddleware)
 app.add_middleware(_RequestIdMiddleware)
+
+
+@app.exception_handler(QueueRefused)
+async def _queue_refused(_: Request, exc: QueueRefused) -> JSONResponse:
+    """A `?queue=` submit refused before any job exists: `detail` plus `error.{type,stage}`."""
+    return JSONResponse(exc.body(), status_code=exc.status_code)
 
 
 @app.exception_handler(AgentProjectNotAllowed)
