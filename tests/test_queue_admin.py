@@ -358,3 +358,24 @@ async def test_a_delayed_retry_of_an_applied_operation_writes_nothing_even_when_
     again = await console.post(f"{PATH}/agent.t/versions/1/activate", json={"op": "act-1-aaaa"})
     assert again.status_code == 200 and again.json()["active_version"] == 3
     assert (await _rb(console, "agent.t", 3, 1, op="op-C-0001")).json()["active_version"] == 1     # a new op works
+
+
+async def test_first_activation_rolls_back_to_inactive_and_can_be_activated_again(console):
+    """A normal queue with nothing earlier goes back to inactive, exactly as before its first activation."""
+    await console.post(f"{PATH}/agent.t/versions", json=_body())
+    assert (await console.get(f"{PATH}/agent.t")).json()["rollback_to"] is None          # inactive: nowhere
+    await console.post(f"{PATH}/agent.t/versions/1/activate", json={"op": "act-1-first"})
+    assert (await console.get(f"{PATH}/agent.t")).json()["rollback_to"] == 0
+    off = await _rb(console, "agent.t", 1, 0, op="op-off-0001")
+    assert off.status_code == 200 and off.json()["active_version"] is None
+    assert [v["status"] for v in off.json()["versions"]] == ["retired"]                  # kept, not deleted
+    assert await route_queues.resolve("agent.t", fresh=True) is None                     # as before activation
+    again = await _rb(console, "agent.t", 1, 0, op="op-off-0001")                        # a retry writes nothing
+    assert again.status_code == 200 and again.json() == off.json()
+    assert (await _rb(console, "agent.t", 0, 0)).status_code == 200                      # already inactive: no-op
+    assert (await console.post(f"{PATH}/agent.t/versions/1/activate", json={"op": "act-1-again"})
+            ).json()["active_version"] == 1                                              # can come back
+    # with an earlier version, the default target stays that version, not "inactive"
+    await console.post(f"{PATH}/agent.t/versions", json=_body(deadline_ms=40_000))
+    await console.post(f"{PATH}/agent.t/versions/2/activate")
+    assert (await console.get(f"{PATH}/agent.t")).json()["rollback_to"] == 1
