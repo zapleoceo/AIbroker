@@ -79,6 +79,7 @@ from aibroker.providers.subscriptions import (
 )
 from aibroker.providers.vivix_inputs import VivixJobRequest
 from aibroker.routes.jobs_control import idempotency_conflict, known_job_id
+from aibroker.routes.queue_refusal import QUEUE_ABSENT, QUEUES_OFF, QueueRefused
 from aibroker.routing import chain_for, pin_chain_for, scope_for
 from aibroker.routing.chains import TEXT_ONLY_CAPABILITIES
 from aibroker.routing.key_tier import KeyTier, paid_lane
@@ -1112,10 +1113,10 @@ async def _queue_capability(name: str, capability: str | None, model: str | None
     """The lane of route queue `name` for a `?queue=` submit; HTTP errors for a switched-off
     feature, an unknown queue, a conflicting `capability` or a model pin."""
     if not get_settings().ROUTE_QUEUES_ENABLED:
-        raise HTTPException(503, "route queues are switched off")
+        raise QueueRefused(503, "route queues are switched off", QUEUES_OFF)
     version = await route_queues.resolve(name)
     if version is None:
-        raise HTTPException(404, f"unknown route queue {name!r}")
+        raise QueueRefused(404, f"unknown route queue {name!r}", QUEUE_ABSENT)
     if capability is not None and capability != version.capability:
         raise HTTPException(400, f"queue {name!r} serves {version.capability}, "
                                  f"not capability={capability}")
