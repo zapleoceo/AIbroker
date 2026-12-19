@@ -1747,10 +1747,11 @@ and `Cache-Control: no-store` as above. Viewing and validating (the reads and `c
 - `POST /management/queues/{name}/versions` saves a new draft (the queue is created on the first
   save). The body is the version shape of `routing/queues.py`. A draft that breaks a rule gives
   422 with `{"detail": {"problems": [...]}}` and nothing is saved.
-- `POST /management/queues/{name}/versions/{v}/check` is a dry run. It applies the rules, then
-  sends one tiny real request per step, each step alone. Nothing is saved, but the calls are
-  real and cost a few tokens. Steps with vision or no project to bill are `skipped`. The
-  response has `ok` and one result per step.
+- `POST /management/queues/{name}/versions/{v}/check` is a static check. It applies the rules of
+  `routing/queues.py` and lists the steps. It makes no provider call, costs nothing, bills no project
+  and writes nothing (not even the journal), so `queues:read` is enough. The response has `ok`,
+  `problems`, `steps` and `live: false`. A live test against a provider is not part of this release;
+  it will need its own right, an explicitly chosen test project and a cost limit.
 - `POST /management/queues/{name}/versions/{v}/activate` makes the version active. Rules are
   checked again (422 on failure) and the previous active version is retired.
 - `POST /management/queues/{name}/rollback` takes an optional body `{"to": <version>}`. Without
@@ -1759,8 +1760,8 @@ and `Cache-Control: no-store` as above. Viewing and validating (the reads and `c
 - `GET /management/health` reports per provider: keys `usable`, `cooldown` and `dead`, `spend_today_usd`,
   and `calls_1h` and `errors_1h`.
 
-Every draft, activate, rollback and check writes one `audit_log` row (`queue.draft`,
-`queue.activate`, `queue.rollback`, `queue.check`, actor `console:owner`). No schema migration is
+Every draft, activate and rollback writes one `audit_log` row (`queue.draft`,
+`queue.activate`, `queue.rollback`, actor `console:owner`); the static check writes none. No schema migration is
 needed. A missing configuration or failed transaction gives 503. The worker reads the active
 version fresh before each walk. Submit reads are cached for 10 s per process, so a new active
 version can take up to that long to apply to new `queue=` submits.

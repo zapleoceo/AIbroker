@@ -7,7 +7,6 @@ Every change is one transaction with an audit_log row (the journal), like projec
 from __future__ import annotations
 
 import logging
-import time
 from datetime import UTC, datetime, timedelta
 from typing import Any, Literal
 
@@ -17,7 +16,7 @@ from sqlalchemy import case, func, select
 from sqlalchemy.exc import SQLAlchemyError
 
 from aibroker.db import get_session
-from aibroker.db.models import ApiKeyRow, AuditLogRow, DeepJobRow, ProjectRow, UsageLogRow
+from aibroker.db.models import ApiKeyRow, AuditLogRow, DeepJobRow, UsageLogRow
 from aibroker.db.queue_models import RouteQueueRow, RouteQueueVersionRow
 from aibroker.routing.queues import (
     NAME_RE,
@@ -250,76 +249,24 @@ async def rollback(name: str, to: int | None = None) -> dict[str, Any]:
     return view
 
 
-_CHECK_PROMPT = [{"role": "user", "content": "Reply with the single word: ok"}]
-_CHECK_JSON_PROMPT = [{"role": "user", "content": 'Reply with the JSON object {"ok": true} and nothing else.'}]
-_NO_SYNTHETIC = frozenset({"vision"})
-
-
-async def _check_project() -> ProjectRow | None:
-    async with get_session() as db:
-        return await db.scalar(select(ProjectRow).where(ProjectRow.is_active.is_(True))
-                               .order_by(ProjectRow.id).limit(1))
-
-
 async def check(name: str, version: int) -> dict[str, Any]:
-    """Dry run: the rules, then one tiny synthetic request per step (each step alone, so a slow
-    first step cannot hide the others). Nothing is saved; the calls are real and cost a few tokens."""
-    from aibroker.services.llm_service import (
-        run_chat,  # late: llm_service pulls the whole provider stack
-    )
-
+    """Static check: the rules from routing/queues.py against this version, nothing else. No
+    provider call, no cost, no database write — safe under queues:read. A live test against a
+    provider is NOT part of this release."""
     try:
         async with get_session() as db:
             q = await db.get(RouteQueueRow, name)
             v = await db.get(RouteQueueVersionRow, (name, version)) if q else None
             if q is None or v is None:
                 raise HTTPException(404, "Version not found")
-            kind = q.kind
-            queue = _candidate(name, kind, v, version)
+            queue = _candidate(name, q.kind, v, version)
     except SQLAlchemyError as exc:
         raise HTTPException(503, _UNAVAILABLE) from exc
     found = problems(queue)
-    out: dict[str, Any] = {"name": name, "version": version, "problems": found, "steps": [], "ok": False}
-    if found:
-        return out
-    project = await _check_project()
-    for i, step in enumerate(queue.steps, 1):
-        item: dict[str, Any] = {"step": i, "provider": step.provider, "model": step.model,
-                                "timeout_ms": step.timeout_ms}
-        if queue.capability in _NO_SYNTHETIC or project is None:
-            item.update(ok=None, outcome="skipped",
-                        detail="no synthetic request for this capability" if project else "no project to bill")
-            out["steps"].append(item)
-            continue
-        single = QueueVersion(
-            name=name, version=version, capability=queue.capability, steps=(step,), kind=kind,
-            deadline_ms=step.timeout_ms, json_required=queue.json_required, data_policy=queue.data_policy)
-        trace: list[dict[str, Any]] = []
-        began = time.monotonic()
-        try:
-            res = await run_chat(
-                project=project, capability=queue.capability,
-                messages=_CHECK_JSON_PROMPT if queue.json_required else _CHECK_PROMPT,
-                model=None, max_tokens=32, temperature=0.0,
-                response_format={"type": "json_object"} if queue.json_required else None,
-                workflow="queue-check", queue=single, trace=trace)
-        except Exception as exc:  # noqa: BLE001 — a failing step is the answer, not an error
-            log.warning("queue check %s v%s step %s failed", name, version, i, exc_info=True)
-            item.update(ok=False, outcome="error", detail=type(exc).__name__)
-        else:
-            answered = res is not None and hasattr(res, "provider")
-            last = trace[-1] if trace else {}
-            item.update(ok=answered, outcome="ok" if answered else last.get("outcome", "failed"),
-                        model=getattr(res, "model", None) or step.model)
-        item["ms"] = int((time.monotonic() - began) * 1000)
-        out["steps"].append(item)
-    out["ok"] = all(s["ok"] is not False for s in out["steps"])
-    try:
-        async with get_session() as db:
-            _audit(db, "queue.check", name, version=version, ok=out["ok"])
-    except SQLAlchemyError:
-        log.warning("queue check audit failed", exc_info=True)
-    return out
+    steps = [{"step": i, "provider": st.provider, "model": st.model, "timeout_ms": st.timeout_ms}
+             for i, st in enumerate(queue.steps, 1)]
+    return {"name": name, "version": version, "problems": found, "steps": steps, "ok": not found,
+            "live": False}
 
 
 async def stats(name: str, hours: int = 24) -> dict[str, Any]:

@@ -1498,9 +1498,8 @@ recreate the API container and verify GET returns 503. No schema migration or
 dashboard change is required. Never restore counters or limits from a deployment backup.
 
 **Queue scopes (B2).** `queues:read` serves `GET /management/queues`, `GET /management/queues/{name}`,
-`.../stats`, `GET /management/health` and the dry-run `POST .../check`. `queues:write` serves only the
+`.../stats`, `GET /management/health` and the static `POST .../check` (rules only). `queues:write` serves only the
 draft, activate and rollback `POST` routes (see [api.md](api.md#owner-console-route-queues)). Each change writes an
 `audit_log` row. Deploy the code before adding either scope to prod: an older build treats it as
-unknown and answers 503 for the whole management API. `check` makes real provider calls, so run it
-on a queue only when the cost of a few tokens per step is acceptable. To take a queue back to its
+unknown and answers 503 for the whole management API. `check` is static: no provider call, no cost. Live provider tests are not shipped. To take a queue back to its
 built-in chain, use `rollback` with no body on a system queue with no earlier version.

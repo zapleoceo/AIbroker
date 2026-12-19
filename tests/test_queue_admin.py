@@ -102,32 +102,37 @@ async def test_activate_unknown_and_rollback_without_active(console):
     assert (await console.post(f"{PATH}/agent.t/rollback")).status_code == 409
 
 
-async def test_check_runs_each_step_alone(console, monkeypatch):
-    from types import SimpleNamespace
-
-    from aibroker.db.models import ProjectRow
+async def test_check_is_static_no_provider_no_spend_no_journal(console, monkeypatch):
+    """The check needs only queues:read, so it must never reach a provider, bill a project or write."""
+    from aibroker.db.models import ProjectRow, UsageLogRow
     from aibroker.services import llm_service
 
+    def boom(*a, **kw):
+        raise AssertionError("the static check reached a provider")
+
+    monkeypatch.setattr(llm_service, "run_chat", boom)
     async with get_session() as db:
         db.add(ProjectRow(id=1, name="Atlas", project_key_hash="h", project_key_prefix="p", notes=""))
     await console.post(f"{PATH}/agent.t/versions", json=_body())
-    seen = []
+    monkeypatch.setattr(get_settings(), "CONSOLE_MANAGEMENT_SCOPES", "queues:read")
+    async with get_session() as db:
+        before = (len(list(await db.scalars(select(AuditLogRow)))), len(list(await db.scalars(select(UsageLogRow)))))
 
-    async def fake_run_chat(**kw):
-        step = kw["queue"].steps[0]
-        seen.append((step.provider, len(kw["queue"].steps), kw["queue"].deadline_ms))
-        kw["trace"].append({"provider": step.provider, "model": None, "ms": 5, "outcome": "ok"})
-        if step.provider == "groq":
-            kw["trace"][-1]["outcome"] = "timeout"
-            return None
-        return SimpleNamespace(provider=step.provider, model="m")
-
-    monkeypatch.setattr(llm_service, "run_chat", fake_run_chat)
     res = (await console.post(f"{PATH}/agent.t/versions/1/check")).json()
-    assert seen == [("gemini", 1, 8_000), ("groq", 1, 8_000)]
-    assert [(s["provider"], s["ok"], s["outcome"]) for s in res["steps"]] == [
-        ("gemini", True, "ok"), ("groq", False, "timeout")]
-    assert res["ok"] is False and res["problems"] == []
+    assert res["ok"] is True and res["problems"] == [] and res["live"] is False
+    assert [(s["provider"], s["timeout_ms"]) for s in res["steps"]] == [("gemini", 8_000), ("groq", 8_000)]
+
+    async with get_session() as db:
+        after = (len(list(await db.scalars(select(AuditLogRow)))), len(list(await db.scalars(select(UsageLogRow)))))
+    assert after == before                     # no journal row, no usage row for any project
+    assert not hasattr(queue_admin, "_check_project")      # nothing picks a project to bill
+
+
+async def test_check_reports_rule_breaks(console, monkeypatch):
+    await console.post(f"{PATH}/agent.t/versions", json=_body())
+    monkeypatch.setattr(queue_admin, "problems", lambda q: ["step 1: example problem"])
+    res = (await console.post(f"{PATH}/agent.t/versions/1/check")).json()
+    assert res["ok"] is False and res["problems"] == ["step 1: example problem"]
 
 
 async def test_stats_share_and_spend(console):
