@@ -2317,7 +2317,8 @@ status `error`, no retry and no requeue. The error text is `provider <name> reje
 A route queue is a named, versioned list of model steps chosen by the owner. It replaces
 "capability → chain from code" with "queue name → steps" for `POST /v1/jobs?queue=<name>`
 (see "Route queues: `queue=` and `route`" in [api.md](api.md), after the async jobs section). Part B1 of the Office redesign:
-the core only, no management API yet (B2, `/management/queues`).
+the core (B1) plus the owner console API under `/management/queues` (B2, `services/queue_admin.py`;
+see "Owner console route queues" in [api.md](api.md)).
 
 **Code map.** `routing/queues.py` is policy only: `QueueVersion` (one version: steps, deadline,
 concurrency cap, `legacy` flag), `QueueStep` (provider, optional exact model, tier, `timeout_ms`),
@@ -2381,3 +2382,8 @@ queue falls back to its built-in version (logged as an error).
 submit answers 404 and the worker requeues the job (`QueueUnavailable`), never running it on a guess. `ROUTE_QUEUES_ENABLED` (default `false`: off until the owner turns it on) makes `queue=` answer `503`, and
 capability calls never read the tables, so every existing call keeps its built-in route. A read error on a system queue also runs built-in version 0
 (the route before this feature).
+
+## Queue admin code map (B2)
+
+`services/queue_admin.py`: `StepIn` and `VersionIn` (request models), `list_queues`, `get_queue`, `create_version`, `activate`, `rollback`, `check`, `stats`, `health`.
+`routes/management.py` handlers: `console_queues`, `console_queue`, `console_queue_stats`, `console_queue_draft`, `console_queue_check`, `console_queue_activate`, `console_queue_rollback`, `console_health`.

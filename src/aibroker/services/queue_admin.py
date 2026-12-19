@@ -1,0 +1,398 @@
+"""Route-queue management for the owner console (Office redesign T1 §5.3, part B2).
+
+List, draft, statically check, activate and roll back a queue WITHOUT a deploy. Rules live in
+routing/queues.py (`problems`); the database side of reading a queue is services/route_queues.py.
+Every change is one transaction with an audit_log row (the journal), like project_limits.
+"""
+from __future__ import annotations
+
+import logging
+from datetime import UTC, datetime, timedelta
+from typing import Any, Literal
+
+from fastapi import HTTPException
+from pydantic import BaseModel, ConfigDict, Field
+from sqlalchemy import case, func, select
+from sqlalchemy.exc import SQLAlchemyError
+
+from aibroker.db import get_session
+from aibroker.db.models import ApiKeyRow, AuditLogRow, DeepJobRow, UsageLogRow
+from aibroker.db.queue_models import RouteQueueRow, RouteQueueVersionRow
+from aibroker.routing.queues import (
+    NAME_RE,
+    QueueInvalid,
+    QueueVersion,
+    builtin_system_version,
+    is_system,
+    parse_steps,
+    problems,
+)
+from aibroker.services import route_queues
+
+log = logging.getLogger(__name__)
+ACTOR = "console:owner"
+_UNAVAILABLE = "Queues unavailable"
+_SYSTEM_LOCKED = ("System queues (chat-fast, chat-smart) carry every project's plain chat and cannot be "
+                  "changed or activated here")
+
+
+class StepIn(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    provider: str = Field(min_length=1, max_length=50)
+    model: str | None = Field(default=None, max_length=120)
+    tier: Literal["free", "paid"] | None = None
+    timeout_ms: int = Field(default=60_000, gt=0, le=3_600_000)
+
+
+class VersionIn(BaseModel):
+    """A new draft version. Rules beyond the shape are checked by routing.queues.problems."""
+    model_config = ConfigDict(extra="forbid", strict=True, allow_inf_nan=False)
+    kind: Literal["request_type", "agent", "system"] | None = None   # used when the queue is new
+    capability: str = Field(min_length=1, max_length=30)
+    steps: list[StepIn] = Field(min_length=1, max_length=20)
+    deadline_ms: int = Field(gt=0, le=3_600_000)
+    max_concurrency: int | None = Field(default=None, gt=0, le=1000)
+    budget_usd_day: float | None = Field(default=None, ge=0)
+    data_policy: Literal["personal_ok", "no_personal"] = "personal_ok"
+    json_required: bool = False
+    note: str | None = Field(default=None, max_length=2000)
+
+
+def _steps_json(steps: list[StepIn]) -> list[dict[str, Any]]:
+    return [{k: v for k, v in s.model_dump().items() if v is not None} for s in steps]
+
+
+def _candidate(name: str, kind: str, v: RouteQueueVersionRow | VersionIn, version: int) -> QueueVersion:
+    steps = parse_steps(v.steps if isinstance(v, RouteQueueVersionRow) else _steps_json(v.steps))
+    return QueueVersion(
+        name=name, version=version, capability=v.capability, steps=steps, deadline_ms=v.deadline_ms,
+        kind=kind, hedge_after_ms=getattr(v, "hedge_after_ms", None), max_concurrency=v.max_concurrency,
+        json_required=v.json_required, data_policy=v.data_policy,
+        budget_usd_day=float(v.budget_usd_day) if v.budget_usd_day is not None else None)
+
+
+def _problems(name: str, kind: str, v: RouteQueueVersionRow | VersionIn, version: int) -> list[str]:
+    try:
+        return problems(_candidate(name, kind, v, version))
+    except QueueInvalid as e:
+        return e.problems
+
+
+def _version_view(name: str, kind: str, v: RouteQueueVersionRow) -> dict[str, Any]:
+    return {"version": v.version, "status": v.status, "capability": v.capability, "steps": v.steps,
+            "deadline_ms": v.deadline_ms, "max_concurrency": v.max_concurrency,
+            "budget_usd_day": float(v.budget_usd_day) if v.budget_usd_day is not None else None,
+            "data_policy": v.data_policy, "json_required": v.json_required, "note": v.note,
+            "created_by": v.created_by, "created_at": v.created_at.isoformat() if v.created_at else None,
+            "problems": _problems(name, kind, v, v.version)}
+
+
+def _builtin_view(name: str) -> dict[str, Any]:
+    b = builtin_system_version(name)
+    return {"version": 0, "status": "builtin", "capability": b.capability,
+            "steps": [{"provider": s.provider, "timeout_ms": s.timeout_ms} for s in b.steps],
+            "deadline_ms": b.deadline_ms, "max_concurrency": None, "budget_usd_day": None,
+            "data_policy": b.data_policy, "json_required": False, "note": "built-in capability chain",
+            "created_by": None, "created_at": None, "problems": []}
+
+
+async def _versions(db, name: str) -> list[RouteQueueVersionRow]:
+    return list(await db.scalars(select(RouteQueueVersionRow)
+                                 .where(RouteQueueVersionRow.name == name)
+                                 .order_by(RouteQueueVersionRow.version)))
+
+
+def _queue_view(q: RouteQueueRow | None, name: str, versions: list[RouteQueueVersionRow],
+                rollback_to: int | None = None) -> dict[str, Any]:
+    kind = q.kind if q else "system"
+    views = [_version_view(name, kind, v) for v in versions]
+    if is_system(name):
+        views.insert(0, _builtin_view(name))
+    active = q.active_version if q else None
+    return {"name": name, "kind": kind, "active_version": active if active is not None else
+            (0 if is_system(name) else None),
+            "owner_project_id": q.owner_project_id if q else None, "rollback_to": rollback_to,
+            "versions": views}
+
+
+async def list_queues() -> list[dict[str, Any]]:
+    try:
+        async with get_session() as db:
+            rows = {q.name: q for q in await db.scalars(select(RouteQueueRow))}
+            versions: dict[str, list[RouteQueueVersionRow]] = {}
+            for v in await db.scalars(select(RouteQueueVersionRow).order_by(
+                    RouteQueueVersionRow.name, RouteQueueVersionRow.version)):
+                versions.setdefault(v.name, []).append(v)
+            names = sorted(set(rows) | {"chat-fast", "chat-smart"})
+            return [_queue_view(rows.get(n), n, versions.get(n, []),
+                                await _rollback_to(db, n, rows.get(n), versions.get(n, []))) for n in names]
+    except SQLAlchemyError as exc:
+        raise HTTPException(503, _UNAVAILABLE) from exc
+
+
+async def get_queue(name: str) -> dict[str, Any]:
+    try:
+        async with get_session() as db:
+            q = await db.get(RouteQueueRow, name)
+            if q is None and not is_system(name):
+                raise HTTPException(404, "Queue not found")
+            versions = await _versions(db, name)
+            return _queue_view(q, name, versions, await _rollback_to(db, name, q, versions))
+    except SQLAlchemyError as exc:
+        raise HTTPException(503, _UNAVAILABLE) from exc
+
+
+def _audit(db, action: str, name: str, **meta: Any) -> None:
+    db.add(AuditLogRow(actor=ACTOR, action=action, target=f"queue:{name}", metadata_=meta))
+
+
+async def create_version(name: str, body: VersionIn) -> dict[str, Any]:
+    """Save a new DRAFT version (creates the queue on first save). A draft that breaks a rule is
+    refused with the full list — nothing half-saved."""
+    if not NAME_RE.match(name):
+        raise HTTPException(422, {"problems": ["name: lowercase letters, digits, '.', '_' or '-', at most 64"]})
+    if is_system(name):
+        raise HTTPException(409, _SYSTEM_LOCKED)
+    if body.kind == "system":
+        raise HTTPException(422, {"problems": ["kind: 'system' is reserved for the built-in system queues"]})
+    try:
+        async with get_session() as db:
+            q = await db.get(RouteQueueRow, name, with_for_update=True)
+            kind = q.kind if q else (body.kind or "request_type")
+            found = _problems(name, kind, body, 0)
+            if found:
+                raise HTTPException(422, {"problems": found})
+            if q is None:
+                q = RouteQueueRow(name=name, kind=kind)
+                db.add(q)
+                await db.flush()
+            last = await db.scalar(select(func.max(RouteQueueVersionRow.version))
+                                   .where(RouteQueueVersionRow.name == name))
+            row = RouteQueueVersionRow(
+                name=name, version=(last or 0) + 1, status="draft", capability=body.capability,
+                steps=_steps_json(body.steps), deadline_ms=body.deadline_ms,
+                max_concurrency=body.max_concurrency, budget_usd_day=body.budget_usd_day,
+                data_policy=body.data_policy, json_required=body.json_required, created_by=ACTOR,
+                note=body.note)
+            db.add(row)
+            await db.flush()
+            _audit(db, "queue.draft", name, version=row.version)
+            versions = await _versions(db, name)
+            return _queue_view(q, name, versions, await _rollback_to(db, name, q, versions))
+    except SQLAlchemyError as exc:
+        raise HTTPException(503, "Could not persist queue") from exc
+
+
+async def _load_for_change(db, name: str, version: int) -> tuple[RouteQueueRow, RouteQueueVersionRow]:
+    q = await db.get(RouteQueueRow, name, with_for_update=True)
+    v = await db.get(RouteQueueVersionRow, (name, version)) if q else None
+    if q is None or v is None:
+        raise HTTPException(404, "Version not found")
+    return q, v
+
+
+async def activate(name: str, version: int, op: str | None = None) -> dict[str, Any]:
+    try:
+        async with get_session() as db:
+            if is_system(name):
+                raise HTTPException(409, _SYSTEM_LOCKED)
+            q, v = await _load_for_change(db, name, version)
+            if await _already_applied(db, name, op):
+                versions = await _versions(db, name)
+                return _queue_view(q, name, versions, await _rollback_to(db, name, q, versions))
+            if q.active_version == version and v.status == "active":
+                versions = await _versions(db, name)
+                return _queue_view(q, name, versions, await _rollback_to(db, name, q, versions))
+            found = _problems(name, q.kind, v, version)
+            if found:
+                raise HTTPException(422, {"problems": found})
+            previous = q.active_version
+            for other in await _versions(db, name):
+                if other.status == "active":
+                    other.status = "retired"
+            v.status = "active"
+            q.active_version = version
+            await db.flush()
+            _audit(db, "queue.activate", name, version=version, previous=previous, op=op)
+            versions = await _versions(db, name)
+            view = _queue_view(q, name, versions, await _rollback_to(db, name, q, versions))
+    except SQLAlchemyError as exc:
+        raise HTTPException(503, "Could not persist queue") from exc
+    route_queues.clear_cache()
+    return view
+
+
+async def _was_active_before(db, name: str, current: int, versions) -> int | None:
+    """The version that was ACTIVE just before `current` took over, from the journal (the last
+    activate/rollback row that made `current` active). None: nothing, or the built-in chain."""
+    rows = await db.scalars(select(AuditLogRow).where(
+        AuditLogRow.target == f"queue:{name}",
+        AuditLogRow.action.in_(("queue.activate", "queue.rollback"))).order_by(AuditLogRow.id.desc()).limit(1))
+    last = next(iter(rows), None)
+    meta = (last.metadata_ if last else None) or {}
+    prev = meta.get("previous") if last and last.action == "queue.activate" else meta.get("from_version")
+    known = {v.version for v in versions}
+    return prev if isinstance(prev, int) and prev in known and prev != current else None
+
+
+async def _already_applied(db, name: str, op: str | None) -> bool:
+    if not op:
+        return False
+    rows = await db.scalars(select(AuditLogRow).where(
+        AuditLogRow.target == f"queue:{name}",
+        AuditLogRow.action.in_(("queue.activate", "queue.rollback"))).order_by(AuditLogRow.id.desc()).limit(500))
+    return any((r.metadata_ or {}).get("op") == op for r in rows)
+
+
+async def _rollback_to(db, name: str, q: RouteQueueRow | None, versions) -> int | None:
+    """Where a rollback of this queue would go now (None: nowhere); the console sends it back."""
+    current = (q.active_version or 0) if q else 0
+    if current == 0:
+        return None
+    prev = await _was_active_before(db, name, current, versions)
+    if prev is not None and any(v.version == prev and v.status == "retired" for v in versions):
+        return prev
+    return 0 if is_system(name) else None
+
+
+async def rollback(name: str, expected_current: int, to: int, op: str) -> dict[str, Any]:
+    """Move the queue from `expected_current` to the explicit target `to` (0 = a system queue's
+    built-in chain). A retry of the same request is harmless: if `to` is already active nothing
+    is written and the same view comes back. A stale `expected_current` gives 409. Undoing a
+    rollback is a new request with the other version as the target. A version that was never
+    active (a draft) cannot be a target. `op` is the caller's operation id: one already applied to
+    this queue writes nothing, however the versions have moved since."""
+    try:
+        async with get_session() as db:
+            q = await db.get(RouteQueueRow, name, with_for_update=True)
+            if q is None:
+                raise HTTPException(404, "Queue not found")
+            versions = await _versions(db, name)
+            current = q.active_version or 0
+            if await _already_applied(db, name, op):            # a delayed retry, whatever is active now
+                return _queue_view(q, name, versions, await _rollback_to(db, name, q, versions))
+            if to == current:                                   # a retry: already there
+                return _queue_view(q, name, versions, await _rollback_to(db, name, q, versions))
+            if expected_current != current:
+                raise HTTPException(409, "The queue changed in the meantime; reload and try again")
+            if to == 0:
+                if not is_system(name) or current == 0:
+                    raise HTTPException(409, "No earlier version to roll back to")
+                for v in versions:
+                    if v.status == "active":
+                        v.status = "retired"
+                q.active_version = None
+                _audit(db, "queue.rollback", name, from_version=current, to_version=0, op=op)
+            else:
+                target = next((v for v in versions if v.version == to), None)
+                if target is None:
+                    raise HTTPException(404, "Version not found")
+                if target.status != "retired":
+                    raise HTTPException(409, "Only a version that was active before can be rolled back to")
+                found = _problems(name, q.kind, target, to)
+                if found:
+                    raise HTTPException(422, {"problems": found})
+                for v in versions:
+                    if v.status == "active":
+                        v.status = "retired"
+                target.status = "active"
+                q.active_version = to
+                _audit(db, "queue.rollback", name, from_version=current, to_version=to, op=op)
+            await db.flush()
+            view = _queue_view(q, name, versions, await _rollback_to(db, name, q, versions))
+    except SQLAlchemyError as exc:
+        raise HTTPException(503, "Could not persist queue") from exc
+    route_queues.clear_cache()
+    return view
+
+
+async def check(name: str, version: int) -> dict[str, Any]:
+    """Static check: the rules from routing/queues.py against this version, nothing else. No
+    provider call, no cost, no database write — safe under queues:read. A live test against a
+    provider is NOT part of this release."""
+    try:
+        async with get_session() as db:
+            q = await db.get(RouteQueueRow, name)
+            v = await db.get(RouteQueueVersionRow, (name, version)) if q else None
+            if q is None or v is None:
+                raise HTTPException(404, "Version not found")
+            queue = _candidate(name, q.kind, v, version)
+    except SQLAlchemyError as exc:
+        raise HTTPException(503, _UNAVAILABLE) from exc
+    found = problems(queue)
+    steps = [{"step": i, "provider": st.provider, "model": st.model, "timeout_ms": st.timeout_ms}
+             for i, st in enumerate(queue.steps, 1)]
+    return {"name": name, "version": version, "problems": found, "steps": steps, "ok": not found,
+            "live": False}
+
+
+async def stats(name: str, hours: int = 24) -> dict[str, Any]:
+    """Jobs, per-step share and spend of a queue over the last `hours` (default a day), from the
+    `route` the worker stored on each job."""
+    since = datetime.now(UTC).replace(tzinfo=None) - timedelta(hours=hours)
+    try:
+        async with get_session() as db:
+            metas = list(await db.scalars(
+                select(DeepJobRow.result_meta).where(
+                    DeepJobRow.created_at >= since, DeepJobRow.result_meta.is_not(None),
+                    DeepJobRow.result_meta["route"]["queue"].as_string() == name)))
+            usage_ids = [m["route"]["chosen"]["usage_id"] for m in metas
+                         if (m.get("route") or {}).get("chosen", {}) and m["route"]["chosen"].get("usage_id")]
+            spend = 0.0
+            if usage_ids:
+                spend = float(await db.scalar(select(func.coalesce(func.sum(UsageLogRow.cost_usd), 0.0))
+                                              .where(UsageLogRow.id.in_(usage_ids))) or 0.0)
+    except SQLAlchemyError as exc:
+        raise HTTPException(503, _UNAVAILABLE) from exc
+    answered: dict[str, int] = {}
+    attempts: dict[str, dict[str, int]] = {}
+    for m in metas:
+        route = m.get("route") or {}
+        chosen = route.get("chosen") or {}
+        if chosen.get("provider"):
+            key = f"{chosen['provider']}/{chosen.get('model') or '-'}"
+            answered[key] = answered.get(key, 0) + 1
+        for s in route.get("steps") or []:
+            if not s.get("provider"):
+                continue
+            key = f"{s['provider']}/{s.get('model') or '-'}"
+            outcomes = attempts.setdefault(key, {})
+            outcomes[s.get("outcome") or "?"] = outcomes.get(s.get("outcome") or "?", 0) + 1
+    total = len(metas)
+    return {"name": name, "hours": hours, "jobs": total, "spend_usd": round(spend, 6),
+            "answered": [{"step": k, "count": n, "share": round(n / total, 4) if total else 0.0}
+                         for k, n in sorted(answered.items(), key=lambda kv: -kv[1])],
+            "attempts": [{"step": k, "outcomes": o} for k, o in sorted(attempts.items())]}
+
+
+async def health() -> dict[str, Any]:
+    """Per provider: keys usable now, in cooldown, dead; spend today and the last hour's calls."""
+    now = datetime.now(UTC).replace(tzinfo=None)
+    try:
+        async with get_session() as db:
+            keys = list(await db.scalars(select(ApiKeyRow).where(ApiKeyRow.is_active.is_(True))))
+            hour = (await db.execute(
+                select(UsageLogRow.provider, func.count(),
+                       func.coalesce(func.sum(case((UsageLogRow.status != "ok", 1), else_=0)), 0))
+                .where(UsageLogRow.created_at >= now - timedelta(hours=1))
+                .group_by(UsageLogRow.provider))).all()
+    except SQLAlchemyError as exc:
+        raise HTTPException(503, _UNAVAILABLE) from exc
+    out: dict[str, dict[str, Any]] = {}
+    for k in keys:
+        p = out.setdefault(k.provider, {"keys": 0, "usable": 0, "cooldown": 0, "dead": 0,
+                                        "spend_today_usd": 0.0})
+        p["keys"] += 1
+        cooling = k.cooldown_until is not None and k.cooldown_until > now
+        if not k.is_alive:
+            p["dead"] += 1
+        elif cooling:
+            p["cooldown"] += 1
+        else:
+            p["usable"] += 1
+        p["spend_today_usd"] = round(p["spend_today_usd"] + (k.daily_cost_used_usd or 0.0), 6)
+    for provider, calls, errs in hour:
+        p = out.setdefault(provider, {"keys": 0, "usable": 0, "cooldown": 0, "dead": 0,
+                                      "spend_today_usd": 0.0})
+        p["calls_1h"], p["errors_1h"] = int(calls), int(errs)
+    return {"providers": dict(sorted(out.items()))}
