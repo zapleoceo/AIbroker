@@ -329,6 +329,7 @@ async def test_unlisted_projects_keep_todays_vision_route(vision_on, monkeypatch
     async with get_session() as s:
         s.add(ProjectRow(id=other, name=f"other-{other}", project_key_hash="h",
                          project_key_prefix="pk_o", allowed_scopes=["llm:vision", "llm:agent"]))
+    async with get_session() as s:                     # the project row first (FK on Postgres)
         s.add(DeepJobRow(id=990970, project_id=other, capability="vision", status="running",
                          retry_count=0, request=dict(_REQ),
                          started_at=datetime(2026, 12, 18, 9, 0)))
