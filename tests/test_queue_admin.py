@@ -160,3 +160,92 @@ async def test_health_counts_keys(console):
 
 def test_queue_admin_module_loaded():
     assert queue_admin.ACTOR == "console:owner"
+
+
+# ─── DOT review (#13201): scope split, rollback restores, other projects untouched ───────────
+
+
+async def test_viewing_and_checking_need_read_only_changes_need_write(console, monkeypatch):
+    await console.post(f"{PATH}/agent.t/versions", json=_body())
+    settings = get_settings()
+    monkeypatch.setattr(settings, "CONSOLE_MANAGEMENT_SCOPES", "queues:read")
+    assert (await console.get(PATH)).status_code == 200
+    assert (await console.get(f"{PATH}/agent.t")).status_code == 200
+    assert (await console.get(f"{PATH}/agent.t/stats")).status_code == 200
+    assert (await console.get("/management/health")).status_code == 200
+    assert (await console.post(f"{PATH}/agent.t/versions/1/check")).status_code == 200   # validating
+    for url, body in ((f"{PATH}/agent.t/versions", _body()), (f"{PATH}/agent.t/versions/1/activate", None),
+                      (f"{PATH}/agent.t/rollback", {})):
+        assert (await console.post(url, json=body)).status_code == 403
+    monkeypatch.setattr(settings, "CONSOLE_MANAGEMENT_SCOPES", "queues:write")
+    assert (await console.get(PATH)).status_code == 403
+    assert (await console.post(f"{PATH}/agent.t/versions/1/check")).status_code == 403
+    assert (await console.post(f"{PATH}/agent.t/versions/1/activate")).status_code == 200
+    # a read-only run changed nothing
+    monkeypatch.setattr(settings, "CONSOLE_MANAGEMENT_SCOPES", "queues:read")
+    assert (await console.get(f"{PATH}/agent.t")).json()["active_version"] == 1
+
+
+async def test_queue_scopes_reach_no_project_route_and_back(console, monkeypatch):
+    settings = get_settings()
+    monkeypatch.setattr(settings, "CONSOLE_MANAGEMENT_SCOPES", "queues:read,queues:write")
+    assert (await console.get("/management/projects")).status_code == 403
+    assert (await console.patch("/management/projects/1/limits", json={})).status_code in (403, 422)
+    assert (await console.get("/management/usage")).status_code == 403
+    for method in ("put", "delete", "patch"):
+        assert (await getattr(console, method)(f"{PATH}/agent.t")).status_code == 405
+    monkeypatch.setattr(settings, "CONSOLE_MANAGEMENT_SCOPES", "projects:read,limits:write,usage:read")
+    for path in (PATH, "/management/health", f"{PATH}/agent.t/stats"):
+        assert (await console.get(path)).status_code == 403
+    assert (await console.post(f"{PATH}/agent.t/rollback", json={})).status_code == 403
+
+
+async def test_rollback_restores_the_previous_configuration_exactly(console):
+    first = _body(note="first", max_concurrency=3, json_required=True, data_policy="no_personal",
+                  deadline_ms=40_000, steps=[{"provider": "gemini", "model": None, "timeout_ms": 9_000},
+                                             {"provider": "groq", "tier": "free", "timeout_ms": 7_000}])
+    await console.post(f"{PATH}/agent.t/versions", json=first)
+    await console.post(f"{PATH}/agent.t/versions/1/activate")
+    before = await route_queues.resolve("agent.t", fresh=True)
+    stored = (await console.get(f"{PATH}/agent.t")).json()["versions"][0]
+    await console.post(f"{PATH}/agent.t/versions", json=_body(steps=[{"provider": "groq", "timeout_ms": 1_000}], deadline_ms=5_000))
+    await console.post(f"{PATH}/agent.t/versions/2/activate")
+    assert (await route_queues.resolve("agent.t", fresh=True)).steps != before.steps
+    await console.post(f"{PATH}/agent.t/rollback")
+    after = await route_queues.resolve("agent.t", fresh=True)
+    assert after == before                        # same steps, deadline, concurrency, JSON, data policy
+    q = (await console.get(f"{PATH}/agent.t")).json()
+    assert {k: q["versions"][0][k] for k in stored if k != "status"} == {k: v for k, v in stored.items() if k != "status"}
+    assert [v["status"] for v in q["versions"]] == ["active", "retired"]   # v2 kept, not deleted
+
+
+async def test_changes_leave_other_projects_and_queues_untouched(console):
+    from aibroker.db.models import ProjectRow
+    async with get_session() as db:
+        db.add(ProjectRow(id=1, name="Atlas", project_key_hash="h", project_key_prefix="p", notes="n",
+                          daily_cost_cap_usd=10, monthly_cost_cap_usd=30, total_request_cap=80,
+                          total_requests_used=12))
+        db.add(ProjectRow(id=2, name="Borealis", project_key_hash="h2", project_key_prefix="p2", notes="m",
+                          daily_cost_cap_usd=5, monthly_cost_cap_usd=15, total_request_cap=40,
+                          total_requests_used=3))
+
+    async def snapshot():
+        async with get_session() as db:
+            rows = await db.scalars(select(ProjectRow).order_by(ProjectRow.id))
+            return [(r.id, r.name, r.is_active, r.daily_cost_cap_usd, r.monthly_cost_cap_usd,
+                     r.total_request_cap, r.total_requests_used, r.notes, r.updated_at) for r in rows]
+
+    await console.post(f"{PATH}/agent.other/versions", json=_body())
+    await console.post(f"{PATH}/agent.other/versions/1/activate")
+    projects, other = await snapshot(), (await console.get(f"{PATH}/agent.other")).json()
+    await console.post(f"{PATH}/agent.t/versions", json=_body())
+    await console.post(f"{PATH}/agent.t/versions/1/activate")
+    await console.post(f"{PATH}/agent.t/versions", json=_body(deadline_ms=20_000))
+    await console.post(f"{PATH}/agent.t/versions/2/activate")
+    await console.post(f"{PATH}/agent.t/rollback")
+    await console.post(f"{PATH}/chat-fast/versions", json=_body(kind=None))
+    await console.post(f"{PATH}/chat-fast/versions/1/activate")
+    await console.post(f"{PATH}/chat-fast/rollback")
+    assert await snapshot() == projects
+    assert (await console.get(f"{PATH}/agent.other")).json() == other
+    assert (await route_queues.resolve("agent.other", fresh=True)).version == 1

@@ -87,7 +87,7 @@ async def console_queue_draft(name: Annotated[str, _NAME], body: queue_admin.Ver
     return await queue_admin.create_version(name, body)
 
 
-@router.post("/queues/{name}/versions/{version}/check", dependencies=[_require("queues:write")])
+@router.post("/queues/{name}/versions/{version}/check", dependencies=[_require("queues:read")])
 async def console_queue_check(name: Annotated[str, _NAME], version: Annotated[int, Path(gt=0)]) -> dict:
     return await queue_admin.check(name, version)
 

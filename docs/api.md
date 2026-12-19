@@ -1736,7 +1736,7 @@ See the server-only setup in [deploy-ops](deploy-ops.md).
 ## Owner console route queues
 
 Served by `services/queue_admin.py` under `/management`, with the same `X-Console-Key` auth
-and `Cache-Control: no-store` as above. Reads need `queues:read`, changes need `queues:write`.
+and `Cache-Control: no-store` as above. Viewing and validating (the reads and `check`) need `queues:read`; only changes (draft, activate, rollback) need `queues:write`. A `queues:*` key reaches no project, limit or usage route, and the project and usage scopes reach no queue route.
 
 - `GET /management/queues` lists every queue. `chat-fast` and `chat-smart` always appear, with
   their built-in version 0 when no row is active.
