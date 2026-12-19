@@ -55,6 +55,7 @@ async def _job(job_id: int, request=None):
         if await s.get(ProjectRow, PID) is None:
             s.add(ProjectRow(id=PID, name="office", project_key_hash="h", project_key_prefix="p",
                              allowed_scopes=["llm:chat", "llm:agent"]))
+    async with get_session() as s:   # the project is committed first: Postgres enforces the foreign key
         s.add(DeepJobRow(id=job_id, project_id=PID, capability="chat:smart", status="running",
                          retry_count=0, request=dict(request or REQ), started_at=datetime(2026, 12, 19, 13, 0)))
     async with get_session() as s:
