@@ -26,7 +26,7 @@ from aibroker.routing.chains import chain_for
 # Queue name: what callers put in `?queue=`. Lowercase, dots for namespaces (agent.triage).
 NAME_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
 
-MAX_STEPS = 5
+MAX_STEPS = 6
 # Steps 1..DISTINCT_HEAD must each use a provider no earlier step used (T1 §5.1: "steps 2 and 3
 # are other providers than the previous ones") — a queue whose fallback is the same vendor
 # does not survive that vendor's outage.

@@ -2341,7 +2341,7 @@ version in `route_queues`, the broker runs the built-in version 0 (`builtin_syst
 capability chain itself (6 steps for `chat:fast`, 60 s per call). Any other queue has no built-in
 version: no active row means unknown (404).
 
-**Steps.** A non-system version has 1..5 steps, walked in the owner's order with no reshaping and no
+**Steps.** A non-system version has 1..6 steps (`MAX_STEPS`, so queues can copy the 6-step vision and `chat:fast` chains), walked in the owner's order with no reshaping and no
 affinity. Each step has its own `timeout_ms` (at least 200): a call gets what is left of the step
 budget, and a timed-out step moves to the next step at once. Steps 2 and 3 (`DISTINCT_HEAD`) must use
 providers no earlier step used, so a queue does not share its fallback vendor. A step may pin a
@@ -2367,7 +2367,7 @@ deadline + 30 s). With Redis off or failing, leases are kept per process.
 **Owner.** `owner_project_id` is stored for the console (B2) and is not enforced in B1: any project with the lane's scope may submit to any queue, and the worker does not check it either. NULL = shared.
 
 **Rules checked on read.** A version is refused when any rule fails: name pattern (lowercase, digits,
-`.`, `_`, `-`, at most 64), capability in the job lanes except `chat:deep`, steps 1..5, steps 2-3
+`.`, `_`, `-`, at most 64), capability in the job lanes except `chat:deep`, steps 1..6, steps 2-3
 distinct providers, models that serve the capability, JSON-capable providers when `json_required`,
 `timeout_ms` at least 200, and sum(`timeout_ms`) at most `deadline_ms`. `hedge_after_ms` is refused
 (not executed yet). `data_policy` and `budget_usd_day` are stored but not enforced by the B1 walk. Subscription steps (`codex-sub`, `claude-sub`) are refused for now (not executed by
