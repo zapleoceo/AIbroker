@@ -2317,7 +2317,8 @@ status `error`, no retry and no requeue. The error text is `provider <name> reje
 A route queue is a named, versioned list of model steps chosen by the owner. It replaces
 "capability → chain from code" with "queue name → steps" for `POST /v1/jobs?queue=<name>`
 (see "Route queues: `queue=` and `route`" in [api.md](api.md), after the async jobs section). Part B1 of the Office redesign:
-the core only, no management API yet (B2, `/management/queues`).
+the core (B1) plus the owner console API under `/management/queues` (B2, `services/queue_admin.py`;
+see "Owner console route queues" in [api.md](api.md)).
 
 **Code map.** `routing/queues.py` is policy only: `QueueVersion` (one version: steps, deadline,
 concurrency cap, `legacy` flag), `QueueStep` (provider, optional exact model, tier, `timeout_ms`),

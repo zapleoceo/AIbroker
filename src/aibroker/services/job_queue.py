@@ -629,6 +629,9 @@ async def _walk_on_queue(queue, trace: list[dict[str, Any]], **chat: Any):
 def _route_meta(queue, trace: list[dict[str, Any]], outcome: Any = None) -> dict[str, Any]:
     chosen = ({"provider": outcome.provider, "model": outcome.model,
                "key_label": outcome.key_label} if outcome is not None else None)
+    uid = getattr(outcome, "request_id", None)
+    if chosen is not None and uid:
+        chosen["usage_id"] = uid   # the usage_log row of the answer: the console sums queue spend by it
     return route_queues.route_payload(queue, trace, chosen)
 
 

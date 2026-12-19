@@ -8,14 +8,16 @@ from datetime import UTC, date, datetime
 from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, HTTPException, Path, Query, Request, Response
+from pydantic import BaseModel, ConfigDict
 
 from aibroker.config import get_settings
+from aibroker.services import queue_admin
 from aibroker.services.owner_usage import owner_usage
 from aibroker.services.project_limits import LimitsPatch, management_projects, update_project_limits
 from aibroker.services.project_usage import default_range
 
 router = APIRouter(prefix="/management", include_in_schema=False)
-_SCOPES = {"projects:read", "limits:write", "usage:read"}
+_SCOPES = {"projects:read", "limits:write", "usage:read", "queues:read", "queues:write"}
 
 
 def _require(scope: str):
@@ -55,3 +57,51 @@ async def console_usage(from_: Annotated[date | None, Query(alias="from")] = Non
         return await owner_usage(from_ or start, to or end)
     except ValueError as exc:
         raise HTTPException(422, str(exc)) from exc
+
+
+_NAME = Path(pattern=r"^[a-z0-9][a-z0-9._-]{0,63}$")
+
+
+class _Rollback(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    to: int | None = None
+
+
+@router.get("/queues", dependencies=[_require("queues:read")])
+async def console_queues() -> list[dict]:
+    return await queue_admin.list_queues()
+
+
+@router.get("/queues/{name}", dependencies=[_require("queues:read")])
+async def console_queue(name: Annotated[str, _NAME]) -> dict:
+    return await queue_admin.get_queue(name)
+
+
+@router.get("/queues/{name}/stats", dependencies=[_require("queues:read")])
+async def console_queue_stats(name: Annotated[str, _NAME], hours: Annotated[int, Query(ge=1, le=168)] = 24) -> dict:
+    return await queue_admin.stats(name, hours)
+
+
+@router.post("/queues/{name}/versions", dependencies=[_require("queues:write")])
+async def console_queue_draft(name: Annotated[str, _NAME], body: queue_admin.VersionIn) -> dict:
+    return await queue_admin.create_version(name, body)
+
+
+@router.post("/queues/{name}/versions/{version}/check", dependencies=[_require("queues:write")])
+async def console_queue_check(name: Annotated[str, _NAME], version: Annotated[int, Path(gt=0)]) -> dict:
+    return await queue_admin.check(name, version)
+
+
+@router.post("/queues/{name}/versions/{version}/activate", dependencies=[_require("queues:write")])
+async def console_queue_activate(name: Annotated[str, _NAME], version: Annotated[int, Path(gt=0)]) -> dict:
+    return await queue_admin.activate(name, version)
+
+
+@router.post("/queues/{name}/rollback", dependencies=[_require("queues:write")])
+async def console_queue_rollback(name: Annotated[str, _NAME], body: _Rollback | None = None) -> dict:
+    return await queue_admin.rollback(name, body.to if body else None)
+
+
+@router.get("/health", dependencies=[_require("queues:read")])
+async def console_health() -> dict:
+    return await queue_admin.health()
