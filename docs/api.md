@@ -624,16 +624,17 @@ Poll responses of chat jobs carry a `route` object:
 ```
 "route": {"queue": "chat-smart", "version": 0,
           "steps": [{"provider": "…", "model": "…", "ms": 812, "outcome": "ok"}],
-          "chosen": {"provider": "…", "model": "…", "key_label": "…"}}
+          "chosen": {"provider": "…", "model": "…", "key_label": "…", "usage_id": 123}}
 ```
 
-`route` is filled when the job is `done`, and on `error` when a queue deadline failed. `outcome` is
+`chosen.usage_id` is the `usage_log` row of the answer (absent when nothing answered). The console
+sums queue spend by it. `route` is filled when the job is `done`, and on `error` when a queue deadline failed. `outcome` is
 one of `ok`, `timeout`, `no_key`, `deadline`, `queue_busy`, `skipped:tools|media|json|size|tier`,
 `EmptyBody`, `InvalidJSON`, or the provider error kind. For capability jobs other than `chat:fast`
 and `chat:smart`, `queue` and `version` are `null`. `chat:fast` and `chat:smart` run on the system
 queues `chat-fast` and `chat-smart` (see [routing.md](routing.md#route-queues-2026-12-18)), so a
-plain `capability=chat:fast` job reports them too. The management API for queues is not there yet
-(part B2, `/management/queues`).
+plain `capability=chat:fast` job reports them too. Queues are managed under `/management/queues`
+(see "Owner console route queues" below).
 
 ### Long-poll job results — `GET /v1/jobs/{id}?wait` and `POST /v1/jobs/wait`
 
@@ -1731,4 +1732,38 @@ A missing configuration or failed transaction gives 503. Bad credentials give 40
 missing scope 403, absent project 404, stale version 409 and invalid changes 422.
 After a conflict or uncertain response, reload before explicitly retrying.
 See the server-only setup in [deploy-ops](deploy-ops.md).
+
+## Owner console route queues
+
+Served by `services/queue_admin.py` under `/management`, with the same `X-Console-Key` auth
+and `Cache-Control: no-store` as above. Viewing and validating (the reads and `check`) need `queues:read`; only changes (draft, activate, rollback) need `queues:write`. A `queues:*` key reaches no project, limit or usage route, and the project and usage scopes reach no queue route.
+
+- `GET /management/queues` lists every queue. `chat-fast` and `chat-smart` always appear, with
+  their built-in version 0 when no row is active.
+- `GET /management/queues/{name}` returns one queue with its versions, status and `problems`.
+  Unknown non-system names give 404.
+- `GET /management/queues/{name}/stats?hours=` (1 to 168, default 24) gives jobs, `spend_usd`
+  (summed by `chosen.usage_id`), each step's answer share and the attempt outcomes per step.
+- `POST /management/queues/{name}/versions` saves a new draft (the queue is created on the first
+  save). The body is the version shape of `routing/queues.py`. A draft that breaks a rule gives
+  422 with `{"detail": {"problems": [...]}}` and nothing is saved.
+- `POST /management/queues/{name}/versions/{v}/check` is a static check. It applies the rules of
+  `routing/queues.py` and lists the steps. It makes no provider call, costs nothing, bills no project
+  and writes nothing (not even the journal), so `queues:read` is enough. The response has `ok`,
+  `problems`, `steps` and `live: false`. A live test against a provider is not part of this release;
+  it will need its own right, an explicitly chosen test project and a cost limit.
+- `POST /management/queues/{name}/versions/{v}/activate` makes the version active. Rules are
+  checked again (422 on failure) and the previous active version is retired.
+- `POST /management/queues/{name}/rollback` takes the body `{"expected_current": <version>, "to": <version>}` (`0` means a system queue's built-in chain). The console reads the target from `rollback_to` in the queue view, which is the version that was active just before the current one (from the journal). If `to` is already active the call is a retry: 200 with the same view, nothing written. If `expected_current` is not the active version, 409. `to` must be a version that was active before (a never-active draft gives 409). Undoing a rollback is a new request with the other version as `to`.
+- The system queues `chat-fast` and `chat-smart` carry every project's plain chat. Drafting or
+  activating them here gives 409; only `rollback` (back to the built-in chain) works on them.
+  `kind: "system"` for any other name gives 422.
+- `GET /management/health` reports per provider: keys `usable`, `cooldown` and `dead`, `spend_today_usd`,
+  and `calls_1h` and `errors_1h`.
+
+Every draft, activate and rollback writes one `audit_log` row (`queue.draft`,
+`queue.activate`, `queue.rollback`, actor `console:owner`); the static check writes none. No schema migration is
+needed. A missing configuration or failed transaction gives 503. The worker reads the active
+version fresh before each walk. Submit reads are cached for 10 s per process, so a new active
+version can take up to that long to apply to new `queue=` submits.
 
