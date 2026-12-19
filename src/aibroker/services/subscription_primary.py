@@ -168,16 +168,18 @@ async def _in_flight(s: Any, project_id: int, capability: str) -> int:
     return sum(1 for (first,) in rows if first in (True, "true"))
 
 
-def wants_subscription(project_id: int, capability: str, req: dict[str, Any]) -> bool:
+def wants_subscription(project_id: int, capability: str, req: dict[str, Any],
+                       models: tuple[str, ...] | None = None) -> bool:
     """True when this claimed chat job should go to a subscription before any API key: an
-    untried model is listed for the lane. A job that pins an API `model` or sets `key_tier`
-    keeps its own API path."""
+    untried model is listed for the lane (or, for a route queue, `models`: its leading
+    subscription steps). A job that pins an API `model` or sets `key_tier` keeps its own API path."""
     if req.get("key_tier") or req.get("model"):
         return False
     tried = subscription_chain.tried_models(req)
     if tried is None:
         return False
-    return any(m not in tried for m in primary_models(project_id, capability))
+    listed = primary_models(project_id, capability) if models is None else models
+    return any(m not in tried for m in listed)
 
 
 def _note(notes: list[str] | None, reason: str) -> None:
@@ -186,12 +188,14 @@ def _note(notes: list[str] | None, reason: str) -> None:
 
 
 async def hand_off(row: DeepJobRow, project: ProjectRow, req: dict[str, Any],
-                   notes: list[str] | None = None) -> bool:
+                   notes: list[str] | None = None, *, models: tuple[str, ...] | None = None,
+                   budgets: dict[str, int] | None = None) -> bool:
     """Turn the claimed chat job into a subscription run in place, on the first listed model
     that can serve now (subscription_chain.choose). True when the job left the API path: handed
     off, or (chat:batch) deferred a few seconds because every usable subscription's lane share
     is full. False leaves the job to the normal API walk; why is logged and added to `notes`."""
-    models = primary_models(project.id, row.capability)
+    # A route queue passes its own subscription steps (in order) and each step's time budget.
+    models = primary_models(project.id, row.capability) if models is None else models
     tried = subscription_chain.tried_models(req) or frozenset()
     if not models:
         return False
@@ -219,7 +223,8 @@ async def hand_off(row: DeepJobRow, project: ProjectRow, req: dict[str, Any],
         if choice.lane_full and await _defer(row, project.id):
             return True
         return _skip(row, notes, "; ".join(choice.skipped) or "no subscription listed")
-    return await _move(row, project, req, choice.candidate, prompt, attachments, notes)
+    budget_s = (budgets or {}).get(choice.candidate.model_id)
+    return await _move(row, project, req, choice.candidate, prompt, attachments, notes, budget_s)
 
 
 def _skip(row: DeepJobRow, notes: list[str] | None, reason: str) -> bool:
@@ -262,13 +267,15 @@ def _lane_since(row: DeepJobRow) -> datetime | None:
     return row.created_at
 
 
-def _limits(row: DeepJobRow) -> tuple[int, int, int]:
+def _limits(row: DeepJobRow, budget_s: int | None = None) -> tuple[int, int, int]:
     """(wall, idle, deadline_s counted from job creation) of the handed-off run. deadline_s is
     the job's age plus this leg's budget, so a rotation to the next subscription after a failed
     one still gets its full time."""
     wall, idle, budget = ((BATCH_WALL_S, BATCH_IDLE_S, BATCH_DEADLINE_S)
                           if row.capability == BATCH_LANE
                           else (PRIMARY_WALL_S, PRIMARY_IDLE_S, PRIMARY_DEADLINE_S))
+    if budget_s:                       # a route queue step: its own time budget bounds the leg
+        wall = idle = budget = budget_s
     age = 0 if row.created_at is None else int(
         (datetime.now(UTC).replace(tzinfo=None) - row.created_at).total_seconds())
     return wall, idle, max(age, 0) + budget
@@ -296,8 +303,12 @@ async def _fresh_run(s: Any, run_id: int, project_id: int, cand: Candidate) -> N
 
 
 async def _move(row: DeepJobRow, project: ProjectRow, req: dict[str, Any], cand: Candidate,
-                prompt: str, attachments: list[Any], notes: list[str] | None) -> bool:
-    wall, idle, deadline = _limits(row)
+                prompt: str, attachments: list[Any], notes: list[str] | None,
+                budget_s: int | None = None) -> bool:
+    wall, idle, deadline = _limits(row, budget_s)
+    wait_s = queue_timeout_s(project.id, row.capability)
+    if budget_s:
+        wait_s = min(wait_s, budget_s)      # waiting for a worker slot is part of the step's time
     request = {
         # Short limits: a slow or queued subscription must fall back to the API walk quickly
         # (deadline_s counts from job creation and holds this leg's budget from the handoff;
@@ -311,7 +322,7 @@ async def _move(row: DeepJobRow, project: ProjectRow, req: dict[str, Any], cand:
                        "model": cand.model_id, "response_format": req.get("response_format"),
                        "workflow": req.get("workflow"), "tools": [], "tool_choice": None,
                        "terminal_tools": [], "no_shell": True, "subscription_first": True,
-                       "queue_timeout_s": queue_timeout_s(project.id, row.capability),
+                       "queue_timeout_s": wait_s,
                        "fallback_capability": row.capability, "fallback_request": req},
     }
     cap = max_concurrent(project.id, row.capability)

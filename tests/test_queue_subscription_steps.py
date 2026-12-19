@@ -1,0 +1,145 @@
+"""Office queue PR2: a route queue's leading subscription steps run through the subscription
+hand-off, each within its own step budget; a failed or exhausted subscription leaves the queue's
+API steps to answer."""
+from __future__ import annotations
+
+import json
+from datetime import datetime
+from unittest.mock import AsyncMock, patch
+
+import pytest
+
+from aibroker.agent.events import RunFailed
+from aibroker.agent.runs import append_event
+from aibroker.config import get_settings
+from aibroker.db import get_session
+from aibroker.db.models import DeepJobRow, ProjectRow
+from aibroker.routing.queues import QueueStep, QueueVersion
+from aibroker.services import job_queue, subscription_chain, subscription_primary
+
+CODEX, CLAUDE = "codex-sub/gpt-6.2-astra", "claude-sub/claude-sonnet-5-5"
+PID = 990951
+REQ = {"messages": [{"role": "user", "content": "plan the day"}], "model": None, "max_tokens": 500,
+       "temperature": 0.2, "response_format": None, "workflow": "dispatcher", "queue": "agent.office"}
+
+
+def _office(**kw) -> QueueVersion:
+    steps = (QueueStep("codex-sub", model=CODEX, timeout_ms=20_000),
+             QueueStep("claude-sub", model=CLAUDE, timeout_ms=15_000),
+             QueueStep("gemini", tier="free", timeout_ms=10_000),
+             QueueStep("gemini", tier="paid", timeout_ms=10_000))
+    base = {"name": "agent.office", "version": 1, "capability": "chat:smart", "steps": steps,
+            "deadline_ms": 55_000, "kind": "agent"}
+    return QueueVersion(**{**base, **kw})
+
+
+@pytest.fixture
+def subscriptions(monkeypatch):
+    s = get_settings()
+    monkeypatch.setattr(s, "AGENT_SUBSCRIPTION_CODEX_ENABLED", True)
+    monkeypatch.setattr(s, "AGENT_CODEX_PAID_CONTINUATION_VERIFIED_OFF", True)
+    monkeypatch.setattr(s, "AGENT_PAID_CONTINUATION_VERIFIED_OFF", True)
+    monkeypatch.setattr(subscription_chain, "subscription_model_verified", lambda m: True)
+    monkeypatch.setattr(subscription_chain, "project_allowed", lambda pid: True)
+    monkeypatch.setattr(subscription_chain, "policy_violation", lambda *a: None)
+    monkeypatch.setattr(subscription_chain, "account_block", AsyncMock(return_value=None))
+
+    async def account(project_id, provider):
+        return "owner" if provider == "codex-sub" else "claude-b"
+    monkeypatch.setattr(subscription_chain, "_account", account)
+    monkeypatch.setattr(subscription_primary, "wake_worker", AsyncMock())
+
+
+async def _job(job_id: int, request=None):
+    async with get_session() as s:
+        if await s.get(ProjectRow, PID) is None:
+            s.add(ProjectRow(id=PID, name="office", project_key_hash="h", project_key_prefix="p",
+                             allowed_scopes=["llm:chat", "llm:agent"]))
+        s.add(DeepJobRow(id=job_id, project_id=PID, capability="chat:smart", status="running",
+                         retry_count=0, request=dict(request or REQ), started_at=datetime(2026, 12, 19, 13, 0)))
+    async with get_session() as s:
+        return await s.get(DeepJobRow, job_id), await s.get(ProjectRow, PID)
+
+
+MODELS = (CODEX, CLAUDE)
+BUDGETS = {CODEX: 20, CLAUDE: 15}
+
+
+async def test_the_first_subscription_step_runs_within_its_own_budget(subscriptions):
+    row, project = await _job(990951)
+    assert await subscription_primary.hand_off(row, project, dict(REQ), models=MODELS, budgets=BUDGETS)
+    async with get_session() as s:
+        job = await s.get(DeepJobRow, 990951)
+    assert job.capability == "agent:codex" and job.status == "pending"
+    req = job.request
+    assert (req["wall_timeout_s"], req["idle_timeout_s"], req["deadline_s"]) == (20, 20, 20)
+    assert req["client_job"]["model"] == CODEX
+    assert req["client_job"]["queue_timeout_s"] <= 20          # waiting for a slot is part of the step
+    assert req["client_job"]["fallback_request"]["queue"] == "agent.office"
+
+
+async def test_exhausted_codex_goes_to_claude_then_to_the_api_steps(subscriptions):
+    row, project = await _job(990952)
+    assert await subscription_primary.hand_off(row, project, dict(REQ), models=MODELS, budgets=BUDGETS)
+    await append_event(990952, RunFailed(error_class="quota_exhausted", message="limit"))
+    async with get_session() as s:
+        job = await s.get(DeepJobRow, 990952)
+    assert (job.capability, job.status) == ("chat:smart", "pending")           # back to the queue
+    assert job.request["subscription_tried_models"] == [CODEX] and job.request["queue"] == "agent.office"
+
+    row2, project = await _job(990953, job.request)
+    assert subscription_primary.wants_subscription(PID, "chat:smart", job.request, MODELS)
+    assert await subscription_primary.hand_off(row2, project, dict(job.request), models=MODELS, budgets=BUDGETS)
+    async with get_session() as s:
+        second = await s.get(DeepJobRow, 990953)
+    assert second.capability == "agent:claude" and second.request["client_job"]["model"] == CLAUDE
+    assert second.request["wall_timeout_s"] == 15               # its own step's budget, not codex's
+    assert second.request["account_id"] == "claude-b"           # account chosen by the Claude rotation
+
+    both = {**REQ, "subscription_tried_models": [CODEX, CLAUDE]}
+    assert not subscription_primary.wants_subscription(PID, "chat:smart", both, MODELS)
+    row3, project = await _job(990954, both)
+    assert not await subscription_primary.hand_off(row3, project, dict(both), models=MODELS, budgets=BUDGETS)
+
+
+async def _dispatch(queue, req, hand):
+    row = DeepJobRow(id=1, project_id=PID, capability="chat:smart", status="running", retry_count=0,
+                     request=req)
+    walked: list = []
+
+    async def fake_walk(q, trace, **kw):
+        walked.append(q.name)
+
+    with patch.object(job_queue, "_job_queue_version", AsyncMock(return_value=(queue, None))), \
+         patch.object(job_queue, "_walk_on_queue", fake_walk), \
+         patch.object(subscription_primary, "hand_off", hand), \
+         patch.object(job_queue, "_requeue_or_fail", AsyncMock()):
+        await job_queue._execute(row)
+    return walked
+
+
+async def test_the_dispatcher_hands_a_queue_job_to_its_subscription_steps(subscriptions):
+    await _job(990955)
+    hand = AsyncMock(return_value=True)
+    walked = await _dispatch(_office(), dict(REQ), hand)
+    assert hand.await_count == 1 and walked == []               # handed off: no API walk now
+    kw = hand.await_args.kwargs
+    assert kw["models"] == MODELS and kw["budgets"] == BUDGETS
+
+
+async def test_when_no_subscription_can_serve_the_queue_walks_its_api_steps(subscriptions):
+    await _job(990956)
+    hand = AsyncMock(return_value=False)
+    walked = await _dispatch(_office(), dict(REQ), hand)
+    assert hand.await_count == 1 and walked == ["agent.office"]
+
+
+async def test_a_queue_without_subscription_steps_never_uses_the_hand_off(subscriptions, monkeypatch):
+    monkeypatch.setattr(get_settings(), "SUBSCRIPTION_PRIMARY", json.dumps(
+        {str(PID): {"model": CODEX, "capabilities": ["chat:smart"]}}))      # the project list is ignored
+    plain = _office(steps=(QueueStep("gemini", tier="free", timeout_ms=10_000),
+                           QueueStep("groq", timeout_ms=10_000)))
+    await _job(990957)
+    hand = AsyncMock(return_value=True)
+    walked = await _dispatch(plain, dict(REQ), hand)
+    assert hand.await_count == 0 and walked == ["agent.office"]

@@ -47,6 +47,7 @@ from aibroker.db.resilience import retry_stale_statement
 from aibroker.providers.catalog import UnknownModel
 from aibroker.routing.chains import has_paid_tail
 from aibroker.routing.key_tier import normalize as normalize_key_tier
+from aibroker.routing.queues import SUBSCRIPTION_PROVIDERS
 from aibroker.services import route_queues, speech_jobs, subscription_primary
 from aibroker.services.attempt import PaidCall, paid_call
 from aibroker.services.deep_jobs import AUDIO_FIELD, JOBS_CHANNEL, _finish
@@ -709,11 +710,19 @@ async def _execute(row: DeepJobRow) -> None:  # pragma: no cover
         return
     custom_queue = queue is not None and not queue.legacy
     trace: list[dict[str, Any]] = []
-    # A queue job runs the queue's steps; the subscription-first handoff is for capability jobs.
-    if (row.capability not in ("transcription", "video", "image") and not custom_queue
-            and subscription_primary.wants_subscription(row.project_id, row.capability, req)
-            and await subscription_primary.hand_off(row, project, req, skipped)):
-        return
+    # Capability jobs use the project's subscription-first list; a route queue its own leading
+    # subscription steps (codex-sub, claude-sub), each with the step's time budget. A failed or
+    # exhausted subscription returns the job here and the queue's API steps answer.
+    if row.capability not in ("transcription", "video", "image"):
+        sub_steps = [st for st in queue.steps if st.provider in SUBSCRIPTION_PROVIDERS] if custom_queue else None
+        models = tuple(st.model for st in sub_steps if st.model) if sub_steps is not None else None
+        budgets = ({st.model: max(1, -(-st.timeout_ms // 1000)) for st in sub_steps if st.model}
+                   if sub_steps else None)
+        if ((not custom_queue or models)
+                and subscription_primary.wants_subscription(row.project_id, row.capability, req, models)
+                and await subscription_primary.hand_off(row, project, req, skipped, models=models,
+                                                        budgets=budgets)):
+            return
     key_tier = normalize_key_tier(req.get("key_tier"))
     # key_tier "paid" is paid-only from the first attempt (run_chat), "free" never escalates.
     paid_only = (key_tier == "auto" and row.retry_count >= _MAX_RETRIES - 1
