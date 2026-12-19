@@ -249,3 +249,18 @@ async def test_changes_leave_other_projects_and_queues_untouched(console):
     assert await snapshot() == projects
     assert (await console.get(f"{PATH}/agent.other")).json() == other
     assert (await route_queues.resolve("agent.other", fresh=True)).version == 1
+
+
+async def test_repeat_activate_changes_nothing_and_responses_hold_no_secrets(console):
+    await console.post(f"{PATH}/agent.t/versions", json=_body())
+    first = (await console.post(f"{PATH}/agent.t/versions/1/activate")).json()
+    again = await console.post(f"{PATH}/agent.t/versions/1/activate")
+    assert again.status_code == 200 and again.json() == first
+
+    async with get_session() as db:
+        actions = [a.action for a in await db.scalars(select(AuditLogRow))]
+    assert actions == ["queue.draft", "queue.activate"]            # the repeat left no journal row
+
+    for resp in (first, (await console.get(PATH)).json(), (await console.get("/management/health")).json()):
+        text = str(resp).lower()
+        assert "api_key" not in text and "secret" not in text and "token" not in text
