@@ -242,7 +242,7 @@ async def test_usage_limit_of_a_tool_run_pauses_the_account_and_keeps_usage(
     # the route, canary and project gates are not under test
     monkeypatch.setattr(get_settings(), "AGENT_SUBSCRIPTION_CODEX_ENABLED", True)
     monkeypatch.setattr("aibroker.agent.executor.subscription_tools_accepted", lambda *_a: True)
-    monkeypatch.setattr("aibroker.agent.executor._access_problem", lambda _run: None)
+    monkeypatch.setattr("aibroker.agent.executor._access_problem", lambda _run, *_a: None)
     cfg = ExecConfig(workspace_root=str(tmp_path / "ws"), cancel_poll_s=0.05, env={},
                      codex_paid_continuation_verified_off=True)
     try:

@@ -12,7 +12,7 @@
 # made it blind twice over — a sibling service could fail to start, or could
 # keep running with a STALE config, and the deploy still reported success. Both
 # happened: after a manual `docker run` during a measurement, `compose up -d`
-# left aibroker-vision-local on its old `-c 8192 --sleep-idle-seconds 900`
+# left a container (the since-retired self-hosted vision service) on its old
 # command while `docker ps` cheerfully reported "healthy". Container status
 # says nothing about which config a container was started with.
 set -euo pipefail
@@ -144,11 +144,6 @@ for i in $(seq 1 60); do
         echo "all services healthy after $((i * 3))s"
         # CI fails the deploy unless this line names the commit it sent.
         echo "deployed-sha: $(git rev-parse HEAD)"
-        # Record WHAT is running, so the deploy log answers "which config?"
-        # without anyone having to guess from a status column.
-        for c in aibroker-vision-local; do
-            docker inspect -f "{{.Name}} args={{.Args}}" "$c" 2>/dev/null || true
-        done
         exit 0
     fi
     sleep 3

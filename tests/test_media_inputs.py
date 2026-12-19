@@ -105,7 +105,7 @@ def test_only_gemini_vision_models_read_inline_media():
     for model in ("gemini/gemini-2.5-flash", "gemini/gemini-3.5-flash-lite",
                   "gemini/gemini-3.5-flash", "gemini/gemini-3.1-flash-lite"):
         assert reads_media(model, frozenset({"video", "pdf"})), model
-    assert not reads_media("local/qwen3vl", frozenset({"video"}))
+    assert not reads_media("deepseek/deepseek-flash", frozenset({"video"}))
     assert not reads_media("no/such-model", frozenset({"pdf"}))
     assert not reads_media("gemini/gemini-3.5-flash", frozenset({"unsupported"}))
 
@@ -196,15 +196,16 @@ async def test_a_video_request_walks_only_models_that_read_it(walk):
     assert all(model_spec(m).media_inputs >= {"video"} for m in pool)
 
 
-async def test_an_image_only_request_still_starts_at_local(walk):
+async def test_an_image_only_request_walks_gemini(walk):
+    """The vision chain is Gemini only since the self-hosted model was retired (2026-12-18)."""
     out = await _vision([{"role": "user", "content": [
         {"type": "image_url", "image_url": {"url": "data:image/png;base64,AA"}}]}])
-    assert out.provider == walk[0][0] == "local"
+    assert out.provider == walk[0][0] == "gemini"
 
 
-async def test_a_pinned_model_without_media_support_is_an_unknown_model(walk):
-    with pytest.raises(catalog.UnknownModel, match="does not read inline pdf"):
-        await _vision(_msgs(_file()), model="local/qwen3vl")
+async def test_a_pinned_model_outside_the_vision_chain_is_an_unknown_model(walk):
+    with pytest.raises(catalog.UnknownModel, match="vision chain"):
+        await _vision(_msgs(_file()), model="deepseek/deepseek-flash")
     out = await _vision(_msgs(_file()), model="gemini-3.5-flash")
     assert out.model == "gemini/gemini-3.5-flash"
 
@@ -233,8 +234,8 @@ async def test_jobs_submit_enqueues_a_vision_job_with_video_and_pdf():
     (["llm:chat", "llm:vision"], "chat:fast", {"messages": _msgs(_file())}, 400,
      "capability=vision"),
     (["llm:vision"], "vision", {"messages": _msgs(_video(PDF))}, 400, "not video/mp4"),
-    (["llm:vision"], "vision", {"messages": _msgs(_file()), "model": "qwen3vl"}, 400,
-     "does not read inline pdf"),
+    (["llm:vision"], "vision", {"messages": _msgs(_file()), "model": "deepseek-flash"}, 400,
+     "vision chain"),
 ])
 async def test_jobs_submit_refuses_media_it_cannot_route(scopes, capability, body, status, needle):
     plain, _ = await _make_project(scopes)

@@ -40,7 +40,7 @@ deadline)` if the request deadline (`deadline_s`, default 6 h) falls first.
 For `claude-sub`, the account is chosen once at submit from the project's effective policy:
 provider-filtered account-only choices, or the legacy dashboard/env account list. Among eligible
 accounts without an active quota pause, the least busy is picked; ties keep policy order. If all
-are paused, the one whose pause ends first is picked. The poll response reports the bare worker id
+are paused, the one whose pause ends first is picked. A quota failure with no reset time pauses the account for 30 minutes from the failure (2026-12-18). The poll response reports the bare worker id
 as `account_id`. A started run never changes account; see
 [agent-runs.md](agent-runs.md#multiple-claude-subscription-accounts).
 
@@ -209,8 +209,20 @@ Documentation drafted by the Haiku subscription subagent, Broker job `623380`:
 
 ## Subscription-first chat jobs (2026-11-26)
 
-A chat job can be answered by a subscription model even though the client asked for a normal chat capability. This happens only for a project listed in `SUBSCRIPTION_PRIMARY` ([routing.md](routing.md#subscription-first-chat-lanes-2026-11-26)). The subscription run never gets a shell (`no_shell`), because third-party chat text must not drive one. Its limits are short: wall 180 s, idle 120 s, deadline 300 s from job creation. Before the handoff the account must also be able to serve: the billing gate is on, the login is not reported logged out, and no quota or account-down pause is running. If not, the job stays on the API walk at once.
+A chat job can be answered by a subscription model even though the client asked for a normal chat capability. This happens only for a project listed in `SUBSCRIPTION_PRIMARY` ([routing.md](routing.md#subscription-first-chat-lanes-2026-11-26)). The subscription run never gets a shell (`no_shell`), because third-party chat text must not drive one. Its limits are short: wall 180 s, idle 120 s, deadline 300 s from job creation. Before the handoff the account must also be able to serve: the billing gate is on, the login is not reported logged out, and no quota or account-down pause is running. If not, the job stays on the API walk at once. The deadline is the job's age at handoff + 300 s (2026-12-18), so an old job still gets its full budget.
 
 If the subscription answers, the job finishes as a normal subscription job. If it fails (quota exhausted, 429, CLI or worker error, invalid JSON, timeout), the same job id goes back to the project's normal API walk. Subscription-first runs never wait for a quota reset; they fall back at once. The client-facing contract is in [api.md](api.md#subscription-first-projects-2026-11-26).
 
 From 2026-12-18 a listed lane may name an ordered `"models"` list (codex-sub and/or claude-sub). `choose` (`services/subscription_chain.py`) takes the first model that is routed on and verified, allowed by the project and agent policy, whose account can serve now and whose lane share has room; a model that already failed (`subscription_tried_models`) is skipped, so a failed Codex run goes to Claude before the API walk. chat:batch also has a lane-wide list, `CHAT_BATCH_SUBSCRIPTION_MODELS`, and may wait for a free lane share before the API walk. See [routing.md](routing.md#subscription-first-chat-lanes-2026-11-26).
+
+## Vision lane (2026-12-18)
+
+Unpinned `capability=vision` jobs of the projects listed in `VISION_SUBSCRIPTION.projects` try subscription models before the Gemini walk; other projects go straight to the Gemini walk. The models and their order come from `VISION_SUBSCRIPTION` (JSON: `projects`, `models`, `max_concurrent`, `queue_timeout_s`; default `"{}"` = off), not from `SUBSCRIPTION_PRIMARY`. Every listed model must be in `AGENT_SUBSCRIPTION_VISION_VERIFIED_MODELS`, which is the input-vision evidence described above. Full routing rules: [routing.md](routing.md#vision-lane-2026-12-18); settings: [deploy-ops.md](deploy-ops.md#vision-subscription-lane-2026-12-18).
+
+Code in `services/subscription_primary.py`:
+
+- `primary_models(project_id, "vision")` returns the `VISION_SUBSCRIPTION` models in order, as a tuple (empty when the lane is off or the project is not in `projects`).
+- `is_broker_vision_run(client_job)` is true for a vision job that the broker itself handed to a subscription (`subscription_first` set and `fallback_capability` = `vision`). Such a run needs `llm:vision` instead of `llm:agent`. The allowlist and the policy's accounts still apply: the executor (`_access_problem`) and the poll gate (`_require_agent_read_access`) check the model with `broker_vision_violation` (the model must be listed in `VISION_SUBSCRIPTION` for a listed project), and the billing gates apply as for a chat lane. The policy's models do not apply to these runs. See the access contract in [routing.md](routing.md#access-contract).
+- `result_meta.routing` (from `routing_meta` in `services/job_queue.py`) records the subscription history of a done job: `subscription_tried` (the failed models), `last_failure` and `skipped` (why no further route took it); `null` when nothing happened.
+
+A job is not handed to a subscription when it has remote image URLs, an image format other than PNG, JPEG, WebP or GIF, or a `key_tier`. A model without `vision` in its catalog capabilities is skipped with the reason `is not verified for input vision`. Each skip and failure is logged and recorded in `result_meta.routing`. A failed subscription run marks its model in `subscription_tried_models`; the next dispatch hands the job to the next listed model, and only when none is left does the job take the Gemini walk.

@@ -327,7 +327,7 @@ def test_agent_worker_init_readonly_tmpfs_and_dedicated_network():
 
 
 def test_only_the_worker_is_declared_on_the_agent_network():
-    on = {n for n in ("postgres", "pgbouncer", "redis", "api", "monitor", "vision-local")
+    on = {n for n in ("postgres", "pgbouncer", "redis", "api", "monitor")
           if "agent_db" in _service(n)}
     assert on == set()                            # shared DB is never recreated by a deploy
     for n in ("postgres", "pgbouncer"):

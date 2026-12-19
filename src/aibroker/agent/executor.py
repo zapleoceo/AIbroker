@@ -52,6 +52,7 @@ from aibroker.providers.subscriptions import (
 )
 from aibroker.services.job_meta import log_tag
 from aibroker.services.project_gate import is_disabled, project_enabled
+from aibroker.services.subscription_primary import broker_vision_violation, is_broker_vision_run
 
 log = logging.getLogger(__name__)
 
@@ -122,12 +123,17 @@ async def _stop_adapter(adapter: AgentCLI, grace_s: float) -> None:
         await asyncio.wait_for(adapter.cancel(), timeout=grace_s)
 
 
-def _access_problem(run: AgentRunRow) -> tuple[str, str] | None:
-    """(error_class, message) when the project may no longer run this agent run, else None."""
+def _access_problem(run: AgentRunRow, client_job: Any = None) -> tuple[str, str] | None:
+    """(error_class, message) when the project may no longer run this agent run, else None.
+    A broker vision run (`is_broker_vision_run`) takes its model from VISION_SUBSCRIPTION for its
+    project; the allowlist and the policy's accounts apply as to every run."""
     if not project_allowed(run.project_id):
         return ("project_not_allowed",
                 "project is not allowed agent runs (dashboard or AGENT_ALLOWED_PROJECT_IDS)")
-    violation = policy_violation(run.project_id, run.model, run.account_id, run.capability)
+    check = (broker_vision_violation
+             if is_broker_vision_run(client_job if isinstance(client_job, dict) else None)
+             else policy_violation)
+    violation = check(run.project_id, run.model, run.account_id, run.capability)
     if violation:
         return violation, "outside the project's agent policy (dashboard or AGENT_PROJECT_POLICY)"
     return None
@@ -163,7 +169,7 @@ async def execute_run(run_id: int, cfg: ExecConfig) -> str | None:
         return await _finish(run_id, ev.RunFailed(
             error_class="route_disabled", message="client tools are not verified"), {})
     totals: dict[str, int | None] = {}
-    problem = _access_problem(run)          # access removed while the run was queued
+    problem = _access_problem(run, req.get("client_job"))   # access removed while queued
     if problem is not None:
         # The dashboard snapshot can be REFRESH_S old (a box ticked a moment ago): confirm against
         # the database before a terminal failure.
@@ -171,7 +177,7 @@ async def execute_run(run_id: int, cfg: ExecConfig) -> str | None:
             await refresh_access()
         except Exception:  # noqa: BLE001 - decide on the snapshot we have
             log.exception("agent access refresh failed before refusing run %s", run_id)
-        problem = _access_problem(run)
+        problem = _access_problem(run, req.get("client_job"))
     if problem is not None:
         return await _finish(run_id, ev.RunFailed(error_class=problem[0], message=problem[1]), totals)
     if _now() >= job.created_at + timedelta(seconds=float(req.get("deadline_s", 21600))):

@@ -68,9 +68,11 @@ CAPABILITY_CHAINS: dict[Capability, list[str]] = {
     # Small fast NON-reasoning models first (gpt-oss "thinks" ~16s on one phrase).
     "translate": ["gemini", "groq"],
     "structured": ["groq", "gemini", "anthropic", "openai"],
-    # Self-hosted Qwen3-VL first (no fast free cloud alternative exists), then the
-    # free cloud pools; paid tail is final-retry only (see FREE_WALK_CAPABILITIES).
-    "vision": ["local", "gemini", "sambanova", "openrouter", "deepseek", "openai"],
+    # Owner decision 2026-12-18: subscription models first (Codex / Claude, whichever account
+    # can serve now: services/subscription_primary.py, VISION_SUBSCRIPTION), then Gemini only:
+    # free keys first, the paid key after them in the same walk (budget caps apply). The
+    # self-hosted Qwen3-VL (`local`) is retired: it held ~4.6 GB of the 8 GB host.
+    "vision": ["gemini"],
     # 2026-10-04 bake-off (15 real voice notes): gemini-3.5-transcribe is the most
     # faithful (verbatim surzhyk/Ukrainian, 15/15, 1-3.4 s); groq is faster but
     # normalizes speech into literary Ukrainian and made meaning errors, so it is
@@ -138,28 +140,14 @@ def usable_scopes_for_provider(provider: str) -> frozenset[str]:
     )
 
 
-# Capabilities whose regular walk is FREE providers only; the paid tail is
-# reachable solely through the job queue's final-retry paid_only escalation
-# (vision is a bulk backfill nobody waits on: slow-but-free beats fast-but-paid).
-FREE_WALK_CAPABILITIES: frozenset[str] = frozenset({"vision"})
-
-
 # Capabilities whose API walk takes every FREE-tier key of the chain first and only then the
 # paid keys, provider by provider (a mixed provider such as gemini would otherwise pick its paid
 # key in random order among the free ones). The paid pass stays under the project's $ cap.
-FREE_THEN_PAID_CAPABILITIES: frozenset[str] = frozenset({"chat:batch"})
+# vision: owner decision 2026-12-18, Gemini free keys, then the paid key (docs/routing.md).
+FREE_THEN_PAID_CAPABILITIES: frozenset[str] = frozenset({"chat:batch", "vision"})
 
 # Text-only lanes: images, inline media and client tools are refused at submit (400).
 TEXT_ONLY_CAPABILITIES: frozenset[str] = frozenset({"chat:batch"})
-
-
-def free_first_walk(capability: str, chain: list[str], *, paid_only: bool) -> list[str]:
-    """`chain` minus the paid providers when `capability` is free-walk and
-    this is not the final paid_only attempt; otherwise `chain` unchanged."""
-    if paid_only or capability not in FREE_WALK_CAPABILITIES:
-        return chain
-    paid = paid_providers()
-    return [p for p in chain if p not in paid]
 
 
 def has_paid_tail(capability: Capability) -> bool:

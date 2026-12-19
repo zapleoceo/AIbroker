@@ -28,9 +28,7 @@ async def test_models_lists_every_pinnable_model_with_provider_and_price():
     assert "chat:fast" in flash["capabilities"] and "vision" in flash["capabilities"]
     assert flash["price"]["kind"] in ("litellm", "unknown")
     assert by_id["voyage/voyage-4"]["price"]["input_usd_per_mtok"] == 0.06
-    assert by_id["local/qwen3vl"]["price"]["kind"] == "local"
-    assert by_id["local/qwen3vl"]["modalities"] == ["text", "image"]
-    assert by_id["local/qwen3vl"]["supports_tools"] is False
+    assert "local/qwen3vl" not in by_id                # the self-hosted model is retired
     assert flash["modalities"] == ["text", "image", "video", "pdf"]
     assert by_id["cerebras/gpt-oss-120b"]["supports_tools"] is False
     assert by_id["groq/whisper-large-v3-turbo"]["modalities"] == ["audio"]

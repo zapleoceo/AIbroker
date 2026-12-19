@@ -35,6 +35,21 @@ dashboard) AND scope llm:agent, policy allows the model, no client tools, expres
 A request that sets `key_tier` explicitly keeps its API path. The CLI cannot apply
 `max_tokens` / `temperature`; the subscription leg ignores them. The run never gets a shell
 (`no_shell`): triaged chat text is third-party input.
+
+The vision lane (owner decision 2026-12-18, replacing the self-hosted Qwen3-VL): VISION_SUBSCRIPTION
+(JSON) lists subscription models in order, for EVERY project, e.g.
+`{"models": ["codex-sub/gpt-6-luna", "claude-sub/claude-haiku-5-5"], "max_concurrent": 2}`.
+Only the projects listed in its `"projects"` (e.g. `[2]`) enter the lane; every other project keeps
+the Gemini walk exactly as before, and a setting without a valid project list turns the lane off.
+An unpinned vision job of a listed project goes to the first listed model whose account can serve now (Codex: its one
+login; Claude: the least-loaded login of the project's policy that is not excluded, logged out,
+paused or billing-gated); the rotation above applies, and the API walk is Gemini free keys, then
+the paid key. Each model must be verified for input vision. The project needs llm:vision instead
+of llm:agent (the client asked for `vision`, `is_broker_vision_run`). The models are allowed by
+VISION_SUBSCRIPTION itself for the listed projects only (`broker_vision_violation`), so the
+project's AGENT_PROJECT_POLICY models, and with them its ordinary agent runs, stay unchanged; the
+allowlist, the policy's accounts and the billing gates apply as for a chat lane
+(subscription_chain, broker_lane). The lane's share (`max_concurrent`) is global.
 """
 from __future__ import annotations
 
@@ -47,6 +62,7 @@ from typing import Any
 from sqlalchemy import select, text, update
 
 from aibroker.agent.accounts import stamp_pool
+from aibroker.agent.policy import account_violation
 from aibroker.agent.rpc import wake_worker
 from aibroker.agent.subscription_input import subscription_messages
 from aibroker.agent.subscription_job import prompt_for_messages
@@ -77,6 +93,11 @@ DEFAULT_MAX_CONCURRENT = 2
 DEFAULT_QUEUE_TIMEOUT_S = 20
 _LOCK_NAMESPACE = 0x5B5C   # two-int advisory lock: (namespace, project id)
 _AGENT_CAPABILITIES = tuple(PROVIDERS.values())
+_VISION_LOCK_KEY = 0       # the vision lane's share is global: one key (no project has id 0)
+
+VISION_LANE = "vision"
+# The vision lane's own default: a backfill nobody waits on, so it may wait longer for a slot.
+DEFAULT_VISION_QUEUE_TIMEOUT_S = 60
 
 # Lanes a subscription may serve first (chat:deep stays on its long-context lane).
 PRIMARY_CAPABILITIES = frozenset({"chat:fast", "chat:smart", "chat:sales", "chat:code",
@@ -86,11 +107,13 @@ PRIMARY_CAPABILITIES = frozenset({"chat:fast", "chat:smart", "chat:sales", "chat
 
 @functools.lru_cache(maxsize=4)
 def _parse(raw: str) -> dict[str, Any]:
-    """Parsed SUBSCRIPTION_PRIMARY, cached per raw value (a bad value logs once)."""
+    """Parsed SUBSCRIPTION_PRIMARY / VISION_SUBSCRIPTION, cached per raw value (a bad value
+    logs once)."""
     try:
         table = json.loads(raw)
     except ValueError:
-        log.error("SUBSCRIPTION_PRIMARY is not valid JSON: subscription-first routing off")
+        log.error("SUBSCRIPTION_PRIMARY or VISION_SUBSCRIPTION is not valid JSON: that "
+                  "subscription-first routing is off")
         return {}
     return table if isinstance(table, dict) else {}
 
@@ -107,8 +130,24 @@ def _entry(project_id: int) -> dict[str, Any] | None:
     return entry
 
 
+def _vision_entry() -> dict[str, Any] | None:
+    """Parsed VISION_SUBSCRIPTION when it names at least one model and a list of project ids,
+    else None (lane off)."""
+    entry = _parse(get_settings().VISION_SUBSCRIPTION or "{}")
+    models, projects = entry.get("models"), entry.get("projects")
+    if (not isinstance(models, list) or not models
+            or not all(isinstance(m, str) for m in models) or len(models) != len(set(models))
+            or not isinstance(projects, list)
+            or not all(isinstance(p, int) and not isinstance(p, bool) for p in projects)):
+        return None
+    return entry
+
+
 def _lane_entry(project_id: int, capability: str) -> dict[str, Any] | None:
-    """The project's entry when it lists `capability`, else None."""
+    """The project's entry when it lists `capability` (the vision lane: VISION_SUBSCRIPTION),
+    else None."""
+    if capability == VISION_LANE:
+        return _vision_entry()
     entry = _entry(project_id)
     return entry if entry is not None and capability in entry["capabilities"] else None
 
@@ -120,7 +159,8 @@ def _int_setting(entry: dict[str, Any] | None, key: str, default: int) -> int:
 
 
 def max_concurrent(project_id: int, capability: str | None = None) -> int:
-    """How many of this project's subscription-first runs may be in one agent lane at once."""
+    """How many of this project's subscription-first runs may be in one agent lane at once (the
+    vision lane: every project's vision runs, in both agent lanes together)."""
     default = (get_settings().CHAT_BATCH_MAX_CONCURRENT if capability == BATCH_LANE
                else DEFAULT_MAX_CONCURRENT)
     entry = _lane_entry(project_id, capability) if capability else _entry(project_id)
@@ -129,7 +169,8 @@ def max_concurrent(project_id: int, capability: str | None = None) -> int:
 
 def queue_timeout_s(project_id: int, capability: str | None = None) -> int:
     """How long a handed-off job may wait for a worker slot before the API fallback."""
-    default = BATCH_QUEUE_TIMEOUT_S if capability == BATCH_LANE else DEFAULT_QUEUE_TIMEOUT_S
+    default = {BATCH_LANE: BATCH_QUEUE_TIMEOUT_S, VISION_LANE: DEFAULT_VISION_QUEUE_TIMEOUT_S}.get(
+        capability or "", DEFAULT_QUEUE_TIMEOUT_S)
     entry = _lane_entry(project_id, capability) if capability else _entry(project_id)
     return _int_setting(entry, "queue_timeout_s", default)
 
@@ -145,6 +186,11 @@ def slot_wait_s(project_id: int, capability: str) -> int:
 
 def primary_models(project_id: int, capability: str) -> tuple[str, ...]:
     """The subscription models that serve `capability` first for this project, in order."""
+    if capability == VISION_LANE:
+        entry = _vision_entry()
+        if entry is None or project_id not in entry["projects"]:
+            return ()                  # not a listed project: today's Gemini walk, unchanged
+        return subscription_chain.entry_models(entry)
     if capability not in PRIMARY_CAPABILITIES:
         return ()
     entry = _lane_entry(project_id, capability)
@@ -159,13 +205,43 @@ def primary_model(project_id: int, capability: str) -> str | None:
     return models[0] if models else None
 
 
-async def _in_flight(s: Any, project_id: int, capability: str) -> int:
-    """This project's subscription-first runs queued or running in one agent lane."""
+def is_broker_vision_run(client_job: dict[str, Any] | None) -> bool:
+    """A vision job the BROKER routed to a subscription (client_job is written by the broker,
+    never by the client): llm:vision instead of llm:agent, models from VISION_SUBSCRIPTION."""
+    cj = client_job or {}
+    return cj.get("subscription_first") in (True, "true") and \
+        cj.get("fallback_capability") == VISION_LANE
+
+
+def broker_vision_violation(project_id: int, cli_model: str | None, account_id: str,
+                            capability: str | None) -> str | None:
+    """`policy_violation` for a broker vision run: the model must be one VISION_SUBSCRIPTION
+    lists for this project (on that agent capability), the account must be allowed by the
+    project's policy. None when the run fits."""
+    listed = any(m.partition("/")[2] == cli_model
+                 and PROVIDERS.get(m.partition("/")[0]) == capability
+                 for m in primary_models(project_id, VISION_LANE))
+    if not listed:
+        return "model_not_allowed"
+    return account_violation(project_id, account_id, capability)
+
+
+async def _in_flight(s: Any, project_id: int, capability: str, lane: str | None = None) -> int:
+    """This project's subscription-first runs queued or running in one agent lane; for the
+    vision `lane`, every project's vision runs in both agent lanes (one global share)."""
+    if lane == VISION_LANE:
+        rows = (await s.execute(
+            select(DeepJobRow.request["client_job"]["fallback_capability"])
+            .where(DeepJobRow.capability.in_(_AGENT_CAPABILITIES),
+                   DeepJobRow.status.in_(("pending", "running"))))).all()
+        return sum(1 for (fallback,) in rows if fallback == VISION_LANE)
     rows = (await s.execute(
-        select(DeepJobRow.request["client_job"]["subscription_first"])
+        select(DeepJobRow.request["client_job"]["subscription_first"],
+               DeepJobRow.request["client_job"]["fallback_capability"])
         .where(DeepJobRow.project_id == project_id, DeepJobRow.capability == capability,
                DeepJobRow.status.in_(("pending", "running"))))).all()
-    return sum(1 for (first,) in rows if first in (True, "true"))
+    return sum(1 for (first, fallback) in rows
+               if first in (True, "true") and fallback != VISION_LANE)
 
 
 def wants_subscription(project_id: int, capability: str, req: dict[str, Any]) -> bool:
@@ -211,10 +287,11 @@ async def hand_off(row: DeepJobRow, project: ProjectRow, req: dict[str, Any],
 
     async def has_room(capability: str) -> bool:
         async with get_session() as s:
-            return await _in_flight(s, project.id, capability) < max_concurrent(
+            return await _in_flight(s, project.id, capability, row.capability) < max_concurrent(
                 project.id, row.capability)
 
-    choice = await subscription_chain.choose(project, models, tried, has_room)
+    choice = await subscription_chain.choose(project, models, tried, has_room,
+                                             broker_lane=row.capability == VISION_LANE)
     if choice.candidate is None:
         if choice.lane_full and await _defer(row, project.id):
             return True
@@ -315,13 +392,14 @@ async def _move(row: DeepJobRow, project: ProjectRow, req: dict[str, Any], cand:
                        "fallback_capability": row.capability, "fallback_request": req},
     }
     cap = max_concurrent(project.id, row.capability)
+    lock_key = _VISION_LOCK_KEY if row.capability == VISION_LANE else project.id
     async with get_session() as s:
         if s.bind.dialect.name == "postgresql":   # pragma: no cover — Postgres-only lock
-            # One handoff per project at a time, so concurrent dispatcher tasks cannot
+            # One handoff per lane share at a time, so concurrent dispatcher tasks cannot
             # overshoot the cap (released at commit).
             await s.execute(text("SELECT pg_advisory_xact_lock(:ns, :k)"),
-                            {"ns": _LOCK_NAMESPACE, "k": project.id})
-        full = await _in_flight(s, project.id, cand.capability) >= cap
+                            {"ns": _LOCK_NAMESPACE, "k": lock_key})
+        full = await _in_flight(s, project.id, cand.capability, row.capability) >= cap
         if not full:
             moved = await s.execute(
                 update(DeepJobRow)

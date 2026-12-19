@@ -378,7 +378,7 @@ async def test_share_filled_meanwhile_defers_instead_of_the_api(batch_on, monkey
     project = await _project()
     assert await subscription_primary.hand_off(await _job(990942), project, dict(_REQ))
 
-    async def room_anyway(project, models, tried, has_room):
+    async def room_anyway(project, models, tried, has_room, **_kw):
         return subscription_chain.Choice(candidate=subscription_chain.Candidate(
             CODEX, "codex-sub", "agent:codex", "owner"))
 

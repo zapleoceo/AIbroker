@@ -152,7 +152,6 @@ services/attempt.py        ONE key attempt: reserve → decrypt → call → rel
   ├─ providers/transport.py        Chat/Embed/Transcribe/Decide/Live Protocols; call_llm/embed/
   │    │                           transcribe/decide/open_live dispatch on ModelSpec.transport
   │    ├─ litellm_client.py        litellm chat / embed / whisper / chat-audio
-  │    ├─ local_vision.py          self-hosted Qwen3-VL (raw HTTP)
   │    ├─ gemini_asr.py            gemini-3.5-transcribe + in-transport fallback
   │    ├─ gemini_tts.py            gemini-3.8-flash-tts (raw HTTP, /v1/speech)
   │    ├─ gemini_tts_stream.py     the same TTS as a stream (raw HTTP, /v1/speech/stream, PCM parts)
@@ -222,7 +221,7 @@ claimed chat job:
      key while the broker recorded $2; `is_timeout` gates this). Pre-processing
      rejects (429/auth/503) cost nothing and stay free.
    - `transport.call_llm` dispatches through the model's transport (litellm for
-     most providers, raw HTTP for `local` vision, gemini-ASR, gemini-TTS and gemini-video), applying the provider's
+     most providers, raw HTTP for gemini-ASR, gemini-TTS and gemini-video), applying the provider's
      **adapter** first (see below). Steps reserve → call → release → gate →
      record → affinity are ONE template, `services/attempt.run_attempt`, shared
      by chat, vision, embedding, transcription, decisions, speech and video.
@@ -712,8 +711,7 @@ symbols are documented):
   Analysis Intelligence Index table, read by `listing` (exact canonical name match only).
 - **Transports** (`providers/transport.py`): `transport_for`; implementations
   `LiteLLMTransport`, `LiteLLMChatAudioTransport` (`litellm_client.py`, with the functions
-  `litellm_chat`, `litellm_embed`, `litellm_whisper`), `LocalVisionTransport`,
-  `GeminiAsrTransport`, `GeminiTtsTransport`, `GeminiVideoTransport`, `OpenRouterDecisions`.
+  `litellm_chat`, `litellm_embed`, `litellm_whisper`), `GeminiAsrTransport`, `GeminiTtsTransport`, `GeminiVideoTransport`, `OpenRouterDecisions`.
 - **Cost / cache** : `register_price_overrides` (`providers/cost.py`), `cache_key_for`,
   `apply_cache_key` (`providers/prompt_cache.py`).
 - **Attempt template** (`services/attempt.py`): `Flow` (verdict of one attempt),

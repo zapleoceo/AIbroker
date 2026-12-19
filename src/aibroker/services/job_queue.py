@@ -688,8 +688,9 @@ async def _execute(row: DeepJobRow) -> None:  # pragma: no cover
     # capability's chain actually reaches a paid provider with a wired model —
     # else (e.g. chat:deep is nvidia-only) demanding a paid key is a guaranteed
     # no-op, so the final retry stays a normal walk instead.
-    # Subscription-first projects (services/subscription_primary.py): the job goes to the
-    # subscription before any API key; it comes back here only if the subscription failed.
+    # Subscription-first projects and the vision lane (services/subscription_primary.py): the
+    # job goes to a subscription before any API key; it comes back here only if every listed
+    # subscription failed or could not take it (`skipped` says why: result_meta.routing).
     skipped: list[str] = []
     queue, queue_error = None, None
     if row.capability not in ("transcription", "video", "image"):
@@ -850,11 +851,6 @@ async def _execute(row: DeepJobRow) -> None:  # pragma: no cover
             "key_label": outcome.key_label, "request_id": outcome.request_id,
             "cache_read_tokens": getattr(outcome, "cache_read_tokens", 0),
             "cache_write_tokens": getattr(outcome, "cache_write_tokens", 0),
-            # Vision extras — None for every provider but self-hosted `local`,
-            # and for every capability but vision. Same getattr-with-default
-            # trick as the token counters above: TranscribeOutcome has neither.
-            "vision_type": getattr(outcome, "vision_type", None),
-            "vision_format": getattr(outcome, "vision_format", None),
             "tool_calls": getattr(outcome, "tool_calls", None),
             "finish_reason": getattr(outcome, "finish_reason", None),
             "refusal": getattr(outcome, "refusal", None),

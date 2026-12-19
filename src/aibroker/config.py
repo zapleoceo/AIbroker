@@ -113,32 +113,6 @@ class Settings(BaseSettings):
     # provider-side prompt cache is warm (routing/affinity.py). Default 2h.
     AFFINITY_TTL_S: float = 7200.0
 
-    # Self-hosted vision (llama.cpp serving Qwen3-VL-4B-Instruct Q4_K_M on
-    # CPU) — empty = the "local" provider is unreachable and vision falls
-    # straight through to gemini/openrouter/openai (see routing/chains.py).
-    VISION_LOCAL_URL: str = ""
-    # Measured on this host 2026-08-31: 69s for a chat screenshot through
-    # llama-server with the model already resident, 81-192s (median 163s) for
-    # the same images through the one-shot CLI that reloads the model every
-    # call. Documents are the slow end. 300s leaves room for the slowest
-    # document plus a cold model load (22s) without cooling the key on a
-    # provider that is simply still working — the same logic as any slow
-    # self-hosted provider that is simply still working.
-    VISION_LOCAL_TIMEOUT_S: float = 300.0
-    # Longest edge, in pixels, an image is downscaled to before it reaches the
-    # model. NOT a nicety: at native resolution the vision encoder does not fit
-    # in memory on this host, and a native-resolution probe ran past 600s
-    # without ever completing while the same image at 1024px took 69s.
-    VISION_LOCAL_MAX_PX: int = 1024
-    # How long a second vision request may WAIT for the one local slot before
-    # it escalates to the cloud tail (2026-09-12). llama-server runs
-    # --parallel 1; before this, concurrent requests queued INSIDE it against
-    # the 300s HTTP timeout, so the waiting one timed out (45 TimeoutErrors a
-    # day), cooled the local key, and every image behind it spilled to the
-    # rate-limited cloud pool. The slot is an in-process semaphore: waiting
-    # costs nothing, and 240s covers one worst-case document ahead of you.
-    VISION_LOCAL_QUEUE_WAIT_S: float = 240.0
-
     # Agent runs (docs/agent-runs.md): a dedicated, owner-only worker lane. OFF by default;
     # enable on exactly the process/container that has the CLIs and subscription logins.
     AGENT_WORKER_ENABLED: bool = False
@@ -163,6 +137,9 @@ class Settings(BaseSettings):
     # Separate owner confirmation for the Codex account. Claude's confirmation never
     # authorizes an autonomous Codex run.
     AGENT_CODEX_PAID_CONTINUATION_VERIFIED_OFF: bool = False
+    # The same confirmation for the second Claude seat (`claude-2`). Its worker reads it as its own
+    # AGENT_PAID_CONTINUATION_VERIFIED_OFF; the api reads it here for the vision-lane handoff.
+    AGENT_CLAUDE2_PAID_CONTINUATION_VERIFIED_OFF: bool = False
     # After a gated Codex run proves the login works at the current `last_refresh`, new runs skip
     # the start-up auth gate for this long (agent/codex_refresh_proof.py). 0 = always gate when due.
     AGENT_CODEX_REFRESH_PROOF_S: float = Field(1800.0, ge=0, le=3600)
@@ -211,6 +188,13 @@ class Settings(BaseSettings):
     # A matching job runs on the subscription first and falls back to the project's normal API
     # walk only when the subscription fails. "{}" = off.
     SUBSCRIPTION_PRIMARY: str = "{}"
+    # The vision lane, for every project (services/subscription_primary.py, owner decision
+    # 2026-12-18): JSON {"models": ["codex-sub/<id>", "claude-sub/<id>"], "max_concurrent": 2,
+    # "queue_timeout_s": 60}. An unpinned vision job tries these subscription models in order
+    # (first one whose account can serve now), then the Gemini walk: free keys, then paid.
+    # Each model must be verified for input vision (AGENT_SUBSCRIPTION_VISION_VERIFIED_MODELS).
+    # "{}" = off (straight to Gemini).
+    VISION_SUBSCRIPTION: str = "{}"
     # Quota failover between subscription providers (agent/failover.py, docs/agent-runs.md):
     # JSON {"<project id>"|"*": {"codex-sub": "claude-sub/<model>", "claude-sub": "codex-sub/<model>"}}.
     # A queued /v1/jobs subscription run whose account is out of quota moves to the other

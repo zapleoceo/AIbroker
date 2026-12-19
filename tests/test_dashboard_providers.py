@@ -2,6 +2,7 @@
 key actions and per-model cooldowns."""
 from __future__ import annotations
 
+import re
 from types import SimpleNamespace
 
 from fastapi.testclient import TestClient
@@ -90,7 +91,8 @@ def test_page_renders_toolbar_chips_cards_and_tabs():
 def test_filters_seed_from_the_query_string_and_rows_carry_filter_data():
     body = _get("/dashboard/providers", params={"q": "gpt-oss", "cap": "vision", "live": "1"}).text
     assert '"q": "gpt-oss"' in body and '"cap": "vision"' in body and '"live": true' in body
-    assert 'data-caps="vision"' in body and 'data-model="groq/openai/gpt-oss-120b"' in body
+    assert re.search(r'data-caps="[^"]*\bvision\b', body)
+    assert 'data-model="groq/openai/gpt-oss-120b"' in body
     bad = _get("/dashboard/providers", params={"cap": "bogus"}).text
     assert '"cap": ""' in bad and '"live": false' in bad
 

@@ -23,7 +23,7 @@ chat probe when a provider needs one.
      it is registered into litellm's map at import, so every cost path and daily cap
      prices it;
    - `"per_minute"` (audio, `usd_per_minute`), `"free"` (no usable meter / free by
-     construction), `"local"` (self-hosted).
+     construction).
 3. Run `tests/test_registry.py`. A model that is neither priced nor marked fails the suite
    on purpose: an unpriced model silently books $0 and blinds the daily caps.
 4. That is all: the model is now in `GET /v1/models`, pin-able by id or by its bare name,
@@ -31,7 +31,7 @@ chat probe when a provider needs one.
    in `docs/history/provider-choices.md`, one line in the code.
 
 A model served by a non-litellm endpoint sets `transport` in its `model_meta`
-(`"local_vision"`, `"gemini_asr"`, `"openrouter_decisions"`; see below).
+(`"gemini_asr"`, `"openrouter_decisions"`; see below).
 
 ## Add a new provider
 
@@ -74,8 +74,7 @@ scope checkboxes and the model catalog are all views over the registry.
 
 Implement the Protocol(s) it serves from `providers/transport.py` —
 `ChatTransport.chat`, `EmbedTransport.embed`, `TranscribeTransport.transcribe`,
-`DecideTransport.decide` — in its own module (see `local_vision.py`,
-`gemini_asr.py`), return `(payload, meta)` with at least `model`, `model_served`,
+`DecideTransport.decide` — in its own module (see `gemini_asr.py`), return `(payload, meta)` with at least `model`, `model_served`,
 `tokens_in`, `tokens_out`, `cost_usd`, `latency_ms`, raise errors whose text
 `classify_provider_error` understands (reclassify transport failures as `TimeoutError`
 so the key cools), declare the class in the provider module's

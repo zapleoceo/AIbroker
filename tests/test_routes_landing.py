@@ -70,7 +70,7 @@ def test_landing_links_to_dashboard_and_login():
 def test_landing_lists_providers():
     r = client.get("/")
     for p in ["cerebras", "groq", "gemini", "cohere",
-               "openrouter", "voyage", "deepseek", "anthropic", "openai", "local"]:
+               "openrouter", "voyage", "deepseek", "anthropic", "openai"]:
         assert p in r.text
 
 
@@ -260,20 +260,21 @@ def test_landing_has_no_vending_mode():
 
 
 def test_landing_provider_count_is_consistent_with_tiles():
-    """L4/L5: one count everywhere; no GitHub Models; no Mistral; `local` shown."""
+    """L4/L5: one count everywhere; no GitHub Models; no Mistral; no `local` (retired
+    2026-12-18)."""
     import re
     page, llms = _page_and_llms()
     tiles = re.findall(r'<div class="prov">', page)
     from aibroker.routes.landing import wired_providers
     n = len(wired_providers())
-    assert len(tiles) == n == 14
+    assert len(tiles) == n == 13
     assert f"{n} providers" in page
     assert "Fifteen" not in page and "15 providers" not in page
     assert "15 LLM providers" not in page and "15 LLM providers" not in llms
     for text in (page, llms):
         assert "GitHub Models" not in text
         assert "mistral" not in text.lower()
-    assert '<div class="prov">local ' in page
+    assert '<div class="prov">local ' not in page
 
 
 def test_landing_chat_smart_is_free_gemini_first_with_deepseek_fallback():
@@ -373,7 +374,7 @@ def test_landing_dim_text_meets_wcag_aa_on_the_page_background():
 def test_landing_provider_list_is_the_wired_set_and_excludes_mistral():
     from aibroker.routes.landing import wired_providers
     wired = wired_providers()
-    assert "mistral" not in wired and "deepseek" in wired and "local" in wired
+    assert "mistral" not in wired and "deepseek" in wired and "local" not in wired
     body = client.get("/").text
     assert "mistral" not in body.lower().split('id="providers"')[1].split("</section>")[0]
     assert f'<div class="num">{len(wired)}</div>' in body

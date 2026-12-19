@@ -7,8 +7,16 @@ free keys, then the gemini paid key). `choose` walks that list and returns the f
 route is on and verified, whose project policy allows it, whose account can serve now (billing
 gate, login, no quota / account-down pause) and whose lane share has room; every skipped model
 leaves a short reason. A model the job already tried (`tried_models`) is never picked again, so a
-failed Codex run goes to Claude before the API walk. Generic: any lane (vision included) can list
-models here.
+failed Codex run goes to Claude before the API walk. Generic: any lane can list models here.
+
+`broker_lane=True` (the vision lane, VISION_SUBSCRIPTION; access contract in docs/routing.md):
+the client asked for `vision`, not for an agent run, so the llm:agent scope check is skipped, and
+the models come from VISION_SUBSCRIPTION (listed projects only) instead of the policy's model
+list. Everything else applies as for a chat lane: AGENT_ALLOWED_PROJECT_IDS / dashboard
+allowlist, the project's policy accounts, the billing gate and account state.
+On top, the model must be verified for input vision, and a Claude login is chosen only among the
+policy's logins whose own worker billing flag is set (`_worker_billing_gate`) and that are not
+reported logged out.
 """
 from __future__ import annotations
 
@@ -23,7 +31,7 @@ from aibroker.agent.accounts import pick_account, quota_resets
 from aibroker.agent.billing import paid_continuation_refusal
 from aibroker.agent.constants import AGENT_SCOPE, project_allowed
 from aibroker.agent.login_status import LOGGED_OUT, verdict
-from aibroker.agent.policy import policy_for, policy_violation
+from aibroker.agent.policy import account_violation, policy_for, policy_violation
 from aibroker.agent.subscription_job import response_format_problem
 from aibroker.config import get_settings
 from aibroker.db.engine import get_session
@@ -109,7 +117,7 @@ def request_problem(req: dict[str, Any]) -> str | None:
     return response_format_problem(req.get("response_format"))
 
 
-def _route_problem(project: ProjectRow, model_id: str) -> str | None:
+def _route_problem(project: ProjectRow, model_id: str, broker_lane: bool = False) -> str | None:
     spec = subscription_model(model_id)
     if spec is None or spec.provider not in PROVIDERS:
         return "not a subscription model"
@@ -117,7 +125,11 @@ def _route_problem(project: ProjectRow, model_id: str) -> str | None:
         return "codex subscription route is not enabled"
     if not subscription_model_verified(model_id):
         return "not verified"
-    if AGENT_SCOPE not in (project.allowed_scopes or []) or not project_allowed(project.id):
+    if broker_lane and "vision" not in spec.capabilities:
+        return "not verified for input vision"
+    # broker_lane skips the llm:agent scope check only; the allowlist always applies
+    if ((not broker_lane and AGENT_SCOPE not in (project.allowed_scopes or []))
+            or not project_allowed(project.id)):
         return "project may not use agent runs"
     return None
 
@@ -135,14 +147,39 @@ def _billing_gate(provider: str) -> str | None:
     return None
 
 
-async def _account(project_id: int, provider: str) -> str | None:
-    """The account a new run of this provider would use (Claude rotates logins by load and pause)."""
+def _worker_billing_gate(provider: str, account: str) -> str | None:
+    """The broker lane's extra billing check: the `claude-2` worker refuses an autonomous run
+    unless its own AGENT_CLAUDE2_PAID_CONTINUATION_VERIFIED_OFF is set (docker-compose), so such
+    a login is never picked without it. Applied on top of `_billing_gate`, never instead of it."""
+    if provider == "claude-sub" and account == "claude-2" and paid_continuation_refusal(
+            "autonomous", False, get_settings().AGENT_CLAUDE2_PAID_CONTINUATION_VERIFIED_OFF):
+        return "billing gate: AGENT_CLAUDE2_PAID_CONTINUATION_VERIFIED_OFF is not set"
+    return None
+
+
+async def _account(project_id: int, provider: str, broker_lane: bool = False) -> str | None:
+    """The account a new run of this provider would use (Claude rotates logins by load and pause).
+    Only the project's policy accounts; the broker lane also drops logins that fail the worker
+    billing gate or are reported logged out, so the pick lands on one that can serve."""
     capability = PROVIDERS[provider]
     if provider == "codex-sub":
         return CODEX_ACCOUNT
     policy = policy_for(project_id)
-    candidates = policy.ordered_accounts(capability) if policy is not None else ()
-    return await pick_account(tuple(candidates), capability) if candidates else None
+    candidates = tuple(policy.ordered_accounts(capability)) if policy is not None else ()
+    if broker_lane:
+        candidates = tuple([a for a in candidates if not _worker_billing_gate(provider, a)
+                            and not await _logged_out(provider, a)])
+    return await pick_account(candidates, capability) if candidates else None
+
+
+async def _logged_out(provider: str, account: str) -> bool:
+    """A current logout report for this login (unreadable: False, `account_block` decides)."""
+    try:
+        async with get_session() as s:
+            login = await s.get(AgentLoginStatusRow, (provider, account))
+    except Exception:  # noqa: BLE001 - account_block answers for the chosen account
+        return False
+    return verdict(login, None, None, datetime.now(UTC).replace(tzinfo=None))[0] == LOGGED_OUT
 
 
 async def account_block(provider: str, account: str) -> str | None:
@@ -166,27 +203,30 @@ async def account_block(provider: str, account: str) -> str | None:
 
 
 async def choose(project: ProjectRow, models: tuple[str, ...], tried: frozenset[str],
-                 has_room: Any) -> Choice:
+                 has_room: Any, *, broker_lane: bool = False) -> Choice:
     """The first model of `models` that can take the job now. `has_room(capability)` is an async
-    predicate for the project's lane share on that agent capability."""
+    predicate for the lane share on that agent capability. `broker_lane`: see the module doc."""
     choice = Choice()
     for model_id in models:
         if model_id in tried:
             choice.skipped.append(f"{model_id}: already tried")
             continue
-        if problem := _route_problem(project, model_id):
+        if problem := _route_problem(project, model_id, broker_lane):
             choice.skipped.append(f"{model_id}: {problem}")
             continue
         spec = subscription_model(model_id)
-        account = await _account(project.id, spec.provider)
+        account = await _account(project.id, spec.provider, broker_lane)
         if account is None:
             choice.skipped.append(f"{model_id}: no account in the project policy")
             continue
         candidate = Candidate(model_id, spec.provider, PROVIDERS[spec.provider], account)
-        if policy_violation(project.id, candidate.cli_model, account, candidate.capability):
+        if (account_violation(project.id, account, candidate.capability) if broker_lane
+                else policy_violation(project.id, candidate.cli_model, account,
+                                      candidate.capability)):
             choice.skipped.append(f"{model_id}: agent policy forbids the model")
             continue
-        if problem := await account_block(spec.provider, account):
+        if problem := ((broker_lane and _worker_billing_gate(spec.provider, account))
+                       or await account_block(spec.provider, account)):
             choice.skipped.append(f"{model_id}: {problem}")
             continue
         if not await has_room(candidate.capability):
