@@ -99,7 +99,7 @@ computed and discarded:
 | **heygen** (`video` lane only: heygen-video-1, paid, per-project opt-in; see [heygen-video.md](heygen-video.md)) | — | — | — | — | — | — |
 | **vivix** (disabled: no routable model, see [vivix.md](vivix.md)) | — | — | — | — | — | — |
 
-2026-12-18 — vision: the chain is the subscription lane (Codex / Claude, `VISION_SUBSCRIPTION`), then **gemini only**. The self-hosted `local` provider (Qwen3-VL) is retired and was removed from the code; deepseek, openrouter, openai and sambanova are no longer in the `vision` chain. See [routing.md](routing.md#vision-lane-2026-12-18).
+2026-12-18 — vision: for the projects listed in `VISION_SUBSCRIPTION.projects`, the chain is the subscription lane (Codex / Claude, `VISION_SUBSCRIPTION`), then **gemini only**; other projects get gemini only. The self-hosted `local` provider (Qwen3-VL) is retired and was removed from the code; deepseek, openrouter, openai and sambanova are no longer in the `vision` chain. See [routing.md](routing.md#vision-lane-2026-12-18).
 
 2026-09-12 — model refresh from a live `/models` inventory on our own keys
 (details and every measurement in `docs/routing.md`, "2026-09-12"):

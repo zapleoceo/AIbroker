@@ -42,7 +42,7 @@ _REQ = {"messages": [{"role": "user", "content": [
 @pytest.fixture
 def vision_on(monkeypatch):
     s = get_settings()
-    monkeypatch.setattr(s, "VISION_SUBSCRIPTION", json.dumps({"models": [CODEX, CLAUDE]}))
+    monkeypatch.setattr(s, "VISION_SUBSCRIPTION", json.dumps({"projects": [PID], "models": [CODEX, CLAUDE]}))
     monkeypatch.setattr(s, "AGENT_SUBSCRIPTION_VERIFIED_MODELS", json.dumps(
         {"codex-sub": ["gpt-6-luna"], "claude-sub": ["claude-haiku-5-5"]}))
     monkeypatch.setattr(s, "AGENT_SUBSCRIPTION_VISION_VERIFIED_MODELS", json.dumps(
@@ -54,7 +54,9 @@ def vision_on(monkeypatch):
     monkeypatch.setattr(s, "AGENT_CLAUDE_EXCLUDED_ACCOUNTS", "")
     # The real allowlist and policy (no stand-ins): the vision lane obeys both.
     monkeypatch.setattr(s, "AGENT_ALLOWED_PROJECT_IDS", str(PID))
-    _policy(monkeypatch, ["gpt-6-luna", "claude-haiku-5-5"], ["owner", "claude-2"])
+    # Vera's policy as on prod: her ordinary agent model only, NOT the vision models (those
+    # come from VISION_SUBSCRIPTION for the listed projects).
+    _policy(monkeypatch, ["gpt-6.1-sol"], ["owner", "claude-2"])
     monkeypatch.setattr(subscription_primary, "wake_worker", AsyncMock())
 
 
@@ -112,7 +114,10 @@ def test_lane_is_off_by_default_and_reads_its_order(vision_on, monkeypatch):
     assert not subscription_primary.wants_subscription(PID, "vision", {**_REQ, "key_tier": "paid"})
     assert not subscription_primary.wants_subscription(
         PID, "vision", {**_REQ, "subscription_tried_models": [CODEX, CLAUDE]})
-    for raw in ("{}", "", "not json", '{"models": []}', '{"models": ["a", "a"]}'):
+    for raw in ("{}", "", "not json", '{"models": []}', '{"models": ["a", "a"]}',
+                json.dumps({"models": [CODEX]}),                       # no project list
+                json.dumps({"models": [CODEX], "projects": ["2"]}),
+                json.dumps({"models": [CODEX], "projects": [PID + 1]})):
         monkeypatch.setattr(get_settings(), "VISION_SUBSCRIPTION", raw)
         assert subscription_primary.primary_models(PID, "vision") == ()
         assert not subscription_primary.wants_subscription(PID, "vision", dict(_REQ))
@@ -160,7 +165,7 @@ async def test_codex_out_of_quota_hands_it_to_claude(vision_on, monkeypatch):
 
 
 async def test_claude_skips_a_logged_out_login(vision_on, monkeypatch):
-    monkeypatch.setattr(get_settings(), "VISION_SUBSCRIPTION", json.dumps({"models": [CLAUDE]}))
+    monkeypatch.setattr(get_settings(), "VISION_SUBSCRIPTION", json.dumps({"projects": [PID], "models": [CLAUDE]}))
     now = datetime.now(UTC).replace(tzinfo=None)
     async with get_session() as s:
         s.add(AgentLoginStatusRow(provider="claude-sub", account_id="claude-2", logged_in=False,
@@ -172,7 +177,7 @@ async def test_claude_skips_a_logged_out_login(vision_on, monkeypatch):
 
 
 async def test_excluded_claude_accounts_are_never_picked(vision_on, monkeypatch):
-    monkeypatch.setattr(get_settings(), "VISION_SUBSCRIPTION", json.dumps({"models": [CLAUDE]}))
+    monkeypatch.setattr(get_settings(), "VISION_SUBSCRIPTION", json.dumps({"projects": [PID], "models": [CLAUDE]}))
     monkeypatch.setattr(get_settings(), "AGENT_CLAUDE_EXCLUDED_ACCOUNTS", "claude-2,owner")
     project = await _project()
     row = await _running_job(990974)
@@ -220,7 +225,7 @@ async def test_vision_job_never_lands_on_a_billing_gated_claude_login(
     """AGENT_PAID_CONTINUATION_VERIFIED_OFF gates every Claude login (as on master), and the
     claude-2 worker additionally needs AGENT_CLAUDE2_PAID_CONTINUATION_VERIFIED_OFF: the vision
     lane never picks a login whose worker would accept paid continuation or refuse the run."""
-    monkeypatch.setattr(get_settings(), "VISION_SUBSCRIPTION", json.dumps({"models": [CLAUDE]}))
+    monkeypatch.setattr(get_settings(), "VISION_SUBSCRIPTION", json.dumps({"projects": [PID], "models": [CLAUDE]}))
     monkeypatch.setattr(get_settings(), "AGENT_PAID_CONTINUATION_VERIFIED_OFF", owner_off)
     monkeypatch.setattr(get_settings(), "AGENT_CLAUDE2_PAID_CONTINUATION_VERIFIED_OFF",
                         claude2_off)
@@ -238,9 +243,9 @@ async def test_vision_job_never_lands_on_a_billing_gated_claude_login(
 
 async def test_vision_job_never_lands_on_claude2_alone_when_its_gate_is_off(vision_on,
                                                                            monkeypatch):
-    monkeypatch.setattr(get_settings(), "VISION_SUBSCRIPTION", json.dumps({"models": [CLAUDE]}))
+    monkeypatch.setattr(get_settings(), "VISION_SUBSCRIPTION", json.dumps({"projects": [PID], "models": [CLAUDE]}))
     monkeypatch.setattr(get_settings(), "AGENT_CLAUDE2_PAID_CONTINUATION_VERIFIED_OFF", False)
-    _policy(monkeypatch, ["claude-haiku-5-5"], ["claude-2"])
+    _policy(monkeypatch, ["gpt-6.1-sol"], ["claude-2"])
     project = await _project()
     skipped: list = []
     assert not await subscription_primary.hand_off(await _running_job(990989), project,
@@ -275,17 +280,75 @@ async def test_vision_lane_obeys_the_agent_allowlist(vision_on, monkeypatch):
     subscription_primary.wake_worker.assert_not_awaited()
 
 
-async def test_vision_lane_obeys_the_policy_models(vision_on, monkeypatch):
-    """Codex is not in the project's policy: the job skips it and goes to Claude."""
-    _policy(monkeypatch, ["claude-haiku-5-5"], ["owner", "claude-2"])
+async def test_vision_models_come_from_the_config_not_the_policy(vision_on):
+    """Vera's policy lists only her ordinary model (gpt-6.1-sol); the vision model is allowed
+    by VISION_SUBSCRIPTION for her project."""
     project = await _project()
     assert await subscription_primary.hand_off(await _running_job(990961), project, dict(_REQ))
-    assert (await _job(990961)).capability == "agent:claude"
+    job = await _job(990961)
+    assert (job.capability, job.request["model"]) == ("agent:codex", "gpt-6-luna")
+
+
+def test_veras_ordinary_agent_run_cannot_use_the_vision_models(vision_on):
+    """AGENT_PROJECT_POLICY is unchanged, so an ordinary agent run (client_job written at submit,
+    never marked as a broker vision run) on a vision model is refused as before."""
+    from aibroker.agent.policy import policy_violation
+
+    assert policy_violation(PID, "gpt-6.1-sol", "owner", "agent:codex") is None
+    assert policy_violation(PID, "gpt-6-luna", "owner", "agent:codex") == "model_not_allowed"
+    assert policy_violation(PID, "claude-haiku-5-5", "owner",
+                            "agent:claude") == "model_not_allowed"
+    # and the vision allowance is only for a broker vision run of a listed project
+    assert subscription_primary.broker_vision_violation(
+        PID, "gpt-6-luna", "owner", "agent:codex") is None
+    assert subscription_primary.broker_vision_violation(
+        PID, "gpt-6.1-sol", "owner", "agent:codex") == "model_not_allowed"
+    assert subscription_primary.broker_vision_violation(
+        PID + 1, "gpt-6-luna", "owner", "agent:codex") == "model_not_allowed"
+
+
+async def test_executor_refuses_an_ordinary_agent_run_on_a_vision_model(vision_on):
+    from aibroker.agent import executor
+
+    run = SimpleNamespace(project_id=PID, model="gpt-6-luna", account_id="owner",
+                          capability="agent:codex")
+    assert executor._access_problem(run, {"capability": "vision"})[0] == "model_not_allowed"
+    assert executor._access_problem(run, {"subscription_first": True,
+                                          "fallback_capability": "vision"}) is None
+
+
+@pytest.mark.parametrize("other", [20, 21, 990977])
+async def test_unlisted_projects_keep_todays_vision_route(vision_on, monkeypatch, other):
+    """Projects outside VISION_SUBSCRIPTION.projects (WebWorms 20, SIM 21, any other) never enter
+    the subscription lane, even when the allowlist and a "*" policy would let them: the
+    dispatcher runs the Gemini walk exactly as before."""
+    monkeypatch.setattr(get_settings(), "AGENT_ALLOWED_PROJECT_IDS", f"{PID},{other}")
+    monkeypatch.setattr(get_settings(), "AGENT_PROJECT_POLICY", json.dumps({
+        str(PID): {"models": ["gpt-6.1-sol"], "accounts": ["owner"]},
+        str(other): {"models": ["*"], "accounts": ["claude-2", "owner"]}}))
+    async with get_session() as s:
+        s.add(ProjectRow(id=other, name=f"other-{other}", project_key_hash="h",
+                         project_key_prefix="pk_o", allowed_scopes=["llm:vision", "llm:agent"]))
+        s.add(DeepJobRow(id=990970, project_id=other, capability="vision", status="running",
+                         retry_count=0, request=dict(_REQ),
+                         started_at=datetime(2026, 12, 18, 9, 0)))
+    assert subscription_primary.primary_models(other, "vision") == ()
+    assert not subscription_primary.wants_subscription(other, "vision", dict(_REQ))
+    row = DeepJobRow(id=990970, project_id=other, capability="vision", status="running",
+                     retry_count=0, request=dict(_REQ), started_at=datetime(2026, 12, 18, 9, 0))
+    outcome = SimpleNamespace(text="ok", provider="gemini", model="gemini/gemini-3.5-flash",
+                              cost_usd=0.0, latency_ms=10, key_label="free-1", request_id=1)
+    run_chat, finish = AsyncMock(return_value=outcome), AsyncMock()
+    with patch.object(job_queue, "run_chat", run_chat), patch.object(job_queue, "_finish", finish):
+        await job_queue._execute(row)
+    assert run_chat.await_args.kwargs["capability"] == "vision"
+    assert finish.await_args.kwargs["result_meta"]["routing"] is None
+    subscription_primary.wake_worker.assert_not_awaited()
 
 
 async def test_vision_lane_obeys_the_policy_accounts(vision_on, monkeypatch):
     """Only claude-2 is allowed: Codex (login `owner`) and Claude `owner` are never used."""
-    _policy(monkeypatch, ["gpt-6-luna", "claude-haiku-5-5"], ["claude-2"])
+    _policy(monkeypatch, ["gpt-6.1-sol"], ["claude-2"])
     project = await _project()
     assert await subscription_primary.hand_off(await _running_job(990962), project, dict(_REQ))
     job = await _job(990962)
@@ -338,7 +401,7 @@ async def test_an_old_job_still_gets_the_full_subscription_budget(vision_on):
 
 async def test_a_quota_failure_without_reset_time_still_pauses_the_account(vision_on,
                                                                           monkeypatch):
-    monkeypatch.setattr(get_settings(), "VISION_SUBSCRIPTION", json.dumps({"models": [CODEX]}))
+    monkeypatch.setattr(get_settings(), "VISION_SUBSCRIPTION", json.dumps({"projects": [PID], "models": [CODEX]}))
     project = await _project()
     assert await subscription_primary.hand_off(await _running_job(990992), project, dict(_REQ))
     await append_event(990992, RunFailed(error_class="quota_exhausted", message="limit"))
@@ -359,7 +422,7 @@ def test_a_quota_failure_without_reset_time_pauses_for_a_while_from_the_failure(
 
 async def test_a_full_vision_share_goes_to_gemini(vision_on, monkeypatch):
     monkeypatch.setattr(get_settings(), "VISION_SUBSCRIPTION",
-                        json.dumps({"models": [CODEX, CLAUDE], "max_concurrent": 1}))
+                        json.dumps({"projects": [PID], "models": [CODEX, CLAUDE], "max_concurrent": 1}))
     project = await _project()
     assert await subscription_primary.hand_off(await _running_job(990976), project, dict(_REQ))
     skipped: list = []
@@ -372,7 +435,7 @@ async def test_a_full_vision_share_goes_to_gemini(vision_on, monkeypatch):
 async def test_vision_share_is_separate_from_a_projects_chat_share(vision_on, monkeypatch):
     """A project's chat subscription-first runs do not use up the vision share, and back."""
     monkeypatch.setattr(get_settings(), "VISION_SUBSCRIPTION",
-                        json.dumps({"models": [CODEX], "max_concurrent": 1}))
+                        json.dumps({"projects": [PID], "models": [CODEX], "max_concurrent": 1}))
     project = await _project()
     async with get_session() as s:
         s.add(DeepJobRow(id=990978, project_id=PID, capability="agent:codex", status="running",
@@ -453,12 +516,17 @@ async def test_the_executor_rechecks_allowlist_and_policy_for_a_vision_run(visio
     assert subscription_primary.is_broker_vision_run(job.request["client_job"])
     async with get_session() as s:
         run = await s.get(AgentRunRow, 990984)
-    assert executor._access_problem(run) is None
+    client = job.request["client_job"]
+    assert executor._access_problem(run, client) is None
     monkeypatch.setattr(get_settings(), "AGENT_ALLOWED_PROJECT_IDS", "")
-    assert executor._access_problem(run)[0] == "project_not_allowed"
+    assert executor._access_problem(run, client)[0] == "project_not_allowed"
     monkeypatch.setattr(get_settings(), "AGENT_ALLOWED_PROJECT_IDS", str(PID))
-    _policy(monkeypatch, ["claude-haiku-5-5"], ["owner"])
-    assert executor._access_problem(run)[0] == "model_not_allowed"
+    _policy(monkeypatch, ["gpt-6.1-sol"], ["claude-2"])
+    assert executor._access_problem(run, client)[0] == "account_not_allowed"
+    _policy(monkeypatch, ["gpt-6.1-sol"], ["owner"])
+    monkeypatch.setattr(get_settings(), "VISION_SUBSCRIPTION",
+                        json.dumps({"projects": [], "models": [CODEX, CLAUDE]}))
+    assert executor._access_problem(run, client)[0] == "model_not_allowed"
 
 
 # --- the dispatcher --------------------------------------------------------------------------------
@@ -564,9 +632,15 @@ def test_poll_of_a_broker_vision_run_swaps_only_the_scope(vision_on, monkeypatch
     with pytest.raises(HTTPException) as e:
         _require_agent_read_access(other, row)
     assert e.value.status_code == 403
-    _policy(monkeypatch, ["claude-haiku-5-5"], ["owner"])
+    _policy(monkeypatch, ["gpt-6.1-sol"], ["claude-2"])          # owner not allowed
     with pytest.raises(AgentPolicyViolation):
         _require_agent_read_access(vision, row)
+    _policy(monkeypatch, ["gpt-6.1-sol"], ["owner"])
+    plain = SimpleNamespace(capability="agent:codex", request={
+        "model": "gpt-6-luna", "account_id": "owner", "client_job": {"capability": "vision"}})
+    agent = SimpleNamespace(has_scope=lambda s: True, project=SimpleNamespace(id=PID))
+    with pytest.raises(AgentPolicyViolation):                   # not a broker run: policy models
+        _require_agent_read_access(agent, plain)
     monkeypatch.setattr(get_settings(), "AGENT_ALLOWED_PROJECT_IDS", "")
     with pytest.raises(AgentProjectNotAllowed):
         _require_agent_read_access(vision, row)
@@ -676,3 +750,38 @@ async def test_free_keys_failing_fall_through_to_the_paid_key(monkeypatch, error
     assert out is not None and out.key_label == "paid-3"
     assert called == [1, 2, 3]
     assert set(called.tiers[:-1]) == {"free"} and called.tiers[-1] == "paid"
+
+
+async def test_free_only_vision_never_reaches_the_paid_key(monkeypatch):
+    error = RuntimeError("litellm.RateLimitError: GeminiException - 429 RESOURCE_EXHAUSTED")
+    svc, called = _gemini_walk(monkeypatch, {1: error, 2: error})
+    out = await svc.run_chat(project=SimpleNamespace(id=PID, name="vera"), capability="vision",
+                             messages=_REQ["messages"], model=None, max_tokens=400,
+                             temperature=0.1, response_format=None, workflow="media_vision",
+                             key_tier="free")
+    assert out is None or not hasattr(out, "key_label") or out.key_label != "paid-3"
+    assert 3 not in called and "paid" not in called.tiers
+
+
+async def test_the_budget_cap_stops_the_walk_before_the_paid_key(monkeypatch):
+    """Free keys failed; the project's $ cap blocks the paid key: the walk ends with
+    BUDGET_EXHAUSTED and the paid key is never called."""
+    from aibroker.routing.cost_guard import CostGuardError
+
+    error = RuntimeError("litellm.RateLimitError: GeminiException - 429 RESOURCE_EXHAUSTED")
+    svc, called = _gemini_walk(monkeypatch, {1: error, 2: error})
+
+    async def capped(*, api_key, **kw):
+        if api_key.tier == "paid":
+            raise CostGuardError("project", 0.5, 0.5, 0.01)
+
+    monkeypatch.setattr("aibroker.services.attempt.reserve_cost", capped)
+    out = await _vision_call(svc)
+    assert out is svc.BUDGET_EXHAUSTED
+    assert called == [1, 2]
+
+
+async def test_a_job_with_key_tier_never_enters_the_subscription_lane(vision_on):
+    for tier in ("free", "paid"):
+        assert not subscription_primary.wants_subscription(PID, "vision",
+                                                           {**_REQ, "key_tier": tier})

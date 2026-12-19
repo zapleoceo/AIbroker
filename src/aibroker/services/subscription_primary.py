@@ -39,13 +39,17 @@ A request that sets `key_tier` explicitly keeps its API path. The CLI cannot app
 The vision lane (owner decision 2026-12-18, replacing the self-hosted Qwen3-VL): VISION_SUBSCRIPTION
 (JSON) lists subscription models in order, for EVERY project, e.g.
 `{"models": ["codex-sub/gpt-6-luna", "claude-sub/claude-haiku-5-5"], "max_concurrent": 2}`.
-An unpinned vision job goes to the first listed model whose account can serve now (Codex: its one
+Only the projects listed in its `"projects"` (e.g. `[2]`) enter the lane; every other project keeps
+the Gemini walk exactly as before, and a setting without a valid project list turns the lane off.
+An unpinned vision job of a listed project goes to the first listed model whose account can serve now (Codex: its one
 login; Claude: the least-loaded login of the project's policy that is not excluded, logged out,
 paused or billing-gated); the rotation above applies, and the API walk is Gemini free keys, then
 the paid key. Each model must be verified for input vision. The project needs llm:vision instead
-of llm:agent (the client asked for `vision`, `is_broker_vision_run`); the allowlist, the agent
-policy and the billing gates apply as for a chat lane (subscription_chain, broker_lane). The
-lane's share (`max_concurrent`) is global across projects.
+of llm:agent (the client asked for `vision`, `is_broker_vision_run`). The models are allowed by
+VISION_SUBSCRIPTION itself for the listed projects only (`broker_vision_violation`), so the
+project's AGENT_PROJECT_POLICY models, and with them its ordinary agent runs, stay unchanged; the
+allowlist, the policy's accounts and the billing gates apply as for a chat lane
+(subscription_chain, broker_lane). The lane's share (`max_concurrent`) is global.
 """
 from __future__ import annotations
 
@@ -58,6 +62,7 @@ from typing import Any
 from sqlalchemy import select, text, update
 
 from aibroker.agent.accounts import stamp_pool
+from aibroker.agent.policy import account_violation
 from aibroker.agent.rpc import wake_worker
 from aibroker.agent.subscription_input import subscription_messages
 from aibroker.agent.subscription_job import prompt_for_messages
@@ -126,11 +131,14 @@ def _entry(project_id: int) -> dict[str, Any] | None:
 
 
 def _vision_entry() -> dict[str, Any] | None:
-    """Parsed VISION_SUBSCRIPTION when it names at least one model, else None (lane off)."""
+    """Parsed VISION_SUBSCRIPTION when it names at least one model and a list of project ids,
+    else None (lane off)."""
     entry = _parse(get_settings().VISION_SUBSCRIPTION or "{}")
-    models = entry.get("models")
+    models, projects = entry.get("models"), entry.get("projects")
     if (not isinstance(models, list) or not models
-            or not all(isinstance(m, str) for m in models) or len(models) != len(set(models))):
+            or not all(isinstance(m, str) for m in models) or len(models) != len(set(models))
+            or not isinstance(projects, list)
+            or not all(isinstance(p, int) and not isinstance(p, bool) for p in projects)):
         return None
     return entry
 
@@ -180,7 +188,9 @@ def primary_models(project_id: int, capability: str) -> tuple[str, ...]:
     """The subscription models that serve `capability` first for this project, in order."""
     if capability == VISION_LANE:
         entry = _vision_entry()
-        return subscription_chain.entry_models(entry) if entry else ()
+        if entry is None or project_id not in entry["projects"]:
+            return ()                  # not a listed project: today's Gemini walk, unchanged
+        return subscription_chain.entry_models(entry)
     if capability not in PRIMARY_CAPABILITIES:
         return ()
     entry = _lane_entry(project_id, capability)
@@ -196,10 +206,24 @@ def primary_model(project_id: int, capability: str) -> str | None:
 
 
 def is_broker_vision_run(client_job: dict[str, Any] | None) -> bool:
-    """A vision job the BROKER routed to a subscription: no llm:agent / agent policy applies."""
+    """A vision job the BROKER routed to a subscription (client_job is written by the broker,
+    never by the client): llm:vision instead of llm:agent, models from VISION_SUBSCRIPTION."""
     cj = client_job or {}
     return cj.get("subscription_first") in (True, "true") and \
         cj.get("fallback_capability") == VISION_LANE
+
+
+def broker_vision_violation(project_id: int, cli_model: str | None, account_id: str,
+                            capability: str | None) -> str | None:
+    """`policy_violation` for a broker vision run: the model must be one VISION_SUBSCRIPTION
+    lists for this project (on that agent capability), the account must be allowed by the
+    project's policy. None when the run fits."""
+    listed = any(m.partition("/")[2] == cli_model
+                 and PROVIDERS.get(m.partition("/")[0]) == capability
+                 for m in primary_models(project_id, VISION_LANE))
+    if not listed:
+        return "model_not_allowed"
+    return account_violation(project_id, account_id, capability)
 
 
 async def _in_flight(s: Any, project_id: int, capability: str, lane: str | None = None) -> int:

@@ -112,6 +112,19 @@ def policy_for(project_id: int) -> ProjectPolicy | None:
     return policy if policy is not None and policy.models and policy.accounts else None
 
 
+def account_violation(project_id: int, account_id: str, capability: str | None = None) -> str | None:
+    """The account half of `policy_violation` alone: the vision lane takes its models from
+    VISION_SUBSCRIPTION (services/subscription_primary.broker_vision_violation) but its
+    logins from the project's policy, unchanged."""
+    policy = policy_for(project_id)
+    if policy is None:
+        return "agent_policy_missing"
+    allowed = (account_id in policy.ordered_accounts(capability)
+               if isinstance(policy, ProjectPolicy) and policy.account_only
+               else policy.allows_account(account_id))
+    return None if allowed else "account_not_allowed"
+
+
 def policy_violation(project_id: int, model: str | None, account_id: str,
                      capability: str | None = None) -> str | None:
     """The `error` code of the first rule broken, or None when the request fits the policy."""

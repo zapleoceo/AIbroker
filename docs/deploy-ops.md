@@ -740,10 +740,11 @@ Rollback: set `SUBSCRIPTION_PRIMARY={}` and recreate the same services. A handed
 
 ## Vision subscription lane (2026-12-18)
 
-Unpinned `capability=vision` jobs try subscription models first, for every project, then the Gemini walk (free keys, then the paid key). Behaviour: [routing.md](routing.md#vision-lane-2026-12-18). Config: `VISION_SUBSCRIPTION` (`config.py`, default `"{}"` = off), set in the server `.env`; `docker-compose.yml` passes it to the `api` service:
+Unpinned `capability=vision` jobs of the projects listed in `VISION_SUBSCRIPTION.projects` try subscription models first, then the Gemini walk (free keys, then the paid key). Behaviour: [routing.md](routing.md#vision-lane-2026-12-18). Config: `VISION_SUBSCRIPTION` (`config.py`, default `"{}"` = off), set in the server `.env`; `docker-compose.yml` passes it to the `api` service:
 
-    VISION_SUBSCRIPTION={"models":["codex-sub/gpt-6-luna","claude-sub/claude-haiku-5-5"],"max_concurrent":2,"queue_timeout_s":60}
+    VISION_SUBSCRIPTION={"projects":[2],"models":["codex-sub/gpt-6-luna","claude-sub/claude-haiku-5-5"],"max_concurrent":2,"queue_timeout_s":60}
 
+- `projects`: the integer project ids that enter the lane (required; without a valid list the lane is off). Every other project keeps the Gemini walk unchanged.
 - `models`: ordered. The first one whose account can serve now takes the job. Each must be verified for input vision: list it in `AGENT_SUBSCRIPTION_VISION_VERIFIED_MODELS`.
 - `max_concurrent` (default 2): the vision share of subscription runs, global across projects and separate from the `SUBSCRIPTION_PRIMARY` shares.
 - `queue_timeout_s` (default 60): how long a handed-off vision run may wait for a worker slot before the job goes back to the Gemini walk.
@@ -752,7 +753,7 @@ Invalid JSON logs an error and turns the lane off. The billing preflight flags s
 
 Rollout (2026-12-18):
 
-1. Confirm the listed models are verified for input vision (`AGENT_SUBSCRIPTION_VISION_VERIFIED_MODELS`) and that their accounts are logged in. For each vision project that should use subscriptions, add it to `AGENT_ALLOWED_PROJECT_IDS` (or enable it on the dashboard) and add a policy entry listing the vision models and accounts. Other projects go to Gemini.
+1. Confirm the listed models are verified for input vision (`AGENT_SUBSCRIPTION_VISION_VERIFIED_MODELS`) and that their accounts are logged in. Put each project that should use subscriptions in `VISION_SUBSCRIPTION.projects`. Each of those projects must be in `AGENT_ALLOWED_PROJECT_IDS` (or enabled on the dashboard) and have a policy entry in `AGENT_PROJECT_POLICY` whose accounts cover the logins to use. Do NOT add the vision models to `AGENT_PROJECT_POLICY`: they are allowed by `VISION_SUBSCRIPTION` itself, and adding them there would also open them to ordinary agent runs. Other projects go to Gemini.
 2. Add the `VISION_SUBSCRIPTION` line to `/var/www/aibroker/.env` (mode 600; no secrets in it).
 3. Deploy. The deploy's `docker compose up -d --remove-orphans` recreates `api` with the new value and removes the `aibroker-vision-local` container, which is no longer defined.
 4. Check a vision job: its `result_meta` names the route that served it, and `routing` lists the failed subscription runs (`subscription_tried`), the last failure and the skips (`skipped`). Skips are logged as `subscription-first ... skipped`.
@@ -1173,7 +1174,7 @@ Obsolete `SIGNUP_*` variables (settings of the removed public registration) may 
 | `AGENT_CLAUDE_EXCLUDED_ACCOUNTS` | api (comma-separated account ids, default empty): Claude accounts never picked for new `/v1/jobs` runs; when it leaves a project no candidate the submit gets 503. Owner decision, empty in prod (`excluded_accounts`, [account selection](agent-runs.md)) |
 | `AGENT_SUBSCRIPTION_TOOLS_ATTESTED_MODELS` | api (JSON list, default `["claude-sub/claude-sonnet-5-5"]`): canary routes with a recorded live client-tool round-trip; the catalog shows `supports_tools: true` for them to the canary projects. Add an id only with the job id of its live round-trip |
 | `AGENT_TOOL_REQUIRED_REMINDERS` | follow-up turns per run that tell the model to call the required client tool after it finished with plain text (default 1, range 0..3) |
-| `VISION_SUBSCRIPTION` | api (JSON, default `"{}"` = off; compose passes it since 2026-12-18): the vision lane's subscription models in order, plus `max_concurrent` (default 2) and `queue_timeout_s` (default 60). Each model must be verified for input vision. See [Vision subscription lane](#vision-subscription-lane-2026-12-18) |
+| `VISION_SUBSCRIPTION` | api (JSON, default `"{}"` = off; compose passes it since 2026-12-18): `projects` (integer ids that enter the lane; without a valid list the lane is off), the vision lane's subscription models in order, plus `max_concurrent` (default 2) and `queue_timeout_s` (default 60). Each model must be verified for input vision. See [Vision subscription lane](#vision-subscription-lane-2026-12-18) |
 
 ### GitHub Actions secrets (`zapleoceo/AIbroker`)
 

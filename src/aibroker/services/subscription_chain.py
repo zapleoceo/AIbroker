@@ -10,9 +10,10 @@ leaves a short reason. A model the job already tried (`tried_models`) is never p
 failed Codex run goes to Claude before the API walk. Generic: any lane can list models here.
 
 `broker_lane=True` (the vision lane, VISION_SUBSCRIPTION; access contract in docs/routing.md):
-the client asked for `vision`, not for an agent run, so ONLY the llm:agent scope check is
-skipped. Everything else applies as for a chat lane: AGENT_ALLOWED_PROJECT_IDS / dashboard
-allowlist, the project's agent policy (models and accounts), the billing gate and account state.
+the client asked for `vision`, not for an agent run, so the llm:agent scope check is skipped, and
+the models come from VISION_SUBSCRIPTION (listed projects only) instead of the policy's model
+list. Everything else applies as for a chat lane: AGENT_ALLOWED_PROJECT_IDS / dashboard
+allowlist, the project's policy accounts, the billing gate and account state.
 On top, the model must be verified for input vision, and a Claude login is chosen only among the
 policy's logins whose own worker billing flag is set (`_worker_billing_gate`) and that are not
 reported logged out.
@@ -30,7 +31,7 @@ from aibroker.agent.accounts import pick_account, quota_resets
 from aibroker.agent.billing import paid_continuation_refusal
 from aibroker.agent.constants import AGENT_SCOPE, project_allowed
 from aibroker.agent.login_status import LOGGED_OUT, verdict
-from aibroker.agent.policy import policy_for, policy_violation
+from aibroker.agent.policy import account_violation, policy_for, policy_violation
 from aibroker.agent.subscription_job import response_format_problem
 from aibroker.config import get_settings
 from aibroker.db.engine import get_session
@@ -219,7 +220,9 @@ async def choose(project: ProjectRow, models: tuple[str, ...], tried: frozenset[
             choice.skipped.append(f"{model_id}: no account in the project policy")
             continue
         candidate = Candidate(model_id, spec.provider, PROVIDERS[spec.provider], account)
-        if policy_violation(project.id, candidate.cli_model, account, candidate.capability):
+        if (account_violation(project.id, account, candidate.capability) if broker_lane
+                else policy_violation(project.id, candidate.cli_model, account,
+                                      candidate.capability)):
             choice.skipped.append(f"{model_id}: agent policy forbids the model")
             continue
         if problem := ((broker_lane and _worker_billing_gate(spec.provider, account))

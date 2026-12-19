@@ -919,15 +919,17 @@ def _require_agent_read_access(ctx: ProjectCtx, row: Any) -> None:
         return
     client_job = (row.request or {}).get("client_job") if isinstance(row.request, dict) else None
     # The broker routed the caller's own vision job to a subscription: the caller asked for
-    # `vision`, so llm:vision replaces llm:agent here. The allowlist and policy checks below
-    # apply to it unchanged (docs/routing.md, vision lane access contract).
-    scope = (scope_for("vision") if subscription_primary.is_broker_vision_run(client_job)
-             else AGENT_SCOPE)
+    # `vision`, so llm:vision replaces llm:agent and the model is checked against
+    # VISION_SUBSCRIPTION; the allowlist and the policy's accounts apply unchanged
+    # (docs/routing.md, vision lane access contract).
+    broker_vision = subscription_primary.is_broker_vision_run(client_job)
+    scope = scope_for("vision") if broker_vision else AGENT_SCOPE
     if not ctx.has_scope(scope):
         raise HTTPException(403, f"project lacks scope: {scope}")
     if not project_allowed(ctx.project.id):
         raise AgentProjectNotAllowed(ctx.project.id)
-    violation = policy_violation(ctx.project.id, row.request.get("model"),
+    violation = (subscription_primary.broker_vision_violation if broker_vision
+                 else policy_violation)(ctx.project.id, row.request.get("model"),
                                  row.request.get("account_id", ""), row.capability)
     if violation:
         raise AgentPolicyViolation(violation)
