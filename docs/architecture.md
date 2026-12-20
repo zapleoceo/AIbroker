@@ -424,13 +424,13 @@ results are loaded.
 
 ## Tests & CI
 
-`.github/workflows/ci.yml` runs on every push/PR: a **unit** job on in-memory
-SQLite (the bulk), and an **integration** job against a real `postgres:16`
-service so the Postgres-only paths — selector, reserved-lane, monitor,
-bootstrap — actually execute. `conftest` binds the engine to `DATABASE_URL`
-(NullPool on Postgres so the sync TestClient's event-loop portal doesn't collide
-with pooled asyncpg connections). The `deploy.yml` test gate keeps the coverage
-floor on master.
+`.github/workflows/deploy.yml` runs on PRs targeting `master` and on pushes to
+`master`. The SQLite suite checks repo-wide and changed-line coverage in one
+run. Three integration shards use real `postgres:16` services to cover
+Postgres-only paths including selector, reserved lane, monitor, and bootstrap.
+`conftest` binds the engine to `DATABASE_URL` (NullPool on Postgres so the sync
+TestClient's event-loop portal doesn't collide with pooled asyncpg connections).
+`.github/workflows/ci.yml` runs the standalone suites on demand.
 
 ## Dashboard
 

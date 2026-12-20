@@ -2,23 +2,25 @@
 
 ## Auto-deploy
 
-Push to `master` → `.github/workflows/deploy.yml` runs **five jobs** (`docs`,
-`test`, `integration`, `quality`, `deploy`). Every pull request to `master` runs the same
-gates (`docs`, `test`, `integration`, `quality`) before merge; the `deploy` job is skipped for PRs.
+`.github/workflows/deploy.yml` is the release check. It runs `docs`, `test`,
+`integration`, and `quality` on pull requests targeting `master` and repeats those
+gates for the exact commit to be deployed from `master`. Only the production run
+starts `deploy`. A new revision of an open PR supersedes its own earlier checks.
 
 1. **`docs` job** — any file under `src/`, `infra/`, `services/`, or
    `monitor/` changed must be matched by a `docs/` change. Opt-out per
    commit: literal `docs-not-needed`.
 2. **`test` job** — `pytest` on in-memory SQLite, must pass. Repo-wide
-   coverage gate **85%** on the `aibroker` package (raised from 70% on
-   2026-09-07; stair-step, never drops).
+   coverage gate **85%** on the `aibroker` package. The same test run writes the
+   coverage report for **diff-cover**, which requires at least **75%** coverage on
+   changed lines when the baseline diff includes Python under `src/`.
 3. **`integration` job** — the full suite again against a real `postgres:16`
    service container (`aibroker_test` database, health-checked with
    `pg_isready`), so the Postgres-only paths that SQLite skips — selector,
    reserved lane, `SKIP LOCKED` job queue, cost guard — run for real.
    It runs as 3 matrix legs (`pytest-split --splits 3 --group N`, by test count),
    each with its own Postgres service, installed with uv; `deploy` waits for all
-   three. `ci.yml` runs the same split on every push and PR.
+   three. `ci.yml` can run the same split on demand without a deploy.
 4. **`quality` job** — strict static analysis on the diff:
    - **Ruff** with `E,F,W,I,B,UP,SIM,C4,RET` (simplify, comprehensions,
      unreachable-after-return). E501/E402/B008 ignored (no formatter; tests
@@ -27,9 +29,6 @@ gates (`docs`, `test`, `integration`, `quality`) before merge; the `deploy` job 
    - **Vulture** `--min-confidence 80` on changed files — surfaces dead
      funcs/classes ruff's F401/F841 doesn't see. It checks each changed file as a whole,
      so touching a file can surface unused names that were already in it.
-   - **Diff-cover** — every changed line ≥75% covered by tests in this
-     push (separate from the 85% repo gate). Catches "new function
-     without a test".
    - **Docs name-sync** (`scripts/docs_name_sync.py`) — extract every public
      def/class from the diff (skip `_private`, `test_*`). **Added** symbols must
      be mentioned anywhere in `docs/`. A **removed** symbol is an orphan if `docs/`
@@ -55,8 +54,8 @@ gates (`docs`, `test`, `integration`, `quality`) before merge; the `deploy` job 
 
 ### Dependency parity
 
-PR CI and the deployment test, integration and diff-coverage jobs run on Python
-3.12 and use the checked-in `uv.lock` with lock validation enabled. The Docker
+The release test and integration jobs run on Python 3.12 and use the checked-in
+`uv.lock` with lock validation enabled. The Docker
 runtime installs the production-only `requirements.lock` exported from that same
 lock. Do not install floating project dependencies in a release gate; the
 85% repo-wide coverage floor is checked before deployment.
@@ -66,9 +65,9 @@ disabled and independent concurrency. Diff-only
 quality checks compare the current commit with the last successful master
 deployment, so a merged but not deployed release cannot fall out of Ruff,
 Vulture or the 75% diff-coverage check. Missing deployment evidence or a
-non-ancestor baseline fails the quality job. The baseline lookup calls the GitHub
-Actions API with the job's `GITHUB_TOKEN` (`actions: read`), not anonymously: anonymous
-calls share a small per-IP rate limit and returned HTTP 403, which blocked deploys.
+non-ancestor baseline fails the `docs` job, which computes the baseline once for
+`test` and `quality`. The lookup calls the GitHub Actions API with the job's
+`GITHUB_TOKEN` (`actions: read`).
 
 The deploy-only Ruff (0.7.4), Vulture (2.13) and diff-cover (9.2.0) tools keep
 their existing versions and run in separate uv tool environments. Their tool
@@ -83,8 +82,8 @@ If any gate fails, deploy is blocked.
 
 If any gate (docs, test, integration, quality) or the deploy itself fails on `master` (not on pull requests), the `notify-failure` job sends a Telegram alert to `OWNER_TELEGRAM_ID` from the bot
 behind the `TELEGRAM_BOT_TOKEN_VERA` GitHub secret (the Vera bot, not
-`@aibzapleo_bot`). `ci.yml` (unit + Postgres integration) and `docs-check.yml` (the docs gate)
-run on every push (including feature branches) so PRs see the verdict early.
+`@aibzapleo_bot`). `docs-check.yml` provides a quick docs check on feature
+branch pushes and PRs targeting branches other than `master`.
 
 ## Restricted SSH key
 
