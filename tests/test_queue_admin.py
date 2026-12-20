@@ -2,6 +2,7 @@
 import asyncio
 import hashlib
 import secrets
+from datetime import UTC, datetime, timedelta
 
 import httpx
 import pytest
@@ -349,7 +350,34 @@ async def test_stats_share_and_spend(console):
                           result_meta={"route": {"queue": "other", "chosen": {"provider": "x"}, "steps": []}}))
     s = (await console.get(f"{PATH}/agent.t/stats")).json()
     assert s["jobs"] == 3 and s["spend_usd"] == 0.5
+    assert s["last_served_model"] is None
     assert s["answered"][0] == {"step": "gemini/m", "count": 2, "share": round(2 / 3, 4)}
+
+
+async def test_stats_reports_latest_confirmed_model_for_the_exact_queue(console):
+    from aibroker.db.models import ProjectRow
+
+    now = datetime.now(UTC).replace(tzinfo=None)
+    cases = [
+        ("agent.sniffer", "done", "older-verified", 4),
+        ("agent.sniffer", "done", "verified-response-model", 3),
+        ("agent.sniffer", "done", None, 2),
+        ("agent.sniffer", "error", "failed-attempt-model", 1),
+        ("agent.sniffer-other", "done", "other-queue-model", 0),
+    ]
+    async with get_session() as db:
+        db.add(ProjectRow(id=1, name="Sniffer", project_key_hash="h", project_key_prefix="p", notes=""))
+        await db.flush()
+        for queue, status, served, age in cases:
+            db.add(DeepJobRow(project_id=1, capability="chat:fast", status=status, request={},
+                              completed_at=now - timedelta(minutes=age),
+                              result_meta={"route": {"queue": queue,
+                                                     "chosen": {"provider": "codex", "model": "alias"}},
+                                           "model_served": served, "model_observed_best": "configured-alias"}))
+
+    response = await console.get(f"{PATH}/agent.sniffer/stats")
+    assert response.status_code == 200
+    assert response.json()["last_served_model"] == "verified-response-model"
 
 
 async def test_health_counts_keys(console):

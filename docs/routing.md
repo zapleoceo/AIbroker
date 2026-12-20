@@ -2389,3 +2389,5 @@ capability calls never read the tables, so every existing call keeps its built-i
 
 `services/queue_admin.py`: `StepIn` and `VersionIn` (request models), `list_queues`, `get_queue`, `create_version`, `activate`, `rollback`, `check`, `stats`, `health`.
 `routes/management.py` handlers: `console_queues`, `console_queue`, `console_queue_stats`, `console_queue_draft`, `console_queue_check`, `console_queue_activate`, `console_queue_rollback`, `console_health`.
+
+`GET /management/queues/{name}/stats` returns `last_served_model` from the latest successful job in the requested window with a confirmed served model for that exact queue. It returns `null` when that evidence is absent. The `answered` entries continue to group jobs by their chosen routing step.
