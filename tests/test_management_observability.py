@@ -138,6 +138,83 @@ async def test_request_detail_resolves_an_opaque_numeric_request_id(observation)
     assert detail["job"] is None
 
 
+async def test_request_table_filters_sort_the_visible_values_and_include_live_jobs(observation):
+    at = ds.now() - timedelta(minutes=3)
+    async with get_session() as db:
+        db.add_all([ds.project(1, "Beta"), ds.project(2, "Alpha_%"), ds.key()])
+        await db.flush()
+        db.add_all([
+            ds.usage(1, request_id="Req-Z", provider="groq", model="requested-z",
+                     model_served="Actual-A", tokens_in=30, tokens_out=20,
+                     cost=0.5, latency_ms=300, at=at),
+            ds.usage(2, request_id="req-a", provider="gemini", model="fallback",
+                     project_id=2, latency_ms=100, tokens_in=2, tokens_out=3, cost=0.25,
+                     status="error", at=at - timedelta(minutes=1)),
+            ds.job(10, project_id=2, minutes_ago=2),
+            ds.job(11, "running", project_id=1, minutes_ago=1, capability="agent:codex"),
+        ])
+
+    expected = {
+        "time": ["req-a", "Req-Z", "job-10", "job-11"],
+        "id": ["job-10", "job-11", "req-a", "Req-Z"],
+        "project": ["job-10", "req-a", "job-11", "Req-Z"],
+        "type": ["job-11", "Req-Z", "req-a", "job-10"],
+        "status": ["req-a", "Req-Z", "job-10", "job-11"],
+        "provider": ["job-11", "req-a", "Req-Z", "job-10"],
+        "model": ["Req-Z", "req-a", "job-11", "job-10"],
+        "latency": ["job-11", "job-10", "req-a", "Req-Z"],
+        "tokens": ["job-11", "job-10", "req-a", "Req-Z"],
+        "cost": ["job-11", "job-10", "req-a", "Req-Z"],
+    }
+    table = "/management/requests"
+    for key, order in expected.items():
+        response = await observation.get(table, params={"range": "all", "sort": key, "dir": "asc"})
+        assert response.status_code == 200, response.text
+        assert [row["request_id"] for row in response.json()["items"]] == order
+    descending = await observation.get(table, params={"range": "all", "sort": "model"})
+    assert [row["request_id"] for row in descending.json()["items"]] == ["req-a", "Req-Z", "job-11", "job-10"]
+    displayed_kind = await observation.get(table, params={"range": "all", "request_kind": "job"})
+    assert [row["request_id"] for row in displayed_kind.json()["items"]] == ["job-10"]
+    legacy_jobs = await observation.get(table, params={"range": "all", "type": "job"})
+    assert [row["request_id"] for row in legacy_jobs.json()["items"]] == ["job-11", "job-10"]
+
+    filters = {
+        "range": "all", "project_name": "ALPHa_%", "provider_name": "GEM",
+        "model_name": "BACK", "latency_min": 100, "latency_max": 100,
+        "tokens_min": 5, "tokens_max": 5, "cost_min": 0.25, "cost_max": 0.25,
+    }
+    response = await observation.get(table, params=filters)
+    (matching,) = response.json()["items"]
+    assert matching["request_id"] == "req-a"
+    # Match the served model on the main table while retaining the old attempt filter.
+    for filter_name, value in (("request_id", "REQ-z"), ("model_name", "actual-a"), ("model", "requested-z")):
+        response = await observation.get(table, params={"range": "all", filter_name: value})
+        assert [row["request_id"] for row in response.json()["items"]] == ["Req-Z"]
+    for literal in ("beta%", "alpha!"):
+        response = await observation.get(table, params={"range": "all", "project_name": literal})
+        assert response.json()["items"] == []
+    exported = await observation.get(table + ".csv", params=filters)
+    assert [row["request_id"] for row in csv.DictReader(io.StringIO(exported.text))] == ["req-a"]
+    for bad in ({"latency_min": -1}, {"tokens_max": "1.2"}, {"cost_min": "NaN"},
+                {"cost_max": "1e999"}, {"tokens_min": 3, "tokens_max": 2},
+                {"latency_max": "9223372036854775808"}):
+        assert (await observation.get(table, params=bad)).status_code == 422
+
+
+async def test_display_column_sort_runs_before_pagination(observation):
+    async with get_session() as db:
+        db.add_all([ds.project(1, "Beta"), ds.project(2, "Alpha"), ds.key()])
+        await db.flush()
+        at = ds.now()
+        db.add_all([ds.usage(n, request_id=f"req-{n:03}", at=at) for n in range(1, REQUEST_PAGE_SIZE + 1)])
+        db.add(ds.usage(901, request_id="req-oldest", project_id=2, at=at - timedelta(days=2)))
+    params = {"range": "all", "sort": "project", "dir": "asc"}
+    first = (await observation.get("/management/requests", params=params)).json()
+    second = (await observation.get("/management/requests", params={**params, "page": first["next_page"]})).json()
+    assert len(first["items"]) == REQUEST_PAGE_SIZE and first["items"][0]["request_id"] == "req-oldest"
+    assert [row["request_id"] for row in second["items"]] == ["req-001"]
+
+
 async def test_audit_holds_and_settings_have_explicit_safe_projections(observation):
     async with get_session() as db:
         db.add_all([ds.project(), ds.key()])

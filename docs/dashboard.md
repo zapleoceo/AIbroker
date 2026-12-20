@@ -183,8 +183,10 @@ jobs are LEFT JOINed on `'job-' || deep_jobs.id`, and a job with no attempt yet 
 straight from `deep_jobs`, so `pending` / `running` work is visible. The final state is the
 job's own state while it is live or once it ended, otherwise `ok` iff some attempt succeeded.
 
-Cost control: only the requested page is joined to its served attempt, project and key, and
-the newest-first page is cut from a recent slice (1 d, 7 d, 30 d, then the whole range) that
+Cost control: a default page joins its served attempt, project and key after
+pagination. Sorting or filtering by displayed project, provider or model adds
+the corresponding lookup before pagination so it applies to the full result set.
+The newest-first page is cut from a recent slice (1 d, 7 d, 30 d, then the whole range) that
 reaches one day further back than it keeps, so a request started just before the cut is still
 aggregated whole. On 1M `usage_log` rows the default view answers in about 0.2 s (EXPLAIN
 shows `ix_usage_created_at`, and `ix_usage_request_id` for the id search and job lookups);
