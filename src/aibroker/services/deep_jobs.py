@@ -34,6 +34,7 @@ from sqlalchemy.sql.elements import ColumnElement
 from aibroker.db import get_session
 from aibroker.db.models import DeepJobRow, ProjectRow
 from aibroker.db.resilience import retry_stale_statement, retry_terminal_write
+from aibroker.providers.subscriptions import VIDEO_QUEUE
 from aibroker.services.job_meta import log_tag
 from aibroker.services.request_cap import admit_keyed_request
 
@@ -327,11 +328,12 @@ async def submit_job_ex(
                             workflow=workflow, extra=extra)
     if keyed_admission and (not idempotency_key or capability not in {"speech", "transcription", "video"}):
         raise ValueError("Keyed admission requires an idempotent typed media request")
-    if idempotency_payload is not None and not keyed_admission:
+    sampled = capability == "vision" and request.get("queue") == VIDEO_QUEUE
+    if idempotency_payload is not None and not (keyed_admission or sampled):
         raise ValueError("An alternate idempotency payload requires keyed admission")
     phash = (keyed_payload_hash(
         project.id, capability, request if idempotency_payload is None else idempotency_payload
-    ) if keyed_admission else payload_hash(project.id, capability, request))
+    ) if keyed_admission else payload_hash(project.id, capability, idempotency_payload or request))
     charge = keyed_admission or (charge_request and project.total_request_cap is not None)
     if idempotency_key:
         existing = await replayed_job_id(project.id, idempotency_key, phash)

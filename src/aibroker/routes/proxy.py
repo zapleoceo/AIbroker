@@ -8,6 +8,7 @@ services.llm_service, shape the response. All orchestration lives in the service
 """
 from __future__ import annotations
 
+import asyncio
 import base64
 import logging
 from datetime import UTC, date, datetime
@@ -75,6 +76,7 @@ from aibroker.providers.provider_specs.heygen import HEYGEN_MODEL, HEYGEN_SCOPE
 from aibroker.providers.registry import reads_media
 from aibroker.providers.subscriptions import (
     PROVIDERS,
+    VIDEO_QUEUE,
     subscription_model,
     subscription_model_verified,
     subscription_tools_accepted,
@@ -125,6 +127,7 @@ from aibroker.services.project_usage import Bucket, default_range, project_usage
 from aibroker.services.request_cap import RequestCapExhausted, admit_request
 from aibroker.services.speech_service import SpeechFailed, run_speech
 from aibroker.services.tool_contract import ToolDefinition, tool_model_provider, validate_choice
+from aibroker.services.video_frames import video_messages
 from aibroker.services.video_service import VIDEO_FIELD, video_job_payload, video_route_meta
 from aibroker.services.vision_payload import inline_image_problem, inline_media_problem
 from aibroker.services.vivix_jobs import VivixDisabled
@@ -930,6 +933,13 @@ def _require_agent_read_access(ctx: ProjectCtx, row: Any) -> None:
     # Speech audio and receipt status are only served by the scoped no-store routes.
     if row.capability == "speech":
         raise HTTPException(404, "job not found")
+    client = row.request.get("client_job") or {}
+    if row.request.get("queue") == VIDEO_QUEUE or client.get("confirm_video_model") is True:
+        if (not ctx.has_scope(AGENT_SCOPE) or not ctx.has_scope("llm:vision")
+                or subscription_chain.video_problem(ctx.project)):
+            raise HTTPException(403, "video.recognize is not available to this project")
+        if row.capability == "vision":
+            return
     if not row.capability.startswith("agent:"):
         return
     if not ctx.has_scope(AGENT_SCOPE):
@@ -937,7 +947,8 @@ def _require_agent_read_access(ctx: ProjectCtx, row: Any) -> None:
     if not project_allowed(ctx.project.id):
         raise AgentProjectNotAllowed(ctx.project.id)
     violation = policy_violation(ctx.project.id, row.request.get("model"),
-                                 row.request.get("account_id", ""), row.capability)
+                                 row.request.get("account_id", ""), row.capability,
+                                 queue=VIDEO_QUEUE if client.get("confirm_video_model") is True else None)
     if violation:
         raise AgentPolicyViolation(violation)
 
@@ -1163,10 +1174,15 @@ async def queue_readiness(
         queue = await route_queues.resolve(name, fresh=True)
     except route_queues.QueueUnavailable as e:
         raise HTTPException(503, "Could not read route queue") from e
-    if queue is None or (queue.capability == "video"
+    if queue is None or ((queue.capability == "video" or name == VIDEO_QUEUE)
                          and queue.owner_project_id not in (None, ctx.project.id)):
         return QueueReadiness(queue=name, reason="queue_inactive")
     _require_capability_scope(ctx, scope_for(queue.capability))  # type: ignore[arg-type]
+    if name == VIDEO_QUEUE:
+        problem = (subscription_chain.video_problem(ctx.project) if ctx.has_scope(AGENT_SCOPE)
+                   else "subscription_project_not_allowed")
+        return QueueReadiness(queue=name, version=queue.version, reason=problem or "ready",
+                              ready=not problem)
     steps = [step for step in queue.steps if step.provider in SUBSCRIPTION_PROVIDERS]
     # The readiness gate and the worker must resolve opt-in family pins the same way.
     proofs = await subscription_chain.queue_model_proofs(ctx.project, steps)
@@ -1208,6 +1224,12 @@ async def jobs_submit(
     capability = capability if isinstance(capability, str) else None
     if queue is not None:
         capability = await _queue_capability(queue, capability, body.model)
+        if queue == VIDEO_QUEUE:
+            if not ctx.has_scope(AGENT_SCOPE) or subscription_chain.video_problem(ctx.project):
+                raise HTTPException(403, "video.recognize is not available to this project")
+            if (body.key_tier == "paid" or body.tools or body.tool_choice or body.terminal_tools
+                    or body.response_format or any(m.tool_calls or m.tool_call_id for m in body.messages)):
+                raise HTTPException(400, "video.recognize accepts only a video and optional text")
     capability = capability or "chat:fast"
     if capability not in _JOB_CAPABILITIES:
         raise HTTPException(
@@ -1322,6 +1344,17 @@ async def jobs_submit(
         raise HTTPException(400, problem)
     messages = [m.model_dump(exclude_unset=True) for m in body.messages]
     _validate_media_pin(body.model, capability, messages)
+    video_extra = {}
+    if queue == VIDEO_QUEUE:
+        try:
+            messages = await asyncio.to_thread(video_messages, messages)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        except OSError as exc:
+            raise HTTPException(503, "video decoder unavailable") from exc
+        # Idempotency still identifies the original request. Only the sampled
+        # representation goes to the job row, shared by both providers.
+        video_extra["idempotency_payload"] = _client_request(body, queue)
     try:
         outcome = await submit_job_ex(
             project=ctx.project, capability=capability,
@@ -1334,7 +1367,7 @@ async def jobs_submit(
                    | ({"key_tier": body.key_tier} if body.key_tier != "auto" else {})
                    | ({"queue": queue} if queue else {})) or None,
             trace_id=trace_id, labels=body.labels, idempotency_key=idempotency_key,
-            priority=priority, charge_request=True,
+            priority=priority, charge_request=True, **video_extra,
         )
     except IdempotencyConflict as exc:   # lost the key race to a different payload
         raise idempotency_conflict(exc) from exc

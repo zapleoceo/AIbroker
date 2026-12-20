@@ -49,6 +49,8 @@ from aibroker.db import get_session
 from aibroker.db.models import AgentLoginStatusRow, AgentRunRow, DeepJobRow, ProjectRow
 from aibroker.providers.subscriptions import (
     PROVIDERS,
+    VIDEO_MODEL,
+    VIDEO_QUEUE,
     subscription_tools_accepted,
 )
 from aibroker.services.job_meta import log_tag
@@ -157,6 +159,23 @@ async def _worker_model_problem(run: AgentRunRow, req: dict[str, Any]) -> tuple[
 
 
 async def _request_access_problem(run: AgentRunRow, req: dict[str, Any]) -> tuple[str, str] | None:
+    client = req.get("client_job") or {}
+    if client.get("confirm_video_model") or (client.get("route") or {}).get("queue") == VIDEO_QUEUE:
+        if (client.get("confirm_video_model") is not True or client.get("provider") != "codex-sub"
+                or client.get("model") != VIDEO_MODEL or client.get("capability") != "vision"
+                or (client.get("route") or {}).get("queue") != VIDEO_QUEUE
+                or (client.get("fallback_request") or {}).get("queue") != VIDEO_QUEUE
+                or client.get("subscription_first") is not True or client.get("no_shell") is not True
+                or client.get("tools") or req.get("allowed_tools") or not req.get("attachments")
+                or run.resume_session_id or not project_allowed(run.project_id)):
+            return "video_not_allowed", "invalid video handoff"
+        async with get_session() as db:
+            project = await db.get(ProjectRow, run.project_id)
+        if not project or not {"llm:agent", "llm:vision"} <= set(project.allowed_scopes or []):
+            return "video_not_allowed", "video scopes revoked"
+        denial = policy_violation(run.project_id, run.model, run.account_id, run.capability,
+                                  queue=VIDEO_QUEUE)
+        return (denial, "video policy refused") if denial else None
     if (req.get("client_job") or {}).get("worker_verified_model") is True:
         return await _worker_model_problem(run, req)
     return _access_problem(run)
@@ -506,6 +525,7 @@ async def _drive_held_gate(run: AgentRunRow, job: DeepJobRow, adapter: AgentCLI,
             tool_choice=client.get("tool_choice"),
             fence_leases=(lease,) if lease is not None else (),
             no_shell=bool(client.get("no_shell")),
+            confirm_video_model=client.get("confirm_video_model") is True,
             sniffer_direct_tools=client.get("sniffer_direct_tools") is True)
         if isinstance(adapter, CodexCLI):
             adapter.snapshot_artifacts()

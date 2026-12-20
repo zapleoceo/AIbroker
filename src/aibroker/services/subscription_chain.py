@@ -35,6 +35,9 @@ from aibroker.providers.job_contract import SUBSCRIPTION_ROLES
 from aibroker.providers.subscription_families import subscription_family
 from aibroker.providers.subscriptions import (
     PROVIDERS,
+    VIDEO_MODEL,
+    VIDEO_PROJECT,
+    VIDEO_QUEUE,
     subscription_model,
     subscription_model_verified,
     verified_subscription_ids,
@@ -249,7 +252,18 @@ async def _account(project_id: int, provider: str, accounts_proven: Set[str] = f
     return await pick_account(tuple(candidates), capability) if candidates else None
 
 
-async def account_block(provider: str, account: str) -> str | None:
+def video_problem(project: ProjectRow) -> str | None:
+    """The scoped vision grant never makes the pin a general account candidate."""
+    if (project.id != VIDEO_PROJECT or not project_allowed(project.id)
+            or not {AGENT_SCOPE, "llm:vision"} <= set(project.allowed_scopes or [])):
+        return "video_project_not_allowed"
+    if not get_settings().AGENT_SUBSCRIPTION_CODEX_ENABLED or _billing_gate("codex-sub"):
+        return "video_subscription_disabled"
+    return policy_violation(project.id, VIDEO_MODEL.split("/", 1)[1], CODEX_ACCOUNT,
+                            "agent:codex", queue=VIDEO_QUEUE)
+
+
+async def account_block(provider: str, account: str, *, video: bool = False) -> str | None:
     """Why the account cannot serve a run now (None: it can). Read-only; a check that cannot be
     answered counts as a block, so a job never depends on it."""
     if problem := _billing_gate(provider, account):
@@ -263,6 +277,12 @@ async def account_block(provider: str, account: str) -> str | None:
         # below, which ends so that one run can probe it again.
         if verdict(login, None, None, now)[0] == LOGGED_OUT:
             return "subscription account is logged out"
+        if video:
+            down: set[str] = set()
+            paused = await quota_resets([account], capability, now, down=down)
+            if account in down:
+                return "subscription account disabled"
+            return "quota_exhausted" if account in paused else None
         until = (await quota_resets([account], capability, now)).get(account)
     except Exception as exc:  # noqa: BLE001 - the API walk still serves the job
         return f"account state unavailable: {type(exc).__name__}"

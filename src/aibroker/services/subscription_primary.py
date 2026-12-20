@@ -58,6 +58,8 @@ from aibroker.db.models import AgentRunRow, DeepJobRow, ProjectRow
 from aibroker.providers.job_contract import subscription_prompt_problem
 from aibroker.providers.subscriptions import (
     PROVIDERS,
+    VIDEO_MODEL,
+    VIDEO_QUEUE,
     subscription_model,
     subscription_tools_accepted,
 )
@@ -191,7 +193,9 @@ def wants_subscription(project_id: int, capability: str, req: dict[str, Any],
     untried model is listed for the lane (or, for a route queue, `models`: its leading
     subscription steps). An API model pin keeps the API path. An explicit key tier does too,
     except for the Sniffer read-tool handoff with a free API fallback."""
-    if req.get("model") or (req.get("key_tier") and not _sniffer_client_tools(
+    explicit_tier = req.get("key_tier") and not (
+        req.get("queue") == VIDEO_QUEUE and req.get("key_tier") == "free")
+    if req.get("model") or (explicit_tier and not _sniffer_client_tools(
             project_id, capability, req, models)):
         return False
     tried = subscription_chain.tried_models(req)
@@ -216,6 +220,11 @@ async def hand_off(row: DeepJobRow, project: ProjectRow, req: dict[str, Any],
     that can serve now (subscription_chain.choose). True when the job left the API path: handed
     off, or (chat:batch) deferred a few seconds because every usable subscription's lane share
     is full. False leaves the job to the normal API walk; why is logged and added to `notes`."""
+    video = (route or {}).get("queue") == VIDEO_QUEUE
+    if video and (models != (VIDEO_MODEL,) or row.capability != "vision"
+                  or req.get("queue") != VIDEO_QUEUE or req.get("tools")
+                  or subscription_chain.video_problem(project)):
+        return _skip(row, notes, "video subscription refused")
     native_tools = _sniffer_client_tools(project.id, row.capability, req, models)
     # A route queue passes its own subscription steps (in order) and each step's time budget.
     models = primary_models(project.id, row.capability) if models is None else models
@@ -231,7 +240,10 @@ async def hand_off(row: DeepJobRow, project: ProjectRow, req: dict[str, Any],
         messages, attachments = subscription_messages(list(req.get("messages") or []))
     except ValueError as exc:
         return _skip(row, notes, str(exc))
-    if attachments and not all(
+    if video:
+        if not attachments:
+            return _skip(row, notes, "video frames required")
+    elif attachments and not all(
             "vision" in (subscription_model(m).capabilities if subscription_model(m) else ())
             for m in models):
         return _skip(row, notes, "image input, no vision")
@@ -246,6 +258,12 @@ async def hand_off(row: DeepJobRow, project: ProjectRow, req: dict[str, Any],
             return await _in_flight(s, project.id, capability) < max_concurrent(
                 project.id, row.capability)
 
+    if video:
+        if problem := await subscription_chain.account_block("codex-sub", "owner", video=True):
+            return _skip(row, notes, problem)
+        candidate = Candidate(VIDEO_MODEL, "codex-sub", "agent:codex", "owner")
+        return await _move(row, project, req, candidate, prompt, attachments, notes,
+                           (budgets or {})[VIDEO_MODEL], queue_deadline_s=queue_deadline_s, route=route)
     choice = await (subscription_chain.choose(project, models, tried, has_room, proofs=proofs)
                     if proofs else subscription_chain.choose(project, models, tried, has_room))
     if choice.candidate is None:
@@ -370,6 +388,8 @@ async def _move(row: DeepJobRow, project: ProjectRow, req: dict[str, Any], cand:
         request["client_job"]["worker_verified_model"] = True
     if route:
         request["client_job"]["route"] = route
+        if route.get("queue") == VIDEO_QUEUE:
+            request["client_job"]["confirm_video_model"] = True
         request["client_job"]["route_started_at"] = datetime.now(UTC).replace(tzinfo=None).isoformat()
     cap = max_concurrent(project.id, row.capability)
     async with get_session() as s:
@@ -486,6 +506,17 @@ def subscription_route(client_job: dict[str, Any], outcome: str, now: datetime) 
     return {**route, "steps": [*route["steps"], step], "chosen": selected if status == "ok" else None}
 
 
+def video_fallback(outcome: str, error: str | None) -> bool:
+    """Only classified operational failures. Never infer consent from free-form text."""
+    detail = (error or "").lower()
+    if any(word in detail for word in ("401", "403", "auth", "forbidden", "permission", "not allowed",
+                                       "not_allowed", "access denied", "billing", "budget")):
+        return False
+    return (outcome == "timed_out" or (outcome == "failed" and detail.partition(":")[0] in {
+        "quota_exhausted", "model_unavailable", "account_unavailable", "adapter_unavailable",
+        "service_unavailable"}))
+
+
 def revert_to_api(job: DeepJobRow, client_job: dict[str, Any], outcome: str,
                   error: str | None, now: datetime) -> bool:
     """Called inside agent/runs.py's terminal-event transaction for a failed / timed-out
@@ -499,6 +530,10 @@ def revert_to_api(job: DeepJobRow, client_job: dict[str, Any], outcome: str,
             or (client_job.get("tools") and (job.result_meta or {}).get("client_tool_published"))
             or (error or "").startswith(PROJECT_DISABLED + ":")):
         return False                  # the run ends as usual
+    if original.get("queue") == VIDEO_QUEUE and (
+            client_job.get("model") != VIDEO_MODEL or lane != "vision"
+            or not video_fallback(outcome, error)):
+        return False
     if client_job.get("route"):
         job.result_meta = {**(job.result_meta or {}), "route": subscription_route(client_job, outcome, now)}
     job.capability = lane

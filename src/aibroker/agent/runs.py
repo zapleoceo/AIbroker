@@ -423,7 +423,7 @@ async def append_event(run_id: int, event: AnyEvent, lease: Lease | None = None,
                         "account_id": run.account_id, "provider": client_job["provider"],
                         "model": client_job["model"], "billing_type": run.billing_mode,
                         "run_outcome": OUTCOME_BY_TYPE[event.type],
-                        "app_server_path": bool(client_job.get("tools"))
+                        "app_server_path": bool(client_job.get("tools") or client_job.get("confirm_video_model"))
                         and run.capability == "agent:codex",
                     }
                     if client_job.get("route"):

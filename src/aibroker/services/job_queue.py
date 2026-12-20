@@ -45,6 +45,7 @@ from aibroker.db.media_models import MediaDispatchRow
 from aibroker.db.models import DeepJobRow, ProjectRow
 from aibroker.db.resilience import retry_stale_statement
 from aibroker.providers.catalog import UnknownModel
+from aibroker.providers.subscriptions import VIDEO_MODEL, VIDEO_QUEUE
 from aibroker.routing.chains import has_paid_tail
 from aibroker.routing.key_tier import normalize as normalize_key_tier
 from aibroker.routing.queues import SUBSCRIPTION_PROVIDERS
@@ -709,6 +710,12 @@ async def _execute(row: DeepJobRow) -> None:  # pragma: no cover
             await _requeue_or_fail(row.id, row.retry_count, str(e),
                                    expect_started_at=row.started_at)
             return
+    video = req.get("queue") == VIDEO_QUEUE
+    if video and not queue_error and (
+            row.capability != "vision" or queue is None or queue.owner_project_id != row.project_id
+            or req.get("key_tier") == "paid" or req.get("model") or req.get("tools")
+            or subscription_chain.video_problem(project)):
+        queue_error = "video.recognize: access denied"
     if queue_error:
         log.warning("job %d: %s%s", row.id, queue_error, tag)
         await _finish(row.id, status="error", error_message=queue_error,
@@ -748,7 +755,21 @@ async def _execute(row: DeepJobRow) -> None:  # pragma: no cover
                                                         queue_deadline_s=subscription_deadline_s,
                                                         route=_route_meta(queue, trace) if custom_queue else None)):
             return
-    key_tier = normalize_key_tier(req.get("key_tier"))
+    if video:
+        # A skipped handoff normally falls through to the API. Here the default
+        # is terminal, including a stale claim, unknown failures and policy changes.
+        tried = req.get("subscription_tried") or {}
+        permitted = (tried.get("model") == VIDEO_MODEL and subscription_primary.video_fallback(
+            tried.get("outcome"), tried.get("error")))
+        if not permitted and skipped not in (["quota_exhausted"], [f"{VIDEO_MODEL}: lane share full"]):
+            await _finish(row.id, status="error", error_message="video.recognize: subscription refused",
+                          result_meta={"route": _route_meta(queue, trace)},
+                          expect_started_at=row.started_at)
+            return
+        if not permitted:
+            trace.append({"provider": "codex-sub", "model": VIDEO_MODEL, "ms": 0,
+                          "outcome": "quota" if skipped == ["quota_exhausted"] else "unavailable"})
+    key_tier = "free" if video else normalize_key_tier(req.get("key_tier"))
     # key_tier "paid" is paid-only from the first attempt (run_chat), "free" never escalates.
     paid_only = (key_tier == "auto" and row.retry_count >= _MAX_RETRIES - 1
                  and has_paid_tail(row.capability))
@@ -859,7 +880,7 @@ async def _execute(row: DeepJobRow) -> None:  # pragma: no cover
             expect_started_at=row.started_at, max_retries=_MAX_CONTENT_RETRIES)
         return
     if outcome is None and custom_queue and (
-            queue.deadline_ms <= _QUEUE_NO_RETRY_DEADLINE_MS
+            video or queue.deadline_ms <= _QUEUE_NO_RETRY_DEADLINE_MS
             or (deadline_at is not None and time.monotonic() >= deadline_at)):
         await _finish(row.id, status="error",
                       error_message=f"route queue {queue.name}: no step answered within "
