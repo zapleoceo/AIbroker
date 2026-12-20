@@ -1,0 +1,163 @@
+"""Owner console access to the subscription workers' existing sign-in flow."""
+from __future__ import annotations
+
+from datetime import UTC, datetime, timedelta
+from typing import Annotated
+
+from fastapi import APIRouter, HTTPException, Path, Request
+from pydantic import BaseModel, ConfigDict, Field, SecretStr
+
+from aibroker.agent import login_sessions as ls
+from aibroker.agent.account_choices import ACCOUNT_CHOICES
+from aibroker.agent.login_identity import parse_login_url
+from aibroker.agent.login_status import LOGGED_OUT, account_logins
+from aibroker.auth import client_ip
+from aibroker.config import get_settings
+from aibroker.db.models import AgentLoginSessionRow
+from aibroker.routes.management import _require
+from aibroker.routes.management_secret import SecretManagementRoute
+from aibroker.telemetry import audit
+
+router = APIRouter(prefix="/management/subscriptions", include_in_schema=False,
+                   dependencies=[_require("subscriptions:manage")], route_class=SecretManagementRoute)
+SessionId = Annotated[int, Path(gt=0, le=2**63 - 1)]
+_MESSAGES = {
+    ls.REQUESTED: "Waiting for the subscription worker",
+    ls.STARTING: "The worker is starting sign-in",
+    ls.AWAITING: "Waiting for your sign-in code",
+    ls.CODE_SUBMITTED: "The worker received your code",
+    ls.VERIFYING: "The worker is checking your sign-in",
+    ls.DONE: "Signed in",
+    ls.FAILED: "Sign-in failed",
+    ls.EXPIRED: "Sign-in timed out",
+    ls.CANCELLED: "Sign-in cancelled",
+}
+
+
+class LoginPanel(BaseModel):
+    id: int
+    state: str
+    active: bool
+    polling: bool
+    wants_code: bool
+    auth_url: str | None
+    expires_at: datetime | None
+    message: str
+    updated_at: datetime
+
+
+class SubscriptionAccount(BaseModel):
+    provider: str
+    account_id: str
+    name: str
+    app: str
+    email: str | None
+    plan: str | None
+    state: str
+    reason: str
+    checked_at: datetime | None
+    login: LoginPanel | None
+
+
+class Subscriptions(BaseModel):
+    accounts: list[SubscriptionAccount]
+
+
+class LoginCode(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    code: SecretStr = Field(min_length=1, max_length=4000)
+
+
+def _check_account(provider: str, account_id: str) -> None:
+    if not any(choice.provider == provider and choice.account_id == account_id
+               for choice in ACCOUNT_CHOICES):
+        raise HTTPException(404, "Unknown subscription account")
+
+
+def _panel(row: AgentLoginSessionRow | None, now: datetime) -> LoginPanel | None:
+    row = ls.visible_session(row, now)
+    if row is None:
+        return None
+    updated_at = row.updated_at.replace(tzinfo=UTC)
+    link = row.verify_url if row.state == ls.AWAITING else None
+    expires_at = None
+    if link and parse_login_url(link) == link:
+        expires_at = updated_at + timedelta(seconds=get_settings().AGENT_LOGIN_CODE_WAIT_S)
+    if expires_at is None or expires_at <= now.replace(tzinfo=UTC):
+        link = None
+    # CLI output and any secret fields stay with the worker. Only known owner-facing states cross.
+    message = _MESSAGES.get(row.state, "Unknown sign-in state")
+    if row.state in ls.ACTIVE and (row.message or "").startswith("waiting for running jobs"):
+        message = "Waiting for running jobs to finish"
+    return LoginPanel(id=row.id, state=row.state, active=row.state in ls.ACTIVE,
+                      polling=row.state in ls.POLLING, wants_code=bool(link), auth_url=link,
+                      expires_at=expires_at, message=message, updated_at=updated_at)
+
+
+def _now() -> datetime:
+    return datetime.now(UTC).replace(tzinfo=None)
+
+
+async def _existing_session(session_id: int) -> AgentLoginSessionRow:
+    row = await ls.get_login(session_id)
+    if row is None:
+        raise HTTPException(404, "Unknown sign-in session")
+    _check_account(row.provider, row.account_id)
+    return row
+
+
+@router.get("")
+async def console_subscriptions() -> Subscriptions:
+    now = _now()
+    accounts = []
+    for account in await account_logins(now):
+        row = await ls.latest_session(account.provider, account.account_id)
+        accounts.append(SubscriptionAccount(
+            provider=account.provider, account_id=account.account_id, name=account.name,
+            app=account.app, email=account.email, plan=account.plan, state=account.state,
+            reason="Not signed in" if account.state == LOGGED_OUT else account.reason,
+            checked_at=account.checked_at.replace(tzinfo=UTC) if account.checked_at else None,
+            login=_panel(row, now)))
+    return Subscriptions(accounts=accounts)
+
+
+@router.get("/{provider}/{account_id}/login")
+async def console_subscription_login(provider: str, account_id: str) -> LoginPanel | None:
+    _check_account(provider, account_id)
+    return _panel(await ls.latest_session(provider, account_id), _now())
+
+
+@router.post("/{provider}/{account_id}/login")
+async def console_subscription_login_start(provider: str, account_id: str,
+                                           request: Request) -> LoginPanel | None:
+    _check_account(provider, account_id)
+    session_id = await ls.start_session(provider, account_id, reuse_active=True)
+    await audit(actor="vera-console", action="subscription.relogin",
+                target=f"{provider}/{account_id} session={session_id}", ip=client_ip(request))
+    return _panel(await ls.get_login(session_id), _now())
+
+
+@router.post("/login/{session_id}/code")
+async def console_subscription_login_code(session_id: SessionId, body: LoginCode,
+                                          request: Request) -> LoginPanel | None:
+    row = await _existing_session(session_id)
+    panel = _panel(row, _now())
+    if panel is None or not panel.wants_code:
+        raise HTTPException(409, "This sign-in cannot accept the code")
+    problem = await ls.submit_code(session_id, body.code.get_secret_value())
+    await audit(actor="vera-console", action="subscription.relogin.code",
+                target=f"session={session_id} ok={problem is None}", ip=client_ip(request))
+    if problem:
+        raise HTTPException(409, "This sign-in cannot accept the code")
+    return _panel(await ls.get_login(session_id), _now())
+
+
+@router.post("/login/{session_id}/cancel")
+async def console_subscription_login_cancel(session_id: SessionId,
+                                            request: Request) -> LoginPanel | None:
+    await _existing_session(session_id)
+    if not await ls.cancel_session(session_id):
+        raise HTTPException(409, "This sign-in has already finished")
+    await audit(actor="vera-console", action="subscription.relogin.cancel",
+                target=f"session={session_id}", ip=client_ip(request))
+    return _panel(await ls.get_login(session_id), _now())

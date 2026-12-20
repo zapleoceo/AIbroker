@@ -39,6 +39,9 @@ def _require(scope: str):
     return Depends(check)
 
 
+_SCOPES.update({"providers:manage", "subscriptions:manage"})
+
+
 @router.get("/projects", dependencies=[_require("projects:read")])
 async def console_projects() -> list[dict]:
     return await management_projects()

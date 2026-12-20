@@ -38,6 +38,8 @@ from aibroker.routes import (
     video_mcp,
     voice_reply,
 )
+from aibroker.routes.management_providers import router as management_providers_router
+from aibroker.routes.management_subscriptions import router as management_subscriptions_router
 from aibroker.routes.queue_refusal import QueueRefused
 from aibroker.services import job_wait
 from aibroker.services.job_queue import dispatcher_loop
@@ -244,3 +246,5 @@ app.include_router(management_projects.router)
 app.include_router(dashboard.router)
 app.include_router(management_observability.router)
 app.include_router(video_mcp.router)
+app.include_router(management_providers_router)
+app.include_router(management_subscriptions_router)

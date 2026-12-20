@@ -1,0 +1,215 @@
+"""The owner console controls real Broker providers and worker sign-in through scoped routes."""
+from __future__ import annotations
+
+import hashlib
+import secrets
+from datetime import timedelta
+
+import httpx
+import pytest
+from sqlalchemy import select
+
+from aibroker.agent import login_sessions as ls
+from aibroker.agent.login_seal import new_key, public_pem, unseal
+from aibroker.config import get_settings
+from aibroker.crypto import decrypt
+from aibroker.db import get_session
+from aibroker.db.models import AgentLoginSessionRow, ApiKeyRow, AuditLogRow
+from aibroker.main import app
+from aibroker.providers import auto_discover
+from aibroker.routes import management_providers
+
+PROVIDERS = "/management/providers"
+KEYS = f"{PROVIDERS}/keys"
+SUBSCRIPTIONS = "/management/subscriptions"
+OWNER_LOGIN = f"{SUBSCRIPTIONS}/codex-sub/owner/login"
+CREDENTIAL = "fake-provider-credential-do-not-return"
+
+
+@pytest.fixture
+async def owner(writable_audit_log, monkeypatch):
+    key = secrets.token_hex(32)
+    monkeypatch.setattr(get_settings(), "CONSOLE_MANAGEMENT_KEY_SHA256", hashlib.sha256(key.encode()).hexdigest())
+    monkeypatch.setattr(get_settings(), "CONSOLE_MANAGEMENT_SCOPES", "providers:manage,subscriptions:manage")
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="https://test") as client:
+        client.headers["X-Console-Key"] = key
+        yield client
+
+
+@pytest.fixture
+def probe_calls(monkeypatch):
+    calls = []
+
+    async def discover(provider, token, account_id=None):
+        calls.append((provider, token, account_id))
+        return "alive", 200, "", {"x-ratelimit-limit-requests-day": "50"}
+
+    monkeypatch.setattr(auto_discover, "probe_with_headers", discover)
+    return calls
+
+
+async def test_provider_key_management_retains_business_state(owner, probe_calls, monkeypatch):
+    async def probe(provider, token, account_id, *, billable):
+        assert (provider, token, account_id, billable) == ("openai", "rotated-credential", None, True)
+        return "alive", 200, f"upstream private detail {token}"
+
+    monkeypatch.setattr(management_providers, "probe", probe)
+    created = await owner.post(KEYS, json={"provider": "openai", "label": "Console fixture",
+                                           "token": CREDENTIAL, "tier": "paid", "manual_req_limit": 42})
+    assert created.status_code == 201
+    assert created.headers["cache-control"] == "no-store"
+    assert CREDENTIAL not in created.text
+    key_id = created.json()["id"]
+    url = f"{KEYS}/{key_id}"
+    assert created.json()["manual_req_limit"] == 42
+    assert (await owner.post(KEYS, json={"provider": "openai", "label": "Console fixture",
+                                        "token": "duplicate-should-not-replace"})).status_code == 409
+    assert probe_calls == [("openai", CREDENTIAL, None)]
+    async with get_session() as session:
+        row = await session.get(ApiKeyRow, key_id)
+        ciphertext = row.token_encrypted
+        assert decrypt(ciphertext) == CREDENTIAL
+        assert row.discovered_req_limit == 50
+        row.last_error = f"upstream secret: {CREDENTIAL}"
+
+    inventory = await owner.get(PROVIDERS)
+    assert inventory.status_code == 200 and inventory.headers["cache-control"] == "no-store"
+    assert CREDENTIAL not in inventory.text and ciphertext not in inventory.text
+    openai = next(provider for provider in inventory.json()["providers"] if provider["provider"] == "openai")
+    assert openai["keys"][0]["id"] == key_id and openai["models"]
+    assert openai["keys"][0]["axes"][0]["cap"] == 42
+    choices = next(item for item in inventory.json()["catalogue"] if item["provider"] == "openai")
+    assert "llm:chat" in choices["scopes"]
+
+    edited = await owner.patch(url, json={"label": "Updated", "daily_cost_cap_usd": 4.0,
+                                         "manual_req_limit": None, "is_reserve": True})
+    assert edited.status_code == 200
+    assert edited.json()["manual_req_limit"] is None and edited.json()["is_reserve"]
+    assert (await owner.patch(url, json={"is_active": False})).json()["status"] == "disabled"
+    assert (await owner.patch(url, json={"is_active": False})).json()["status"] == "disabled"
+    assert (await owner.patch(url, json={"is_active": True})).json()["status"] == "alive"
+    assert (await owner.patch(url, json={"token": "rotated-credential"})).status_code == 200
+    assert probe_calls[-1] == ("openai", "rotated-credential", None)
+    tested = await owner.post(f"{url}/test")
+    assert tested.json() == {"verdict": "alive", "http_status": 200}
+    assert "rotated-credential" not in tested.text
+    deleted = await owner.delete(url)
+    assert deleted.status_code == 204 and deleted.headers["cache-control"] == "no-store"
+    assert (await owner.delete(url)).status_code == 404
+    async with get_session() as session:
+        assert await session.get(ApiKeyRow, key_id) is None
+        audit = list(await session.scalars(select(AuditLogRow).order_by(AuditLogRow.id)))
+        assert [event.action for event in audit] == [
+            "key.create", "key.edit", "key.disable", "key.disable", "key.enable", "key.edit", "key.test", "key.delete"]
+        assert all(event.actor == "vera-console" and CREDENTIAL not in repr(event.metadata_) for event in audit)
+
+
+async def test_invalid_inputs_and_scope_fail_without_echo(owner, monkeypatch):
+    invalid = await owner.post(KEYS, json={"provider": "openai", "label": "fixture", "token": [CREDENTIAL]})
+    assert invalid.status_code == 422 and invalid.headers["cache-control"] == "no-store"
+    assert CREDENTIAL not in invalid.text
+    malformed = await owner.post(KEYS, content='{"token":"' + CREDENTIAL,
+                                 headers={"Content-Type": "application/json"})
+    assert malformed.status_code == 422 and CREDENTIAL not in malformed.text
+    name_validation = await owner.post(KEYS, json={"provider": "openai", "label": "fixture",
+                                                  "token": CREDENTIAL, CREDENTIAL: "value"})
+    assert name_validation.status_code == 422 and CREDENTIAL not in name_validation.text
+    assert (await owner.post(KEYS, json={"provider": "gemini", "label": "fixture", "token": CREDENTIAL,
+                                        "scopes": ["admin"]})).status_code == 422
+    assert (await owner.post(KEYS, json={"provider": "unknown", "label": "fixture",
+                                        "token": CREDENTIAL})).status_code == 422
+    assert (await owner.post(KEYS, json={"provider": "cloudflare", "label": "fixture",
+                                        "token": CREDENTIAL, "account_id": "../invalid"})).status_code == 422
+    monkeypatch.setattr(get_settings(), "CONSOLE_MANAGEMENT_SCOPES", "projects:read")
+    assert (await owner.get(PROVIDERS)).status_code == 403
+    assert (await owner.get(SUBSCRIPTIONS)).status_code == 403
+    assert (await owner.post(OWNER_LOGIN)).status_code == 403
+    owner.headers["X-Console-Key"] = "wrong"
+    assert (await owner.get(PROVIDERS)).status_code == 401
+    assert (await owner.get(SUBSCRIPTIONS)).status_code == 401
+
+
+async def test_subscription_worker_sign_in_reuses_active_session_and_seals_code(owner):
+    before = await owner.get(SUBSCRIPTIONS)
+    assert before.status_code == 200
+    assert {row["state"] for row in before.json()["accounts"]} == {"unknown"}
+    assert (await owner.get(OWNER_LOGIN)).json() is None
+    assert (await owner.post(f"{SUBSCRIPTIONS}/codex-sub/missing/login")).status_code == 404
+    started = (await owner.post(OWNER_LOGIN)).json()
+    session_id = started["id"]
+    assert started["state"] == ls.REQUESTED and started["auth_url"] is None
+    assert (await owner.post(OWNER_LOGIN)).json()["id"] == session_id
+    worker_key = new_key()
+    authorization_url = "https://auth.openai.com/oauth/authorize?test=one-time"
+    assert await ls.advance(session_id, (ls.REQUESTED,), state=ls.AWAITING,
+                            verify_url=authorization_url, public_key=public_pem(worker_key),
+                            message="sensitive worker text", user_code="stale legacy value")
+    waiting = await owner.get(OWNER_LOGIN)
+    assert waiting.json()["auth_url"] == authorization_url and waiting.json()["expires_at"]
+    assert waiting.json()["wants_code"] is True and waiting.headers["cache-control"] == "no-store"
+    assert "sensitive worker text" not in waiting.text and "stale legacy value" not in waiting.text
+    assert "PUBLIC KEY" not in waiting.text
+    code_url = f"{SUBSCRIPTIONS}/login/{session_id}/code"
+    fake_paste = "http://127.0.0.1:1455/auth/callback?code=local-fake-owner-code&state=test"
+    malformed = await owner.post(code_url, json={"code": [fake_paste]})
+    assert malformed.status_code == 422 and "local-fake-owner-code" not in malformed.text
+    submitted = await owner.post(code_url, json={"code": fake_paste})
+    assert submitted.status_code == 200 and submitted.json()["state"] == ls.CODE_SUBMITTED
+    assert submitted.json()["auth_url"] is None and authorization_url not in submitted.text
+    assert fake_paste not in submitted.text and "code_sealed" not in submitted.json()
+    assert (await owner.post(code_url, json={"code": fake_paste})).status_code == 409
+    sealed = await ls.take_code(session_id)
+    assert sealed is not None and unseal(worker_key, sealed) == fake_paste
+    cancelled = await owner.post(f"{SUBSCRIPTIONS}/login/{session_id}/cancel")
+    assert cancelled.json()["state"] == ls.CANCELLED
+    assert (await owner.post(f"{SUBSCRIPTIONS}/login/{session_id}/cancel")).status_code == 409
+    assert (await owner.get(SUBSCRIPTIONS)).json()["accounts"][-1]["login"]["state"] == ls.CANCELLED
+
+
+async def test_subscription_ignores_stale_and_untrusted_link(owner):
+    session_id = (await owner.post(OWNER_LOGIN)).json()["id"]
+    assert await ls.advance(session_id, (ls.REQUESTED,), state=ls.AWAITING,
+                            verify_url="https://malicious.invalid/oauth")
+    panel = (await owner.get(OWNER_LOGIN)).json()
+    assert panel["auth_url"] is None and panel["wants_code"] is False
+    async with get_session() as session:
+        row = await session.get(AgentLoginSessionRow, session_id)
+        row.verify_url = "https://auth.openai.com/oauth/authorize?dummy=one-time"
+        row.updated_at -= timedelta(hours=1)
+    panel = (await owner.get(OWNER_LOGIN)).json()
+    assert panel["auth_url"] is None and panel["wants_code"] is False
+    assert await ls.cancel_session(session_id)
+    async with get_session() as session:
+        row = await session.get(AgentLoginSessionRow, session_id)
+        row.updated_at -= timedelta(hours=2)
+    assert (await owner.get(OWNER_LOGIN)).json() is None
+
+
+async def test_quota_discovery_ignores_a_replaced_credential(owner, probe_calls):
+    created = await owner.post(KEYS, json={"provider": "openai", "label": "Stale discovery", "token": CREDENTIAL})
+    key_id = created.json()["id"]
+    async with get_session() as session:
+        row = await session.get(ApiKeyRow, key_id)
+        previous_ciphertext = row.token_encrypted
+    await owner.patch(f"{KEYS}/{key_id}", json={"token": "credential-after-discovery"})
+    async with get_session() as session:
+        row = await session.get(ApiKeyRow, key_id)
+        row.discovered_req_limit = 75
+    await auto_discover.discover_and_store(key_id, "openai", CREDENTIAL, expected_ciphertext=previous_ciphertext)
+    async with get_session() as session:
+        row = await session.get(ApiKeyRow, key_id)
+        assert row.discovered_req_limit == 75
+
+
+async def test_concurrent_subscription_start_keeps_one_active_postgres(owner):
+    import asyncio
+
+    async with get_session() as session:
+        if session.get_bind().dialect.name != "postgresql":
+            pytest.skip("PostgreSQL transaction lock")
+    first, second = await asyncio.gather(owner.post(OWNER_LOGIN), owner.post(OWNER_LOGIN))
+    assert first.status_code == second.status_code == 200
+    assert first.json()["id"] == second.json()["id"]
+    async with get_session() as session:
+        rows = (await session.scalars(select(AgentLoginSessionRow))).all()
+        assert len(rows) == 1
