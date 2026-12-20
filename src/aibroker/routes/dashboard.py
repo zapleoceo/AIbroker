@@ -24,7 +24,7 @@ from sqlalchemy import select
 from aibroker import session_store
 from aibroker.agent.account_choices import ACCOUNT_ONLY, NO_ACCOUNTS, clean_account_choices
 from aibroker.agent.project_access import refresh_access
-from aibroker.auth import client_ip, generate_project_key, hash_project_key
+from aibroker.auth import client_ip
 from aibroker.auth_session import (
     COOKIE_NAME,
     OwnerSession,
@@ -53,6 +53,7 @@ from aibroker.routes.dashboard_scopes import (
     _validate_scope_list,
 )
 from aibroker.routing.chains import usable_scopes_for_provider
+from aibroker.services.project_credentials import new_project, rotate_project_key
 from aibroker.telemetry import audit
 from aibroker.web.render import STATIC_DIR, render, render_html
 
@@ -575,12 +576,9 @@ async def dash_create_project(
         req_cap = _parse_request_cap(total_request_cap)
     except ValueError:
         return _back(next, "!Bad request cap (whole number >= 0, blank = unlimited)")
-    plain = generate_project_key()
-    h = hash_project_key(plain)
     async with get_session() as s:
-        row = ProjectRow(
+        row, plain = new_project(
             name=name, owner_email=owner_email or None,
-            project_key_hash=h, project_key_prefix=plain[:12],
             allowed_scopes=scopes, daily_cost_cap_usd=cap, total_request_cap=req_cap,
         )
         s.add(row)
@@ -606,13 +604,11 @@ async def dash_rotate_project_token(
     """Issue a fresh project key (2026-10-03, owner request): the stored hash is
     replaced, so the old key stops authenticating at once. The new key is shown
     ONCE on the response (only its hash is kept), exactly like project create."""
-    plain = generate_project_key()
     async with get_session() as s:
         row = await s.get(ProjectRow, project_id)
         if not row:
             return _back(next, "!Project not found")
-        row.project_key_hash = hash_project_key(plain)
-        row.project_key_prefix = plain[:12]
+        plain = rotate_project_key(row)
         name = row.name
     await audit(actor="dashboard", action="project.rotate_token", target=name,
                 ip=client_ip(request))
