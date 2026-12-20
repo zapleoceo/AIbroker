@@ -39,7 +39,11 @@ from aibroker.services.deep_jobs import (
 )
 from aibroker.services.project_gate import PROJECT_DISABLED
 from aibroker.services.request_cap import admit_keyed_request, return_request
-from aibroker.services.subscription_primary import revert_to_api, subscription_route, without_fallback_request
+from aibroker.services.subscription_primary import (
+    revert_to_api,
+    subscription_route,
+    without_fallback_request,
+)
 
 IN_FLIGHT = ("pending", "running")
 
