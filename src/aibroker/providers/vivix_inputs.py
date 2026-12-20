@@ -147,6 +147,13 @@ def validate_inputs(model: str, inputs: dict[str, Any]) -> None:
     schema.model_validate(inputs)
 
 
+class NamedVivixRequest(StrictInput):
+    provider: Literal["vivix"]
+    inputs: dict[str, Any]
+    workflow: str | None = Field(None, max_length=50)
+    confirm_paid_generation: bool
+
+
 class VivixJobRequest(StrictInput):
     provider: Literal["vivix"]
     model: Text

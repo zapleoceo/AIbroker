@@ -1165,7 +1165,12 @@ Optional headers: `Idempotency-Key` (1–128 characters of `[A-Za-z0-9._:-]`, el
 A caller with `llm:video` can send a clip to an active named queue at
 `POST /v1/video/jobs?queue=video.generate`. Send `confirm_paid_generation: true`
 for that individual clip, with an `Idempotency-Key` unique to the confirmation.
-Omit `model` and use the default `provider`. The queue supplies its Gemini model.
+Omit `model`. Standard prompt requests select the first Gemini step. A
+`NamedVivixRequest` uses `provider=vivix` with typed `inputs` and selects the first
+compatible World or Avatar step in saved order. Input schemas cannot be converted
+implicitly. A mismatched queue returns 422. Model selection finishes before
+authorization and billing. No other step is tried after a send or uncertain outcome.
+Vivix remains disabled (503) until account, quote, media and receipt checks are active.
 The endpoint keeps the same `202` response and `GET /v1/jobs/{id}` polling.
 Its poll response adds `route.queue` and `route.version` from admission, and
 `route.chosen` with the executed model and usage ID after a finished clip
@@ -1204,7 +1209,12 @@ that version available, and `GET /v1/queues/video.generate/readiness` checks
 the active configuration with the video project key. These calls enqueue no
 clips and contact no video provider.
 
-A video queue has one paid Gemini model with per-token video pricing. Its step
+A video queue accepts up to six distinct models with paid tier, explicit pins
+and the sum of their timeouts within the queue deadline. The model catalogue
+marks configurable models with `video_queue_eligible` and runtime support with
+`video_queue_active`. An inactive Vivix entry in `VIVIX_VIDEO_IDS` can be configured
+but does not authorize spending or enable ordinary model pins. The Vivix timeout
+bounds the initial submission window. The paid Gemini step
 timeout, bounded by the configured Gemini video ceiling and queue deadline,
 covers the initial provider walk. Recovery of a known billable receipt uses the
 existing GET-only reconciliation and its own timeout. Queue-specific budget,
