@@ -1794,6 +1794,13 @@ These server-to-server routes extend the existing `X-Console-Key` boundary. Enab
 when their owner pages are wired through the console server. Responses use `Cache-Control: no-store`.
 The owner session authenticates at that server. The console server keeps the management key.
 
+After enabling the approved scopes, verify them from the Vera dashboard environment with
+the configured `BROKER_MANAGEMENT_KEY`. Request `GET /management/providers` and
+`GET /management/subscriptions` using the same Broker origin as the console client. Check
+for 200, `Cache-Control: no-store`, and the response envelopes below. A 403 means the key
+lacks the scope. Report status and field shape only. Provider tests and subscription
+sign-ins are separate owner actions.
+
 ### Providers and API keys
 
 - `console_providers` serves `GET /management/providers`. `Providers` contains provider cards
