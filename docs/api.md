@@ -1772,6 +1772,37 @@ Creation and rotation reuse `new_project` and `rotate_project_key`. The key is
 returned only in the mutation response. The server stores its hash and prefix,
 and the audit event records the operation without logging the plaintext.
 
+## Owner console observability
+
+The `observability:read` scope grants the following server-to-server GET routes, all with
+`X-Console-Key` and `Cache-Control: no-store`. Responses use UTC timestamps.
+
+| Route | Response |
+| --- | --- |
+| `/management/requests` | `items` and `next_page` for grouped requests. Rows include `ref`, outcome, project, provider, model, tokens, spend, wait and latency. Subscription agent runs use `kind: "agent"` and `billing: "subscription"`. |
+| `/management/requests/{ref}` | `summary`, `job` (if queued) and the ordered `attempts`. Use the `ref` returned by the list. |
+| `/management/requests.csv` | Up to 20,000 matching rows with the same summary columns and spreadsheet formula protection. |
+| `/management/requests/queue` | Counts by job state, oldest pending/running timestamps, stuck flags and failures in the last 24 hours. |
+| `/management/audit` | `items` with event ID, actor, action, target and timestamp, plus `next_before`. Accepts `before`, exact `actor` and `action` prefix. |
+| `/management/holds` | `items`, `next_page`, `total_amount` for matching rows and `age_hours`. Accepts `project`, `kind` and boolean `aged`. USD amounts are decimal strings. |
+| `/management/settings` | Version, global daily cap, usage retention, public host, effective `tz` and supported provider capability scopes. |
+
+The request list and CSV accept `range=today|7d|30d|all` (default `7d`) or custom
+`from` and `to` calendar days (YYYY-MM-DD, inclusive). `tz` is an IANA time zone,
+defaulting to UTC. Filters are `project` ID, `workflow`, `capability`, `provider`,
+`model`, `status`, `type=job|direct|agent`, job `label` and exact request search `q`.
+The provider and model filters check attempts. Sort by `time`, `cost`, `latency` or
+`tokens`, with `dir=asc|desc`. The request and hold lists use zero-based pages of 50
+results. The audit list uses a cursor and the same page size. Null `next_page` or
+`next_before` means the end of the list.
+
+Projections omit request and result bodies, raw provider error messages, credentials,
+audit metadata and IP addresses, and provider hold references. This scope can only read
+the routes listed here. Managing queues or project limits requires its own scope.
+Deploy a build that recognizes the scope to every serving API instance before adding it
+to `CONSOLE_MANAGEMENT_SCOPES`. Older builds reject management requests with 503 if
+the scope list contains an unknown entry. This scope needs no schema migration.
+
 ## Owner console route queues
 
 Served by `services/queue_admin.py` under `/management`, with the same `X-Console-Key` auth
