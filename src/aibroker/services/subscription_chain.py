@@ -121,6 +121,10 @@ def _route_problem(project: ProjectRow, model_id: str, *, worker_verified: bool 
     provider = model_id.partition("/")[0]
     if provider not in PROVIDERS or (not worker_verified and subscription_model(model_id) is None):
         return "not a subscription model"
+    if provider == "claude-sub":
+        admitted = get_settings().CLAUDE_HANDOFF_PROJECT_ID
+        if admitted is not None and (not admitted or project.id != admitted):
+            return "Claude subscription handoff is not enabled for this project"
     if provider == "codex-sub" and not get_settings().AGENT_SUBSCRIPTION_CODEX_ENABLED:
         return "codex subscription route is not enabled"
     if not worker_verified and not subscription_model_verified(model_id):

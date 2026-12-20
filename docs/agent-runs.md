@@ -696,6 +696,12 @@ and marked **needs owner OK**. Smoke (no login): `claude --version` -> `2.1.322 
    The login is written to the named volume `agent_claude_auth`, so it persists across
    `run --rm` containers and restarts; to log out, remove that volume.
 4. Only after step 2, set `AGENT_PAID_CONTINUATION_VERIFIED_OFF=true` in the compose `.env`.
+   The API and primary worker share this confirmation. Claude 2 keeps its separate gate.
+   For Claude subscription handoff in Compose, set `CLAUDE_HANDOFF_PROJECT_ID` to the
+   authorized project ID. The default 0 disables these handoffs. The named project
+   must still pass its scope, model, account, and billing checks. Standalone deployments
+   without that variable retain their existing project policies. This setting affects
+   both readiness and model selection and leaves Codex and direct agent runs unchanged.
    Until then `autonomous` / `exam` runs are refused (`billing_mode_refused`); a single manual
    run needs `run_mode: "manual"` plus `accept_paid_continuation_risk: true` in the request.
 5. For legacy env-managed access, set `AGENT_ALLOWED_PROJECT_IDS` (e.g. `11`) and the matching
