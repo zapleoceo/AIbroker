@@ -50,7 +50,7 @@ from aibroker.routing.key_tier import normalize as normalize_key_tier
 from aibroker.routing.queues import SUBSCRIPTION_PROVIDERS
 from aibroker.services import route_queues, speech_jobs, subscription_chain, subscription_primary
 from aibroker.services.attempt import PaidCall, paid_call
-from aibroker.services.deep_jobs import AUDIO_FIELD, JOBS_CHANNEL, _finish
+from aibroker.services.deep_jobs import AUDIO_FIELD, JOBS_CHANNEL, VIDEO_ROUTE_FIELD, _finish
 from aibroker.services.image_service import (
     IMAGE_FIELD,
     IMAGE_MAX_RETRIES,
@@ -93,6 +93,7 @@ from aibroker.services.video_service import (
     VIDEO_MAX_RETRIES,
     run_video,
     video_request_from_job,
+    video_route_meta,
 )
 from aibroker.services.vivix_jobs import VIVIX_FIELD, VIVIX_UNRESOLVED, release_unsent
 from aibroker.services.vivix_jobs import execute as execute_vivix
@@ -506,7 +507,7 @@ async def _run_video_job(project: ProjectRow, req: dict[str, Any], dispatch: Med
     return await run_video(
         project=project, request=video_request_from_job(req[VIDEO_FIELD]),
         model=req.get("model"), workflow=req.get("workflow"),
-        dispatch=dispatch,
+        dispatch=dispatch, route_timeout_ms=(req.get(VIDEO_ROUTE_FIELD) or {}).get("timeout_ms"),
     )
 
 
@@ -824,6 +825,7 @@ async def _execute(row: DeepJobRow) -> None:  # pragma: no cover
         # is visible, not just invisibly stalled until 00:00 UTC.
         await _finish(row.id, status="error",
                        error_message=cap_message(outcome.window),
+                       result_meta={"error_class": "budget_exhausted"},
                        expect_started_at=row.started_at)
         await alert(f"budget:{row.project_id}",
                     f"project <b>{project.name}</b> hit its {outcome.window} budget cap — "
@@ -897,9 +899,10 @@ async def _execute(row: DeepJobRow) -> None:  # pragma: no cover
             "key_tier": getattr(outcome, "key_tier", None),
             # Why the API answered a subscription-first job (None for every other job).
             "routing": routing_meta(req, skipped),
-            # Which queue/version ran and every step tried (T1 §5.2); chat walks only.
-            "route": (_route_meta(queue, trace, outcome)
-                      if row.capability not in ("transcription", "video", "image") else None),
+            "route": (video_route_meta(req.get(VIDEO_ROUTE_FIELD), outcome)
+                      if row.capability == "video"
+                      else _route_meta(queue, trace, outcome)
+                      if row.capability not in ("transcription", "image") else None),
         },
         expect_started_at=row.started_at,
     )

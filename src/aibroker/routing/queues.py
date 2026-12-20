@@ -20,7 +20,7 @@ from typing import Any
 
 from aibroker.providers.catalog import UnknownModel, resolve_pin
 from aibroker.providers.job_contract import JOB_CAPABILITIES
-from aibroker.providers.registry import model_for, providers_with_json
+from aibroker.providers.registry import model_for, model_spec, providers_with_json
 from aibroker.routing.chains import chain_for
 
 # Queue name: what callers put in `?queue=`. Lowercase, dots for namespaces (agent.triage).
@@ -40,7 +40,8 @@ SUBSCRIPTION_MIN_DEADLINE_MS = 30_000
 
 # Capabilities a queue may serve: the chat-shaped job lanes run_chat handles. chat:deep is
 # left out (single provider, 19-minute calls: nothing a queue would change).
-QUEUE_CAPABILITIES = frozenset(JOB_CAPABILITIES - {"chat:deep"})
+# Video uses the typed async media executor and its own queue rules.
+QUEUE_CAPABILITIES = frozenset((JOB_CAPABILITIES - {"chat:deep"}) | {"video"})
 
 KINDS = frozenset({"request_type", "agent", "system"})
 DATA_POLICIES = frozenset({"personal_ok", "no_personal"})
@@ -151,6 +152,29 @@ def _subscription_step_problems(i: int, s: QueueStep, v: QueueVersion, *, leadin
     return out
 
 
+def _video_queue_problems(v: QueueVersion) -> list[str]:
+    # Video goes through the paid, durable Gemini dispatch. A second provider step
+    # or unimplemented control would give misleading results after an ambiguous send.
+    out: list[str] = []
+    if len(v.steps) != 1 or v.steps[0].provider != "gemini":
+        out.append("video requires one Gemini step")
+    else:
+        step = v.steps[0]
+        if step.tier != "paid" or not step.model:
+            out.append("video requires a paid Gemini step with an explicit model")
+        else:
+            spec = model_spec(step.model)
+            if (spec is None or spec.provider != "gemini" or "video" not in spec.capabilities
+                    or spec.transport != "gemini_video" or spec.input_usd_per_mtok is None
+                    or spec.output_usd_per_mtok is None):
+                out.append("video model must be a fully qualified Gemini video model with pricing")
+    if v.max_concurrency is not None or v.budget_usd_day is not None:
+        out.append("video uses the media worker and project/key spend caps, without queue-specific limits")
+    if v.json_required or v.data_policy != "personal_ok":
+        out.append("video returns a media file and does not support queue-specific data policy")
+    return out
+
+
 def problems(v: QueueVersion) -> list[str]:
     """Every rule `v` breaks (empty = valid). Checked on save (B2) and again on read, so a row
     edited by hand is refused instead of half-run."""
@@ -180,6 +204,8 @@ def problems(v: QueueVersion) -> list[str]:
         # Hedging (a second step started while the first still runs) is not executed yet:
         # refuse it instead of silently ignoring a setting the owner relies on.
         out.append("hedge_after_ms is not supported yet")
+    if v.capability == "video":
+        out.extend(_video_queue_problems(v))
     incapable = providers_with_json("incapable")
     seen: list[str] = []
     for i, s in enumerate(v.steps, 1):

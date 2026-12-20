@@ -68,6 +68,7 @@ class VideoRequest:
     image: bytes | None = None
     image_mime: str | None = None
     provider: str = "gemini"
+    timeout_s: float | None = None
 
 
 def video_cost(model: str, tokens_in: int, tokens_out: int) -> float:
@@ -209,7 +210,10 @@ async def generate_via_gemini(
 ) -> tuple[bytes, dict[str, Any]]:
     """Prompt (+ optional reference image) -> MP4 bytes, waiting out the generation."""
     settings = get_settings()
-    budget = _Budget(settings.GEMINI_VIDEO_TIMEOUT_S, dispatch)
+    ceiling_s = settings.GEMINI_VIDEO_TIMEOUT_S
+    if request.timeout_s is not None:
+        ceiling_s = min(ceiling_s, request.timeout_s)
+    budget = _Budget(ceiling_s, dispatch)
     poll_s = settings.GEMINI_VIDEO_POLL_S
     t0 = time.time()
     body = interaction_body(model, request)  # validation before the durable fence

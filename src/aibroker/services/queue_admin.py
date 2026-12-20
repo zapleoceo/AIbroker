@@ -328,6 +328,12 @@ async def check(name: str, version: int) -> dict[str, Any]:
             "live": False}
 
 
+def _step_name(step: dict[str, Any]) -> str:
+    provider = step["provider"]
+    model = str(step.get("model") or "-")
+    return model if model.startswith(f"{provider}/") else f"{provider}/{model}"
+
+
 async def stats(name: str, hours: int = 24) -> dict[str, Any]:
     """Jobs, per-step share and spend of a queue over the last `hours` (default a day), from the
     `route` the worker stored on each job."""
@@ -352,12 +358,12 @@ async def stats(name: str, hours: int = 24) -> dict[str, Any]:
         route = m.get("route") or {}
         chosen = route.get("chosen") or {}
         if chosen.get("provider"):
-            key = f"{chosen['provider']}/{chosen.get('model') or '-'}"
+            key = _step_name(chosen)
             answered[key] = answered.get(key, 0) + 1
         for s in route.get("steps") or []:
             if not s.get("provider"):
                 continue
-            key = f"{s['provider']}/{s.get('model') or '-'}"
+            key = _step_name(s)
             outcomes = attempts.setdefault(key, {})
             outcomes[s.get("outcome") or "?"] = outcomes.get(s.get("outcome") or "?", 0) + 1
     total = len(metas)
