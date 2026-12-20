@@ -1718,6 +1718,13 @@ The broker never prepends anything to the prompt, so the cache is decided by how
 
 ## Key tier (2026-11-21)
 
+Successful `POST /v1/embed` responses and completed `GET /v1/jobs/{id}` results
+expose `key_tier` for the provider key that actually answered. Values are
+`free`, `trial` or `paid`. Subscription runs, missing historical evidence and
+non-successful jobs return null. The tier can differ from a request preference
+after retries. It identifies the key class only. A paid key does not prove a debit,
+and `cost_usd` may be a price estimate. Keep unknown tiers separate in usage reports.
+
 `key_tier` lets the caller choose which tier of provider keys serves a request. It is an optional
 field, default `"auto"`.
 
