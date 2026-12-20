@@ -69,6 +69,27 @@ adaptive cooldowns), so a CDN/browser must never cache a snapshot.
 
 ## Client (X-Project-Key required)
 
+**Agent attribution (observational).** For authenticated model submissions from
+`vera` and `sniffer-bot`, `observe_submit` records whether the request contains
+`labels.agent` and `labels.prompt_version` or a matching `X-Agent-Id` and
+`X-Prompt-Version` header pair. The model endpoint, project ID and fingerprints
+of agent, version, workflow, queue and capability remain separate. A caller's
+labels describe its request and confer no authority. Only the project key authenticates
+the client. Missing, invalid or conflicting values do not block requests.
+`observe_live` checks the same headers once at the start of an authenticated live session.
+The event `agent_attribution_shadow` describes submission attempts, including requests
+that may later be refused. Polls, cancellation and tool results are excluded.
+
+For `POST /v1/embed`, supply an optional JSON `metadata` object with string
+fields `agent`, `prompt_version`, `context` and `task`. The broker records only
+the presence of context and task. Only the original `input` is vectorized.
+
+For `POST /v1/transcribe` include the optional multipart text fields `context`,
+`task` and `prompt` alongside `file`. Only their presence is recorded. Raw text
+does not enter logs or the provider request. The audio-only Gemini ASR endpoint
+cannot accept instructions and Whisper's spelling hint has a different meaning.
+
+
 | Method | Path | Body | Returns |
 |---|---|---|---|
 | `POST` | `/v1/chat?capability=<cap>` | — | **`410 Gone`** — sync chat removed 2026-07-10; use `/v1/jobs` |

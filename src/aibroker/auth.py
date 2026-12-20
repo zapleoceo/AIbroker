@@ -17,6 +17,7 @@ from sqlalchemy import select
 from aibroker.config import get_settings
 from aibroker.db import get_session
 from aibroker.db.models import ProjectRow
+from aibroker.services.agent_attribution import observe_submit
 
 # ─── Project key generation/verification ────────────────────────────────────
 
@@ -99,4 +100,5 @@ async def require_project(
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid project key"
         )
+    await observe_submit(proj, request)
     return ProjectCtx(project=proj, actor=f"project:{proj.name}")
