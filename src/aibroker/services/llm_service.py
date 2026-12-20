@@ -882,6 +882,7 @@ class EmbedOutcome:
     key_label: str
     request_id: int
     model_served: str | None = None
+    key_tier: str | None = None
 
 
 class EmbedFailed(Exception):
@@ -944,7 +945,7 @@ async def run_embed(
         if res.flow is Flow.SUCCESS:
             vectors, meta = res.payload, res.meta
             return EmbedOutcome(
-                model_served=meta.get("model_served"),
+                model_served=meta.get("model_served"), key_tier=key.tier,
                 embeddings=vectors, provider=provider, model=use_model,
                 tokens_in=meta["tokens_in"], cost_usd=meta["cost_usd"],
                 latency_ms=meta["latency_ms"], key_label=key.label,

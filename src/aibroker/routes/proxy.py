@@ -267,7 +267,18 @@ class EmbedRequest(BaseModel):
     workflow: str | None = None
 
 
+def _served_tier(value: object) -> Literal["free", "trial", "paid"] | None:
+    if value == "free":
+        return "free"
+    if value == "trial":
+        return "trial"
+    if value == "paid":
+        return "paid"
+    return None
+
+
 class EmbedResponse(BaseModel):
+    key_tier: Literal["free", "trial", "paid"] | None = None
     embeddings: list[list[float]]
     provider: str
     model: str
@@ -388,6 +399,7 @@ async def embed_endpoint(
         )
     return EmbedResponse(
         embeddings=outcome.embeddings, provider=outcome.provider, model=outcome.model,
+        key_tier=_served_tier(outcome.key_tier),
         model_served=outcome.model_served,
         tokens_in=outcome.tokens_in, cost_usd=outcome.cost_usd,
         latency_ms=outcome.latency_ms, key_label=outcome.key_label,
@@ -694,6 +706,8 @@ class DeepJobResponse(BaseModel):
     reasoning_tokens: int | None = None
     cost_usd: float | None = None
     billing_type: str | None = None
+    key_tier: Literal["free", "trial", "paid"] | None = Field(
+        None, description="Tier of the key that answered, if recorded. No inference from the request or price.")
     account_id: str | None = Field(
         None, description="subscription jobs: which login (account) served the run")
     latency_ms: int | None = None
@@ -916,6 +930,8 @@ def _job_response(row: Any, files: Any = _SYNC_FILES) -> DeepJobResponse:
         reasoning_tokens=meta.get("reasoning_tokens"),
         cost_usd=meta.get("cost_usd"), latency_ms=meta.get("latency_ms"),
         billing_type=meta.get("billing_type"),
+        key_tier=(None if meta.get("provider") in ("codex-sub", "claude-sub")
+                  or meta.get("billing_type") == "subscription" else _served_tier(meta.get("key_tier"))),
         key_label=meta.get("key_label"), request_id=meta.get("request_id"),
         vision_type=meta.get("vision_type"),
         vision_format=meta.get("vision_format"),

@@ -142,3 +142,16 @@ async def test_first_start_survives_every_terminal_branch(terminal):
     await append_event(rid, terminal)
     async with get_session() as s:
         assert (await s.get(DeepJobRow, rid)).result_meta["first_started_at"] == first
+
+
+@pytest.mark.parametrize("tier,provider,expected", [
+    ("paid", "gemini", "paid"), ("free", "gemini", "free"), ("trial", "gemini", "trial"),
+    (None, "gemini", None), ("auto", "gemini", None), ("paid", "codex-sub", None),
+])
+def test_job_returns_only_the_serving_key_tier(tier, provider, expected):
+    row = SimpleNamespace(id=1, status="done", request={"key_tier": "paid"}, result_text="ok",
+                          result_meta={"provider": provider, "key_tier": tier, "cost_usd": 0})
+    assert proxy._job_response(row).key_tier == expected
+    row.status = "error"
+    row.error_message = "failed"
+    assert proxy._job_response(row).key_tier is None
