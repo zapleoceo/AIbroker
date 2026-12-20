@@ -1837,6 +1837,14 @@ missing scope 403, absent project 404, stale version 409 and invalid changes 422
 After a conflict or uncertain response, reload before explicitly retrying.
 See the server-only setup in [deploy-ops](deploy-ops.md).
 
+A separate key serves Vera's MCP hub connector `aib/broker`.
+Set `HUB_MANAGEMENT_KEY_SHA256` and `HUB_MANAGEMENT_SCOPES`. The connector sends
+its key in `X-Console-Key` and reads usage, queue details and health with
+`usage:read,queues:read`. The hub configuration recognizes an explicit
+`queues:write` scope. Project, limit, and other owner scopes are unavailable to it.
+An empty grant, an unsupported scope or a digest equal to the console digest
+disables the hub credential. `management_clients` lists both grants independently.
+
 ## Owner console project management
 
 The `projects:manage` scope gives the owner console access to project settings

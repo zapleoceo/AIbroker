@@ -1494,7 +1494,9 @@ report. Deploy the code before adding `usage:read` to prod: an older build treat
 unknown and answers 503 for the whole management API. Empty or unrecognized scopes disable access.
 Verify an uncredentialed GET is rejected and check the list through the authorized
 console. Test changes on fixtures only. To disable, unset the digest and scopes,
-recreate the API container and verify GET returns 503. No schema migration or
+recreate the API container and verify GET returns 503. While the hub key below is still
+configured, the old console key gets 401 instead (the API is not off, that key is just unknown).
+No schema migration or
 dashboard change is required. Never restore counters or limits from a deployment backup.
 
 **Queue scopes (B2).** `queues:read` serves `GET /management/queues`, `GET /management/queues/{name}`,
@@ -1503,3 +1505,10 @@ draft, activate and rollback `POST` routes (see [api.md](api.md#owner-console-ro
 `audit_log` row. Deploy the code before adding either scope to prod: an older build treats it as
 unknown and answers 503 for the whole management API. `check` is static: no provider call, no cost. Live provider tests are not shipped. To take a queue back to its
 built-in chain, use `rollback` with no body on a system queue with no earlier version.
+
+The MCP hub of Vera gets its own key, never the console key: `HUB_MANAGEMENT_KEY_SHA256`
+(SHA-256 of a separate 64-hex value) and `HUB_MANAGEMENT_SCOPES`, also API-container only.
+Use `usage:read,queues:read` for the H1 connector's usage, queue and health routes.
+`projects:read` and `limits:write` are refused for this key (503). The raw value is stored only
+as the encrypted secret of the hub upstream `aib/broker`, never in a file or a message. To
+disable the hub, unset both variables and recreate the API container. The console key stays active.
