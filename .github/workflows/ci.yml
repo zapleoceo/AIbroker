@@ -2,6 +2,9 @@ name: CI
 
 on:
   push:
+    # deploy.yml runs these checks on master. Keep tag pushes enabled.
+    branches-ignore: [master]
+    tags: ['**']
   pull_request:
 
 # Throwaway test-only secrets (never used against real data). TOKEN_SECRET is a

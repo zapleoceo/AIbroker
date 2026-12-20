@@ -424,8 +424,9 @@ results are loaded.
 
 ## Tests & CI
 
-`.github/workflows/ci.yml` runs on every push/PR: a **unit** job on in-memory
-SQLite (the bulk), and an **integration** job against a real `postgres:16`
+`.github/workflows/ci.yml` runs on pull requests, tag pushes and pushes to
+branches other than `master`. It runs **unit** tests on in-memory SQLite
+and **integration** tests against a real `postgres:16`
 service so the Postgres-only paths — selector, reserved-lane, monitor,
 bootstrap — actually execute. `conftest` binds the engine to `DATABASE_URL`
 (NullPool on Postgres so the sync TestClient's event-loop portal doesn't collide

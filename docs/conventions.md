@@ -190,6 +190,7 @@ EOL fixer, YAML syntax, large-file guard, merge-conflict markers,
 `bash scripts/docs_gate.sh [BASE] [HEAD]` (defaults `origin/master` `HEAD`, diff from their merge-base; any `origin/...`
 base is fetched first; `--offline` must be the first argument) approximates the CI docs-check: if anything under `src/`, `infra/`, `services/` or `monitor/` changed and nothing
 under `docs/` did — and no commit message contains `docs-not-needed` — it fails. Run it before
-every push; CI (`docs-check.yml`) stays the authority. It is an approximation, equal to CI only
-for a fast-forward push to `master`; a failed fetch makes it exit 2 ("stale base: fetch failed,
-gate not evaluated") instead of passing. `--offline` skips the fetch and is non-gating.
+every push. GitHub enforces the docs gate in `deploy.yml` on pushes to `master`
+and in `docs-check.yml` on other branches, tags and pull requests. The local diff
+matches the release diff for a fast-forward push from a freshly fetched `master`.
+A failed fetch exits with code 2. `--offline` skips the fetch and is non-gating.

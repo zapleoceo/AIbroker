@@ -6,6 +6,9 @@ name: docs-check
 
 on:
   push:
+    # deploy.yml runs these checks on master. Keep tag pushes enabled.
+    branches-ignore: [master]
+    tags: ['**']
   pull_request:
 
 jobs:
