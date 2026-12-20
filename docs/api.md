@@ -1876,13 +1876,21 @@ sign-ins are separate owner actions.
   `token` to rotate the credential. Use null to clear a cap, quota or account ID.
 - `console_provider_key_test` serves `POST /management/providers/keys/{id}/test`. It runs the
   same provider probe as the legacy page and returns a `ProbeResult` with `verdict` and
-  `http_status`. Paid keys use the provider's usual billing probe if available.
+  `http_status`. Paid keys use the provider's usual billing probe if available. Vivix uses
+  its read-only model entitlement check.
 - `console_provider_key_delete` serves `DELETE /management/providers/keys/{id}` and returns 204.
 
 The API encrypts new provider credentials before saving. Key data and probe results omit
 credential fields and upstream error text. Background quota discovery applies to the
 credential that was tested. Writes and explicit probes are recorded in the audit log.
 `SecretManagementRoute` returns a generic 422 for invalid credential-bearing HTTP bodies.
+
+Vivix uses the `vivix` provider ID. Its catalogue entry has `routing_status: "credential_only"`,
+`default_tier: "paid"`, the `llm:video` scope, and an empty routing model map. A successful key
+test returns `entitled_models`, the model IDs and exact tags enabled for that key. An empty
+`entitled_models` list has verdict `no_models`. The test uses Vivix's authenticated `GET /v1/models`.
+Video generation remains gated on the provider quote and receipt integration.
+[Vivix model entitlement documentation](https://docs.vivix.ai/overview/models).
 
 ### Subscription accounts
 
