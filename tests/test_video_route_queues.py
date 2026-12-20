@@ -197,3 +197,31 @@ async def test_named_video_worker_preserves_media_hold_and_timeout(
         assert result["status"] == "error" and result["error_code"] == "budget_exhausted"
         async with get_session() as db:
             assert await db.scalar(select(func.count()).select_from(BudgetReservationRow)) == 0
+
+
+async def test_catalog_and_configurable_vivix_require_real_runtime(console, video_project):
+    headers, _ = video_project
+    models = (await console.get("/v1/models", headers=headers)).json()["data"]
+    by_id = {model["id"]: model for model in models}
+    assert by_id[MODEL]["video_queue_active"] and by_id[MODEL]["video_queue_eligible"]
+    item = by_id["vivix/vivix-w1"]
+    assert item["video_queue_eligible"] and not item["video_queue_active"]
+    steps = [{"provider": "vivix", "model": "vivix/" + model, "tier": "paid", "timeout_ms": 90000}
+             for model in ("vivix-a1", "vivix-w1")]
+    await activate(console, 1, steps=steps)
+    assert not (await console.get("/v1/queues/video.generate/readiness", headers=headers)).json()["ready"]
+    body = {"provider": "vivix", "inputs": {"jobs": [{"prompt": "demo", "duration": 5}]},
+            "confirm_paid_generation": True}
+    for bad in ({"confirm_paid_generation": False}, {"confirm_paid_generation": 1}, {"inputs": {}}):
+        assert (await console.post(SUBMIT, headers=headers, json={**body, **bad})).status_code == 422
+    assert (await console.post(SUBMIT, headers=headers, json=body)).status_code == 503
+    assert (await console.post(SUBMIT, headers=headers, json=CLIP)).status_code == 422
+    async with get_session() as db:
+        assert await db.scalar(select(func.count()).select_from(DeepJobRow)) == 0
+    steps.append({"provider": "gemini", "tier": "paid", "model": MODEL, "timeout_ms": 90000})
+    await activate(console, 2, steps=steps)
+    accepted = await console.post(SUBMIT, headers=headers, json=CLIP)
+    assert accepted.status_code == 202, accepted.text
+    async with get_session() as db:
+        row = await db.get(DeepJobRow, accepted.json()["job_id"])
+        assert row.request["model"] == MODEL and row.request[VIDEO_ROUTE_FIELD]["version"] == 2

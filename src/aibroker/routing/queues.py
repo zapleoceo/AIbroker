@@ -30,6 +30,7 @@ from aibroker.providers.subscriptions import (
     VIDEO_QUEUE,
     VIDEO_RESERVE,
 )
+from aibroker.providers.vivix import VIVIX_VIDEO_IDS
 from aibroker.routing.chains import chain_for
 
 # Queue name: what callers put in `?queue=`. Lowercase, dots for namespaces (agent.triage).
@@ -167,22 +168,28 @@ def _subscription_step_problems(i: int, s: QueueStep, v: QueueVersion, *, leadin
     return out
 
 
+def video_queue_eligible(provider: str, model: str) -> bool:
+    """Static input and transport support. A paid submission still requires admission."""
+    if provider == "vivix":
+        return model in VIVIX_VIDEO_IDS
+    spec = model_spec(model)
+    return bool(spec and provider == spec.provider == "gemini" and "video" in spec.capabilities
+                and spec.transport == "gemini_video" and spec.input_usd_per_mtok is not None
+                and spec.output_usd_per_mtok is not None)
+
+
 def _video_queue_problems(v: QueueVersion) -> list[str]:
-    # Video goes through the paid, durable Gemini dispatch. A second provider step
-    # or unimplemented control would give misleading results after an ambiguous send.
+    # Only a compatible input can select a step, before creating any paid dispatch.
     out: list[str] = []
-    if len(v.steps) != 1 or v.steps[0].provider != "gemini":
-        out.append("video requires one Gemini step")
-    else:
-        step = v.steps[0]
-        if step.tier != "paid" or not step.model:
-            out.append("video requires a paid Gemini step with an explicit model")
+    seen: set[str] = set()
+    for i, step in enumerate(v.steps, 1):
+        if (step.tier != "paid" or not step.model or step.follow_latest
+                or not video_queue_eligible(step.provider, step.model)):
+            out.append(f"step {i}: video needs a paid, explicit Gemini or Vivix video model")
+        elif step.model in seen:
+            out.append(f"step {i}: duplicate video model")
         else:
-            spec = model_spec(step.model)
-            if (spec is None or spec.provider != "gemini" or "video" not in spec.capabilities
-                    or spec.transport != "gemini_video" or spec.input_usd_per_mtok is None
-                    or spec.output_usd_per_mtok is None):
-                out.append("video model must be a fully qualified Gemini video model with pricing")
+            seen.add(step.model)
     if v.max_concurrency is not None or v.budget_usd_day is not None:
         out.append("video uses the media worker and project/key spend caps, without queue-specific limits")
     if v.json_required or v.data_policy != "personal_ok":
@@ -237,6 +244,8 @@ def problems(v: QueueVersion) -> list[str]:
             out.append(f"step {i}: tier must be free, paid or empty")
         if s.timeout_ms < MIN_STEP_TIMEOUT_MS:
             out.append(f"step {i}: timeout_ms must be >= {MIN_STEP_TIMEOUT_MS}")
+        if v.capability == "video":
+            continue  # provider, tier and model already validated by _video_queue_problems
         if i <= DISTINCT_HEAD and s.provider in seen:
             out.append(f"step {i}: provider {s.provider} is already used by an earlier step")
         seen.append(s.provider)

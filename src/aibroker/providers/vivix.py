@@ -18,6 +18,9 @@ from aibroker.providers.vivix_contract import (
 _WORLD_MODELS = frozenset({"vivix-w1", "vivix-w1-fast", "vivix-w1-ultrafast", "vivix-w1-auto"})
 
 
+VIVIX_VIDEO_IDS = tuple("vivix/" + name for name in sorted(_WORLD_MODELS | {"vivix-a1"}))
+
+
 def _world(model: str) -> bool:
     base = model.split(":", 1)[0]
     if base == "vivix-a1":

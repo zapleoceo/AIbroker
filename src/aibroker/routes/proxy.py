@@ -83,19 +83,27 @@ from aibroker.providers.subscriptions import (
     subscription_model_verified,
     subscription_tools_accepted,
 )
-from aibroker.providers.vivix_inputs import VivixJobRequest
+from aibroker.providers.vivix import VIVIX_VIDEO_IDS
+from aibroker.providers.vivix_inputs import NamedVivixRequest, VivixJobRequest
 from aibroker.routes.jobs_control import idempotency_conflict, known_job_id
 from aibroker.routes.queue_refusal import QUEUE_ABSENT, QUEUES_OFF, QueueRefused
 from aibroker.routing import chain_for, pin_chain_for, scope_for
 from aibroker.routing.chains import TEXT_ONLY_CAPABILITIES, speech_pin_providers
 from aibroker.routing.key_tier import KeyTier, paid_lane
-from aibroker.routing.queues import NAME_RE, NIGHTLY, SUBSCRIPTION_PROVIDERS
+from aibroker.routing.queues import (
+    NAME_RE,
+    NIGHTLY,
+    SUBSCRIPTION_PROVIDERS,
+    QueueVersion,
+    video_queue_eligible,
+)
 from aibroker.services import (
     job_wait,
     route_queues,
     speech_jobs,
     subscription_chain,
     transcription_jobs,
+    vivix_runtime,
 )
 from aibroker.services.deep_jobs import (
     AUDIO_FIELD,
@@ -1212,6 +1220,9 @@ async def queue_readiness(
                          and queue.owner_project_id not in (None, ctx.project.id)):
         return QueueReadiness(queue=name, reason="queue_inactive")
     _require_capability_scope(ctx, scope_for(queue.capability))  # type: ignore[arg-type]
+    if (queue.capability == "video" and all(s.provider == "vivix" for s in queue.steps)
+            and vivix_runtime.get_runtime() is None):
+        return QueueReadiness(queue=name, version=queue.version, reason="vivix_disabled")
     if name == NIGHTLY_QUEUE:
         ready = (queue == NIGHTLY and ctx.has_scope(AGENT_SCOPE)
                  and any(subscription_chain.nightly_allowed(ctx.project, model) for model in NIGHTLY_MODELS))
@@ -1632,7 +1643,7 @@ class VideoJobRequest(BaseModel):
 @router.post("/video/jobs", response_model=JobSubmitResponse,
              status_code=status.HTTP_202_ACCEPTED)
 async def video_submit(
-    body: VideoJobRequest | VivixJobRequest,
+    body: VideoJobRequest | VivixJobRequest | NamedVivixRequest,
     response: Response,
     ctx: ProjectCtx = Depends(require_project),
     idempotency_key: str | None = Header(None, alias="Idempotency-Key"),
@@ -1647,9 +1658,25 @@ async def video_submit(
     A named video queue pins its model and version at admission. Confirm each new
     paid clip explicitly using confirm_paid_generation and an Idempotency-Key."""
     _require_capability_scope(ctx, scope_for("video"))
+    if isinstance(body, NamedVivixRequest):
+        if not queue or body.confirm_paid_generation is not True or body.workflow == VIDEO_MCP_WORKFLOW:
+            raise HTTPException(422, "A named Vivix job requires a queue and explicit paid confirmation")
+        if not idempotency_key:
+            raise HTTPException(400, "Vivix requires Idempotency-Key")
+        _validate_video_key(idempotency_key)
+        client_payload = {"queue": queue, **body.model_dump()}
+        digest = keyed_payload_hash(ctx.project.id, "video", client_payload)
+        job_id = await known_job_id(ctx.project.id, idempotency_key, digest)
+        if job_id is not None:
+            response.headers["Idempotent-Replay"] = "true"
+        else:
+            version = await _named_video_version(ctx, queue)
+            job_id = await _named_vivix(ctx, body, version, idempotency_key, client_payload)
+        response.headers[REQUEST_ID_HEADER] = job_request_id(job_id)
+        return JobSubmitResponse(job_id=job_id, poll_url=f"/v1/jobs/{job_id}", poll_after_s=10)
     if isinstance(body, VivixJobRequest):
         if queue is not None:
-            raise HTTPException(400, "Named video queues serve Gemini clips")
+            raise HTTPException(400, "The named video queue chooses the Vivix model")
         if not idempotency_key:
             raise HTTPException(400, "Vivix requires Idempotency-Key")
         try:
@@ -1734,6 +1761,16 @@ async def _submit_named_video(
     if (known := await known_job_id(ctx.project.id, key, phash)) is not None:
         response.headers["Idempotent-Replay"] = "true"
         return known
+    version = await _named_video_version(ctx, name)
+    step = next((s for s in version.steps if s.provider == "gemini"), None)
+    if step is None:
+        raise HTTPException(422, "No compatible Gemini prompt step; Vivix requires provider and typed inputs")
+    snapshot = {"queue": name, "version": version.version, "timeout_ms": step.timeout_ms}
+    return await _enqueue_keyed_video(ctx, payload, step.model, body.workflow, key, response,
+                                      snapshot=snapshot, client_payload=client_payload)
+
+
+async def _named_video_version(ctx: ProjectCtx, name: str) -> QueueVersion:
     if not get_settings().ROUTE_QUEUES_ENABLED:
         raise QueueRefused(503, "route queues are switched off", QUEUES_OFF)
     try:
@@ -1744,10 +1781,31 @@ async def _submit_named_video(
         raise QueueRefused(404, f"unknown route queue {name!r}", QUEUE_ABSENT)
     if version.capability != "video":
         raise HTTPException(400, f"queue {name!r} does not serve video")
-    step = version.steps[0]  # The version was validated when it was loaded.
-    snapshot = {"queue": name, "version": version.version, "timeout_ms": step.timeout_ms}
-    return await _enqueue_keyed_video(ctx, payload, step.model, body.workflow, key, response,
-                                      snapshot=snapshot, client_payload=client_payload)
+    return version
+
+
+async def _named_vivix(ctx: ProjectCtx, body: NamedVivixRequest, version: QueueVersion,
+                       key: str, client_payload: dict[str, Any]) -> int:
+    # Compatibility is established without network activity. From authorization onwards the
+    # selected model is final, even when the provider's outcome is unknown.
+    for step in version.steps:
+        if step.provider != "vivix" or not step.model:
+            continue
+        try:
+            request = VivixJobRequest(provider="vivix", model=step.model.split("/", 1)[1],
+                                      inputs=body.inputs, workflow=body.workflow)
+        except ValueError:
+            continue
+        snapshot = {"queue": version.name, "version": version.version, "timeout_ms": step.timeout_ms}
+        try:
+            return await submit_vivix(ctx.project, request, key, snapshot=snapshot, client_payload=client_payload)
+        except VivixDisabled as exc:
+            raise HTTPException(503, str(exc)) from exc
+        except IdempotencyConflict as exc:
+            raise HTTPException(409, "Idempotency-Key conflict") from exc
+        except ValueError as exc:
+            raise HTTPException(400, "Vivix admission refused") from exc
+    raise HTTPException(422, "No compatible Vivix step for these inputs")
 
 
 async def _enqueue_keyed_video(
@@ -1950,7 +2008,7 @@ async def usage_endpoint(
 
 @router.get("/models", response_model=ModelsResponse)
 async def list_models(ctx: ProjectCtx = Depends(require_project)) -> ModelsResponse:
-    """Every model a caller can pin via `model` (any authenticated project key).
+    """Model pins and typed video queue options, including disabled Vivix entries.
 
     Built from the provider registry — see providers/catalog.py. Pin either an
     `id` (`gemini/gemini-2.5-flash`) or a bare `name` (`gpt-oss-120b`); a name
@@ -1958,5 +2016,15 @@ async def list_models(ctx: ProjectCtx = Depends(require_project)) -> ModelsRespo
     then fixed provider rank)."""
     auth_available = (await codex_auth_available()
                       if get_settings().AGENT_SUBSCRIPTION_CODEX_ENABLED else False)
-    return ModelsResponse(data=catalog.listing(
-        ctx.project.id, codex_auth_available=auth_available))
+    data = catalog.listing(ctx.project.id, codex_auth_available=auth_available)
+    for record in data:
+        if record.get("owned_by") == "gemini" and video_queue_eligible("gemini", str(record["id"])):
+            record.update(video_queue_eligible=True, video_queue_active=True)
+    enabled = vivix_runtime.get_runtime() is not None
+    for model in VIVIX_VIDEO_IDS:
+        data.append({"id": model, "name": model.split("/", 1)[1], "object": "model", "source": "broker",
+                     "owned_by": "vivix", "billing_type": "api", "available": enabled,
+                     "capabilities": ["video"], "output_modalities": ["video"], "price": {"kind": "unknown"},
+                     "video_queue_eligible": True, "video_queue_active": enabled, "supports_tools": False,
+                     "also_served_by": [], "modalities": ["text", "image", "audio", "video"]})
+    return ModelsResponse(data=data)

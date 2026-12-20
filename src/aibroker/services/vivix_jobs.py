@@ -15,8 +15,10 @@ from aibroker.providers.vivix_inputs import VivixJobRequest
 from aibroker.providers.vivix_media import validate_media
 from aibroker.services import vivix_runtime
 from aibroker.services.deep_jobs import (
+    VIDEO_ROUTE_FIELD,
     _finish,
     build_request,
+    keyed_payload_hash,
     payload_hash,
     replayed_job_id,
     submit_job_ex,
@@ -34,14 +36,17 @@ class VivixDisabled(VideoRejected):
     pass
 
 
-async def submit(project: ProjectRow, request: VivixJobRequest, idempotency_key: str) -> int:
+async def submit(project: ProjectRow, request: VivixJobRequest, idempotency_key: str, *,
+                 snapshot: dict | None = None, client_payload: dict | None = None) -> int:
     runtime = vivix_runtime.get_runtime()
     if runtime is None:
         raise VivixDisabled("Vivix disabled: verified account, pricing and activation are required")
     payload = build_request(messages=[], model=request.model, max_tokens=0, temperature=0,
                             response_format=None, workflow=request.workflow,
                             extra={VIVIX_FIELD: request.inputs})
-    replay = await replayed_job_id(project.id, idempotency_key, payload_hash(project.id, "video", payload))
+    digest = (keyed_payload_hash(project.id, "video", client_payload) if client_payload is not None
+              else payload_hash(project.id, "video", payload))
+    replay = await replayed_job_id(project.id, idempotency_key, digest)
     if replay is not None:
         return replay
     auth = await runtime.authorize(project, request.model, request.inputs)
@@ -53,7 +58,9 @@ async def submit(project: ProjectRow, request: VivixJobRequest, idempotency_key:
     outcome = await submit_job_ex(project=project, capability="video", messages=[],
                                   model=request.model, max_tokens=0, temperature=0,
                                   response_format=None, workflow=request.workflow,
-                                  extra={VIVIX_FIELD: request.inputs}, idempotency_key=idempotency_key,
+                                  extra={VIVIX_FIELD: request.inputs, **({VIDEO_ROUTE_FIELD: snapshot} if snapshot else {})},
+                                  idempotency_key=idempotency_key, keyed_admission=snapshot is not None,
+                                  idempotency_payload=client_payload,
                                   charge_request=True)
     return outcome.job_id
 
@@ -124,6 +131,11 @@ async def execute(row: DeepJobRow, project: ProjectRow) -> None:
             snapshot = await store.load(str(row.id), str(project.id))
         if row.cancel_requested:
             snapshot = await service.cancel(job_id=snapshot.id, project_id=snapshot.project_id)
+        route = row.request.get(VIDEO_ROUTE_FIELD)
+        if (route and snapshot.body["state"] == "prepared"
+                and datetime.now(UTC).replace(tzinfo=None) >= row.created_at + timedelta(milliseconds=route["timeout_ms"])):
+            await service.cancel(job_id=snapshot.id, project_id=snapshot.project_id)
+            raise VideoRejected("Vivix queue deadline elapsed before dispatch")
         if snapshot.body["state"] in {"prepared", "submitted"}:
             if not await project_enabled(project.id):   # authorize/prepare may have been slow
                 raise ProjectDisabled(PROJECT_DISABLED)
@@ -157,7 +169,13 @@ async def execute(row: DeepJobRow, project: ProjectRow) -> None:
                       expect_started_at=row.started_at)
     elif state == "settled":
         success = snapshot.body.get("provider_status") == "succeeded"
+        metadata = {}
+        if success and route:
+            chosen = {"provider": "vivix", "model": "vivix/" + snapshot.body["model"]}
+            metadata["route"] = {"queue": route["queue"], "version": route["version"], "chosen": chosen,
+                                 "steps": [{**chosen, "outcome": "ok", "ms": None}]}
         await _finish(row.id, status="done" if success else "error", result_meta={
+            **metadata,
             "provider": "vivix", "model": snapshot.body["model"],
             "video_url": snapshot.body.get("url"), "mime_type": "video/mp4",
             "cost_usd": float(snapshot.settled_usd), "request_id": snapshot.body.get("usage_id"),

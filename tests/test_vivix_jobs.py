@@ -185,3 +185,37 @@ async def test_replay_that_misses_the_bridge_lookup_is_not_charged(runtime, monk
     async with get_session() as session:
         project = await session.get(ProjectRow, pid)
         assert project.total_requests_used == 1
+
+
+@pytest.mark.parametrize("unknown", [False, True])
+async def test_named_vivix_pins_first_compatible_and_never_redispatches(runtime, monkeypatch, unknown):
+    from aibroker.config import get_settings
+    from aibroker.routing.queues import QueueStep, QueueVersion
+    from aibroker.services import route_queues
+    from tests.test_video_service import MODEL as GEMINI
+
+    monkeypatch.setattr(get_settings(), "ROUTE_QUEUES_ENABLED", True)
+    if unknown:
+        runtime.transport = transport(runtime.calls, post="timeout")
+    steps = (QueueStep("vivix", "vivix/vivix-a1", "paid"), QueueStep("gemini", GEMINI, "paid"),
+             QueueStep("vivix", "vivix/vivix-w1", "paid"), QueueStep("vivix", "vivix/vivix-w1-fast", "paid"))
+    version = QueueVersion("video.generate", 3, "video", steps, 240000)
+    monkeypatch.setattr(route_queues, "resolve", AsyncMock(return_value=version))
+    key, _ = await _make_project(["llm:video"])
+    headers = {"X-Project-Key": key, "Idempotency-Key": "mock-queue"}
+    body = {"provider": "vivix", "inputs": INPUTS, "confirm_paid_generation": True}
+    path = "/v1/video/jobs?queue=video.generate"
+    response = client.post(path, headers=headers, json=body)
+    assert response.status_code == 202, response.text
+    job_id = response.json()["job_id"]
+    monkeypatch.setattr(route_queues, "resolve", AsyncMock(return_value=None))
+    assert client.post(path, headers=headers, json=body).json()["job_id"] == job_id
+    await tick(job_id)
+    last = await tick(job_id)
+    if unknown:
+        assert last.status == "error" and runtime.calls == ["GET", "POST"]
+    else:
+        assert last.status == "done" and runtime.calls == ["GET", "POST", "GET"]
+        data = client.get(f"/v1/jobs/{job_id}", headers=headers).json()
+        assert data["route"]["chosen"]["model"] == "vivix/vivix-w1"
+        assert data["route"]["version"] == 3
