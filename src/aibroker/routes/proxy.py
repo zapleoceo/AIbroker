@@ -933,13 +933,18 @@ def _require_agent_read_access(ctx: ProjectCtx, row: Any) -> None:
     # Speech audio and receipt status are only served by the scoped no-store routes.
     if row.capability == "speech":
         raise HTTPException(404, "job not found")
-    client = row.request.get("client_job") or {}
-    if row.request.get("queue") == VIDEO_QUEUE or client.get("confirm_video_model") is True:
+    request = row.request or {}
+    client = request.get("client_job") or {}
+    if request.get("queue") == VIDEO_QUEUE or client.get("confirm_video_model") is True:
         if (not ctx.has_scope(AGENT_SCOPE) or not ctx.has_scope("llm:vision")
                 or subscription_chain.video_problem(ctx.project)):
             raise HTTPException(403, "video.recognize is not available to this project")
-        if row.capability == "vision":
-            return
+        if client.get("confirm_video_model") is True:
+            problem = policy_violation(ctx.project.id, request.get("model"),
+                                       request.get("account_id", ""), row.capability, queue=VIDEO_QUEUE)
+            if problem:
+                raise AgentPolicyViolation(problem)
+        return
     if not row.capability.startswith("agent:"):
         return
     if not ctx.has_scope(AGENT_SCOPE):
@@ -947,8 +952,7 @@ def _require_agent_read_access(ctx: ProjectCtx, row: Any) -> None:
     if not project_allowed(ctx.project.id):
         raise AgentProjectNotAllowed(ctx.project.id)
     violation = policy_violation(ctx.project.id, row.request.get("model"),
-                                 row.request.get("account_id", ""), row.capability,
-                                 queue=VIDEO_QUEUE if client.get("confirm_video_model") is True else None)
+                                 row.request.get("account_id", ""), row.capability)
     if violation:
         raise AgentPolicyViolation(violation)
 
