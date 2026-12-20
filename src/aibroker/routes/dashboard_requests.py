@@ -393,7 +393,8 @@ class RequestFilter:
         return cols, joins
 
     def sql(self, since: datetime | None = None,
-            dialect: str = "postgresql", *, paged: bool = True) -> tuple[str, dict[str, Any]]:
+            dialect: str = "postgresql", *, paged: bool = True,
+            include_queue: bool = False) -> tuple[str, dict[str, Any]]:
         """The CTE chain up to (and including) the filtered, ordered page
         window `pg`; `take` / `offset` are bound by the caller. `since` keeps
         only requests that started at or after it (see _SLICES)."""
@@ -403,12 +404,16 @@ class RequestFilter:
             extra = f", MAX(CASE WHEN {hit} THEN 1 ELSE 0 END) AS prov_hit"
             p.update({k: v for k, v in (("prov", self.provider), ("mod", self.model)) if v})
         grouped = _GROUPED.format(extra=extra, where=_where(uc), gk=_GK)
+        job_cols = _JOB_COLS
+        if include_queue:
+            job_cols += (", json_extract(j.request, '$.queue') AS route_queue" if dialect == "sqlite"
+                         else ", j.request ->> 'queue' AS route_queue")
         prov_cols = ", g.prov_hit" if hit else ""
         joined = (
             "SELECT g.gk, g.first_id, g.last_id, g.ok_id, g.tries, g.first_at, "
             "g.project_id, g.capability, g.workflow, g.cost_usd, g.tokens_in, "
             "g.tokens_out, g.cache_read_tokens, g.cache_write_tokens, g.latency_ms"
-            f"{prov_cols}, {_JOB_COLS}, {_AGENT_NONE} FROM g "
+            f"{prov_cols}, {job_cols}, {_AGENT_NONE} FROM g "
             f"LEFT JOIN deep_jobs j ON g.gk = {_JOB_GK}"
         )
         jc = self._job_conditions(since)
@@ -421,7 +426,7 @@ class RequestFilter:
                 "j.capability, NULL, 0.0, COALESCE(ar.usage_input_tokens, 0), "
                 "COALESCE(ar.usage_output_tokens, 0), COALESCE(ar.usage_cache_read_tokens, 0), "
                 f"0, CASE WHEN {_AGENT_LIKE} THEN COALESCE({_DURATION_SQL.get(dialect, '0')}, 0) "
-                f"ELSE 0 END{hit_col}, {_JOB_COLS}, {_AGENT_COLS} "
+                f"ELSE 0 END{hit_col}, {job_cols}, {_AGENT_COLS} "
                 f"FROM deep_jobs j LEFT JOIN agent_runs ar ON ar.run_id = j.id {_where(conds)}"
             )
         oc, op = self._outer_conditions(since)

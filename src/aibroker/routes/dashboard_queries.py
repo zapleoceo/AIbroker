@@ -215,7 +215,7 @@ def _top_names(per_model: dict[str, list[float]], n: int) -> list[str]:
 
 
 async def usage_by_model_series(start: datetime, end: datetime, bucket: str,
-                                top: int = 6) -> dict[str, Any]:
+                                top: int = 6, *, include_activity: bool = False) -> dict[str, Any]:
     """Stacked-chart data: per bucket, the top-N models + 'other', for both the
     spend and the calls view (the free lanes cost $0, so spend alone is blank)."""
     dialect = await _dialect()
@@ -224,6 +224,7 @@ async def usage_by_model_series(start: datetime, end: datetime, bucket: str,
     async with get_session() as s:
         rows = (await s.execute(text(
             f"SELECT {expr} AS b, COALESCE(model, provider) AS m, "
+            "SUM(CASE WHEN status = 'ok' THEN 0 ELSE 1 END) AS errors, "
             "COUNT(*) AS calls, COALESCE(SUM(cost_usd), 0) AS spend "
             f"FROM usage_log {_where(conds)} GROUP BY b, m"), p)).all()
     buckets = bucket_starts(start, end, bucket)
@@ -236,6 +237,8 @@ async def usage_by_model_series(start: datetime, end: datetime, bucket: str,
         for metric, val in (("spend", float(r.spend)), ("calls", float(r.calls))):
             metrics[metric].setdefault(r.m, [0.0] * len(buckets))[i] += val
     out: dict[str, Any] = {"buckets": [b.isoformat() + "Z" for b in buckets]}
+    if include_activity:
+        out["activity"] = [(_dt(r.b), r.m, int(r.calls), int(r.errors)) for r in rows]
     for metric, per_model in metrics.items():
         names = _top_names(per_model, top)
         series = [per_model[m] for m in names]
