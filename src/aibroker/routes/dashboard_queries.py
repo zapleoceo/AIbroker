@@ -550,8 +550,11 @@ async def job_overview() -> dict[str, Any]:
 
 
 async def audit_page(*, before_id: int | None, actor: str | None,
-                     action: str | None) -> tuple[list[dict[str, Any]], bool]:
-    q = select(AuditLogRow).order_by(AuditLogRow.id.desc()).limit(AUDIT_PAGE_SIZE + 1)
+                     action: str | None, with_details: bool = True) -> tuple[list[dict[str, Any]], bool]:
+    columns = [AuditLogRow.id, AuditLogRow.actor, AuditLogRow.action, AuditLogRow.target, AuditLogRow.created_at]
+    if with_details:
+        columns += [AuditLogRow.metadata_.label("metadata"), AuditLogRow.ip]
+    q = select(*columns).order_by(AuditLogRow.id.desc()).limit(AUDIT_PAGE_SIZE + 1)
     if before_id is not None:
         q = q.where(AuditLogRow.id < before_id)
     if actor:
@@ -560,8 +563,9 @@ async def audit_page(*, before_id: int | None, actor: str | None,
         like = action.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
         q = q.where(AuditLogRow.action.like(like, escape="\\"))
     async with get_session() as s:
-        rows = list((await s.execute(q)).scalars().all())
-    out = [{"id": r.id, "actor": r.actor, "action": r.action, "target": r.target,
-            "metadata": r.metadata_ or {}, "ip": r.ip, "created_at": r.created_at}
-           for r in rows[:AUDIT_PAGE_SIZE]]
+        rows = (await s.execute(q)).mappings().all()
+    out = [dict(r) for r in rows[:AUDIT_PAGE_SIZE]]
+    if with_details:
+        for item in out:
+            item["metadata"] = item["metadata"] or {}
     return out, len(rows) > AUDIT_PAGE_SIZE

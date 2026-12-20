@@ -17,7 +17,7 @@ from aibroker.services.project_limits import LimitsPatch, management_projects, u
 from aibroker.services.project_usage import default_range
 
 router = APIRouter(prefix="/management", include_in_schema=False)
-_SCOPES = {"projects:read", "limits:write", "usage:read", "queues:read", "queues:write"}
+_SCOPES = {"projects:read", "limits:write", "usage:read", "queues:read", "queues:write", "observability:read"}
 _SCOPES.add("projects:manage")
 
 

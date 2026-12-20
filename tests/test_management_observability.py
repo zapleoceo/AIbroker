@@ -1,0 +1,155 @@
+"""Console observability over isolated test DB rows."""
+from __future__ import annotations
+
+import csv
+import hashlib
+import io
+from datetime import datetime, timedelta
+from decimal import Decimal
+
+import httpx
+import pytest
+
+from aibroker.config import get_settings
+from aibroker.db import get_session
+from aibroker.db.vivix_models import VivixJobRow
+from aibroker.main import app
+from aibroker.routes.dashboard_queries import AUDIT_PAGE_SIZE
+from aibroker.routes.dashboard_requests import REQUEST_PAGE_SIZE
+from tests import dash_seed as ds
+
+_PRIVATE = "PRIVATE_TEST_PAYLOAD"
+_KEY = "1" * 64
+
+
+@pytest.fixture
+async def observation(monkeypatch):
+    settings = get_settings()
+    monkeypatch.setattr(settings, "CONSOLE_MANAGEMENT_KEY_SHA256", hashlib.sha256(_KEY.encode()).hexdigest())
+    monkeypatch.setattr(settings, "CONSOLE_MANAGEMENT_SCOPES", "observability:read")
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="https://test",
+                                 headers={"X-Console-Key": _KEY}) as client:
+        yield client
+
+
+async def test_observability_requires_its_own_server_scope(observation, monkeypatch):
+    settings = get_settings()
+    paths = ("requests", "requests/123", "requests.csv", "requests/queue", "audit", "holds", "settings")
+    observation.headers.pop("X-Console-Key")
+    for path in paths:
+        assert (await observation.get(f"/management/{path}")).status_code == 401
+        assert (await observation.get(f"/management/{path}", headers={"X-Admin-Key": settings.ADMIN_KEY},
+                                      cookies=ds.cookies())).status_code == 401
+    observation.headers["X-Console-Key"] = _KEY
+    assert (await observation.get("/management/projects")).status_code == 403
+    assert (await observation.get("/management/queues")).status_code == 403
+    monkeypatch.setattr(settings, "CONSOLE_MANAGEMENT_SCOPES", "projects:read,queues:read")
+    for path in paths:
+        assert (await observation.get(f"/management/{path}")).status_code == 403
+    monkeypatch.setattr(settings, "CONSOLE_MANAGEMENT_KEY_SHA256", "")
+    assert (await observation.get("/management/requests")).status_code == 503
+
+
+async def test_requests_detail_csv_and_queue_share_live_db_values(observation):
+    async with get_session() as db:
+        db.add_all([ds.project(1, "=SUM(1)"), ds.key(1, label="source", token_encrypted=_PRIVATE)])
+        await db.flush()
+        db.add_all([
+            ds.job(10, status="error", minutes_ago=40, started_at=ds.now() - timedelta(minutes=39),
+                   completed_at=ds.now(), labels={"run_id": "batch-1"},
+                   request={"messages": [{"role": "user", "content": _PRIVATE}]},
+                   result_meta={"key_tier": "paid", "raw": _PRIVATE}, result_text=_PRIVATE, error_message=_PRIVATE),
+            ds.job(11, minutes_ago=50, request={"text": _PRIVATE}),
+            ds.usage(101, provider="groq", api_key_id=None, request_id="job-10", status="error", cost=0.1,
+                     error_kind="TimeoutError", http_status=429),
+            ds.usage(102, request_id="job-10", status="error", cost=0.2, cache_read=10, error_kind=f"response {_PRIVATE}"),
+            ds.usage(103, request_id=None),
+        ])
+
+    filters = {"range": "all", "type": "job", "provider": "groq", "label": "run_id:batch-1"}
+    response = await observation.get("/management/requests", params=filters)
+    assert response.status_code == 200 and response.headers["cache-control"] == "no-store"
+    assert _PRIVATE not in response.text
+    result = response.json()
+    assert result["next_page"] is None and len(result["items"]) == 1
+    summary = result["items"][0]
+    assert (summary["ref"], summary["kind"], summary["state"]) == ("job-10", "job", "failed")
+    assert (summary["tries"], summary["cost_usd"], summary["cache_read_tokens"]) == (2, pytest.approx(0.3), 10)
+    assert summary["created_at"].endswith("Z")
+
+    reply = await observation.get("/management/requests/job-10")
+    assert reply.status_code == 200 and _PRIVATE not in reply.text
+    detail = reply.json()
+    assert detail["summary"] == summary and detail["job"]["key_tier"] == "paid"
+    assert [a["error_kind"] for a in detail["attempts"]] == ["TimeoutError", "provider_error"]
+    assert detail["attempts"][0]["http_status"] == 429
+    assert detail["attempts"][1]["key_label"] == "source"
+    assert (await observation.get("/management/requests/103")).json()["summary"]["request_id"] == "u-103"
+    assert (await observation.get("/management/requests/job-99")).status_code == 404
+    assert (await observation.get("/management/requests/job-9223372036854775808")).status_code == 422
+
+    export = await observation.get("/management/requests.csv", params=filters)
+    assert export.headers["cache-control"] == "no-store" and export.headers["content-type"].startswith("text/csv")
+    assert _PRIVATE not in export.text
+    (export_row,) = csv.DictReader(io.StringIO(export.text))
+    assert set(export_row) == set(summary)
+    assert (export_row["ref"], export_row["project"]) == (summary["ref"], "'=SUM(1)")
+
+    queue = (await observation.get("/management/requests/queue")).json()
+    assert queue["by_status"] == {"error": 1, "pending": 1}
+    assert queue["stuck_pending"] and queue["failed_24h"] == 1
+    assert queue["oldest_pending"].endswith("Z") and queue["oldest_running"] is None
+
+
+async def test_request_filters_and_pagination(observation):
+    async with get_session() as db:
+        db.add_all([ds.project(), ds.key()])
+        await db.flush()
+        db.add_all([ds.usage(n, request_id=f"req-{n}", at=datetime(2026, 12, 19, 20, 0))
+                    for n in range(1, REQUEST_PAGE_SIZE + 2)])
+
+    params = {"from": "2026-12-20", "to": "2026-12-20", "tz": "Asia/Ho_Chi_Minh"}
+    first = (await observation.get("/management/requests", params=params)).json()
+    assert len(first["items"]) == REQUEST_PAGE_SIZE and first["next_page"] == 1
+    second = (await observation.get("/management/requests", params={**params, "page": first["next_page"]})).json()
+    assert len(second["items"]) == 1 and second["next_page"] is None
+    assert second["items"][0]["ref"] not in {row["ref"] for row in first["items"]}
+    assert (await observation.get("/management/requests", params={**params, "tz": "UTC"})).json()["items"] == []
+    for bad in ({"from": "invalid"}, {"to": "9999-12-31"}, {"q": "9223372036854775808"},
+                {"project": "9223372036854775808"}):
+        assert (await observation.get("/management/requests", params=bad)).status_code == 422
+
+
+async def test_audit_holds_and_settings_have_explicit_safe_projections(observation):
+    async with get_session() as db:
+        db.add_all([ds.project(), ds.key()])
+        await db.flush()
+        db.add_all([ds.audit_row(n, action="key.edit", target="gemini/sk-consoleDashboard98765",
+                                 metadata={"private": _PRIVATE}) for n in range(1, AUDIT_PAGE_SIZE + 2)])
+        db.add(ds.audit_row(AUDIT_PAGE_SIZE + 5, actor="other"))
+        db.add(VivixJobRow(id="42", project_id="1", account_id="test", api_key_id=1, version=1,
+                           reserved_usd=Decimal("1.2345"), settled_usd=Decimal("0"),
+                           body={"state": "unknown", "task_id": _PRIVATE, "model": "vivix/video"}))
+
+    params = {"action": "key.", "actor": "dashboard"}
+    response = await observation.get("/management/audit", params=params)
+    assert response.status_code == 200 and response.headers["cache-control"] == "no-store"
+    first = response.json()
+    assert len(first["items"]) == AUDIT_PAGE_SIZE and first["next_before"] == 2
+    assert set(first["items"][0]) == {"id", "actor", "action", "target", "created_at"}
+    assert "sk-consoleDashboard" not in response.text and _PRIVATE not in response.text
+    second = (await observation.get("/management/audit", params={**params, "before": first["next_before"]})).json()
+    assert [row["id"] for row in second["items"]] == [1] and second["next_before"] is None
+
+    response = await observation.get("/management/holds", params={"project": 1, "kind": "vivix", "aged": True})
+    assert response.status_code == 200 and _PRIVATE not in response.text
+    page = response.json()
+    (hold,) = page["items"]
+    assert hold["ref"] == "vivix-42" and hold["undetermined"] and hold["aged"]
+    assert "provider_ref" not in hold and Decimal(hold["amount"]) == Decimal(page["total_amount"]) == Decimal("1.2345")
+    assert (await observation.get("/management/holds", params={"project": 2})).json()["items"] == []
+
+    settings = (await observation.get("/management/settings", params={"tz": "Asia/Ho_Chi_Minh"})).json()
+    assert settings["time_zone"] == "Asia/Ho_Chi_Minh"
+    assert set(settings) == {"version", "global_daily_cap_usd", "usage_retention_days",
+                             "public_host", "time_zone", "scopes"}
