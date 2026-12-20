@@ -111,6 +111,11 @@ def subscription_model_verified(model: str) -> bool:
     return model in _catalog()[1]
 
 
+def verified_subscription_ids() -> frozenset[str]:
+    """All model pins admitted by the existing exact subscription verification."""
+    return _catalog()[1]
+
+
 _TOOL_SETTINGS = {"codex-sub": "CODEX", "claude-sub": "CLAUDE"}
 
 

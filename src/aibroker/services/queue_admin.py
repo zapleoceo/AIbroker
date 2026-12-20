@@ -42,6 +42,7 @@ class StepIn(BaseModel):
     model: str | None = Field(default=None, max_length=120)
     tier: Literal["free", "paid"] | None = None
     timeout_ms: int = Field(default=60_000, gt=0, le=3_600_000)
+    follow_latest: bool = False
 
 
 class VersionIn(BaseModel):
@@ -59,7 +60,8 @@ class VersionIn(BaseModel):
 
 
 def _steps_json(steps: list[StepIn]) -> list[dict[str, Any]]:
-    return [{k: v for k, v in s.model_dump().items() if v is not None} for s in steps]
+    return [{k: v for k, v in s.model_dump().items()
+             if v is not None and (k != "follow_latest" or v)} for s in steps]
 
 
 def _candidate(name: str, kind: str, v: RouteQueueVersionRow | VersionIn, version: int) -> QueueVersion:
