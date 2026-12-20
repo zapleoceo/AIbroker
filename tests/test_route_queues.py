@@ -549,6 +549,35 @@ async def test_slot_wait_and_walk_share_one_deadline(monkeypatch):
     assert "left" not in seen and trace[-1]["outcome"] == "queue_busy"
 
 
+async def test_slot_granted_after_deadline_never_starts_the_walk(monkeypatch):
+    from unittest.mock import AsyncMock
+
+    from aibroker.services import job_queue
+
+    now = 4.0
+
+    async def slow_slot_grant(*args):
+        nonlocal now
+        now = 6.0
+        return True
+
+    clock = SimpleNamespace(monotonic=lambda: now)
+    run_chat = AsyncMock()
+    release = AsyncMock()
+    monkeypatch.setattr(job_queue, "time", clock)
+    monkeypatch.setattr(route_queues, "time", clock)
+    monkeypatch.setattr(route_queues, "_try_take", slow_slot_grant)
+    monkeypatch.setattr(route_queues, "_give_back", release)
+    monkeypatch.setattr(job_queue, "run_chat", run_chat)
+    trace = []
+    assert await job_queue._walk_on_queue(
+        _office(max_concurrency=1), trace, deadline_at=5.0, project=PROJECT,
+    ) is None
+    run_chat.assert_not_awaited()
+    release.assert_awaited_once()
+    assert trace[-1]["outcome"] == "deadline"
+
+
 def test_a_queue_may_have_six_steps_but_not_seven():
     six = ("groq", "gemini", "cerebras", "sambanova", "openrouter", "cloudflare")
     steps = tuple(QueueStep(p, timeout_ms=500) for p in six)

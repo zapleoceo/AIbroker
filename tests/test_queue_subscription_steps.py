@@ -174,6 +174,7 @@ async def test_api_fallback_respects_tiers_budget_and_original_deadline(
         row.created_at = datetime.now(UTC).replace(tzinfo=None) - timedelta(seconds=56)
     calls = []
     async with get_session() as s:
+        on_postgres = s.get_bind().dialect.name == "postgresql"
         project = await s.get(ProjectRow, PID)
         project.daily_cost_cap_usd = 0.001 if case == "capped" else 1.0
         for tier in ("free", "paid") if case == "free" else ("paid",):
@@ -190,8 +191,7 @@ async def test_api_fallback_respects_tiers_budget_and_original_deadline(
         }
 
     async def pick_fixture_key(provider, scope, *, require_tier, **kwargs):
-        # The production selector uses PostgreSQL SQL. Keep live budget admission
-        # and usage settlement enabled on both test databases.
+        # Only SQLite substitutes the PostgreSQL selector.
         async with get_session() as s:
             return await s.scalar(select(ApiKeyRow).where(
                 ApiKeyRow.provider == provider, ApiKeyRow.tier == require_tier,
@@ -199,7 +199,8 @@ async def test_api_fallback_respects_tiers_budget_and_original_deadline(
 
     monkeypatch.setattr(job_queue, "_job_queue_version", AsyncMock(return_value=(_office(), None)))
     monkeypatch.setattr(job_queue, "alert", AsyncMock())
-    monkeypatch.setattr(llm_service, "pick_and_reserve", pick_fixture_key)
+    if not on_postgres:
+        monkeypatch.setattr(llm_service, "pick_and_reserve", pick_fixture_key)
     monkeypatch.setattr(llm_service, "call_llm", call)
     monkeypatch.setattr(llm_service, "estimate_llm_cost", lambda *args: 0.01)
     monkeypatch.setattr("aibroker.services.attempt.decrypt", lambda tier: tier)
@@ -217,5 +218,13 @@ async def test_api_fallback_respects_tiers_budget_and_original_deadline(
                 UsageLogRow.project_id == PID, UsageLogRow.cost_usd > 0
             )
         )).all())
+        if on_postgres and case in ("free", "paid", "expired"):
+            selected_tiers = set((await s.scalars(
+                select(ApiKeyRow.tier).where(ApiKeyRow.last_used_at.is_not(None))
+            )).all())
+            assert selected_tiers == set(expected_calls)
+        if on_postgres and case == "paid":
+            paid = await s.scalar(select(ApiKeyRow).where(ApiKeyRow.tier == "paid"))
+            assert paid.daily_cost_used_usd == pytest.approx(0.01)
     assert calls == expected_calls
     assert project_costs == ([0.01] if case == "paid" else [])

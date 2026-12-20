@@ -624,7 +624,10 @@ async def _walk_on_queue(queue, trace: list[dict[str, Any]], *,
         deadline_at = time.monotonic() + queue.deadline_ms / 1000
     async with route_queues.queue_slot(queue, deadline_at) as slot:
         if slot:
-            return await run_chat(queue=queue, trace=trace, deadline_at=deadline_at, **chat)
+            if time.monotonic() < deadline_at:
+                return await run_chat(queue=queue, trace=trace, deadline_at=deadline_at, **chat)
+            trace.append({"provider": None, "model": None, "ms": 0, "outcome": "deadline"})
+            return None
     trace.append({"provider": None, "model": None, "ms": 0, "outcome": "queue_busy"})
     return None
 
