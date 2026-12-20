@@ -632,7 +632,11 @@ or absent project and model configuration return `ready: false` with a reason.
 This check reads configuration only. It creates no job, calls no provider, and measures neither
 account quota nor queue load.
 The `queue_readiness` handler returns `QueueReadiness` and uses
-`subscription_chain.route_configured` for each configured subscription model.
+`subscription_chain.route_configured` to check whether at least one subscription step is
+available to the project. A queue with a configured primary can report ready while a reserve
+is disabled or unverified. The dispatcher applies each account's billing gate and skips
+unavailable steps before continuing the queue.
+
 - The queue name is stored in the job request (`request.queue`) and is part of the payload hash
   for queue jobs only, so capability jobs keep their hashes.
 - The worker reads the queue fresh before the walk and runs the version active now. A retired or unknown queue fails the job (`unknown route queue`). The queue wait counts against `deadline_ms`; with no

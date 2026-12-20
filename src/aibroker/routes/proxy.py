@@ -1165,8 +1165,8 @@ async def queue_readiness(
         result.reason = "subscription_required"
     elif models and (not ctx.has_scope(AGENT_SCOPE) or not project_allowed(ctx.project.id)):
         result.reason = "subscription_project_not_allowed"
-    elif any(not subscription_chain.route_configured(ctx.project, model, proofs.get(model, frozenset()))
-             for model in models):
+    elif models and not any(subscription_chain.route_configured(ctx.project, model, proofs.get(model, frozenset()))
+                            for model in models):
         result.reason = "subscription_not_configured"
     else:
         result.ready = True

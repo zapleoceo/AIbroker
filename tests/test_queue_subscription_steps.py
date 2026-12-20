@@ -18,8 +18,10 @@ from aibroker.db import get_session
 from aibroker.db.models import ApiKeyRow, DeepJobRow, ProjectRow, UsageLogRow
 from aibroker.routing.queues import QueueStep, QueueVersion
 from aibroker.services import job_queue, llm_service, subscription_chain, subscription_primary
+from aibroker.services.subscription_chain import account_block as subscription_account_block
 
 CODEX, CLAUDE = "codex-sub/gpt-6.2-astra", "claude-sub/claude-sonnet-5-5"
+TERRA, HAIKU = "codex-sub/gpt-6.1-terra", "claude-sub/claude-haiku-5-5"
 PID = 990951
 REQ = {"messages": [{"role": "user", "content": "plan the day"}], "model": None, "max_tokens": 500,
        "temperature": 0.2, "response_format": None, "workflow": "dispatcher", "queue": "agent.office"}
@@ -33,6 +35,13 @@ def _office(**kw) -> QueueVersion:
     base = {"name": "agent.office", "version": 1, "capability": "chat:smart", "steps": steps,
             "deadline_ms": 55_000, "kind": "agent"}
     return QueueVersion(**{**base, **kw})
+
+
+def _office_with_haiku() -> QueueVersion:
+    return _office(steps=(QueueStep("codex-sub", model=TERRA, timeout_ms=20_000),
+                           QueueStep("claude-sub", model=HAIKU, timeout_ms=8000, follow_latest=True),
+                           QueueStep("gemini", tier="free", timeout_ms=10_000)),
+                   deadline_ms=38_000)
 
 
 @pytest.fixture
@@ -115,6 +124,22 @@ async def test_discovered_subscription_handoff_keeps_exact_id_and_worker_proof_m
     assert job.request["wall_timeout_s"] == 10
 
 
+async def test_haiku_reserve_cannot_reset_the_queue_deadline_after_a_codex_attempt(subscriptions):
+    queue = _office_with_haiku()
+    req = {**REQ, "subscription_tried_models": [TERRA]}
+    row, project = await _job(990960, req)
+    row.created_at = datetime.now(UTC).replace(tzinfo=None) - timedelta(seconds=33)
+    steps = list(queue.steps[:2])
+    models, budgets = subscription_chain.queue_subscription_routes(project, steps, frozenset({TERRA}))
+    assert await subscription_primary.hand_off(row, project, req, models=models, budgets=budgets,
+                                               queue_deadline_s=queue.deadline_ms / 1000)
+    async with get_session() as s:
+        job = await s.get(DeepJobRow, row.id)
+    assert job.request["client_job"]["model"] == HAIKU
+    assert job.request["deadline_s"] <= 38
+    assert 0 < job.request["wall_timeout_s"] <= 5
+
+
 async def test_exhausted_codex_goes_to_claude_then_to_the_api_steps(subscriptions):
     row, project = await _job(990952)
     assert await subscription_primary.hand_off(row, project, dict(REQ), models=MODELS, budgets=BUDGETS)
@@ -184,6 +209,7 @@ async def test_a_queue_without_subscription_steps_never_uses_the_hand_off(subscr
 
 @pytest.mark.parametrize(("case", "expected_calls"), [
     ("free", ["free"]), ("capped", []), ("paid", ["paid"]), ("expired", []),
+    ("closed_reserve", ["free"]), ("closed_reserve_deadline", []),
 ])
 async def test_api_fallback_respects_tiers_budget_and_original_deadline(
     subscriptions, monkeypatch, case, expected_calls,
@@ -191,15 +217,23 @@ async def test_api_fallback_respects_tiers_budget_and_original_deadline(
     """Run the dispatcher, API walk and accounting path with only the provider boundary faked."""
     monkeypatch.setattr(get_settings(), "ROUTE_QUEUES_ENABLED", True)
     req = {**REQ, "subscription_tried_models": [CODEX, CLAUDE]}
+    queue = _office()
+    closed_reserve = case in ("closed_reserve", "closed_reserve_deadline")
+    if closed_reserve:
+        queue = _office_with_haiku()
+        req["subscription_tried_models"] = [TERRA]
+        monkeypatch.setattr(get_settings(), "AGENT_PAID_CONTINUATION_VERIFIED_OFF", False)
+        monkeypatch.setattr(subscription_chain, "account_block", subscription_account_block)
+    expired = case in ("expired", "closed_reserve_deadline")
     row, _ = await _job(990958, req)
-    if case == "expired":
-        row.created_at = datetime.now(UTC).replace(tzinfo=None) - timedelta(seconds=56)
+    if expired:
+        row.created_at = datetime.now(UTC).replace(tzinfo=None) - timedelta(seconds=queue.deadline_ms / 1000 + 1)
     calls = []
     async with get_session() as s:
         on_postgres = s.get_bind().dialect.name == "postgresql"
         project = await s.get(ProjectRow, PID)
         project.daily_cost_cap_usd = 0.001 if case == "capped" else 1.0
-        for tier in ("free", "paid") if case == "free" else ("paid",):
+        for tier in ("free", "paid") if case == "free" or closed_reserve else ("paid",):
             s.add(ApiKeyRow(provider="gemini", label=tier, tier=tier, token_encrypted=tier,
                             scopes=["llm:chat"]))
 
@@ -219,7 +253,7 @@ async def test_api_fallback_respects_tiers_budget_and_original_deadline(
                 ApiKeyRow.provider == provider, ApiKeyRow.tier == require_tier,
             ))
 
-    monkeypatch.setattr(job_queue, "_job_queue_version", AsyncMock(return_value=(_office(), None)))
+    monkeypatch.setattr(job_queue, "_job_queue_version", AsyncMock(return_value=(queue, None)))
     monkeypatch.setattr(job_queue, "alert", AsyncMock())
     if not on_postgres:
         monkeypatch.setattr(llm_service, "pick_and_reserve", pick_fixture_key)
@@ -231,7 +265,7 @@ async def test_api_fallback_respects_tiers_budget_and_original_deadline(
     async with get_session() as s:
         current = await s.get(DeepJobRow, row.id)
         assert current.status == ("done" if expected_calls else "error")
-        if case == "expired":
+        if expired:
             assert "deadline elapsed" in current.error_message
         elif case == "capped":
             assert "daily budget cap reached" in current.error_message
@@ -240,7 +274,7 @@ async def test_api_fallback_respects_tiers_budget_and_original_deadline(
                 UsageLogRow.project_id == PID, UsageLogRow.cost_usd > 0
             )
         )).all())
-        if on_postgres and case in ("free", "paid", "expired"):
+        if on_postgres and case != "capped":
             selected_tiers = set((await s.scalars(
                 select(ApiKeyRow.tier).where(ApiKeyRow.last_used_at.is_not(None))
             )).all())
