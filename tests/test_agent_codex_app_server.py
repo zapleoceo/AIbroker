@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+from dataclasses import replace
 from datetime import UTC, datetime
 from types import SimpleNamespace
 
@@ -11,13 +12,18 @@ import pytest
 
 from aibroker.agent import events as ev
 from aibroker.agent.adapter import AgentRunSpec
-from aibroker.agent.client_tools import ClientToolCancelled, ClientToolConflict
+from aibroker.agent.client_tools import (
+    SNIFFER_CATALOG_NAMESPACE,
+    ClientToolCancelled,
+    ClientToolConflict,
+)
 from aibroker.agent.codex_app_server import (
     MAX_APP_SERVER_FRAME_BYTES,
     _is_response,
     _read_message,
     run_tool_turn,
 )
+from aibroker.agent.codex_cli import NO_SHELL_FEATURES
 
 TOOL = {"type": "function", "function": {"name": "lookup", "description": "Find an id",
         "parameters": {"type": "object", "properties": {"id": {"type": "integer"}}}}}
@@ -167,6 +173,79 @@ async def test_dynamic_tool_callback_waits_for_caller_then_completes(monkeypatch
     assert process.stdin.sent[0]["params"]["capabilities"]["experimentalApi"] is True
     assert process.stdin.sent[2]["params"]["permissions"] == "broker"
     assert process.stdin.sent[-1]["result"]["contentItems"][0]["text"] == '{"found":7}'
+
+
+@pytest.mark.parametrize("namespace", [SNIFFER_CATALOG_NAMESPACE, "other", None])
+async def test_sniffer_tool_turn_checks_exact_namespace_and_preserves_no_shell(
+    monkeypatch, tmp_path, namespace,
+):
+    run, home = _run(tmp_path)
+    schema = {"type": "object", "properties": {}, "required": [],
+              "additionalProperties": False}
+    tools = [{"type": "function", "function": {"name": name, "parameters": schema}}
+             for name in ("catalog_search", "catalog_coverage")]
+    run = replace(run, client_tools=tools, no_shell=True, sniffer_direct_tools=True)
+    process = _Process()
+
+    class Writer(_Writer):
+        def write(self, data):
+            message = json.loads(data)
+            if message.get("method") != "turn/start":
+                super().write(data)
+                return
+            self.sent.append(message)
+            self.reader.put({"id": 3, "result": {"turn": {"id": "turn-1"}}})
+            self.reader.put({"id": 99, "method": "item/tool/call", "params": {
+                "threadId": "thread-1", "turnId": "turn-1", "namespace": namespace,
+                "callId": "call-1", "tool": "catalog_search", "arguments": {}}})
+
+    process.stdin = Writer(process.stdout)
+    published = []
+
+    async def spawn(*args, **kwargs):
+        assert {arg for arg in args if arg.startswith("--disable=")} == {
+            f"--disable={feature}" for feature in NO_SHELL_FEATURES
+        }
+        assert 'features.code_mode={enabled=false,direct_only_tool_namespaces=["sniffer_catalog"]}' in args
+        assert 'default_permissions="broker"' in args
+        return process
+
+    async def publish(run_id, call_id, name, arguments, fences):
+        published.append((run_id, call_id, name, arguments))
+
+    async def take(*args):
+        return True, '{"found":7}'
+
+    monkeypatch.setattr("aibroker.agent.codex_app_server.permission_overrides",
+                        lambda _h, _w: ['default_permissions="broker"'])
+    monkeypatch.setattr("aibroker.agent.codex_app_server.asyncio.create_subprocess_exec", spawn)
+    monkeypatch.setattr("aibroker.agent.codex_app_server.publish_call", publish)
+    monkeypatch.setattr("aibroker.agent.codex_app_server.take_result", take)
+    events = [item async for item in run_tool_turn(_Adapter(home), run)]
+    assert events[0].type == "session.assigned", events
+    params = process.stdin.sent[2]["params"]
+    assert params["permissions"] == "broker"
+    dynamic_tools = params["dynamicTools"]
+    assert len(dynamic_tools) == 1
+    assert dynamic_tools[0]["type"] == "namespace"
+    assert dynamic_tools[0]["name"] == SNIFFER_CATALOG_NAMESPACE
+    assert {(tool["type"], tool["name"]) for tool in dynamic_tools[0]["tools"]} == {
+        ("function", "catalog_search"), ("function", "catalog_coverage")}
+    assert all(tool["inputSchema"] == schema for tool in dynamic_tools[0]["tools"])
+    if namespace == SNIFFER_CATALOG_NAMESPACE:
+        assert published == [(42, "call-1", "catalog_search", {})]
+        assert events[-1].type == "run.completed"
+    else:
+        assert not published
+        assert events[-1].message == "invalid dynamic tool request identity"
+
+
+async def test_sniffer_namespace_requires_exact_schemas(tmp_path):
+    run, home = _run(tmp_path)
+    run = replace(run, no_shell=True, sniffer_direct_tools=True)
+    events = [item async for item in run_tool_turn(_Adapter(home), run)]
+    assert [item.type for item in events] == ["run.failed"]
+    assert events[0].message == "Invalid Sniffer tool policy"
 
 
 async def test_real_streamreader_accepts_chunked_large_jsonl_and_unicode():

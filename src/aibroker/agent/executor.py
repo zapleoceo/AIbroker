@@ -496,16 +496,17 @@ async def _drive_held_gate(run: AgentRunRow, job: DeepJobRow, adapter: AgentCLI,
         except ValueError as exc:
             return await _finish(run_id, ev.RunFailed(error_class="attachment_invalid",
                                                       message=str(exc)[:500]), totals, mode, lease)
+        client = req.get("client_job") or {}
         spec = AgentRunSpec(
             run_id=run_id, capability=run.capability, prompt=req["prompt"],
             workspace=workspace, account_id=run.account_id, session_id=run.resume_session_id,
             allowed_tools=list(req.get("allowed_tools") or []), model=run.model,
             attachments=attached,
-            client_tools=list((req.get("client_job") or {}).get("tools") or []),
-            tool_choice=(req.get("client_job") or {}).get("tool_choice"),
+            client_tools=list(client.get("tools") or []),
+            tool_choice=client.get("tool_choice"),
             fence_leases=(lease,) if lease is not None else (),
-            # the caller's `no_shell` can only take tools away, never add them
-            no_shell=bool((req.get("client_job") or {}).get("no_shell")))
+            no_shell=bool(client.get("no_shell")),
+            sniffer_direct_tools=client.get("sniffer_direct_tools") is True)
         if isinstance(adapter, CodexCLI):
             adapter.snapshot_artifacts()
         # 1 s of slack: file mtimes come from the kernel's coarse clock and can lag time.time()

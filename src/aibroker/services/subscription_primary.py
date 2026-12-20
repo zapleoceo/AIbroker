@@ -48,6 +48,7 @@ from typing import Any
 from sqlalchemy import select, text, update
 
 from aibroker.agent.accounts import stamp_pool
+from aibroker.agent.client_tools import sniffer_catalog_tools
 from aibroker.agent.rpc import wake_worker
 from aibroker.agent.subscription_input import subscription_messages
 from aibroker.agent.subscription_job import prompt_for_messages
@@ -82,9 +83,6 @@ DEFAULT_MAX_CONCURRENT = 2
 DEFAULT_QUEUE_TIMEOUT_S = 20
 _LOCK_NAMESPACE = 0x5B5C   # two-int advisory lock: (namespace, project id)
 _AGENT_CAPABILITIES = tuple(PROVIDERS.values())
-_SNIFFER_TOOLS = frozenset({"catalog_search", "catalog_coverage"})
-_NO_ARGUMENTS = {"type": "object", "properties": {}, "required": [],
-                 "additionalProperties": False}
 
 # Lanes a subscription may serve first (chat:deep stays on its long-context lane).
 PRIMARY_CAPABILITIES = frozenset({"chat:fast", "chat:smart", "chat:sales", "chat:code",
@@ -184,21 +182,7 @@ def _sniffer_client_tools(project_id: int, capability: str, req: dict[str, Any],
             or req.get("queue") != "agent.sniffer" or req.get("key_tier") != "free"
             or req.get("tool_choice") not in (None, "auto")):
         return False
-    tools = req.get("tools")
-    if not isinstance(tools, list) or len(tools) != len(_SNIFFER_TOOLS):
-        return False
-    names = set()
-    for tool in tools:
-        if not isinstance(tool, dict) or tool.get("type") != "function":
-            return False
-        function = tool.get("function")
-        if not isinstance(function, dict) or function.get("parameters") != _NO_ARGUMENTS:
-            return False
-        name = function.get("name")
-        if not isinstance(name, str) or name not in _SNIFFER_TOOLS:
-            return False
-        names.add(name)
-    return names == _SNIFFER_TOOLS
+    return sniffer_catalog_tools(req.get("tools"))
 
 
 def wants_subscription(project_id: int, capability: str, req: dict[str, Any],
@@ -376,7 +360,8 @@ async def _move(row: DeepJobRow, project: ProjectRow, req: dict[str, Any], cand:
                        "model": cand.model_id, "response_format": req.get("response_format"),
                        "workflow": req.get("workflow"),
                        "tools": req["tools"] if native_tools else [],
-                       "tool_choice": req.get("tool_choice") if native_tools else None,
+                       "tool_choice": "required" if native_tools else None,
+                       **({"sniffer_direct_tools": True} if native_tools else {}),
                        "terminal_tools": [], "no_shell": True, "subscription_first": True,
                        "queue_timeout_s": wait_s,
                        "fallback_capability": row.capability, "fallback_request": req},
