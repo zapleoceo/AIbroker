@@ -389,10 +389,17 @@ async def stats(name: str, hours: int = 24) -> dict[str, Any]:
     since = datetime.now(UTC).replace(tzinfo=None) - timedelta(hours=hours)
     try:
         async with get_session() as db:
-            metas = list(await db.scalars(
-                select(DeepJobRow.result_meta).where(
-                    DeepJobRow.created_at >= since, DeepJobRow.result_meta.is_not(None),
-                    DeepJobRow.result_meta["route"]["queue"].as_string() == name)))
+            queue_jobs = (DeepJobRow.created_at >= since, DeepJobRow.result_meta.is_not(None),
+                          DeepJobRow.result_meta["route"]["queue"].as_string() == name)
+            metas = list(await db.scalars(select(DeepJobRow.result_meta).where(*queue_jobs)))
+            # Both API and subscription workers persist their confirmed identity here.
+            # The chosen route model and weaker subscription observations can be aliases.
+            served_model = DeepJobRow.result_meta["model_served"].as_string()
+            last_served_model = await db.scalar(
+                select(served_model)
+                .where(*queue_jobs, DeepJobRow.status == "done", func.trim(served_model) != "")
+                .order_by(DeepJobRow.completed_at.desc().nulls_last(), DeepJobRow.id.desc())
+                .limit(1))
             usage_ids = [m["route"]["chosen"]["usage_id"] for m in metas
                          if (m.get("route") or {}).get("chosen", {}) and m["route"]["chosen"].get("usage_id")]
             spend = 0.0
@@ -417,6 +424,7 @@ async def stats(name: str, hours: int = 24) -> dict[str, Any]:
             outcomes[s.get("outcome") or "?"] = outcomes.get(s.get("outcome") or "?", 0) + 1
     total = len(metas)
     return {"name": name, "hours": hours, "jobs": total, "spend_usd": round(spend, 6),
+            "last_served_model": last_served_model,
             "answered": [{"step": k, "count": n, "share": round(n / total, 4) if total else 0.0}
                          for k, n in sorted(answered.items(), key=lambda kv: -kv[1])],
             "attempts": [{"step": k, "outcomes": o} for k, o in sorted(attempts.items())]}
