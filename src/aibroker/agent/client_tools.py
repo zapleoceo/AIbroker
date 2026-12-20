@@ -23,6 +23,28 @@ log = logging.getLogger(__name__)
 MAX_CALLS = 16
 MAX_ARGUMENT_BYTES = 64 * 1024
 MAX_RESULT_BYTES = 64 * 1024
+SNIFFER_CATALOG_NAMESPACE = "sniffer_catalog"
+_SNIFFER_CATALOG_TOOLS = frozenset({"catalog_search", "catalog_coverage"})
+_NO_ARGUMENTS = {"type": "object", "properties": {}, "required": [],
+                 "additionalProperties": False}
+
+
+def sniffer_catalog_tools(tools: Any) -> bool:
+    """Match the two exact, no-argument catalogue schemas at both trust boundaries."""
+    if not isinstance(tools, list) or len(tools) != len(_SNIFFER_CATALOG_TOOLS):
+        return False
+    names = set()
+    for tool in tools:
+        if not isinstance(tool, dict) or tool.get("type") != "function":
+            return False
+        function = tool.get("function")
+        if not isinstance(function, dict) or function.get("parameters") != _NO_ARGUMENTS:
+            return False
+        name = function.get("name")
+        if not isinstance(name, str) or name not in _SNIFFER_CATALOG_TOOLS:
+            return False
+        names.add(name)
+    return names == _SNIFFER_CATALOG_TOOLS
 
 
 class ClientToolConflict(Exception):

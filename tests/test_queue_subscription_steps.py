@@ -101,8 +101,9 @@ async def test_sniffer_subscription_turn_keeps_tools_and_no_shell(subscriptions,
         job = await s.get(DeepJobRow, row.id)
         assert job.capability == "agent:codex" and job.status == "pending"
         client = job.request["client_job"]
-        assert client["tools"] == request["tools"] and client["tool_choice"] == "auto"
+        assert client["tools"] == request["tools"] and client["tool_choice"] == "required"
         assert client["no_shell"] is True
+        assert client["sniffer_direct_tools"] is True
         assert client["fallback_request"]["key_tier"] == "free"
         job.status = "running"
     await publish_call(row.id, "call_1", "catalog_search", {})

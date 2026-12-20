@@ -12,10 +12,12 @@ from typing import Any
 from aibroker.agent import events as ev
 from aibroker.agent.adapter import AgentRunSpec, StreamEvent
 from aibroker.agent.client_tools import (
+    SNIFFER_CATALOG_NAMESPACE,
     ClientToolCancelled,
     ClientToolConflict,
     ClientToolInvalidArguments,
     publish_call,
+    sniffer_catalog_tools,
     take_result,
 )
 from aibroker.agent.codex_cli import CONFIG_OVERRIDES, NO_SHELL_FEATURES, permission_overrides
@@ -90,12 +92,16 @@ def _is_response(message: dict[str, Any], expected: int) -> bool:
     return message.get("id") == expected and "method" not in message
 
 
-def _tool_specs(run: AgentRunSpec) -> list[dict[str, Any]]:
+def _tool_specs(run: AgentRunSpec, namespace: str | None) -> list[dict[str, Any]]:
     if run.tool_choice == "none":
         return []
-    return [{"type": "function", "name": tool["function"]["name"],
-             "description": tool["function"].get("description") or tool["function"]["name"],
-             "inputSchema": tool["function"]["parameters"]} for tool in run.client_tools]
+    tools = [{"type": "function", "name": tool["function"]["name"],
+              "description": tool["function"].get("description") or tool["function"]["name"],
+              "inputSchema": tool["function"]["parameters"]} for tool in run.client_tools]
+    if namespace:
+        return [{"type": "namespace", "name": namespace,
+                 "description": "Read the current Sniffer catalogue request.", "tools": tools}]
+    return tools
 
 
 def _input_items(run: AgentRunSpec) -> list[dict[str, str]]:
@@ -148,6 +154,11 @@ def _spent(thread_usage: dict[str, Any] | None) -> list[ev.Usage]:
 
 async def run_tool_turn(adapter: Any, run: AgentRunSpec) -> AsyncIterator[StreamEvent]:
     """Only dynamic tool callbacks cross into the client; no worker tool execution."""
+    namespace = SNIFFER_CATALOG_NAMESPACE if run.sniffer_direct_tools else None
+    if namespace and (not run.no_shell or run.tool_choice != "required"
+                      or not sniffer_catalog_tools(run.client_tools)):
+        yield ev.RunFailed(error_class="settings_refused", message="Invalid Sniffer tool policy")
+        return
     home = adapter._env.get("CODEX_HOME")
     skills = Path(home or "") / "skills"
     workspace = Path(run.workspace).resolve()
@@ -169,6 +180,10 @@ async def run_tool_turn(adapter: Any, run: AgentRunSpec) -> AsyncIterator[Stream
         argv += ["-c", override]
     if run.no_shell:
         argv += [f"--disable={feature}" for feature in NO_SHELL_FEATURES]
+    if namespace:
+        # Codex 0.171 exposes this exact namespace directly even on a code-mode-only model.
+        # The code-mode host and all other no_shell features stay disabled.
+        argv += ["-c", f'features.code_mode={{enabled=false,direct_only_tool_namespaces=["{namespace}"]}}']
     proc = await asyncio.create_subprocess_exec(
         *argv, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE, cwd=run.workspace,
@@ -201,7 +216,7 @@ async def run_tool_turn(adapter: Any, run: AgentRunSpec) -> AsyncIterator[Stream
         await send({"method": "initialized", "params": {}})
         await send({"id": 2, "method": "thread/start", "params": {
             "model": run.model, "cwd": run.workspace, "approvalPolicy": "never",
-            "permissions": "broker", "dynamicTools": _tool_specs(run)}})
+            "permissions": "broker", "dynamicTools": _tool_specs(run, namespace)}})
         started = await read_response(2)
         thread = started.get("thread") or {}
         thread_id = thread.get("id")
@@ -276,7 +291,7 @@ async def run_tool_turn(adapter: Any, run: AgentRunSpec) -> AsyncIterator[Stream
                 if stop_deadline is not None:
                     raise ClientToolConflict("model requested another tool after terminal output")
                 if ("id" not in message or params.get("threadId") != thread_id
-                        or params.get("turnId") != turn_id or params.get("namespace") is not None):
+                        or params.get("turnId") != turn_id or params.get("namespace") != namespace):
                     raise ClientToolConflict("invalid dynamic tool request identity")
                 call_id, name = params.get("callId"), params.get("tool")
                 if not isinstance(name, str) or not isinstance(call_id, str):
