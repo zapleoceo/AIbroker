@@ -24,12 +24,14 @@ Send only non-personal material. Supply one inline MP4, MOV or WebM of up to
 up to 8000 characters. Omit the model, tools, paid tier and output schema.
 
 `video_messages()` decodes the clip locally in a temporary directory.
-It selects up to five actual frames starting at zero and then at each
-fifth of the duration, recording presentation times relative to the
+It counts decoded frames and selects up to five images. The first
+four targets are the start and the first three quarters of the clip.
+The final slot is reserved for the last decoded frame so a late change
+is visible. Each label gives the actual presentation time relative to the
 first frame. The long edge is 768 pixels. The job stores the sampled
 images and timing information. The original video is discarded. The
 prompt includes audio presence and sample rate. There is no transcript.
-Brief events between samples or after the final sample may be missed.
+Brief events between samples may be missed.
 
 ## Activation and billing
 

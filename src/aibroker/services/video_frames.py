@@ -35,8 +35,10 @@ def _sample(folder: Path, url: str) -> list[dict[str, Any]]:
     fmt = (["-f", "matroska"] if declared_mime(url) == "video/webm" else
            ["-f", "mov", "-enable_drefs", "0", "-use_absolute_path", "0"])
     source = [*fmt, "-threads", "1", "-i", "clip"]
-    probe = json.loads(_run(["ffprobe", "-show_entries",
-                            "format=duration:stream=codec_type,width,height,duration,sample_rate",
+    # Count decoded frames under the same process limits. Container nb_frames
+    # and nominal frame rates are unreliable for variable-rate video.
+    probe = json.loads(_run(["ffprobe", "-count_frames", "-show_entries",
+                            "format=duration:stream=codec_type,width,height,duration,sample_rate,nb_read_frames",
                             "-of", "json", *source], folder))
     streams = probe["streams"]
     videos = [s for s in streams if s["codec_type"] == "video"]
@@ -47,9 +49,15 @@ def _sample(folder: Path, url: str) -> list[dict[str, Any]]:
     if (not math.isfinite(duration) or not 0 < duration <= 120
             or not 0 < video["width"] * video["height"] <= 3840 * 2160):
         raise ValueError("video must be at most 120 s and 8.3 MP")
-    # Select the first actual frame at/after each target. Write the actual
-    # presentation time (ms) into the filename, not an estimated frame index.
-    vf = (f"setpts=PTS-STARTPTS,select='gte(t+0.000001,selected_n*{duration / _SAMPLES:.9f})',"
+    count = int(video["nb_read_frames"])
+    if count < 1:
+        raise ValueError("empty video stream")
+    # Reserve one slot for the actual final frame, even on sparse clips.
+    # Use presentation times in ms for labels, never an inferred end time.
+    slots = _SAMPLES - 1
+    select = (f"eq(n,{count - 1})+lt(n,{count - 1})*lt(selected_n,{slots})"
+              f"*gte(t+0.000001,selected_n*{duration / slots:.9f})")
+    vf = (f"setpts=PTS-STARTPTS,select='{select}',"
           "scale=768:768:force_original_aspect_ratio=decrease")
     _run(["ffmpeg", "-nostdin", "-xerror", "-filter_threads", "1", *source,
           "-map", "0:v:0", "-an", "-sn", "-dn", "-vf", vf, "-frames:v", str(_SAMPLES),

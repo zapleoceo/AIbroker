@@ -57,10 +57,12 @@ def _messages(raw=CLIP):
 def _decoder(args, folder):
     assert (folder / "clip").read_bytes() == CLIP
     if args[0] == "ffprobe":
-        return b'{"format":{"duration":"2.5"},"streams":[{"codec_type":"video","width":320,"height":180},{"codec_type":"audio","sample_rate":"16000"}]}'
+        assert "-count_frames" in args
+        return b'{"format":{"duration":"2.5"},"streams":[{"codec_type":"video","width":320,"height":180,"nb_read_frames":"25"},{"codec_type":"audio","sample_rate":"16000"}]}'
     assert "-frames:v" in args and "-an" in args and "mov" in args
-    for i in range(5):
-        Image.new("RGB", (32, 20), (i*50, 0, 0)).save(folder / f"{i*500:09d}.png")
+    assert "eq(n,24)" in args[args.index("-vf")+1]
+    for i, ms in enumerate((0, 700, 1300, 1900, 2400)):
+        Image.new("RGB", (32, 20), (i*50, 0, 0)).save(folder / f"{ms:09d}.png")
     return b""
 
 
@@ -155,8 +157,10 @@ async def _hand_off(context):
     assert "Audio: present" in job.request["prompt"]
     assert len(job.request["attachments"]) == 5
     for i, att in enumerate(job.request["attachments"]):
-        assert f"at {i*0.5:.3f} s" in job.request["prompt"]
+        stamp = f"at {(0, 0.7, 1.3, 1.9, 2.4)[i]:.3f} s"
+        assert stamp in job.request["prompt"]
         content = client["fallback_request"]["messages"][0]["content"]
+        assert stamp in content[2+2*i]["text"]
         assert content[3+2*i]["image_url"]["url"].endswith(att["data_b64"])
     async with get_session() as db:
         run = await db.get(AgentRunRow, ident)
@@ -254,14 +258,20 @@ def test_invalid_media_and_bounds(monkeypatch):
 
 
 @pytest.mark.skipif(not all(shutil.which(p) for p in ("ffmpeg","ffprobe","prlimit")), reason="Linux media tools")
-def test_local_decode():
+def test_local_decode_keeps_a_change_in_the_last_ten_percent():
+    # Only the final two of 25 frames are red.
     raw = subprocess.check_output(["ffmpeg","-v","error","-f","lavfi","-i","color=blue:s=96x64:r=10:d=2.5",
+                                   "-vf","drawbox=w=iw:h=ih:color=red:t=fill:enable='gte(n,23)'",
                                    "-c:v","libx264","-threads","1","-bf","0","-movflags","frag_keyframe+empty_moov",
                                    "-f","mp4","pipe:1"])
     blocks = video_frames.video_messages(_messages(raw))[0]["content"]
     assert "Audio: absent" in blocks[1]["text"]
-    for i in range(5):
-        assert f"at {i*0.5:.3f} s" in blocks[2+2*i]["text"]
+    assert len(blocks) == 12
+    for i, seconds in enumerate((0, 0.7, 1.3, 1.9, 2.4)):
+        assert f"at {seconds:.3f} s" in blocks[2+2*i]["text"]
         url = blocks[3+2*i]["image_url"]["url"]
         pixel = Image.open(io.BytesIO(base64.b64decode(url.split(",")[1]))).getpixel((5,5))
-        assert pixel[2] > 230 and pixel[0] < 15
+        if i == 4:
+            assert pixel[0] > 230 and pixel[2] < 15
+        else:
+            assert pixel[2] > 230 and pixel[0] < 15
