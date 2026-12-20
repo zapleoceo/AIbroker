@@ -135,6 +135,22 @@ def _billing_gate(provider: str) -> str | None:
     return None
 
 
+def route_configured(project: ProjectRow, model_id: str) -> bool:
+    """Can this project's configuration use the subscription, ignoring current quota and load?"""
+    if _route_problem(project, model_id):
+        return False
+    spec = subscription_model(model_id)
+    if spec is None or _billing_gate(spec.provider):
+        return False
+    capability = PROVIDERS[spec.provider]
+    policy = policy_for(project.id)
+    accounts = ((CODEX_ACCOUNT,) if spec.provider == "codex-sub" else
+                policy.ordered_accounts(capability) if policy else ())
+    cli_model = model_id.partition("/")[2]
+    return any(not policy_violation(project.id, cli_model, account, capability)
+               for account in accounts)
+
+
 async def _account(project_id: int, provider: str) -> str | None:
     """The account a new run of this provider would use (Claude rotates logins by load and pause)."""
     capability = PROVIDERS[provider]

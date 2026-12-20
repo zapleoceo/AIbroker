@@ -623,6 +623,16 @@ chat job on a named route queue instead of `capability=`. The queue fixes the la
   ```
 
   Only `queue_absent` and `queues_off` mean "no route queue here": a client may retry once on its old `capability=` route. Every other refusal (`400` model with `queue`, capability mismatch, `403`, `429`) is final and must not fall back. The body is built by `QueueRefused` (`routes/queue_refusal.py`), an `HTTPException` that keeps `detail` and adds `error`.
+
+Before switching on a dispatcher, call `GET /v1/queues/{name}/readiness?require_subscription=true`
+with its `X-Project-Key`. The response includes `ready`, `reason`, `queue`, and `version`.
+A positive result requires an active queue, the lane scope and a valid subscription configuration
+for that project. Disabled routing, an inactive queue, a missing required subscription step,
+or absent project and model configuration return `ready: false` with a reason.
+This check reads configuration only. It creates no job, calls no provider, and measures neither
+account quota nor queue load.
+The `queue_readiness` handler returns `QueueReadiness` and uses
+`subscription_chain.route_configured` for each configured subscription model.
 - The queue name is stored in the job request (`request.queue`) and is part of the payload hash
   for queue jobs only, so capability jobs keep their hashes.
 - The worker reads the queue fresh before the walk and runs the version active now. A retired or unknown queue fails the job (`unknown route queue`). The queue wait counts against `deadline_ms`; with no
