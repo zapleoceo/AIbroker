@@ -430,7 +430,8 @@ run. Three integration shards use real `postgres:16` services to cover
 Postgres-only paths including selector, reserved lane, monitor, and bootstrap.
 `conftest` binds the engine to `DATABASE_URL` (NullPool on Postgres so the sync
 TestClient's event-loop portal doesn't collide with pooled asyncpg connections).
-`.github/workflows/ci.yml` runs the standalone suites on demand.
+`.github/workflows/ci.yml` runs the standalone suites on demand and for PRs
+targeting branches other than `master`.
 
 ## Dashboard
 

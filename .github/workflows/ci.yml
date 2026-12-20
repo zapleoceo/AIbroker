@@ -2,6 +2,8 @@ name: CI
 
 on:
   # PRs to master and pushes to master already run these suites in deploy.yml.
+  pull_request:
+    branches-ignore: [master]
   workflow_dispatch:
 
 # Throwaway test-only secrets (never used against real data). TOKEN_SECRET is a

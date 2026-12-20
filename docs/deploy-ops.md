@@ -20,7 +20,8 @@ starts `deploy`. A new revision of an open PR supersedes its own earlier checks.
    reserved lane, `SKIP LOCKED` job queue, cost guard — run for real.
    It runs as 3 matrix legs (`pytest-split --splits 3 --group N`, by test count),
    each with its own Postgres service, installed with uv; `deploy` waits for all
-   three. `ci.yml` can run the same split on demand without a deploy.
+   three. `ci.yml` runs the standalone suites for PRs targeting branches other
+   than `master` and can also run them on demand.
 4. **`quality` job** — strict static analysis on the diff:
    - **Ruff** with `E,F,W,I,B,UP,SIM,C4,RET` (simplify, comprehensions,
      unreachable-after-return). E501/E402/B008 ignored (no formatter; tests
