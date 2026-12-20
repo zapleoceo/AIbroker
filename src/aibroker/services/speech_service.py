@@ -1,10 +1,7 @@
 """Text-to-speech (`speech` capability, POST /v1/speech).
 
-Gemini TTS on PAID keys only: the spend lands on the account whose billing the
-owner tops up (a free-tier key would hand Google the text under free-tier
-data terms and spread billed-lane traffic over keys with no spend limit).
-A key must also carry the `llm:speech` scope, so the lane is opt-in per key
-as well as per project.
+Gemini remains the default. ElevenLabs accepts an explicit model and voice.
+The lane uses paid keys carrying llm:speech and the usual budget reservation.
 """
 from __future__ import annotations
 
@@ -12,10 +9,14 @@ from dataclasses import dataclass
 
 from aibroker.db.models import ProjectRow
 from aibroker.providers.catalog import resolve_pin
+from aibroker.providers.cost import character_cost
 from aibroker.providers.gemini_tts import estimate_speech_cost
+from aibroker.providers.provider_errors import billed_usage_of
+from aibroker.providers.provider_specs.elevenlabs import PROVIDER as ELEVENLABS
 from aibroker.providers.registry import model_for
 from aibroker.providers.transport import synthesize
 from aibroker.routing import chain_for, pick_and_reserve, scope_for
+from aibroker.routing.chains import speech_pin_providers
 from aibroker.services.attempt import Attempt, Flow, run_attempt
 from aibroker.services.llm_service import _failure_text, _max_keys, cap_message
 
@@ -63,11 +64,16 @@ async def run_speech(
 
     None → no such key (503); SpeechFailed → every key tried and failed (502).
     A pinned `model` must serve `speech` (validated by the route)."""
-    provider = chain_for(CAPABILITY)[0]
-    use_model = (resolve_pin(model, CAPABILITY, [provider])[0].model if model
-                 else model_for(provider, CAPABILITY))
+    if model:
+        pin = resolve_pin(model, CAPABILITY, speech_pin_providers())[0]
+        provider, use_model = pin.provider, pin.model
+    else:
+        provider = chain_for(CAPABILITY)[0]
+        use_model = model_for(provider, CAPABILITY)
     if not use_model:
         return None
+    estimated_cost = (character_cost(use_model, len(text.encode("utf-8"))) if provider == ELEVENLABS
+                      else estimate_speech_cost(use_model, text))
     any_key_seen = False
     last_error: str | None = None
     for _ in range(_max_keys(provider)):
@@ -80,7 +86,7 @@ async def run_speech(
         res = await run_attempt(Attempt(
             key=key, project=project, provider=provider, model=use_model,
             capability=CAPABILITY, workflow=workflow,
-            estimated_cost=estimate_speech_cost(use_model, text),
+            estimated_cost=estimated_cost,
             call=_synthesize_call(use_model, text, voice, style),
             cap_flow=Flow.NEXT_KEY, pinned_model=model,
         ))
@@ -98,6 +104,12 @@ async def run_speech(
         last_error = _failure_text(res)
         if res.flow is Flow.BUDGET_EXHAUSTED:
             raise SpeechFailed(cap_message(getattr(res.error, "window", "daily")))
+        if provider == ELEVENLABS and (
+            res.flow in (Flow.NEXT_PROVIDER, Flow.REQUEST_REJECTED)
+            or getattr(res.error, "may_still_bill", False)
+            or (res.error is not None and billed_usage_of(res.error) is not None)
+        ):
+            break
     if not any_key_seen:
         return None
     raise SpeechFailed(last_error or "all keys failed")

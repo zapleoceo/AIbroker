@@ -72,6 +72,8 @@ def has_known_price(model: str) -> bool:
         return True
     if spec and spec.pricing == "per_minute":
         return bool(spec.usd_per_minute)
+    if spec and spec.pricing == "per_character":
+        return bool(spec.usd_per_kchar)
     if spec and spec.pricing == "override":
         return bool(spec.input_usd_per_mtok or spec.output_usd_per_mtok)
     try:
@@ -79,6 +81,14 @@ def has_known_price(model: str) -> bool:
     except Exception:  # noqa: BLE001 - not in litellm's map
         return False
     return bool(info.get("input_cost_per_token") or info.get("output_cost_per_token"))
+
+
+def character_cost(model: str, characters: int) -> float:
+    """Registry price for character-metered calls, in USD."""
+    spec = model_spec(model)
+    if spec is None or spec.pricing != "per_character" or not spec.usd_per_kchar:
+        raise ValueError(f"missing character price for {model}")
+    return characters * spec.usd_per_kchar / 1000
 
 
 def estimate_llm_cost(

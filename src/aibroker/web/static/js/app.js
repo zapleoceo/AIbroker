@@ -206,6 +206,7 @@
         usable: function (scope) { return !this.info || this.info.scopes.indexOf(scope) !== -1; },
         pick: function () {
           var m = this.info; if (!m) return;
+          this.$root.querySelector("#kf-tier").value = m.default_tier || "free";
           var boxes = this.$root.querySelectorAll('input[name="scopes"]');
           var wantEdit = m.capabilities.indexOf("chat:edit") !== -1;
           boxes.forEach(function (cb) {

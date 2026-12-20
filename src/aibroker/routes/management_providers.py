@@ -16,6 +16,7 @@ from aibroker.db import get_session
 from aibroker.db.models import ApiKeyRow, AuditLogRow
 from aibroker.providers.auto_discover import discover_and_store
 from aibroker.providers.health_probes import probe
+from aibroker.providers.registry import spec_or_default
 from aibroker.routes.dashboard_labels import key_status
 from aibroker.routes.dashboard_providers import provider_catalogue, provider_inventory
 from aibroker.routes.dashboard_scopes import _KNOWN_SCOPES, _is_known_provider, _validate_scope_list
@@ -113,9 +114,11 @@ class ProviderModel(BaseModel):
     groups: list[str]
     routed: bool
     rotation: bool
+    pin_only: bool
     price_in: float | None
     price_out: float | None
     per_minute: float | None
+    per_kchar: float | None
     free: bool
     calls: int
     success: float | None
@@ -145,6 +148,7 @@ class CatalogueEntry(BaseModel):
     provider: str
     capabilities: list[str]
     default_scope: str
+    default_tier: Tier
     scopes: list[str]
     models: dict[str, str]
 
@@ -193,6 +197,12 @@ def _scopes(provider: str, values: list[str]) -> list[str]:
     return scopes
 
 
+def _check_tier(provider: str, tier: str) -> None:
+    required = spec_or_default(provider).required_key_tier
+    if required is not None and tier != required:
+        raise HTTPException(422, f"This provider requires tier {required}")
+
+
 def _token(value: SecretStr) -> str:
     clear = value.get_secret_value().strip()
     if not clear or any(ord(char) < 32 or ord(char) == 127 for char in clear):
@@ -228,6 +238,9 @@ async def console_provider_key_create(body: ProviderKeyCreate, request: Request,
     if not _is_known_provider(body.provider):
         raise HTTPException(422, "Unknown provider")
     values = body.model_dump(exclude={"token", "scopes"})
+    if "tier" not in body.model_fields_set:
+        values["tier"] = spec_or_default(body.provider).required_key_tier or body.tier
+    _check_tier(body.provider, values["tier"])
     clear = _token(body.token)
     row = ApiKeyRow(**values, scopes=_scopes(body.provider, body.scopes),
                     token_encrypted=encrypt(clear))
@@ -258,6 +271,8 @@ async def console_provider_key_patch(key_id: KeyId, body: ProviderKeyPatch, requ
             row = await _find(session, key_id, lock=True)
             if "scopes" in changes:
                 changes["scopes"] = _scopes(row.provider, changes["scopes"])
+            if "tier" in changes:
+                _check_tier(row.provider, changes["tier"])
             reenable = changes.get("is_active") is True and not row.is_active
             for name, value in changes.items():
                 setattr(row, name, value)

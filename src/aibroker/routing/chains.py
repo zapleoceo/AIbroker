@@ -127,14 +127,21 @@ CAPABILITY_SCOPE: dict[Capability, str] = {
 }
 
 
+_EXPLICIT_SYNC_SPEECH = ("elevenlabs",)
+
+
+def speech_pin_providers() -> list[str]:
+    """Providers a synchronous speech caller can choose with a model pin."""
+    return [*chain_for("speech"), *_EXPLICIT_SYNC_SPEECH]
+
+
 def usable_scopes_for_provider(provider: str) -> frozenset[str]:
-    """Scopes this provider can ACTUALLY serve — it must be in the capability's
-    chain AND have a model wired for it. Any other scope on its key is inert and
-    only misleads the operator (anthropic + `llm:audio`, ...)."""
+    """Scopes with a routable model in a default chain or an explicit speech lane."""
     return frozenset(
         CAPABILITY_SCOPE[cap]
         for cap, chain in CAPABILITY_CHAINS.items()
-        if provider in chain and model_for(provider, cap)
+        if (provider in chain or (cap == "speech" and provider in _EXPLICIT_SYNC_SPEECH))
+        and model_for(provider, cap)
     )
 
 

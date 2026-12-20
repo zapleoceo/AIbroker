@@ -22,7 +22,8 @@ chat probe when a provider needs one.
      "input_usd_per_mtok": ..., "output_usd_per_mtok": ..., "cache_read_usd_per_mtok": ...}}`;
      it is registered into litellm's map at import, so every cost path and daily cap
      prices it;
-   - `"per_minute"` (audio, `usd_per_minute`), `"free"` (no usable meter / free by
+   - `"per_minute"` (audio, `usd_per_minute`), `"per_character"` (speech, `usd_per_kchar`),
+     `"free"` (no usable meter / free by
      construction), `"local"` (self-hosted).
 3. Run `tests/test_registry.py`. A model that is neither priced nor marked fails the suite
    on purpose: an unpriced model silently books $0 and blinds the daily caps.

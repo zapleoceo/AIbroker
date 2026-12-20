@@ -40,6 +40,7 @@ from aibroker.db import get_session
 from aibroker.db.models import ApiKeyRow, ProjectRow
 from aibroker.providers.auto_discover import discover_and_store
 from aibroker.providers.health_probes import probe
+from aibroker.providers.registry import spec_or_default
 from aibroker.routes import (
     dashboard_holds,
     dashboard_pages,
@@ -266,6 +267,9 @@ async def dash_create_key(
     scope_list = _validate_scope_list(scopes or [])
     if scope_list is None:
         return _back(next, "!Bad or empty scope")
+    required_tier = spec_or_default(provider).required_key_tier
+    if required_tier and (tier != required_tier or set(scope_list) - usable_scopes_for_provider(provider)):
+        return _back(next, f"!{provider} requires its own scopes and {required_tier} tier")
     try:
         cap = _parse_cost_cap(daily_cost_cap_usd)
     except ValueError:
@@ -404,6 +408,9 @@ async def dash_edit_key(
             scope_list = list(row.scopes or [])   # nothing editable: keep as stored
         elif scope_list is None:
             return _back(next, "!Bad or empty scope")
+        required_tier = spec_or_default(row.provider).required_key_tier
+        if required_tier and (tier != required_tier or set(scope_list) - usable_scopes_for_provider(row.provider)):
+            return _back(next, f"!{row.provider} requires its own scopes and {required_tier} tier")
         row.label = label
         row.tier = tier
         row.scopes = scope_list

@@ -253,7 +253,7 @@ class AttemptResult:
 _STATUS_BY_KIND = {"rate_limit": "rate_limit", "auth": "auth_fail"}
 
 
-def _hold_stays(a: Attempt, exc: Exception) -> bool:
+def _hold_stays(a: Attempt, exc: BaseException) -> bool:
     """A billable call that got no answer but may still be charged: its hold is not settled
     at $0 or released, it stays until the outcome is resolved (services/image_unknown)."""
     return getattr(exc, "may_still_bill", False) and may_be_billed(a.key, a.model)
@@ -452,10 +452,9 @@ async def run_attempt(a: Attempt) -> AttemptResult:
         # The attempt is over however it ends — fully release the reservation so
         # an answerless call (incl. a paid timeout) consumes NO admission budget,
         # unless the provider may still charge for it (_hold_stays).
-        # BaseException so a cancelled request (CancelledError) releases too; it
-        # is re-raised untouched.
+        # A transport can attest a cancelled call was already in flight.
         if not isinstance(e, Exception):
-            if a.reservation_id is not None:
+            if a.reservation_id is not None and not _hold_stays(a, e):
                 await _release_reservation(a.key, a.estimated_cost, a.reservation_id)
             raise
         flow = await _handle_call_error(a, e)

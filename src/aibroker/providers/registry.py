@@ -14,15 +14,15 @@ can be imported from anywhere (including tests) for free.
 """
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
 from aibroker.providers.adapters import ProviderAdapter
 
 JsonReliability = Literal["reliable", "unreliable", "incapable"]
-Pricing = Literal["litellm", "override", "per_minute", "free", "local", "subscription"]
-AuthStyle = Literal["bearer", "anthropic", "gemini", "gemini_key"]
+Pricing = Literal["litellm", "override", "per_minute", "per_character", "free", "local", "subscription"]
+AuthStyle = Literal["bearer", "anthropic", "gemini", "gemini_key", "elevenlabs"]
 
 DEFAULT_COOLDOWN_S = 300
 DEFAULT_MAX_KEYS = 5
@@ -45,7 +45,7 @@ class ModelSpec:
     `pricing` says where its price comes from — every model must be priced or
     explicitly marked: "litellm" (litellm's pricing map knows it), "override"
     (our own per-token list price, registered into litellm when `register`),
-    "per_minute" (audio), "free" (free by construction / no usable meter) or
+    "per_minute" (audio), "per_character" (speech), "free" (free by construction / no usable meter) or
     "local" (self-hosted, no bill).
     """
     id: str                                    # routing id, provider prefix included
@@ -60,6 +60,7 @@ class ModelSpec:
     audio_input_usd_per_mtok: float | None = None
     audio_output_usd_per_mtok: float | None = None
     usd_per_minute: float | None = None
+    usd_per_kchar: float | None = None
     litellm_extra: Mapping[str, Any] = field(default_factory=dict)
     register: bool = True                      # push an "override" into litellm's map
     note: str = ""                             # one-line rationale, details in docs/history
@@ -75,6 +76,7 @@ class ProbeSpec:
     body: Mapping[str, Any] | None = None      # None -> a body-less GET (free list endpoint)
     auth: AuthStyle = "bearer"
     needs_account_id: bool = False
+    validate_json: Callable[[object], bool] | None = None
 
     def build(self, key: str, account_id: str | None = None):
         """(method, url, headers, body), or None for an unprobeable key."""
@@ -87,6 +89,8 @@ class ProbeSpec:
             headers = {"content-type": "application/json", "x-goog-api-key": key}
         elif self.auth == "gemini_key":
             headers = {"x-goog-api-key": key}      # key in a header, never the URL
+        elif self.auth == "elevenlabs":
+            headers = {"xi-api-key": key}
         else:
             headers = {"Authorization": f"Bearer {key}", "content-type": "application/json"}
         method = "POST" if self.body is not None else "GET"
@@ -116,6 +120,7 @@ class ProviderSpec:
     max_request_tokens: int | None = None      # bootstrap size ceiling (learned value overrides)
     max_keys: int = DEFAULT_MAX_KEYS           # keys tried before falling to the next provider
     paid: bool = False                         # billed per token (paid-tier tail)
+    required_key_tier: Literal["paid"] | None = None
     rank: int = 1000                           # deterministic order among providers of one model
     empty_is_failure: bool = False             # an empty body is never a real answer (local)
     native_tools: bool = False                  # Broker may forward native tool calls
