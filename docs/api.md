@@ -1968,6 +1968,8 @@ command tools remain disabled. Broker requires at least one catalogue callback b
 accepting a subscription answer. Poll the same job and submit each pending callback through
 `POST /v1/jobs/{job_id}/tool-results`. Free API fallback is available until a callback has been
 published. A failure after publication ends the job without replaying the turn elsewhere.
+The Broker's `sniffer_catalog_tools` validator checks the exact two schemas both at dispatch
+and before the App Server starts.
 
 
 ## Owner console provider and subscription management
