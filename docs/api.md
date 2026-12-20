@@ -635,7 +635,7 @@ chat job on a named route queue instead of `capability=`. The queue fixes the la
 - `capability`, if also given, must equal the queue's capability, else `400`.
 - A body `model` with `queue` is `400` (the queue chooses the models).
 - An unknown queue is `404`. `owner_project_id` is stored for the console (B2) and is not enforced in B1: any project with the lane's scope may submit to any queue. With `ROUTE_QUEUES_ENABLED=false` (the default until the owner turns it on), `queue=` answers `503`, and capability calls keep their built-in route.
-- A queue has 1..6 steps (`steps` JSONB; see [routing.md](routing.md#route-queues-2026-12-18)). A step may be a subscription step (`codex-sub` or `claude-sub` with its own `model`), placed before every API step; the API walk skips it (`skipped:subscription` in the `route` trace) and a queue's leading subscription steps run first, each within its own `timeout_ms` (see [routing.md](routing.md#route-queues-2026-12-18)); when they are all used up, the API steps answer.
+- A queue has 1..6 steps (`steps` JSONB; see [routing.md](routing.md#route-queues-2026-12-18)). A step may be a subscription step (`codex-sub` or `claude-sub` with its own `model`), placed anywhere among API steps. The dispatcher respects the saved order. A failed subscription resumes at the following step under the same deadline. Different models or tiers of one provider may occupy consecutive positions.
 - Both refusals happen **before any job exists**: no job id is created. The body keeps FastAPI's `detail` and adds `error`:
 
   ```

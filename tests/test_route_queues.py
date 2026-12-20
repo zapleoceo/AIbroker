@@ -116,7 +116,10 @@ def test_subscription_steps_lead_a_queue_and_api_steps_follow():
 def test_subscription_step_rules():
     api = QueueStep("gemini", tier="free", timeout_ms=20_000)
     sub = QueueStep("codex-sub", model="codex-sub/gpt-6.2-astra", timeout_ms=20_000)
-    assert any("come first" in p for p in problems(_office(steps=(api, sub))))
+    assert not problems(_office(steps=(api, sub)))
+    terra = QueueStep("codex-sub", model="codex-sub/gpt-6.1-terra", timeout_ms=10_000)
+    assert not problems(_office(steps=(api, sub, terra)))
+    assert not problems(_office(steps=(api, QueueStep("gemini", tier="paid", timeout_ms=5000))))
     assert any("needs a model" in p for p in problems(_office(steps=(QueueStep("codex-sub", timeout_ms=20_000), api))))
     wrong = QueueStep("codex-sub", model="claude-sub/claude-sonnet-5-5", timeout_ms=20_000)
     assert any("needs a model" in p for p in problems(_office(steps=(wrong, api))))

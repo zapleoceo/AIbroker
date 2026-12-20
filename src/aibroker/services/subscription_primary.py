@@ -282,7 +282,7 @@ async def hand_off(row: DeepJobRow, project: ProjectRow, req: dict[str, Any],
     choice = await (subscription_chain.choose(project, models, tried, has_room, proofs=proofs)
                     if proofs else subscription_chain.choose(project, models, tried, has_room))
     if choice.candidate is None:
-        if choice.lane_full and await _defer(row, project.id):
+        if choice.lane_full and "_queue_next" not in req and await _defer(row, project.id):
             return True
         return _skip(row, notes, "; ".join(choice.skipped) or "no subscription listed")
     budget_s = (budgets or {}).get(choice.candidate.model_id)

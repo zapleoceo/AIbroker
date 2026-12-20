@@ -31,6 +31,7 @@ import logging
 import os
 import time
 from collections.abc import Awaitable, Callable
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -643,6 +644,55 @@ def _route_meta(queue, trace: list[dict[str, Any]], outcome: Any = None) -> dict
     return route_queues.route_payload(queue, trace, chosen)
 
 
+_HANDED_OFF = object()
+
+
+def _interleaved(queue) -> bool:
+    api_seen = False
+    for step in queue.steps:
+        if step.provider not in SUBSCRIPTION_PROVIDERS:
+            api_seen = True
+        elif api_seen:
+            return True
+    return False
+
+
+async def _walk_ordered(row, queue, req, trace, skipped, deadline_at, **chat):
+    """Walk each API block in place. A subscription persists the next index in its fallback."""
+    project = chat["project"]
+    pos = req.get("_queue_next", 0)
+    failure = None
+    while pos < len(queue.steps):
+        if time.monotonic() >= deadline_at:
+            break
+        if await chat["should_stop"]():
+            return CANCELLED
+        step = queue.steps[pos]
+        pos += 1
+        if step.provider not in SUBSCRIPTION_PROVIDERS:
+            start = pos - 1
+            while pos < len(queue.steps) and queue.steps[pos].provider not in SUBSCRIPTION_PROVIDERS:
+                pos += 1
+            block = replace(queue, steps=queue.steps[start:pos])
+            outcome = await _walk_on_queue(block, trace, deadline_at=deadline_at, **chat)
+            if outcome is CONTENT_FAILED or isinstance(outcome, RequestRejected):
+                failure = outcome
+            elif outcome is not None or (trace and trace[-1].get("outcome") == "queue_busy"):
+                return outcome
+            continue
+        proofs = await subscription_chain.queue_model_proofs(project, [step])
+        models, budgets = subscription_chain.queue_subscription_routes(
+            project, [step], subscription_chain.tried_models(req) or frozenset(), proofs)
+        if (models and subscription_primary.wants_subscription(row.project_id, row.capability, req, models)
+                and await subscription_primary.hand_off(
+                    row, project, {**req, "_queue_next": pos, "_queue_version": queue.version},
+                    skipped, models=models, budgets=budgets, proofs=proofs,
+                    queue_deadline_s=queue.deadline_ms / 1000, route=_route_meta(queue, trace))):
+            return _HANDED_OFF
+        trace.append({"provider": step.provider, "model": step.model, "ms": 0, "outcome": "skipped:subscription"})
+    return failure
+
+
 async def _execute(row: DeepJobRow) -> None:  # pragma: no cover
     """Run one claimed job to a terminal state (done) or re-queue/fail it.
     Reached only from a real claimed row → Postgres-only via drain_once tests
@@ -721,6 +771,9 @@ async def _execute(row: DeepJobRow) -> None:  # pragma: no cover
             or req.get("key_tier") == "paid" or req.get("model") or req.get("tools")
             or subscription_chain.video_problem(project)):
         queue_error = "video.recognize: access denied"
+    ordered = bool(queue and not queue.legacy and _interleaved(queue))
+    if "_queue_next" in req and (not ordered or req.get("_queue_version") != queue.version):
+        queue_error = "route queue changed during subscription"
     if queue_error:
         log.warning("job %d: %s%s", row.id, queue_error, tag)
         await _finish(row.id, status="error", error_message=queue_error,
@@ -739,10 +792,12 @@ async def _execute(row: DeepJobRow) -> None:  # pragma: no cover
     # exhausted subscription returns the job here and the queue's API steps answer.
     if row.capability not in ("transcription", "video", "image"):
         sub_steps = [st for st in queue.steps if st.provider in SUBSCRIPTION_PROVIDERS] if custom_queue else None
+        if ordered:
+            sub_steps = []  # Resolve only the subscription step we reach, after its preceding API block.
         proofs = await subscription_chain.queue_model_proofs(project, sub_steps) if sub_steps else {}
         models, budgets = (None, None) if sub_steps is None else subscription_chain.queue_subscription_routes(
             project, sub_steps, subscription_chain.tried_models(req) or frozenset(), proofs)
-        if models:
+        if models or ordered:
             # A subscription hand-off can give the same job back to this worker.
             # Count from creation so waiting and earlier legs cannot reset the clock.
             subscription_deadline_s = queue.deadline_ms / 1000
@@ -781,7 +836,7 @@ async def _execute(row: DeepJobRow) -> None:  # pragma: no cover
                           "outcome": "quota" if skipped == ["quota_exhausted"] else "unavailable"})
     key_tier = "free" if video else normalize_key_tier(req.get("key_tier"))
     # key_tier "paid" is paid-only from the first attempt (run_chat), "free" never escalates.
-    paid_only = (key_tier == "auto" and row.retry_count >= _MAX_RETRIES - 1
+    paid_only = (not custom_queue and key_tier == "auto" and row.retry_count >= _MAX_RETRIES - 1
                  and has_paid_tail(row.capability))
     if paid_only:
         log.info("final retry — paid tail only, job %d%s", row.id, tag)
@@ -797,18 +852,23 @@ async def _execute(row: DeepJobRow) -> None:  # pragma: no cover
             elif row.capability == "image":
                 outcome = await _run_image_job(project, req)
             else:
-                outcome = await _walk_on_queue(
-                    queue, trace, deadline_at=deadline_at,
-                    project=project, capability=row.capability,
-                    messages=req["messages"], model=req.get("model"),
-                    max_tokens=req["max_tokens"], temperature=req["temperature"],
-                    response_format=req.get("response_format"),
-                    workflow=req.get("workflow"),
-                    paid_only=paid_only,
-                    tools=req.get("tools"), tool_choice=req.get("tool_choice"),
-                    should_stop=lambda: cancel_flag(row.id),
-                    key_tier=key_tier,
-                )
+                chat = {
+                    "project": project, "capability": row.capability,
+                    "messages": req["messages"], "model": req.get("model"),
+                    "max_tokens": req["max_tokens"], "temperature": req["temperature"],
+                    "response_format": req.get("response_format"),
+                    "workflow": req.get("workflow"),
+                    "paid_only": paid_only,
+                    "tools": req.get("tools"), "tool_choice": req.get("tool_choice"),
+                    "should_stop": lambda: cancel_flag(row.id),
+                    "key_tier": key_tier,
+                }
+                if ordered:
+                    outcome = await _walk_ordered(row, queue, req, trace, skipped, deadline_at, **chat)
+                    if outcome is _HANDED_OFF:
+                        return
+                else:
+                    outcome = await _walk_on_queue(queue, trace, deadline_at=deadline_at, **chat)
     except ProjectDisabled:
         await _end_disabled(row, call_sent=walk.call_sent)
         return
@@ -890,7 +950,7 @@ async def _execute(row: DeepJobRow) -> None:  # pragma: no cover
             expect_started_at=row.started_at, max_retries=_MAX_CONTENT_RETRIES)
         return
     if outcome is None and custom_queue and (
-            video or queue.deadline_ms <= _QUEUE_NO_RETRY_DEADLINE_MS
+            ordered or video or queue.deadline_ms <= _QUEUE_NO_RETRY_DEADLINE_MS
             or (deadline_at is not None and time.monotonic() >= deadline_at)):
         await _finish(row.id, status="error",
                       error_message=f"route queue {queue.name}: no step answered within "

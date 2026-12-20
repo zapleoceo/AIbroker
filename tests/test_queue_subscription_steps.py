@@ -409,3 +409,66 @@ async def test_api_fallback_respects_tiers_budget_and_original_deadline(
             assert paid.daily_cost_used_usd == pytest.approx(0.01)
     assert calls == expected_calls
     assert project_costs == ([0.01] if case == "paid" else [])
+
+
+@pytest.mark.parametrize("changed", [False, True])
+async def test_api_then_subscription_resume_in_owner_order(subscriptions, monkeypatch, changed):
+    queue = _office(steps=(QueueStep("gemini", tier="free", timeout_ms=5000),
+                           QueueStep("codex-sub", model=CODEX, timeout_ms=10000),
+                           QueueStep("gemini", tier="paid", timeout_ms=5000),
+                           QueueStep("claude-sub", model=CLAUDE, timeout_ms=10000)))
+    row, _ = await _job(990982 + int(changed))
+    attempts = []
+
+    async def api(*, queue, trace, **kwargs):
+        step, = queue.steps
+        attempts.append(step.tier)
+        trace.append({"provider": step.provider, "model": step.tier, "outcome": "no_key", "ms": 0})
+
+    monkeypatch.setattr(job_queue, "_job_queue_version", AsyncMock(return_value=(queue, None)))
+    monkeypatch.setattr(job_queue, "run_chat", api)
+    await job_queue._execute(row)
+    assert attempts == ["free"]
+    await append_event(row.id, RunTimedOut())
+    async with get_session() as s:
+        current = await s.get(DeepJobRow, row.id)
+        assert current.request["_queue_next"] == 2
+        current.status, current.started_at = "running", datetime.now(UTC).replace(tzinfo=None)
+    if changed:
+        monkeypatch.setattr(job_queue, "_job_queue_version", AsyncMock(return_value=(_office(version=2), None)))
+    await job_queue._execute(current)
+    if not changed:
+        await append_event(row.id, RunCompleted(final_text="ok"))
+    async with get_session() as s:
+        result = await s.get(DeepJobRow, row.id)
+        if changed:
+            assert result.status == "error" and attempts == ["free"]
+        else:
+            assert result.status == "done" and attempts == ["free", "paid"]
+            route = result.result_meta["route"]
+            assert [step["model"] for step in route["steps"]] == ["free", CODEX, "paid", CLAUDE]
+
+
+async def test_owner_order_stops_before_next_step(subscriptions, monkeypatch):
+    queue = _office(steps=(QueueStep("gemini"), QueueStep("groq"), QueueStep("codex-sub", model=CODEX)))
+    row, project = await _job(990984)
+    stop = AsyncMock(return_value=False)
+    run = AsyncMock(return_value=object())
+    monkeypatch.setattr(job_queue, "_walk_on_queue", run)
+    hand = AsyncMock(return_value=False)
+    monkeypatch.setattr(subscription_primary, "hand_off", hand)
+
+    async def walk(deadline=float("inf")):
+        return await job_queue._walk_ordered(row, queue, REQ, [], [], deadline, project=project, should_stop=stop)
+
+    assert await walk(0) is None
+    run.assert_not_called()
+    assert await walk() is run.return_value
+    assert run.await_args.args[0].steps == queue.steps[:2]
+    hand.assert_not_called()
+    stop.return_value = True
+    assert await walk() is job_queue.CANCELLED
+    stop.return_value = False
+    run.return_value = job_queue.CONTENT_FAILED
+    assert await walk() is job_queue.CONTENT_FAILED
+    hand.assert_awaited_once()
