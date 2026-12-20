@@ -1,6 +1,6 @@
 """Route-queue management for the owner console (Office redesign T1 §5.3, part B2).
 
-List, draft, statically check, activate and roll back a queue WITHOUT a deploy. Rules live in
+List, save, draft, statically check, activate and roll back a queue WITHOUT a deploy. Rules live in
 routing/queues.py (`problems`); the database side of reading a queue is services/route_queues.py.
 Every change is one transaction with an audit_log row (the journal), like project_limits.
 """
@@ -13,7 +13,10 @@ from typing import Any, Literal
 from fastapi import HTTPException
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import case, func, select
+from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from aibroker.db import get_session
 from aibroker.db.models import ApiKeyRow, AuditLogRow, DeepJobRow, UsageLogRow
@@ -56,6 +59,13 @@ class VersionIn(BaseModel):
     data_policy: Literal["personal_ok", "no_personal"] = "personal_ok"
     json_required: bool = False
     note: str | None = Field(default=None, max_length=2000)
+
+
+class SaveIn(VersionIn):
+    """A complete configuration and a precondition for applying it in one transaction."""
+
+    expected_current: int | None = Field(ge=0)
+    op: str = Field(pattern=r"^[0-9a-f]{32}$")
 
 
 def _steps_json(steps: list[StepIn]) -> list[dict[str, Any]]:
@@ -148,9 +158,7 @@ def _audit(db, action: str, name: str, **meta: Any) -> None:
     db.add(AuditLogRow(actor=ACTOR, action=action, target=f"queue:{name}", metadata_=meta))
 
 
-async def create_version(name: str, body: VersionIn) -> dict[str, Any]:
-    """Save a new DRAFT version (creates the queue on first save). A draft that breaks a rule is
-    refused with the full list — nothing half-saved."""
+async def _locked_queue(db: AsyncSession, name: str, body: VersionIn) -> RouteQueueRow:
     if not NAME_RE.match(name):
         raise HTTPException(422, {"problems": ["name: lowercase letters, digits, '.', '_' or '-', at most 64"]})
     system = is_system(name)
@@ -158,32 +166,76 @@ async def create_version(name: str, body: VersionIn) -> dict[str, Any]:
         raise HTTPException(422, {"problems": [f"kind: {name} is a system queue"]})
     if not system and body.kind == "system":
         raise HTTPException(422, {"problems": ["kind: 'system' is reserved for the built-in system queues"]})
+    kind = "system" if system else body.kind or "request_type"
+    # The first save can race another editor before there is a row to lock.
+    insert = sqlite_insert if db.get_bind().dialect.name == "sqlite" else pg_insert
+    await db.execute(insert(RouteQueueRow).values(name=name, kind=kind)
+                     .on_conflict_do_nothing(index_elements=[RouteQueueRow.name]))
+    return (await db.execute(select(RouteQueueRow).where(RouteQueueRow.name == name)
+                             .with_for_update())).scalar_one()
+
+
+def _new_version(q: RouteQueueRow, body: VersionIn, versions: list[RouteQueueVersionRow],
+                 status: Literal["draft", "active"]) -> RouteQueueVersionRow:
+    version = versions[-1].version + 1 if versions else 1
+    found = _problems(q.name, q.kind, body, version)
+    if found:
+        raise HTTPException(422, {"problems": found})
+    return RouteQueueVersionRow(
+        name=q.name, version=version, status=status, capability=body.capability,
+        steps=_steps_json(body.steps), deadline_ms=body.deadline_ms,
+        max_concurrency=body.max_concurrency, budget_usd_day=body.budget_usd_day,
+        data_policy=body.data_policy, json_required=body.json_required, created_by=ACTOR,
+        note=body.note)
+
+
+async def create_version(name: str, body: VersionIn) -> dict[str, Any]:
+    """Save a draft, or refuse it with the full list of rule violations."""
     try:
         async with get_session() as db:
-            q = await db.get(RouteQueueRow, name, with_for_update=True)
-            kind = "system" if system else q.kind if q else (body.kind or "request_type")
-            found = _problems(name, kind, body, 0)
-            if found:
-                raise HTTPException(422, {"problems": found})
-            if q is None:
-                q = RouteQueueRow(name=name, kind=kind)
-                db.add(q)
-                await db.flush()
-            last = await db.scalar(select(func.max(RouteQueueVersionRow.version))
-                                   .where(RouteQueueVersionRow.name == name))
-            row = RouteQueueVersionRow(
-                name=name, version=(last or 0) + 1, status="draft", capability=body.capability,
-                steps=_steps_json(body.steps), deadline_ms=body.deadline_ms,
-                max_concurrency=body.max_concurrency, budget_usd_day=body.budget_usd_day,
-                data_policy=body.data_policy, json_required=body.json_required, created_by=ACTOR,
-                note=body.note)
+            q = await _locked_queue(db, name, body)
+            versions = await _versions(db, name)
+            row = _new_version(q, body, versions, "draft")
             db.add(row)
             await db.flush()
             _audit(db, "queue.draft", name, version=row.version)
-            versions = await _versions(db, name)
+            versions.append(row)
             return _queue_view(q, name, versions, await _rollback_to(db, name, q, versions))
     except SQLAlchemyError as exc:
         raise HTTPException(503, "Could not persist queue") from exc
+
+
+def _set_active(q: RouteQueueRow, active: RouteQueueVersionRow, versions: list[RouteQueueVersionRow]) -> None:
+    for v in versions:
+        if v.status == "active":
+            v.status = "retired"
+    active.status = "active"
+    q.active_version = active.version
+
+
+async def save(name: str, body: SaveIn) -> dict[str, Any]:
+    """Validate and replace the active configuration as a single audited change."""
+    try:
+        async with get_session() as db:
+            q = await _locked_queue(db, name, body)
+            versions = await _versions(db, name)
+            if await _already_applied(db, name, body.op):
+                return _queue_view(q, name, versions, await _rollback_to(db, name, q, versions))
+            previous = q.active_version
+            current = 0 if previous is None and is_system(name) else previous
+            if body.expected_current != current:
+                raise HTTPException(409, "The queue changed in the meantime; reload and try again")
+            row = _new_version(q, body, versions, "active")
+            db.add(row)
+            _set_active(q, row, versions)
+            _audit(db, "queue.activate", name, version=row.version, previous=previous, op=body.op)
+            await db.flush()
+            versions.append(row)
+            view = _queue_view(q, name, versions, await _rollback_to(db, name, q, versions))
+    except SQLAlchemyError as exc:
+        raise HTTPException(503, "Could not persist queue") from exc
+    route_queues.clear_cache()
+    return view
 
 
 async def _load_for_change(db, name: str, version: int) -> tuple[RouteQueueRow, RouteQueueVersionRow]:
@@ -208,14 +260,10 @@ async def activate(name: str, version: int, op: str | None = None) -> dict[str, 
             if found:
                 raise HTTPException(422, {"problems": found})
             previous = q.active_version
-            for other in await _versions(db, name):
-                if other.status == "active":
-                    other.status = "retired"
-            v.status = "active"
-            q.active_version = version
+            versions = await _versions(db, name)
+            _set_active(q, v, versions)
             await db.flush()
             _audit(db, "queue.activate", name, version=version, previous=previous, op=op)
-            versions = await _versions(db, name)
             view = _queue_view(q, name, versions, await _rollback_to(db, name, q, versions))
     except SQLAlchemyError as exc:
         raise HTTPException(503, "Could not persist queue") from exc
@@ -239,10 +287,11 @@ async def _was_active_before(db, name: str, current: int, versions) -> int | Non
 async def _already_applied(db, name: str, op: str | None) -> bool:
     if not op:
         return False
-    rows = await db.scalars(select(AuditLogRow).where(
+    applied = await db.scalar(select(AuditLogRow.id).where(
         AuditLogRow.target == f"queue:{name}",
-        AuditLogRow.action.in_(("queue.activate", "queue.rollback"))).order_by(AuditLogRow.id.desc()).limit(500))
-    return any((r.metadata_ or {}).get("op") == op for r in rows)
+        AuditLogRow.action.in_(("queue.activate", "queue.rollback")),
+        AuditLogRow.metadata_["op"].as_string() == op).limit(1))
+    return applied is not None
 
 
 async def _rollback_to(db, name: str, q: RouteQueueRow | None, versions) -> int | None:

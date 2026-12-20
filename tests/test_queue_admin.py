@@ -1,10 +1,12 @@
 """Queue builder API (part B2): draft, check, activate, roll back — /management/queues*."""
+import asyncio
 import hashlib
 import secrets
 
 import httpx
 import pytest
 from sqlalchemy import select
+from sqlalchemy.exc import SQLAlchemyError
 
 from aibroker.config import get_settings
 from aibroker.db import get_session
@@ -31,6 +33,10 @@ def _rb(console, name, expected, to, op=None):
     return console.post(f"{PATH}/{name}/rollback", json={"expected_current": expected, "to": to, "op": op})
 
 
+def _save_body(expected_current, **over):
+    return _body(expected_current=expected_current, op=f"{next(_OPS):032x}", **over)
+
+
 @pytest.fixture
 async def console(writable_audit_log, monkeypatch):
     key = secrets.token_hex(32)
@@ -48,6 +54,7 @@ async def test_scopes(console, monkeypatch):
     monkeypatch.setattr(settings, "CONSOLE_MANAGEMENT_SCOPES", "queues:read")
     assert (await console.get(PATH)).status_code == 200
     assert (await console.post(f"{PATH}/agent.t/versions", json=_body())).status_code == 403
+    assert (await console.post(f"{PATH}/agent.t/save", json=_save_body(None))).status_code == 403
     assert (await console.post(f"{PATH}/chat-fast/versions", json=_body(kind="system"))).status_code == 403
     monkeypatch.setattr(settings, "CONSOLE_MANAGEMENT_SCOPES", "projects:read")
     assert (await console.get(PATH)).status_code == 403
@@ -98,6 +105,83 @@ async def test_invalid_draft_lists_every_problem_and_saves_nothing(console):
     assert (await console.get(f"{PATH}/agent.bad")).status_code == 404
     assert (await console.post(f"{PATH}/Bad Name/versions", json=_body())).status_code == 422
     assert (await console.post(f"{PATH}/agent.t/versions", json=_body(extra=1))).status_code == 422
+
+
+async def test_save_applies_immediately_and_a_delayed_retry_preserves_current(console):
+    path = f"{PATH}/agent.t"
+    assert await route_queues.resolve("agent.t") is None
+    first_body = _save_body(None, max_concurrency=3)
+    first = await console.post(f"{path}/save", json=first_body)
+    assert first.status_code == 200, first.text
+    assert first.json()["active_version"] == 1
+    assert (await route_queues.resolve("agent.t")).max_concurrency == 3
+
+    draft = await console.post(f"{path}/versions", json=_body(note="existing draft"))
+    assert draft.status_code == 200, draft.text
+    second = await console.post(f"{path}/save", json=_save_body(1, max_concurrency=7))
+    assert second.status_code == 200, second.text
+    view = second.json()
+    assert view["active_version"] == 3 and view["rollback_to"] == 1
+    assert [v["status"] for v in view["versions"]] == ["retired", "draft", "active"]
+    assert (await route_queues.resolve("agent.t")).max_concurrency == 7
+    assert (await console.post(f"{path}/save", json=first_body)).json() == view
+
+    async with get_session() as db:
+        journal = list(await db.scalars(select(AuditLogRow).order_by(AuditLogRow.id)))
+    assert [row.action for row in journal] == ["queue.activate", "queue.draft", "queue.activate"]
+    assert journal[-1].metadata_["previous"] == 1
+    assert journal[-1].metadata_["version"] == 3
+
+
+async def test_save_rejects_stale_and_invalid_changes_and_rolls_back_failed_write(console, monkeypatch):
+    path = f"{PATH}/agent.t"
+    before = (await console.post(f"{path}/save", json=_save_body(None))).json()
+    assert (await console.post(f"{path}/save", json=_save_body(None))).status_code == 409
+    bad = _save_body(1, steps=[{"provider": "gemini", "timeout_ms": 40_000}])
+    result = await console.post(f"{path}/save", json=bad)
+    assert result.status_code == 422 and result.json()["detail"]["problems"]
+    assert (await console.post(f"{PATH}/agent.new/save", json={**bad, "expected_current": None})).status_code == 422
+
+    def fail_audit(*args, **kwargs):
+        raise SQLAlchemyError("fixture journal could not be written")
+
+    monkeypatch.setattr(queue_admin, "_audit", fail_audit)
+    assert (await console.post(f"{path}/save", json=_save_body(1))).status_code == 503
+    assert (await console.get(path)).json() == before
+    assert (await console.get(f"{PATH}/agent.new")).status_code == 404
+    async with get_session() as db:
+        journal = list(await db.scalars(select(AuditLogRow)))
+    assert len(journal) == 1
+
+
+async def test_save_applies_over_builtin_and_reactivates_inactive_queue(console):
+    path = f"{PATH}/chat-fast"
+    assert (await console.post(f"{path}/save", json=_save_body(None, kind=None))).status_code == 409
+    builtin = (await console.get(path)).json()["versions"][0]
+    saved = await console.post(f"{path}/save", json=_save_body(0, kind=None))
+    assert saved.status_code == 200, saved.text
+    assert saved.json()["active_version"] == 1 and saved.json()["versions"][0] == builtin
+    assert (await route_queues.resolve("chat-fast", fresh=True)).version == 1
+    assert (await _rb(console, "chat-fast", 1, 0)).json()["active_version"] == 0
+
+    path = f"{PATH}/agent.t"
+    first = await console.post(f"{path}/save", json=_save_body(None))
+    assert first.status_code == 200, first.text
+    assert (await _rb(console, "agent.t", 1, 0)).json()["active_version"] is None
+    reactivated = await console.post(f"{path}/save", json=_save_body(None))
+    assert reactivated.status_code == 200 and reactivated.json()["active_version"] == 2
+
+
+async def test_parallel_saves_use_the_same_queue_precondition(console):
+    path = f"{PATH}/agent.t/save"
+    for expected in (None, 1):
+        first, second = await asyncio.gather(
+            console.post(path, json=_save_body(expected, deadline_ms=20_000)),
+            console.post(path, json=_save_body(expected, deadline_ms=40_000)),
+        )
+        assert sorted([first.status_code, second.status_code]) == [200, 409]
+    view = (await console.get(f"{PATH}/agent.t")).json()
+    assert view["active_version"] == 2 and [v["status"] for v in view["versions"]] == ["retired", "active"]
 
 
 @pytest.mark.parametrize(("name", "capability"), [("chat-fast", "chat:fast"), ("chat-smart", "chat:smart")])

@@ -1908,7 +1908,7 @@ the scope list contains an unknown entry. This scope needs no schema migration.
 ## Owner console route queues
 
 Served by `services/queue_admin.py` under `/management`, with the same `X-Console-Key` auth
-and `Cache-Control: no-store` as above. Viewing and validating (the reads and `check`) need `queues:read`; only changes (draft, activate, rollback) need `queues:write`. A `queues:*` key reaches no project, limit or usage route, and the project and usage scopes reach no queue route.
+and `Cache-Control: no-store` as above. Viewing and validating (the reads and `check`) need `queues:read`; changes need `queues:write`. A `queues:*` key reaches no project, limit or usage route, and the project and usage scopes reach no queue route.
 
 - `GET /management/queues` lists every queue. `chat-fast` and `chat-smart` always appear, with
   their built-in version 0 when no row is active. The queue view includes `editable: true`
@@ -1917,6 +1917,13 @@ and `Cache-Control: no-store` as above. Viewing and validating (the reads and `c
   Unknown non-system names give 404.
 - `GET /management/queues/{name}/stats?hours=` (1 to 168, default 24) gives jobs, `spend_usd`
   (summed by `chosen.usage_id`), each step's answer share and the attempt outcomes per step.
+- `POST /management/queues/{name}/save` (`console_queue_save`) validates and applies the full
+  configuration in one audited transaction. The `SaveIn` body takes the normal version fields
+  plus `expected_current` (the observed `active_version`, including `null` for inactive or new
+  queues and `0` for a built-in chain) and `op` (a new 32-character lowercase hex ID per save).
+  The `save` service returns the same queue view as GET. Invalid configuration gives 422 and
+  stale configuration gives 409, with no changes to the active configuration or existing drafts.
+  Repeating an applied operation ID returns the current view without writing another snapshot.
 - `POST /management/queues/{name}/versions` saves a new draft (the queue is created on the first
   save). The body is the version shape of `routing/queues.py`. A draft that breaks a rule gives
   422 with `{"detail": {"problems": [...]}}` and nothing is saved.
