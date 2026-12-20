@@ -48,7 +48,7 @@ from aibroker.providers.catalog import UnknownModel
 from aibroker.routing.chains import has_paid_tail
 from aibroker.routing.key_tier import normalize as normalize_key_tier
 from aibroker.routing.queues import SUBSCRIPTION_PROVIDERS
-from aibroker.services import route_queues, speech_jobs, subscription_primary
+from aibroker.services import route_queues, speech_jobs, subscription_chain, subscription_primary
 from aibroker.services.attempt import PaidCall, paid_call
 from aibroker.services.deep_jobs import AUDIO_FIELD, JOBS_CHANNEL, _finish
 from aibroker.services.image_service import (
@@ -722,9 +722,8 @@ async def _execute(row: DeepJobRow) -> None:  # pragma: no cover
     # exhausted subscription returns the job here and the queue's API steps answer.
     if row.capability not in ("transcription", "video", "image"):
         sub_steps = [st for st in queue.steps if st.provider in SUBSCRIPTION_PROVIDERS] if custom_queue else None
-        models = tuple(st.model for st in sub_steps if st.model) if sub_steps is not None else None
-        budgets = ({st.model: max(1, -(-st.timeout_ms // 1000)) for st in sub_steps if st.model}
-                   if sub_steps else None)
+        models, budgets = (None, None) if sub_steps is None else subscription_chain.queue_subscription_routes(
+            project, sub_steps, subscription_chain.tried_models(req) or frozenset())
         if models:
             # A subscription hand-off can give the same job back to this worker.
             # Count from creation so waiting and earlier legs cannot reset the clock.

@@ -114,6 +114,35 @@ availability from API-model catalogs. The default Codex
 route is disabled by `AGENT_SUBSCRIPTION_CODEX_ENABLED=false`. Enabling it
 requires separate approval of its sandbox profile and a live CLI canary.
 
+## Following a verified family in a queue
+
+A subscription step can set `follow_latest: true` and keep an exact
+subscription model as its fallback. `subscription_family()` recognizes Codex
+Astra, Sol, Terra and Luna and Claude Opus, Sonnet, Haiku and Fable.
+`queue_subscription_routes()` considers newer numeric versions of the same
+family from `verified_subscription_ids()`. The selected model still has to
+pass project policy, account access and the subscription billing gate before
+dispatch. If no newer pin is allowed, the existing fallback remains the step.
+A started attempt consumes that step's budget. The queue uses its next step
+on failure, including quota exhaustion.
+
+An explicit project grant such as `family:codex-sub/terra` or
+`family:claude-sub/haiku` admits verified pins from that family on the
+project's existing accounts. An exact model grant keeps its existing meaning.
+Queue steps without the option and exact client requests retain their pins.
+The worker and job reads apply the same project policy.
+
+Account discovery and verification are distinct. A discovery process can use
+the [catalog for the signed-in ChatGPT account](https://developers.openai.com/siwc/token-sharing-open-source/models-and-inference)
+where supported, or collect suggestions from the Codex App Server or the
+Claude Code account picker. The [App Server catalog](https://developers.openai.com/siwc/token-sharing-open-source/codex-app-server)
+can include bundled and cached models, so it cannot verify account entitlement
+on its own. This release follows the existing verified registry. A future
+worker lifecycle can add proofs from an authorized subscription-only canary
+or an independently observed successful exact-model response on the same
+account. It must reject rerouted, unconfirmed, or API-billed runs and keep the
+previous verified model when no fresh proof is available.
+
 The implementation exposes configured candidates through `subscription_models()`, exact
 pin lookup in `subscription_model()`, and the availability check in
 `subscription_model_verified()`. For a subscription job,

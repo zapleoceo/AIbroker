@@ -69,6 +69,7 @@ class QueueStep:
     model: str | None = None
     tier: str | None = None          # None = any key; "free" / "paid" = that tier only
     timeout_ms: int = LEGACY_STEP_TIMEOUT_MS
+    follow_latest: bool = False      # subscription steps only; model is the fallback pin
 
 
 @dataclass(frozen=True)
@@ -116,8 +117,11 @@ def parse_steps(raw: Any) -> tuple[QueueStep, ...]:
         timeout = s.get("timeout_ms", LEGACY_STEP_TIMEOUT_MS)
         if not isinstance(timeout, int) or isinstance(timeout, bool):
             raise QueueInvalid("?", [f"step {i}: timeout_ms must be an integer"])
+        follow_latest = s.get("follow_latest", False)
+        if type(follow_latest) is not bool:
+            raise QueueInvalid("?", [f"step {i}: follow_latest must be a boolean"])
         steps.append(QueueStep(provider=s["provider"], model=s.get("model") or None,
-                               tier=s.get("tier") or None, timeout_ms=timeout))
+                               tier=s.get("tier") or None, timeout_ms=timeout, follow_latest=follow_latest))
     return tuple(steps)
 
 
@@ -125,6 +129,7 @@ def _subscription_step_problems(i: int, s: QueueStep, v: QueueVersion, *, leadin
     """Rules of a flat-rate subscription step (codex-sub / claude-sub). It does not run in the API
     walk: the job queue hands the job to the subscription run first (services/subscription_primary.py)
     and the API steps after it answer only when the subscription did not."""
+    from aibroker.providers.subscription_families import subscription_family
     from aibroker.providers.subscriptions import subscription_model
     from aibroker.services.subscription_primary import PRIMARY_CAPABILITIES
 
@@ -140,6 +145,8 @@ def _subscription_step_problems(i: int, s: QueueStep, v: QueueVersion, *, leadin
     if spec is None or spec.provider != s.provider:
         out.append(f"step {i}: a {s.provider} step needs a model of that subscription (model: "
                    f"'{s.provider}/<id>')")
+    if s.follow_latest and (not isinstance(s.model, str) or subscription_family(s.model) is None):
+        out.append(f"step {i}: follow_latest needs a fallback pin of a recognized subscription family")
     return out
 
 
@@ -180,6 +187,8 @@ def problems(v: QueueVersion) -> list[str]:
             out.extend(_subscription_step_problems(i, s, v, leading=all(
                 p in SUBSCRIPTION_PROVIDERS for p in seen[:-1])))
             continue
+        if s.follow_latest:
+            out.append(f"step {i}: follow_latest is only available for subscription steps")
         if s.model:
             try:
                 resolve_pin(s.model, v.capability, [s.provider])

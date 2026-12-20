@@ -29,11 +29,14 @@ from aibroker.config import get_settings
 from aibroker.db.engine import get_session
 from aibroker.db.models import AgentLoginStatusRow, ProjectRow
 from aibroker.providers.job_contract import SUBSCRIPTION_ROLES
+from aibroker.providers.subscription_families import subscription_family
 from aibroker.providers.subscriptions import (
     PROVIDERS,
     subscription_model,
     subscription_model_verified,
+    verified_subscription_ids,
 )
+from aibroker.routing.queues import QueueStep
 
 log = logging.getLogger(__name__)
 
@@ -149,6 +152,38 @@ def route_configured(project: ProjectRow, model_id: str) -> bool:
     cli_model = model_id.partition("/")[2]
     return any(not policy_violation(project.id, cli_model, account, capability)
                for account in accounts)
+
+
+def _follow_latest(project: ProjectRow, pin: str, tried: frozenset[str]) -> str:
+    family = subscription_family(pin)
+    if family is None:
+        return pin
+    token, baseline = family
+    # The queue has one budget per step, not one per version. Once a model from
+    # this family started, leave the attempt marked tried and advance the queue.
+    prior = next((model for model in sorted(tried)
+                  if (entry := subscription_family(model)) and entry[0] == token), None)
+    if prior is not None:
+        return prior
+    newer = [(entry[1], model) for model in verified_subscription_ids()
+             if (entry := subscription_family(model)) and entry[0] == token and entry[1] > baseline]
+    return next((model for _, model in sorted(newer, reverse=True)
+                 if route_configured(project, model)), pin)
+
+
+def queue_subscription_routes(
+    project: ProjectRow, steps: list[QueueStep], tried: frozenset[str],
+) -> tuple[tuple[str, ...], dict[str, int]]:
+    """Resolve opted-in steps to exact verified pins, retaining a budget per step."""
+    models: list[str] = []
+    budgets: dict[str, int] = {}
+    for step in steps:
+        if step.model is None:
+            continue
+        pin = _follow_latest(project, step.model, tried) if step.follow_latest else step.model
+        models.append(pin)
+        budgets[pin] = max(1, -(-step.timeout_ms // 1000))
+    return tuple(models), budgets
 
 
 async def _account(project_id: int, provider: str) -> str | None:

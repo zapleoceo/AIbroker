@@ -20,7 +20,12 @@ from functools import lru_cache
 from aibroker.agent.account_choices import account_ids
 from aibroker.agent.project_access import access_for, snapshot_loaded
 from aibroker.config import get_settings
-from aibroker.providers.subscriptions import PROVIDERS, subscription_models
+from aibroker.providers.subscription_families import subscription_family
+from aibroker.providers.subscriptions import (
+    PROVIDERS,
+    subscription_model,
+    subscription_model_verified,
+)
 
 log = logging.getLogger(__name__)
 
@@ -51,13 +56,17 @@ class ProjectPolicy:
         return not self.account_only and model is not None and model in self.models
 
     def allows_candidate(self, model: str | None, capability: str | None) -> bool:
-        """A known candidate of the requested provider under an explicit wildcard."""
-        if model is None:
+        """A candidate under an explicit provider family grant or the existing wildcard."""
+        if model is None or not self.models:
             return False
-        if "*" not in self.models or capability not in PROVIDERS.values():
+        provider = next((name for name, cap in PROVIDERS.items() if cap == capability), None)
+        if provider is None:
             return False
-        return any(PROVIDERS[spec.provider] == capability
-                   and spec.id.split("/", 1)[1] == model for spec in subscription_models())
+        full_id = f"{provider}/{model}"
+        if "*" in self.models:
+            return subscription_model(full_id) is not None
+        family = subscription_family(full_id)
+        return bool(family and family[0] in self.models and subscription_model_verified(full_id))
 
     def allows_account(self, account_id: str) -> bool:
         return account_id in self.accounts

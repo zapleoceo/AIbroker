@@ -9,12 +9,16 @@ from aibroker.agent.constants import AGENT_SCOPE, allowed_project_ids
 from aibroker.agent.policy import env_policy_for
 from aibroker.agent.project_access import ALL_MODELS, KNOWN_ACCOUNTS, clean_accounts, clean_models
 from aibroker.db.models import ProjectRow
+from aibroker.providers.subscription_families import subscription_family
 from aibroker.providers.subscriptions import subscription_models
 
 
 def known_models() -> list[tuple[str, str]]:
-    """(bare id stored in the policy, catalog id shown) of every subscription candidate."""
-    return [(spec.id.split("/", 1)[1], spec.id) for spec in subscription_models()]
+    """Exact candidates and separately selectable subscription-family grants."""
+    ids = [spec.id for spec in subscription_models()]
+    families = {family[0] for model in ids if (family := subscription_family(model))}
+    return ([(model.split("/", 1)[1], model) for model in ids]
+            + [(family, f"{family.removeprefix('family:')} (verified family)") for family in sorted(families)])
 
 
 def agent_form_values(enabled: str, models: list[str] | None,
