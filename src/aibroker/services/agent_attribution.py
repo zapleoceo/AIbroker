@@ -27,7 +27,7 @@ def _tag(value: Any) -> str | None:
 
 
 def _observe(project: ProjectRow, path: str, headers: Any, body: dict[str, Any], query: Any) -> None:
-    labels = body.get("labels")
+    labels = body.get("metadata" if path == "/v1/embed" else "labels")
     labels = labels if isinstance(labels, dict) else {}
     agent, version = labels.get("agent"), labels.get("prompt_version")
     h_agent, h_version = headers.get("x-agent-id"), headers.get("x-prompt-version")
@@ -46,6 +46,9 @@ def _observe(project: ProjectRow, path: str, headers: Any, body: dict[str, Any],
     if path == "/v1/transcribe":
         fields = {f"has_{k}": isinstance(body.get(k), str) and bool(body[k].strip())
                   for k in ("context", "task", "prompt")}
+    elif path == "/v1/embed":
+        fields = {f"has_{k}": isinstance(labels.get(k), str) and bool(labels[k].strip())
+                  for k in ("context", "task")}
     structlog.get_logger().info(
         "agent_attribution_shadow", project_id=project.id, endpoint=path, state=state,
         agent_tag=_tag(agent), version_tag=_tag(version),

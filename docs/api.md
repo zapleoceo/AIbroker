@@ -80,6 +80,10 @@ the client. Missing, invalid or conflicting values do not block requests.
 The event `agent_attribution_shadow` describes submission attempts, including requests
 that may later be refused. Polls, cancellation and tool results are excluded.
 
+For `POST /v1/embed`, supply an optional JSON `metadata` object with string
+fields `agent`, `prompt_version`, `context` and `task`. The broker records only
+the presence of context and task. Only the original `input` is vectorized.
+
 For `POST /v1/transcribe` include the optional multipart text fields `context`,
 `task` and `prompt` alongside `file`. Only their presence is recorded. Raw text
 does not enter logs or the provider request. The audio-only Gemini ASR endpoint

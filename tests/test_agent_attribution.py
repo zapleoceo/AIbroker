@@ -77,3 +77,20 @@ def test_live_metadata_is_optional(log):
     assert log.call_args.kwargs["state"] == "missing"
     log.side_effect = RuntimeError("log unavailable")
     attr.observe_live(project, {}, None)
+
+
+def test_embed_metadata_is_private_and_never_vectorized(monkeypatch, log):
+    project = SimpleNamespace(id=2, name="vera", allowed_scopes=["llm:embed"])
+    monkeypatch.setattr(auth, "project_by_key", AsyncMock(return_value=project))
+    monkeypatch.setattr("aibroker.routes.proxy.admit_request", AsyncMock())
+    attempt = AsyncMock(return_value=None)
+    monkeypatch.setattr("aibroker.routes.proxy.run_embed", attempt)
+    meta = {"agent": "vera.embed", "prompt_version": "0", "context": "private context", "task": "private task"}
+    body = {"input": ["original"], "metadata": meta}
+    headers = {"X-Project-Key": "fixture", "X-Agent-Id": "vera.embed", "X-Prompt-Version": "0"}
+    assert TestClient(app).post("/v1/embed", json=body, headers=headers).status_code == 503
+    assert attempt.await_args.kwargs["inputs"] == ["original"]
+    assert "private" not in str(attempt.await_args)
+    info = log.call_args.kwargs
+    assert info["state"] == "present" and info["has_context"] and info["has_task"]
+    assert "private" not in str(info)
