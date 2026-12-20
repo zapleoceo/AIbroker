@@ -175,6 +175,11 @@ async def test_order_and_receipt(context):
     assert done.result_meta["route"]["chosen"]["model"] == VIDEO_MODEL
     assert "fallback_request" not in done.request["client_job"]
     assert (await _submit(context, key_tier="free")).status_code == 200
+    for scopes in (["llm:agent"], ["llm:vision"]):
+        context.project.allowed_scopes = scopes
+        with pytest.raises(HTTPException) as err:
+            await proxy.jobs_poll(job.id, Response(), wait=0, ctx=context)
+        assert err.value.status_code == 403
 
 
 @pytest.mark.parametrize("event", [RunFailed(error_class="quota_exhausted"),

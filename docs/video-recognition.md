@@ -1,7 +1,10 @@
 # Recognizing changes in a short video
 
 Use `POST /v1/jobs?queue=video.recognize` with a single user message.
-The project must have both `llm:vision` and `llm:agent`. Poll the returned
+The project must have both `llm:vision` and `llm:agent`. The Broker
+checks these permissions again on poll and on an idempotent replay,
+including after the subscription worker has claimed the job. Revoking
+either scope denies further reads. Poll the returned
 `poll_url` and reuse the same Idempotency-Key only for the original input.
 
 ```json
