@@ -299,6 +299,16 @@ async def test_resolve_refuses_a_broken_row_and_system_queue_falls_back():
     await _store("chat-fast", [{"provider": "groq", "timeout_ms": 50}])
     assert await route_queues.resolve("agent.bad") is None
     assert (await route_queues.resolve("chat-fast")).legacy
+
+
+async def test_system_queue_with_wrong_stored_capability_falls_back():
+    async with get_session() as db:
+        db.add(RouteQueueRow(name="chat-fast", kind="system", active_version=1))
+        await db.flush()
+        db.add(RouteQueueVersionRow(name="chat-fast", version=1, status="active", capability="chat:smart",
+                                    steps=[{"provider": "gemini", "timeout_ms": 1000}], deadline_ms=5000))
+    queue = await route_queues.resolve("chat-fast", fresh=True)
+    assert queue.legacy and queue.version == 0 and queue.capability == "chat:fast"
     assert await route_queues.resolve("no.such.queue") is None
 
 
