@@ -1787,6 +1787,9 @@ The `observability:read` scope grants the following server-to-server GET routes,
 | `/management/holds` | `items`, `next_page`, `total_amount` for matching rows and `age_hours`. Accepts `project`, `kind` and boolean `aged`. USD amounts are decimal strings. |
 | `/management/settings` | Version, global daily cap, usage retention, public host, effective `tz` and supported provider capability scopes. |
 
+Request details use the list row's `ref` to read the corresponding request and its
+attempts, including when the client's `X-Request-Id` consists only of digits.
+
 The request list and CSV accept `range=today|7d|30d|all` (default `7d`) or custom
 `from` and `to` calendar days (YYYY-MM-DD, inclusive). `tz` is an IANA time zone,
 defaulting to UTC. Filters are `project` ID, `workflow`, `capability`, `provider`,

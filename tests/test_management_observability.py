@@ -120,6 +120,24 @@ async def test_request_filters_and_pagination(observation):
         assert (await observation.get("/management/requests", params=bad)).status_code == 422
 
 
+async def test_request_detail_resolves_an_opaque_numeric_request_id(observation):
+    async with get_session() as db:
+        db.add_all([ds.project(), ds.key()])
+        await db.flush()
+        db.add_all([
+            ds.usage(501, request_id="123456789", status="error"),
+            ds.usage(502, request_id="123456789"),
+            ds.job(123456789),
+        ])
+
+    reply = await observation.get("/management/requests/501")
+    assert reply.status_code == 200
+    detail = reply.json()
+    assert detail["summary"]["request_id"] == "123456789" and detail["summary"]["ref"] == "501"
+    assert [attempt["id"] for attempt in detail["attempts"]] == [501, 502]
+    assert detail["job"] is None
+
+
 async def test_audit_holds_and_settings_have_explicit_safe_projections(observation):
     async with get_session() as db:
         db.add_all([ds.project(), ds.key()])
