@@ -37,14 +37,12 @@ async def _swap(session_id: int, expect: tuple[str, ...], **values: object) -> b
 
 async def start_session(provider: str, account_id: str, *, reuse_active: bool = False) -> int:
     """Open a re-login, reusing the active one when a caller retries a start."""
-    now = _now()
     async with get_session() as s:
-        # A subscription account may not have reported status yet, so there is no stable row
-        # for a normal lock. Serialize starts on its canonical provider/account identity.
+        # A worker's first sign-in has no row to lock. Serialize the short start transaction
+        # without blocking reads or requiring connection state under transaction pooling.
         if s.get_bind().dialect.name == "postgresql":
-            await s.execute(
-                text("SELECT pg_advisory_xact_lock(hashtext(:namespace), hashtext(:account))"),
-                {"namespace": "subscription-login-start", "account": f"{provider}/{account_id}"})
+            await s.execute(text("LOCK TABLE agent_login_sessions IN SHARE ROW EXCLUSIVE MODE"))
+        now = _now()
         if reuse_active:
             existing_id = (await s.execute(
                 select(AgentLoginSessionRow.id)

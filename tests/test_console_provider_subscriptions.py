@@ -206,7 +206,7 @@ async def test_concurrent_subscription_start_keeps_one_active_postgres(owner):
 
     async with get_session() as session:
         if session.get_bind().dialect.name != "postgresql":
-            pytest.skip("PostgreSQL advisory lock")
+            pytest.skip("PostgreSQL transaction lock")
     first, second = await asyncio.gather(owner.post(OWNER_LOGIN), owner.post(OWNER_LOGIN))
     assert first.status_code == second.status_code == 200
     assert first.json()["id"] == second.json()["id"]

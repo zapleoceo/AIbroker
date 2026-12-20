@@ -1838,6 +1838,7 @@ credential that was tested. Writes and explicit probes are recorded in the audit
   code expiry. `visible_session` keeps finished states visible for one hour.
 - `console_subscription_login_start` serves `POST /management/subscriptions/{provider}/{account_id}/login`.
   A repeat start returns the account's active flow. Cancel it first to request a fresh one.
+  The PostgreSQL start transaction serializes requests while login status remains readable.
 - `console_subscription_login_code` serves `POST /management/subscriptions/login/{session_id}/code`.
   The `LoginCode` body is `{"code":"..."}`. Paste the Claude sign-in code or the Codex loopback
   callback address, as required by the worker. Broker seals the input for its worker,
