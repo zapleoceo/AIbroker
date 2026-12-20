@@ -12,10 +12,10 @@ from typing import Any
 
 from aibroker.agent import events as ev
 from aibroker.agent.account_choices import ACCOUNT_CHOICES
-from aibroker.agent.adapter import AgentRunSpec, StreamEvent
+from aibroker.agent.adapter import AgentRunSpec, AuthAttestation, StreamEvent
 from aibroker.agent.billing import check_billing_mode, paid_continuation_refusal
 from aibroker.agent.codex_app_server import run_tool_turn
-from aibroker.agent.codex_cli import CodexCLI
+from aibroker.agent.codex_cli import SUBSCRIPTION_PROVIDER, CodexCLI
 from aibroker.agent.lock import check_fence, session_lock
 from aibroker.agent.login_gate import login_pending
 from aibroker.agent.login_probe import probe_codex_models
@@ -40,8 +40,11 @@ async def _completed_proof(provider: str, model: str,
         "response", "claude.assistant.message")
     observed: set[str] = set()
     async for event in stream:
-        if isinstance(event, ev.ModelObserved) and (event.kind, event.source) == expected:
-            observed.add(event.model)
+        if isinstance(event, ev.ModelObserved):
+            if (event.kind, event.source) == expected:
+                observed.add(event.model)
+            elif event.kind == "response":
+                return None  # conflicting response metadata cannot confirm the configured thread
         if isinstance(event, ev.ModelRerouted | ev.ToolCall):
             return None
         if event.type in ev.TERMINAL_TYPES:
@@ -70,7 +73,9 @@ async def _canary(provider: str, account_id: str, model: str) -> tuple[str, str]
         async with asyncio.timeout(CANARY_TIMEOUT_S):
             mode, refused = await check_billing_mode(capability, adapter, os.environ,
                                                     verified_off=verified_off)
-            if refused or mode != "subscription" or adapter.attestation() is None:
+            expected = (AuthAttestation("chatgpt", SUBSCRIPTION_PROVIDER) if provider == "codex-sub"
+                        else AuthAttestation("claude.ai", "firstParty"))
+            if refused or mode != "subscription" or adapter.attestation() != expected:
                 return None
             with TemporaryDirectory(prefix="model-probe-") as workspace:
                 run = AgentRunSpec(0, capability, _CANARY_PROMPT, workspace, account_id,
@@ -101,12 +106,15 @@ async def _refresh(provider: str, account_id: str, prior: dict[str, Any],
         if candidates is None:   # failed reads neither clear evidence nor refresh its age
             return prior
         candidate = _terra_candidate(candidates)
+        if candidate is None:
+            return prior
         current = {**prior, "candidates": list(candidates), "listed_at": now.isoformat()}
     else:
         candidate, current = "haiku", dict(prior)
-    if candidate is not None and (proof := await _canary(provider, account_id, candidate)):
+    if proof := await _canary(provider, account_id, candidate):
         model, kind = proof
         current["proof"] = {"model": f"{provider}/{model}", "kind": kind,
+                            "account": account_id, "billing": "subscription",
                             "verified_at": now.isoformat()}
         if provider == "claude-sub":
             current["candidates"] = [model]
@@ -117,6 +125,7 @@ async def refresh_worker_models(provider: str, account_id: str) -> None:
     """At most one periodic refresh per real login, separate from production model selection."""
     s = get_settings()
     if (not s.AGENT_SUBSCRIPTION_DISCOVERY_ENABLED
+            or account_id != (s.AGENT_ACCOUNT_ID.strip() or "owner")
             or not any(c.provider == provider and c.account_id == account_id for c in ACCOUNT_CHOICES)):
         return
     if (provider == "claude-sub" and not s.AGENT_PAID_CONTINUATION_VERIFIED_OFF
@@ -137,7 +146,7 @@ async def refresh_worker_models(provider: str, account_id: str) -> None:
                     or (login.model_discovery_at and now - login.model_discovery_at < REFRESH_INTERVAL)):
                 return
             login.model_discovery_at = now
-            prior = login.model_discovery or {}
+            prior = login.model_discovery if isinstance(login.model_discovery, dict) else {}
             identity = (login.changed_at, login.email, login.plan)
         current = await _refresh(provider, account_id, prior, now)
         if lease.lost.is_set():

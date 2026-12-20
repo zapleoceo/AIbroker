@@ -130,6 +130,7 @@ async def test_queue_uses_same_account_durable_proof_then_returns_to_pin(project
                                   checked_at=now, changed_at=now, model_discovery={
                                       "candidates": ["gpt-7.2-terra"],
                                       "proof": {"model": discovered, "kind": "configured_and_completed",
+                                                "account": "owner", "billing": "subscription",
                                                 "verified_at": now.isoformat()},
                                   }))
     # A new session loads the proof without relying on any worker process cache.
@@ -171,6 +172,7 @@ async def test_claude_proof_remains_scoped_and_cannot_override_billing_gate(proj
                                   checked_at=now, changed_at=now, model_discovery={
                                       "candidates": ["claude-haiku-7-2"],
                                       "proof": {"model": discovered, "kind": "response",
+                                                "account": "claude-2", "billing": "subscription",
                                                 "verified_at": now.isoformat()},
                                   }))
     _grants(monkeypatch, "family:claude-sub/haiku", accounts=("owner",))
@@ -178,9 +180,14 @@ async def test_claude_proof_remains_scoped_and_cannot_override_billing_gate(proj
     _grants(monkeypatch, "*", accounts=("claude-2",))
     assert not await subscription_chain.queue_model_proofs(project, steps)
     _grants(monkeypatch, "family:claude-sub/haiku", accounts=("owner", "claude-2"))
+    # Permission for the primary cannot enable the second Claude worker (or vice versa).
+    assert not await subscription_chain.queue_model_proofs(project, steps)
+    monkeypatch.setattr(get_settings(), "AGENT_CLAUDE2_PAID_CONTINUATION_VERIFIED_OFF", True)
+    monkeypatch.setattr(get_settings(), "AGENT_PAID_CONTINUATION_VERIFIED_OFF", False)
+    assert await subscription_chain._account(project.id, "claude-sub") == "claude-2"
     proofs = await subscription_chain.queue_model_proofs(project, steps)
     assert proofs == {discovered: {"claude-2"}}
     assert subscription_chain.queue_subscription_routes(project, steps, frozenset(), proofs)[0] == (discovered,)
-    monkeypatch.setattr(get_settings(), "AGENT_PAID_CONTINUATION_VERIFIED_OFF", False)
+    monkeypatch.setattr(get_settings(), "AGENT_CLAUDE2_PAID_CONTINUATION_VERIFIED_OFF", False)
     assert not await subscription_chain.queue_model_proofs(project, steps)
     assert not subscription_chain.route_configured(project, discovered, proofs[discovered])

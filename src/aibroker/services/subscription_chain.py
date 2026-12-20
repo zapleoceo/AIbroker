@@ -130,15 +130,17 @@ def _route_problem(project: ProjectRow, model_id: str, *, worker_verified: bool 
     return None
 
 
-def _billing_gate(provider: str) -> str | None:
+def _billing_gate(provider: str, account: str = "owner") -> str | None:
     """A handed-off run is autonomous and accepts no paid-continuation risk: each provider needs
     the owner's own confirmation that paid continuation is off."""
     s = get_settings()
-    verified_off = (s.AGENT_CODEX_PAID_CONTINUATION_VERIFIED_OFF if provider == "codex-sub"
-                    else s.AGENT_PAID_CONTINUATION_VERIFIED_OFF)
-    if paid_continuation_refusal("autonomous", False, verified_off):
-        flag = ("AGENT_CODEX_PAID_CONTINUATION_VERIFIED_OFF" if provider == "codex-sub"
-                else "AGENT_PAID_CONTINUATION_VERIFIED_OFF")
+    if provider == "codex-sub":
+        flag = "AGENT_CODEX_PAID_CONTINUATION_VERIFIED_OFF"
+    elif account == "claude-2":
+        flag = "AGENT_CLAUDE2_PAID_CONTINUATION_VERIFIED_OFF"
+    else:
+        flag = "AGENT_PAID_CONTINUATION_VERIFIED_OFF"
+    if paid_continuation_refusal("autonomous", False, getattr(s, flag)):
         return f"billing gate: {flag} is not set"
     return None
 
@@ -149,13 +151,12 @@ def route_configured(project: ProjectRow, model_id: str, accounts_proven: Set[st
     if _route_problem(project, model_id, worker_verified=worker_verified):
         return False
     provider = model_id.partition("/")[0]
-    if _billing_gate(provider):
-        return False
     capability = PROVIDERS[provider]
     policy = policy_for(project.id)
     accounts = ((CODEX_ACCOUNT,) if provider == "codex-sub" else
                 policy.ordered_accounts(capability) if policy else ())
-    return any(_policy_allows(project.id, model_id, account, worker_verified)
+    return any(not _billing_gate(provider, account)
+               and _policy_allows(project.id, model_id, account, worker_verified)
                for account in accounts if not worker_verified or account in accounts_proven)
 
 
@@ -172,7 +173,7 @@ async def queue_model_proofs(project: ProjectRow, steps: list[QueueStep]) -> Acc
     if not isinstance(policy, ProjectPolicy):
         return {}
     families = {family[0] for step in steps if step.follow_latest and step.model
-                and policy.allows_family(step.model) and not _billing_gate(step.provider)
+                and policy.allows_family(step.model)
                 and (family := subscription_family(step.model))}
     if not families:
         return {}
@@ -189,7 +190,8 @@ async def queue_model_proofs(project: ProjectRow, steps: list[QueueStep]) -> Acc
     result: dict[str, set[str]] = {}
     fixed = {step.model for step in steps if not step.follow_latest}
     for row in rows:
-        if ((model := current_model_proof(row, now)) and (family := subscription_family(model))
+        if (not _billing_gate(row.provider, row.account_id)
+                and (model := current_model_proof(row, now)) and (family := subscription_family(model))
                 and family[0] in families and model not in fixed and not subscription_model_verified(model)):
             result.setdefault(model, set()).add(row.account_id)
     return result
@@ -237,13 +239,16 @@ async def _account(project_id: int, provider: str, accounts_proven: Set[str] = f
     candidates = policy.ordered_accounts(capability) if policy is not None else ()
     if accounts_proven:
         candidates = tuple(account for account in candidates if account in accounts_proven)
+    eligible = tuple(account for account in candidates if not _billing_gate(provider, account))
+    if eligible:
+        candidates = eligible
     return await pick_account(tuple(candidates), capability) if candidates else None
 
 
 async def account_block(provider: str, account: str) -> str | None:
     """Why the account cannot serve a run now (None: it can). Read-only; a check that cannot be
     answered counts as a block, so a job never depends on it."""
-    if problem := _billing_gate(provider):
+    if problem := _billing_gate(provider, account):
         return problem
     capability = PROVIDERS[provider]
     now = datetime.now(UTC).replace(tzinfo=None)

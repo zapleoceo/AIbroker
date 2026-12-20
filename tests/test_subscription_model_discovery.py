@@ -28,11 +28,13 @@ async def test_claude_does_not_attempt_discovery_without_billing_approval(monkey
 
 
 @pytest.mark.asyncio
-async def test_canary_refuses_unknown_oauth_attestation(monkeypatch):
+@pytest.mark.parametrize("auth", [None, discovery.AuthAttestation("chatgpt", discovery.SUBSCRIPTION_PROVIDER),
+                                  discovery.AuthAttestation("claude.ai", "other")])
+async def test_canary_refuses_unknown_oauth_attestation(monkeypatch, auth):
     s = discovery.get_settings()
     monkeypatch.setattr(s, "AGENT_PAID_CONTINUATION_VERIFIED_OFF", True)
     adapter = Mock()
-    adapter.attestation.return_value = None
+    adapter.attestation.return_value = auth
     monkeypatch.setattr(discovery, "ClaudeCLI", lambda: adapter)
     monkeypatch.setattr(discovery, "check_billing_mode", AsyncMock(return_value=("subscription", None)))
     assert await discovery._canary("claude-sub", "owner", "haiku") is None
@@ -53,6 +55,9 @@ async def test_canary_only_sends_fixed_synthetic_prompt_without_tools(
     billing = AsyncMock(return_value=("subscription", None))
     monkeypatch.setattr(discovery, "check_billing_mode", billing)
     adapter = Mock()
+    adapter.attestation.return_value = (
+        discovery.AuthAttestation("chatgpt", discovery.SUBSCRIPTION_PROVIDER)
+        if provider == "codex-sub" else discovery.AuthAttestation("claude.ai", "firstParty"))
     monkeypatch.setattr(discovery, "CodexCLI", lambda: adapter)
     monkeypatch.setattr(discovery, "ClaudeCLI", lambda: adapter)
     paths = []
@@ -134,3 +139,38 @@ async def test_worker_keeps_unproven_catalog_out_of_verified_model(monkeypatch):
         login = await db.get(AgentLoginStatusRow, ("codex-sub", "owner"))
         assert login.model_discovery is None
         assert login.model_discovery_at is None
+
+
+async def test_failure_keeps_prior_proof_without_extending_it(monkeypatch):
+    now = datetime.now(UTC).replace(tzinfo=None)
+    prior = {"proof": {"verified_at": (now - timedelta(hours=11)).isoformat()}}
+    monkeypatch.setattr(discovery, "_canary", AsyncMock(return_value=None))
+    for catalog in (None, (), ("gpt-9-sol",), ("gpt-7.1-terra",)):
+        monkeypatch.setattr(discovery, "probe_codex_models", AsyncMock(return_value=catalog))
+        current = await discovery._refresh("codex-sub", "owner", prior, now)
+        assert current["proof"] == prior["proof"]
+    discovery._canary.assert_awaited_once()
+
+
+async def test_discovery_never_uses_another_worker_login(monkeypatch):
+    settings = discovery.get_settings()
+    monkeypatch.setattr(settings, "AGENT_ACCOUNT_ID", "owner")
+    monkeypatch.setattr(settings, "AGENT_SUBSCRIPTION_DISCOVERY_ENABLED", True)
+    monkeypatch.setattr(settings, "AGENT_PAID_CONTINUATION_VERIFIED_OFF", True)
+    lock = Mock(side_effect=AssertionError("wrong worker"))
+    monkeypatch.setattr(discovery, "session_lock", lock)
+    await discovery.refresh_worker_models("claude-sub", "claude-2")
+    lock.assert_not_called()
+
+
+@pytest.mark.parametrize("invalid", [{"account": "owner"}, {"billing": "api"}, {"verified_at": "unknown"},
+                                      {"model": "codex-sub/gpt-7.1-terra"}])
+def test_proof_rejects_inconsistent_login_and_billing(invalid):
+    now = datetime.now(UTC).replace(tzinfo=None)
+    proof = {"model": "claude-sub/claude-haiku-6-0", "verified_at": now.isoformat(), "kind": "response",
+             "account": "claude-2", "billing": "subscription"}
+    row = AgentLoginStatusRow(provider="claude-sub", account_id="claude-2", logged_in=True, changed_at=now,
+                              checked_at=now, model_discovery={"candidates": ["claude-haiku-6-0"], "proof": proof})
+    assert current_model_proof(row, now) == proof["model"]
+    proof.update(invalid)
+    assert current_model_proof(row, now) is None

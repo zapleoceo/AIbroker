@@ -67,7 +67,8 @@ def verdict(row: AgentLoginStatusRow | None, down_at: datetime | None,
 
 def current_model_proof(row: AgentLoginStatusRow, now: datetime) -> str | None:
     """Only fresh completed-turn evidence for this login, never an untested listed model."""
-    if not row.logged_in or not row.model_discovery or now - row.checked_at > STALE_AFTER:
+    if (not row.logged_in or not isinstance(row.model_discovery, dict)
+            or now - row.checked_at > STALE_AFTER):
         return None
     proof = row.model_discovery.get("proof")
     candidates = row.model_discovery.get("candidates")
@@ -77,7 +78,8 @@ def current_model_proof(row: AgentLoginStatusRow, now: datetime) -> str | None:
         return None
     kind, family_name = expected
     model, stamped = proof.get("model"), proof.get("verified_at")
-    if (proof.get("kind") != kind or not isinstance(model, str) or not isinstance(stamped, str)
+    if (proof.get("account") != row.account_id or proof.get("billing") != "subscription"
+            or proof.get("kind") != kind or not isinstance(model, str) or not isinstance(stamped, str)
             or model.partition("/")[2] not in candidates):
         return None
     family = subscription_family(model)
@@ -87,7 +89,7 @@ def current_model_proof(row: AgentLoginStatusRow, now: datetime) -> str | None:
         verified_at = datetime.fromisoformat(stamped)
     except ValueError:
         return None
-    if verified_at.tzinfo is None and row.changed_at <= verified_at <= now < verified_at + MODEL_DISCOVERY_TTL:
+    if verified_at.tzinfo is None and row.changed_at <= verified_at <= now and now - verified_at < MODEL_DISCOVERY_TTL:
         return model
     return None
 
@@ -101,7 +103,7 @@ async def record_status(provider: str, account_id: str, report: LoginReport,
         return
     now = now or _now()
     async with get_session() as s:
-        row = await s.get(AgentLoginStatusRow, (provider, account_id))
+        row = await s.get(AgentLoginStatusRow, (provider, account_id), with_for_update=True)
         if row is None:
             s.add(AgentLoginStatusRow(
                 provider=provider, account_id=account_id, logged_in=report.logged_in,

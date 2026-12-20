@@ -160,6 +160,8 @@ class Settings(BaseSettings):
     # refused; a manual run needs its own explicit per-run acknowledgement. We never change
     # account settings.
     AGENT_PAID_CONTINUATION_VERIFIED_OFF: bool = False
+    # Dispatcher only. The second worker maps this login's flag to its local primary flag.
+    AGENT_CLAUDE2_PAID_CONTINUATION_VERIFIED_OFF: bool = False
     # Separate owner confirmation for the Codex account. Claude's confirmation never
     # authorizes an autonomous Codex run.
     AGENT_CODEX_PAID_CONTINUATION_VERIFIED_OFF: bool = False

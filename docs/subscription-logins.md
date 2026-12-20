@@ -271,6 +271,19 @@ produce a completed turn with an exact Haiku version in the provider's response 
 The prompt is fixed synthetic text in an empty temporary workspace. Both canaries pass
 the existing billing guard and require verified paid continuation off for their own login.
 While the Claude flag is false, Claude discovery never attempts a model call.
+The dispatcher checks the primary login against `AGENT_PAID_CONTINUATION_VERIFIED_OFF`
+and the second login against `AGENT_CLAUDE2_PAID_CONTINUATION_VERIFIED_OFF`.
+Both default to false in the dispatcher. This release leaves those deployment
+settings untouched. Verify Extra usage in the corresponding account before enabling
+its route. A worker flag alone cannot attest to the current account setting.
+
+Before inference, the canary checks the worker account ID and the exact CLI
+authentication method and provider for the subscription. Its proof records the
+worker account and subscription billing alongside the model, evidence kind and
+timestamp. A mismatch invalidates the proof. Codex evidence here establishes
+completion on the configured thread without a reported reroute. It cannot
+populate response-level `model_served`. An empty or incomplete catalog keeps
+the prior evidence with its original expiry.
 
 `current_model_proof` accepts a current login's fresh evidence for up to 36 hours.
 The Subscriptions page shows the verified exact model. A failed refresh leaves earlier
