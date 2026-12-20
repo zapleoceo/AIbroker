@@ -277,3 +277,42 @@ async def test_overview_counts_final_requests_and_attempts_separately(observatio
     for period in ("7d", "30d"):
         daily = (await observation.get(f"/management/overview?period={period}")).json()
         assert daily["bucket"] == "day" and daily["attempts"]["calls"] == 4
+
+async def test_activity_keeps_all_chains_and_attempt_errors(observation, monkeypatch):
+    monkeypatch.setattr(get_settings(), "CONSOLE_MANAGEMENT_SCOPES", "usage:read,observability:read")
+    async with get_session() as db:
+        db.add_all([ds.project(1, "Sample"), ds.key(1)])
+        await db.flush()
+        db.add_all([
+            ds.job(1, status="done", request={"queue": "agent.office.pm", "text": _PRIVATE}),
+            ds.job(2, status="error", request={"queue": "agent.office.pm"}),
+            ds.job(3, request={"queue": "agent.office.qa"}),
+            ds.job(4, status="error", capability="video", request={"video_route": {"queue": "video-test"}}),
+            ds.usage(1, request_id="job-1", status="error", model="retry"),
+            ds.usage(2, request_id="job-1", model="winner"),
+            ds.usage(3, model=None, provider="fallback", status="error", minutes_ago=1500),
+            *(ds.usage(i, model=f"model-{i}", status="error") for i in range(4, 12)),
+        ])
+    for period in ("24h", "7d", "30d"):
+        response = await observation.get(f"/management/overview?period={period}")
+        assert response.status_code == 200 and _PRIVATE not in response.text
+        data = response.json()
+        for group, calls, errors in (("chains", "requests", "errors"), ("models", "calls", "err")):
+            rows = data["activity"][group]
+            for row in rows:
+                assert len(row["calls"]) == len(row["errors"]) == len(data["series"])
+                assert all(type(n) is int and n >= 0 for n in row["calls"] + row["errors"])
+            for i, point in enumerate(data["series"]):
+                assert sum(row["calls"][i] for row in rows) == point[calls]
+                assert sum(row["errors"][i] for row in rows) == point[errors]
+        chains = {r["name"]: r for r in data["activity"]["chains"]}
+        models = {r["name"]: r for r in data["activity"]["models"]}
+        assert sum(chains["agent.office.pm"]["calls"]) == 2
+        assert sum(chains["agent.office.pm"]["errors"]) == 1
+        assert sum(chains["agent.office.qa"]["errors"]) == 0
+        assert sum(chains["video-test"]["errors"]) == 1
+        assert sum(chains["chat-fast"]["errors"]) == (8 if period == "24h" else 9)
+        assert sum(models["retry"]["errors"]) == 1
+        assert sum(models["winner"]["errors"]) == 0
+        assert len(models) == (10 if period == "24h" else 11)
+        assert ("fallback" in models) == (period != "24h")
