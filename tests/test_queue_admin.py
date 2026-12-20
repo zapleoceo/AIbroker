@@ -539,3 +539,19 @@ async def test_first_activation_rolls_back_to_inactive_and_can_be_activated_agai
     await console.post(f"{PATH}/agent.t/versions", json=_body(deadline_ms=40_000))
     await console.post(f"{PATH}/agent.t/versions/2/activate")
     assert (await console.get(f"{PATH}/agent.t")).json()["rollback_to"] == 1
+
+
+async def test_save_and_reload_preserve_alternating_subscription_and_api_order(console):
+    steps = [
+        {"provider": "gemini", "tier": "free"},
+        {"provider": "codex-sub", "model": "codex-sub/gpt-6.2-astra"},
+        {"provider": "gemini", "tier": "paid"},
+        {"provider": "codex-sub", "model": "codex-sub/gpt-6.1-terra"},
+    ]
+    body = _save_body(None, capability="chat:smart", deadline_ms=80_000,
+                      steps=[{**step, "timeout_ms": 20_000} for step in steps])
+    saved = await console.post(f"{PATH}/agent.ordered/save", json=body)
+    assert saved.status_code == 200, saved.text
+    active = await route_queues.resolve("agent.ordered", fresh=True)
+    assert [(s.provider, s.model, s.tier) for s in active.steps] == [
+        (s["provider"], s.get("model"), s.get("tier")) for s in steps]

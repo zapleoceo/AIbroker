@@ -38,9 +38,7 @@ NAME_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
 
 MAX_STEPS = 6
 MAX_SYSTEM_STEPS = 20
-# Steps 1..DISTINCT_HEAD must each use a provider no earlier step used (T1 §5.1: "steps 2 and 3
-# are other providers than the previous ones") — a queue whose fallback is the same vendor
-# does not survive that vendor's outage.
+# Distinct routes in the first three steps. One provider can serve several models or tiers.
 DISTINCT_HEAD = 3
 MIN_STEP_TIMEOUT_MS = 200
 # Flat-rate subscription routes; allowed only with an explicit flag and never as the first step
@@ -143,9 +141,9 @@ def parse_steps(raw: Any) -> tuple[QueueStep, ...]:
     return tuple(steps)
 
 
-def _subscription_step_problems(i: int, s: QueueStep, v: QueueVersion, *, leading: bool) -> list[str]:
+def _subscription_step_problems(i: int, s: QueueStep, v: QueueVersion) -> list[str]:
     """Rules of a flat-rate subscription step (codex-sub / claude-sub). It does not run in the API
-    walk: the job queue hands the job to the subscription run first (services/subscription_primary.py)
+    walk: the job queue hands the job to the subscription run at its configured position (services/subscription_primary.py)
     and the API steps after it answer only when the subscription did not."""
     from aibroker.providers.subscription_families import subscription_family
     from aibroker.providers.subscriptions import subscription_model
@@ -155,8 +153,6 @@ def _subscription_step_problems(i: int, s: QueueStep, v: QueueVersion, *, leadin
     if i == 1 and v.deadline_ms < SUBSCRIPTION_MIN_DEADLINE_MS:
         out.append(f"step {i}: a subscription step cannot lead a queue with a deadline "
                    f"under {SUBSCRIPTION_MIN_DEADLINE_MS} ms")
-    if not leading:
-        out.append(f"step {i}: subscription steps come first, before every API step")
     if v.capability not in PRIMARY_CAPABILITIES and v.name != VIDEO_QUEUE:
         out.append(f"step {i}: capability {v.capability} has no subscription route")
     if s.follow_latest:
@@ -238,7 +234,7 @@ def problems(v: QueueVersion) -> list[str]:
     if v.capability == "video":
         out.extend(_video_queue_problems(v))
     incapable = providers_with_json("incapable")
-    seen: list[str] = []
+    seen = set()
     for i, s in enumerate(v.steps, 1):
         if s.tier is not None and s.tier not in TIERS:
             out.append(f"step {i}: tier must be free, paid or empty")
@@ -246,12 +242,12 @@ def problems(v: QueueVersion) -> list[str]:
             out.append(f"step {i}: timeout_ms must be >= {MIN_STEP_TIMEOUT_MS}")
         if v.capability == "video":
             continue  # provider, tier and model already validated by _video_queue_problems
-        if i <= DISTINCT_HEAD and s.provider in seen:
-            out.append(f"step {i}: provider {s.provider} is already used by an earlier step")
-        seen.append(s.provider)
+        route = (s.provider, s.model, s.tier, s.follow_latest)
+        if i <= DISTINCT_HEAD and route in seen:
+            out.append(f"step {i}: route for {s.provider} is already used by an earlier step")
+        seen.add(route)
         if s.provider in SUBSCRIPTION_PROVIDERS:
-            out.extend(_subscription_step_problems(i, s, v, leading=all(
-                p in SUBSCRIPTION_PROVIDERS for p in seen[:-1])))
+            out.extend(_subscription_step_problems(i, s, v))
             continue
         if s.follow_latest:
             out.append(f"step {i}: follow_latest is only available for subscription steps")
