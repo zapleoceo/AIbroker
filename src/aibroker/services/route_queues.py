@@ -108,13 +108,13 @@ async def resolve(name: str, *, fresh: bool = False) -> QueueVersion | None:
     return found
 
 
-async def for_capability(capability: str) -> QueueVersion | None:
+async def for_capability(capability: str, *, pinned: bool = False) -> QueueVersion | None:
     """The system queue a plain `capability=` job runs on (chat:fast -> chat-fast), else None.
-    With ROUTE_QUEUES_ENABLED off the tables are never read: the built-in version is returned."""
+    Explicit model pins and disabled route queues keep the built-in capability walk."""
     name = CAPABILITY_SYSTEM_QUEUE.get(capability)
     if name is None:
         return None
-    if not get_settings().ROUTE_QUEUES_ENABLED:
+    if pinned or not get_settings().ROUTE_QUEUES_ENABLED:
         return builtin_system_version(name)
     return await resolve(name)
 

@@ -87,7 +87,8 @@ async def test_owner_stores_and_checks_elevenlabs_key_without_generation(owner, 
     catalogue = next(item for item in inventory["catalogue"] if item["provider"] == PROVIDER)
     assert catalogue == {"provider": PROVIDER, "capabilities": ["speech"],
                          "default_scope": "llm:speech", "default_tier": "paid",
-                         "scopes": ["llm:speech"], "models": {"speech": MODEL}}
+                         "scopes": ["llm:speech"], "models": {"speech": MODEL},
+                         "routing_status": "routable"}
     row = next(item for item in inventory["providers"] if item["provider"] == PROVIDER)
     assert row["paid"] and row["models"][0]["per_kchar"] == pytest.approx(0.08)
     assert row["models"][0]["pin_only"] and not row["models"][0]["routed"]

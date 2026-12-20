@@ -632,7 +632,11 @@ or absent project and model configuration return `ready: false` with a reason.
 This check reads configuration only. It creates no job, calls no provider, and measures neither
 account quota nor queue load.
 The `queue_readiness` handler returns `QueueReadiness` and uses
-`subscription_chain.route_configured` for each configured subscription model.
+`subscription_chain.route_configured` to check whether at least one subscription step is
+available to the project. A queue with a configured primary can report ready while a reserve
+is disabled or unverified. The dispatcher applies each account's billing gate and skips
+unavailable steps before continuing the queue.
+
 - The queue name is stored in the job request (`request.queue`) and is part of the payload hash
   for queue jobs only, so capability jobs keep their hashes.
 - The worker reads the queue fresh before the walk and runs the version active now. A retired or unknown queue fails the job (`unknown route queue`). The queue wait counts against `deadline_ms`; with no
@@ -1816,6 +1820,9 @@ The `observability:read` scope grants the following server-to-server GET routes,
 | `/management/holds` | `items`, `next_page`, `total_amount` for matching rows and `age_hours`. Accepts `project`, `kind` and boolean `aged`. USD amounts are decimal strings. |
 | `/management/settings` | Version, global daily cap, usage retention, public host, effective `tz` and supported provider capability scopes. |
 
+Request details use the list row's `ref` to read the corresponding request and its
+attempts, including when the client's `X-Request-Id` consists only of digits.
+
 The request list and CSV accept `range=today|7d|30d|all` (default `7d`) or custom
 `from` and `to` calendar days (YYYY-MM-DD, inclusive). `tz` is an IANA time zone,
 defaulting to UTC. Filters are `project` ID, `workflow`, `capability`, `provider`,
@@ -1838,7 +1845,8 @@ Served by `services/queue_admin.py` under `/management`, with the same `X-Consol
 and `Cache-Control: no-store` as above. Viewing and validating (the reads and `check`) need `queues:read`; only changes (draft, activate, rollback) need `queues:write`. A `queues:*` key reaches no project, limit or usage route, and the project and usage scopes reach no queue route.
 
 - `GET /management/queues` lists every queue. `chat-fast` and `chat-smart` always appear, with
-  their built-in version 0 when no row is active.
+  their built-in version 0 when no row is active. The queue view includes `editable: true`
+  for clients that can edit versioned queues.
 - `GET /management/queues/{name}` returns one queue with its versions, status and `problems`.
   Unknown non-system names give 404.
 - `GET /management/queues/{name}/stats?hours=` (1 to 168, default 24) gives jobs, `spend_usd`
@@ -1854,8 +1862,12 @@ and `Cache-Control: no-store` as above. Viewing and validating (the reads and `c
 - `POST /management/queues/{name}/versions/{v}/activate` makes the version active. Rules are
   checked again (422 on failure) and the previous active version is retired.
 - `POST /management/queues/{name}/rollback` takes the body `{"expected_current": <version>, "to": <version>, "op": <operation id>}` (`0` means a system queue's built-in chain, or, for any other queue, back to inactive: its versions are kept and it can be activated again). The console reads the target from `rollback_to` in the queue view, which is the version that was active just before the current one (from the journal), or `0` when there is none. If `to` is already active the call is a retry: 200 with the same view, nothing written. If `expected_current` is not the active version, 409. `to` must be a version that was active before (a never-active draft gives 409). `op` is an id the console makes once per click (8–64 of `A-Za-z0-9_-`), stored in the journal row; a request whose `op` was already applied to the queue writes nothing and returns the current view, even if the versions match again later. `activate` accepts the same optional body `{"op": ...}`. Undoing a rollback is a new request with the other version as `to`.
-- The system queues `chat-fast` and `chat-smart` carry every project's plain chat. Drafting or
-  activating them here gives 409; only `rollback` (back to the built-in chain) works on them.
+- The system queues `chat-fast` and `chat-smart` carry async chat jobs that use the default
+  routing for their capability. The same management routes create drafts, check, activate and
+  roll back versions of these queues. A draft must keep the queue's capability, and can contain
+  up to 20 steps. The built-in version 0 is immutable and remains in use until a saved version
+  is activated. Rollback to 0 restores the built-in capability walk. Explicit model pins keep
+  their capability walk and project permissions apply to every version.
   `kind: "system"` for any other name gives 422.
 - `GET /management/health` reports per provider: keys `usable`, `cooldown` and `dead`, `spend_today_usd`,
   and `calls_1h` and `errors_1h`.
@@ -1898,7 +1910,8 @@ sign-ins are separate owner actions.
   `token` to rotate the credential. Use null to clear a cap, quota or account ID.
 - `console_provider_key_test` serves `POST /management/providers/keys/{id}/test`. It runs the
   same provider probe as the legacy page and returns a `ProbeResult` with `verdict` and
-  `http_status`. Paid keys use the provider's usual billing probe if available.
+  `http_status`. Paid keys use the provider's usual billing probe if available. Vivix uses
+  its read-only model entitlement check.
 - `console_provider_key_delete` serves `DELETE /management/providers/keys/{id}` and returns 204.
 
 The API encrypts new provider credentials before saving. Key data and probe results omit
@@ -1906,12 +1919,23 @@ credential fields and upstream error text. Background quota discovery applies to
 credential that was tested. Writes and explicit probes are recorded in the audit log.
 `SecretManagementRoute` returns a generic 422 for invalid credential-bearing HTTP bodies.
 
+Vivix uses the `vivix` provider ID. Its catalogue entry has `routing_status: "credential_only"`,
+`default_tier: "paid"`, the `llm:video` scope, and an empty routing model map. A successful key
+test returns `entitled_models`, the model IDs and exact tags enabled for that key. An empty
+`entitled_models` list has verdict `no_models`. The test uses Vivix's authenticated `GET /v1/models`.
+Video generation remains gated on the provider quote and receipt integration.
+[Vivix model entitlement documentation](https://docs.vivix.ai/overview/models).
+
 ### Subscription accounts
 
 - `console_subscriptions` serves `GET /management/subscriptions`. The `Subscriptions` response
   contains each `SubscriptionAccount` with its model provider, worker account ID, login
   health, last check, and the most recent visible sign-in. The existing login status
   evaluator computes the verdict.
+  The nullable `model_evidence` field uses `ModelEvidence` for a fresh proof from that
+  account. It has the exact `model_id`, evidence `kind` (`configured_and_completed`
+  for Codex or `response` for Claude), and UTC `verified_at`. Unverified candidates
+  and expired evidence are omitted. The endpoint retains its existing scope.
 - `console_subscription_login` serves `GET /management/subscriptions/{provider}/{account_id}/login`
   for polling one account. The `LoginPanel` is null if no sign-in is visible. It provides
   the state, activity flags and, while awaiting owner input, the vendor `auth_url` and

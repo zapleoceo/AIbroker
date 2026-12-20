@@ -299,6 +299,16 @@ async def test_resolve_refuses_a_broken_row_and_system_queue_falls_back():
     await _store("chat-fast", [{"provider": "groq", "timeout_ms": 50}])
     assert await route_queues.resolve("agent.bad") is None
     assert (await route_queues.resolve("chat-fast")).legacy
+
+
+async def test_system_queue_with_wrong_stored_capability_falls_back():
+    async with get_session() as db:
+        db.add(RouteQueueRow(name="chat-fast", kind="system", active_version=1))
+        await db.flush()
+        db.add(RouteQueueVersionRow(name="chat-fast", version=1, status="active", capability="chat:smart",
+                                    steps=[{"provider": "gemini", "timeout_ms": 1000}], deadline_ms=5000))
+    queue = await route_queues.resolve("chat-fast", fresh=True)
+    assert queue.legacy and queue.version == 0 and queue.capability == "chat:fast"
     assert await route_queues.resolve("no.such.queue") is None
 
 
@@ -372,10 +382,11 @@ async def test_queue_readiness_checks_project_and_subscription_without_starting_
     from aibroker.services import subscription_chain
     from tests.test_routes_proxy import _make_project
 
-    steps = [{"provider": "codex-sub", "model": "codex-sub/gpt-6.2-astra", "timeout_ms": 15000},
-             {"provider": "claude-sub", "model": "claude-sub/claude-sonnet-5-5", "timeout_ms": 10000},
+    steps = [{"provider": "codex-sub", "model": "codex-sub/gpt-6.1-terra", "timeout_ms": 20000},
+             {"provider": "claude-sub", "model": "claude-sub/claude-haiku-5-5", "timeout_ms": 8000,
+              "follow_latest": True},
              {"provider": "gemini", "tier": "free", "timeout_ms": 10000}]
-    await _store("agent.office", steps, deadline_ms=35000)
+    await _store("agent.office", steps, deadline_ms=38000)
     await _store("agent.api", [{"provider": "gemini", "timeout_ms": 1000}])
     client = TestClient(app)
     key, _ = await _make_project(["llm:chat", "llm:agent"])
@@ -396,21 +407,23 @@ async def test_queue_readiness_checks_project_and_subscription_without_starting_
     monkeypatch.setattr(proxy, "project_allowed", lambda _: True)
     monkeypatch.setattr(subscription_chain, "project_allowed", lambda _: True)
     monkeypatch.setattr(settings, "AGENT_SUBSCRIPTION_VERIFIED_MODELS", json.dumps({
-        "codex-sub": ["gpt-6.2-astra"], "claude-sub": ["claude-sonnet-5-5"],
+        "codex-sub": ["gpt-6.1-terra"], "claude-sub": ["claude-haiku-5-5"],
     }))
-    monkeypatch.setattr(subscription_chain, "policy_for", lambda _: None)
+    monkeypatch.setattr(subscription_chain, "policy_for",
+                        lambda _: SimpleNamespace(ordered_accounts=lambda _: ("owner",)))
     monkeypatch.setattr(subscription_chain, "policy_violation", lambda *_: None)
     monkeypatch.setattr(settings, "AGENT_SUBSCRIPTION_CODEX_ENABLED", False)
+    monkeypatch.setattr(settings, "AGENT_PAID_CONTINUATION_VERIFIED_OFF", False)
     assert client.get(path, headers=headers).json()["reason"] == "subscription_not_configured"
     monkeypatch.setattr(settings, "AGENT_SUBSCRIPTION_CODEX_ENABLED", True)
     monkeypatch.setattr(settings, "AGENT_CODEX_PAID_CONTINUATION_VERIFIED_OFF", True)
-    monkeypatch.setattr(settings, "AGENT_PAID_CONTINUATION_VERIFIED_OFF", True)
-    assert client.get(path, headers=headers).json()["reason"] == "subscription_not_configured"
-    monkeypatch.setattr(subscription_chain, "policy_for",
-                        lambda _: SimpleNamespace(ordered_accounts=lambda _: ("fixture-claude",)))
     assert client.get(path, headers=headers).json() == {
         "ready": True, "reason": "ready", "queue": "agent.office", "version": 1,
     }
+    monkeypatch.setattr(settings, "AGENT_CODEX_PAID_CONTINUATION_VERIFIED_OFF", False)
+    assert client.get(path, headers=headers).json()["reason"] == "subscription_not_configured"
+    monkeypatch.setattr(settings, "AGENT_PAID_CONTINUATION_VERIFIED_OFF", True)
+    assert client.get(path, headers=headers).json()["ready"] is True
 
     async def db_unavailable(*args, **kwargs):
         raise route_queues.QueueUnavailable("fixture")
@@ -437,8 +450,14 @@ async def test_queue_readiness_follows_the_same_family_as_dispatch(monkeypatch):
     client = TestClient(app)
     key, _ = await _make_project(["llm:chat", "llm:agent"])
     monkeypatch.setattr(proxy, "project_allowed", lambda _: True)
-    monkeypatch.setattr(subscription_chain, "verified_subscription_ids", lambda: frozenset({latest}))
-    monkeypatch.setattr(subscription_chain, "route_configured", lambda _, model, _proofs=(): model == latest)
+
+    async def proven_models(_project, _steps):
+        return {latest: {"owner"}}
+
+    monkeypatch.setattr(subscription_chain, "queue_model_proofs", proven_models)
+    monkeypatch.setattr(subscription_chain, "verified_subscription_ids", frozenset)
+    monkeypatch.setattr(subscription_chain, "route_configured",
+                        lambda _, model, accounts: model == latest and accounts == {"owner"})
 
     response = client.get("/v1/queues/agent.office/readiness?require_subscription=true",
                           headers={"X-Project-Key": key})

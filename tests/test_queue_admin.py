@@ -8,9 +8,10 @@ from sqlalchemy import select
 
 from aibroker.config import get_settings
 from aibroker.db import get_session
-from aibroker.db.models import AuditLogRow
+from aibroker.db.models import AuditLogRow, DeepJobRow
 from aibroker.main import app
-from aibroker.services import queue_admin, route_queues
+from aibroker.routing.chains import CAPABILITY_CHAINS
+from aibroker.services import job_queue, queue_admin, route_queues
 
 PATH = "/management/queues"
 
@@ -47,6 +48,7 @@ async def test_scopes(console, monkeypatch):
     monkeypatch.setattr(settings, "CONSOLE_MANAGEMENT_SCOPES", "queues:read")
     assert (await console.get(PATH)).status_code == 200
     assert (await console.post(f"{PATH}/agent.t/versions", json=_body())).status_code == 403
+    assert (await console.post(f"{PATH}/chat-fast/versions", json=_body(kind="system"))).status_code == 403
     monkeypatch.setattr(settings, "CONSOLE_MANAGEMENT_SCOPES", "projects:read")
     assert (await console.get(PATH)).status_code == 403
     assert (await console.get("/management/health")).status_code == 403
@@ -57,6 +59,7 @@ async def test_system_queues_listed_with_builtin_version(console):
     assert {"chat-fast", "chat-smart"} <= set(rows)
     assert rows["chat-fast"]["active_version"] == 0
     assert rows["chat-fast"]["versions"][0]["status"] == "builtin"
+    assert rows["chat-fast"]["editable"] is rows["chat-smart"]["editable"] is True
 
 
 async def test_draft_activate_rollback_cycle(console):
@@ -97,25 +100,70 @@ async def test_invalid_draft_lists_every_problem_and_saves_nothing(console):
     assert (await console.post(f"{PATH}/agent.t/versions", json=_body(extra=1))).status_code == 422
 
 
-async def test_system_queues_are_locked_but_can_still_return_to_builtin(console):
-    """chat-fast/chat-smart carry every project's plain chat: B2 neither drafts nor activates them."""
-    body = _body(kind=None, steps=[{"provider": "groq", "timeout_ms": 5_000}])
-    for name in ("chat-fast", "chat-smart"):
-        assert (await console.post(f"{PATH}/{name}/versions", json=body)).status_code == 409
-        assert (await console.post(f"{PATH}/{name}/versions/1/activate")).status_code == 409
-        assert (await route_queues.resolve(name, fresh=True)).legacy
-    # one switched on outside B2 (e.g. by hand) can still be put back to the built-in chain
-    from aibroker.db.queue_models import RouteQueueRow, RouteQueueVersionRow
-    async with get_session() as db:
-        db.add(RouteQueueRow(name="chat-fast", kind="system", active_version=1))
-        await db.flush()
-        db.add(RouteQueueVersionRow(name="chat-fast", version=1, status="active", capability="chat:fast",
-                                    steps=[{"provider": "groq", "timeout_ms": 5_000}], deadline_ms=30_000))
-    route_queues.clear_cache()
-    assert (await console.get(f"{PATH}/chat-fast")).json()["rollback_to"] == 0
-    back = (await _rb(console, "chat-fast", 1, 0)).json()
-    assert back["active_version"] == 0
-    assert (await route_queues.resolve("chat-fast", fresh=True)).legacy
+@pytest.mark.parametrize(("name", "capability"), [("chat-fast", "chat:fast"), ("chat-smart", "chat:smart")])
+async def test_system_queue_lifecycle_preserves_model_pins(console, monkeypatch, name, capability):
+    monkeypatch.setattr(get_settings(), "ROUTE_QUEUES_ENABLED", True)
+    path = f"{PATH}/{name}"
+    before = (await console.get(path)).json()
+    builtin, = before["versions"]
+    body = _body(kind=None, capability=capability, steps=builtin["steps"], deadline_ms=builtin["deadline_ms"])
+    wrong_capability = "chat:smart" if capability == "chat:fast" else "chat:fast"
+    assert (await console.post(f"{path}/versions", json={**body, "capability": wrong_capability})).status_code == 422
+    assert (await console.post(f"{path}/versions", json={**body, "kind": "agent"})).status_code == 422
+    assert (await console.post(f"{path}/versions/1/activate")).status_code == 404
+
+    draft = await console.post(f"{path}/versions", json=body)
+    assert draft.status_code == 200, draft.text
+    assert draft.json()["editable"] is True and draft.json()["kind"] == "system"
+    assert draft.json()["active_version"] == 0
+    assert draft.json()["versions"][0] == builtin
+    assert draft.json()["versions"][1]["status"] == "draft"
+    assert (await route_queues.resolve(name, fresh=True)).legacy
+
+    checked = (await console.post(f"{path}/versions/1/check")).json()
+    assert checked["ok"] and checked["live"] is False
+    active = (await console.post(f"{path}/versions/1/activate")).json()
+    assert active["active_version"] == 1 and active["rollback_to"] == 0
+
+    row = DeepJobRow(capability=capability)
+    implicit, error = await job_queue._job_queue_version(row, {})
+    assert error is None and implicit.version == 1 and implicit.capability == capability
+    pinned, error = await job_queue._job_queue_version(row, {"model": "gemini/gemini-3.5-flash-lite"})
+    assert error is None and pinned.version == 0 and pinned.legacy
+    explicit, error = await job_queue._job_queue_version(row, {"queue": name})
+    assert error is None and explicit.version == 1
+
+    back = (await _rb(console, name, 1, 0)).json()
+    assert back["active_version"] == 0 and back["versions"][0] == builtin
+    assert back["versions"][1]["status"] == "retired"
+    assert (await route_queues.resolve(name, fresh=True)).legacy
+
+
+async def test_system_draft_can_keep_all_builtin_steps(console, monkeypatch):
+    monkeypatch.setitem(CAPABILITY_CHAINS, "chat:fast", [*CAPABILITY_CHAINS["chat:fast"], "gemini"])
+    builtin = (await console.get(f"{PATH}/chat-fast")).json()["versions"][0]
+    body = _body(kind="system", steps=builtin["steps"], deadline_ms=builtin["deadline_ms"])
+    made = await console.post(f"{PATH}/chat-fast/versions", json=body)
+    assert made.status_code == 200, made.text
+    assert made.json()["versions"][1]["steps"] == builtin["steps"]
+    assert (await console.post(f"{PATH}/agent.t/versions", json={**body, "kind": "agent"})).status_code == 422
+
+
+async def test_active_system_queue_keeps_project_scope_gate(console, monkeypatch):
+    from tests.test_routes_proxy import _make_project
+
+    monkeypatch.setattr(get_settings(), "ROUTE_QUEUES_ENABLED", True)
+    path = f"{PATH}/chat-fast"
+    draft = await console.post(f"{path}/versions", json=_body(kind="system"))
+    assert draft.status_code == 200, draft.text
+    assert (await console.post(f"{path}/versions/1/activate")).status_code == 200
+
+    denied, _ = await _make_project(["llm:vision"])
+    allowed, _ = await _make_project(["llm:chat"])
+    body = {"messages": [{"role": "user", "content": "hello"}], "max_tokens": 16}
+    for url in ("/v1/jobs?capability=chat:fast", "/v1/jobs?queue=chat-fast"):
+        assert (await console.post(url, json=body, headers={"X-Project-Key": denied})).status_code == 403
+        assert (await console.post(url, json=body, headers={"X-Project-Key": allowed})).status_code == 202
 
 
 async def test_kind_system_refused_for_a_normal_name(console):

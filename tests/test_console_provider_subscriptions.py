@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import secrets
-from datetime import timedelta
+from datetime import datetime, timedelta
 
 import httpx
 import pytest
@@ -14,10 +14,14 @@ from aibroker.agent.login_seal import new_key, public_pem, unseal
 from aibroker.config import get_settings
 from aibroker.crypto import decrypt
 from aibroker.db import get_session
-from aibroker.db.models import AgentLoginSessionRow, ApiKeyRow, AuditLogRow
+from aibroker.db.models import AgentLoginSessionRow, AgentLoginStatusRow, ApiKeyRow, AuditLogRow
 from aibroker.main import app
 from aibroker.providers import auto_discover
-from aibroker.routes import management_providers
+from aibroker.providers.registry import default_models
+from aibroker.providers.vivix import VivixVideoTransport
+from aibroker.routes import management_providers, management_subscriptions
+from aibroker.routing.chains import usable_scopes_for_provider
+from aibroker.services import vivix_runtime
 
 PROVIDERS = "/management/providers"
 KEYS = f"{PROVIDERS}/keys"
@@ -46,6 +50,107 @@ def probe_calls(monkeypatch):
 
     monkeypatch.setattr(auto_discover, "probe_with_headers", discover)
     return calls
+
+
+async def test_subscription_snapshot_only_returns_current_safe_account_proof(owner, monkeypatch):
+    now = datetime(2026, 12, 20, 10)
+    monkeypatch.setattr(management_subscriptions, "_now", lambda: now)
+    codex = AgentLoginStatusRow(provider="codex-sub", account_id="owner", logged_in=True,
+                               checked_at=now, changed_at=now - timedelta(days=1), model_discovery={
+                                   "candidates": ["gpt-6.1-terra", "gpt-6.2-terra"],
+                                   "proof": {"model": "codex-sub/gpt-6.1-terra", "kind": "configured_and_completed",
+                                             "account": "owner", "billing": "subscription",
+                                             "verified_at": now.isoformat(), "unexpected": CREDENTIAL},
+                               })
+    claude = AgentLoginStatusRow(provider="claude-sub", account_id="owner", logged_in=True,
+                                checked_at=now, changed_at=now - timedelta(days=3), model_discovery={
+                                    "candidates": ["claude-haiku-5-5"],
+                                    "proof": {"model": "claude-sub/claude-haiku-5-5", "kind": "response",
+                                              "account": "owner", "billing": "subscription",
+                                              "verified_at": (now - timedelta(days=2)).isoformat()},
+                                })
+    copied = AgentLoginStatusRow(provider="claude-sub", account_id="claude-2", logged_in=True,
+                                checked_at=now, changed_at=now - timedelta(days=1), model_discovery={
+                                    "candidates": claude.model_discovery["candidates"],
+                                    "proof": {**claude.model_discovery["proof"], "verified_at": now.isoformat()},
+                                })
+    async with get_session() as db:
+        db.add_all([codex, claude, copied])
+    response = await owner.get(SUBSCRIPTIONS)
+    assert response.status_code == 200 and response.headers["cache-control"] == "no-store"
+    accounts = {(row["provider"], row["account_id"]): row for row in response.json()["accounts"]}
+    assert accounts["codex-sub", "owner"]["model_evidence"] == {
+        "model_id": "codex-sub/gpt-6.1-terra",
+        "kind": "configured_and_completed",
+        "verified_at": "2026-12-20T10:00:00Z",
+    }
+    assert accounts["claude-sub", "owner"]["model_evidence"] is None
+    assert accounts["claude-sub", "claude-2"]["model_evidence"] is None
+    assert all(marker not in response.text for marker in (CREDENTIAL, "candidates", "gpt-6.2-terra"))
+
+
+async def test_vivix_keeps_paid_credentials_separate_from_generation(owner, probe_calls, monkeypatch):
+    response = await owner.get(PROVIDERS)
+    entries = response.json()["catalogue"]
+    assert next(entry for entry in entries if entry["provider"] == "vivix") == {
+        "provider": "vivix", "capabilities": [], "scopes": ["llm:video"], "default_scope": "llm:video",
+        "models": {}, "default_tier": "paid", "routing_status": "credential_only",
+    }
+    assert not default_models()["vivix"] and not usable_scopes_for_provider("vivix")
+    assert vivix_runtime.get_runtime() is None
+
+    requests = []
+
+    def reply(request: httpx.Request) -> httpx.Response:
+        requests.append((request.method, str(request.url)))
+        assert request.headers["Authorization"] == f"Bearer {CREDENTIAL}"
+        return httpx.Response(200, json={"code": 0, "message": CREDENTIAL, "data": {"models": [
+            {"name": "vivix-w1.2"}, {"name": "vivix-a1", "tag": "latest"},
+        ]}})
+
+    monkeypatch.setattr(management_providers, "VivixVideoTransport", lambda: VivixVideoTransport(
+        http_transport=httpx.MockTransport(reply)))
+    payload = {"provider": "vivix", "label": "Fixture Vivix", "token": CREDENTIAL}
+    assert (await owner.post(KEYS, json={**payload, "tier": "free"})).status_code == 422
+    assert (await owner.post(KEYS, json={**payload, "scopes": ["llm:chat"]})).status_code == 422
+    created = await owner.post(KEYS, json=payload)
+    assert created.status_code == 201 and CREDENTIAL not in created.text
+    key = created.json()
+    assert key["tier"] == "paid" and key["scopes"] == ["llm:video"]
+    async with get_session() as db:
+        row = await db.get(ApiKeyRow, key["id"])
+        assert row.token_encrypted != CREDENTIAL and decrypt(row.token_encrypted) == CREDENTIAL
+    assert (await owner.patch(f"{KEYS}/{key['id']}", json={"tier": "trial"})).status_code == 422
+    assert (await owner.patch(f"{KEYS}/{key['id']}", json={"scopes": ["llm:chat"]})).status_code == 422
+    assert not requests and not probe_calls
+    tested = await owner.post(f"{KEYS}/{key['id']}/test")
+    assert tested.json() == {"verdict": "alive", "http_status": None,
+                             "entitled_models": ["vivix-a1:latest", "vivix-w1.2"]}
+    assert CREDENTIAL not in tested.text and tested.headers["cache-control"] == "no-store"
+    assert requests == [("GET", "https://api.vivix.ai/v1/models")] and not probe_calls
+
+
+@pytest.mark.parametrize(("status", "body", "expected"), [
+    (200, {"code": 0, "data": {"models": []}},
+     {"verdict": "no_models", "http_status": None, "entitled_models": []}),
+    (200, {"code": 10009}, {"verdict": "denied", "http_status": None}),
+    (200, {"code": 10003}, {"verdict": "dead", "http_status": None}),
+    (429, {}, {"verdict": "cooldown", "http_status": 429}),
+    (200, {"code": 0, "data": {"models": [{"name": CREDENTIAL}]}},
+     {"verdict": "unknown", "http_status": None}),
+])
+async def test_vivix_probe_distinguishes_entitlement_from_connectivity(
+    owner, monkeypatch, status, body, expected,
+):
+    def reply(request: httpx.Request) -> httpx.Response:
+        assert request.method == "GET" and request.url.path == "/v1/models"
+        return httpx.Response(status, json={**body, "message": CREDENTIAL})
+
+    monkeypatch.setattr(management_providers, "VivixVideoTransport", lambda: VivixVideoTransport(
+        http_transport=httpx.MockTransport(reply)))
+    created = await owner.post(KEYS, json={"provider": "vivix", "label": "Fixture key", "token": CREDENTIAL})
+    tested = await owner.post(f"{KEYS}/{created.json()['id']}/test")
+    assert tested.status_code == 200 and tested.json() == expected and CREDENTIAL not in tested.text
 
 
 async def test_provider_key_management_retains_business_state(owner, probe_calls, monkeypatch):

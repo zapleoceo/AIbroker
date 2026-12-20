@@ -605,7 +605,7 @@ async def _job_queue_version(row: DeepJobRow, req: dict[str, Any]):
     the job)."""
     name = req.get("queue")
     if not name:
-        return await route_queues.for_capability(row.capability), None
+        return await route_queues.for_capability(row.capability, pinned=bool(req.get("model"))), None
     if not get_settings().ROUTE_QUEUES_ENABLED:
         return None, "route queues are switched off (ROUTE_QUEUES_ENABLED)"
     queue = await route_queues.resolve(name, fresh=True)
