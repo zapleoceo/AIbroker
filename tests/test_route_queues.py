@@ -8,6 +8,7 @@ from types import SimpleNamespace
 
 import pytest
 from fastapi import HTTPException
+from sqlalchemy import select
 
 import aibroker.services.llm_service as svc
 from aibroker.db import get_session
@@ -358,6 +359,42 @@ async def test_http_submit_on_queue_stores_it_and_poll_returns_route():
     async with get_session() as s:
         row = await s.get(DeepJobRow, plain.json()["job_id"])
         assert row.capability == "chat:fast" and "queue" not in row.request
+
+
+async def test_queue_readiness_checks_project_and_subscription_without_starting_jobs(monkeypatch):
+    from fastapi.testclient import TestClient
+
+    from aibroker.db.models import DeepJobRow
+    from aibroker.main import app
+    from aibroker.routes import proxy
+    from aibroker.services import subscription_chain
+    from tests.test_routes_proxy import _make_project
+
+    steps = [{"provider": "codex-sub", "model": "codex-sub/gpt-6.2-astra", "timeout_ms": 15000},
+             {"provider": "gemini", "tier": "free", "timeout_ms": 15000}]
+    await _store("agent.office", steps, deadline_ms=30000)
+    await _store("agent.api", [{"provider": "gemini", "timeout_ms": 1000}])
+    client = TestClient(app)
+    key, _ = await _make_project(["llm:chat", "llm:agent"])
+    headers = {"X-Project-Key": key}
+    path = "/v1/queues/agent.office/readiness?require_subscription=true"
+
+    assert client.get(path).status_code == 401
+    assert client.get("/v1/queues/unknown/readiness", headers=headers).json()["reason"] == "queue_inactive"
+    assert client.get("/v1/queues/agent.api/readiness?require_subscription=true", headers=headers).json() == {
+        "ready": False, "reason": "subscription_required", "queue": "agent.api", "version": 1,
+    }
+    monkeypatch.setattr(proxy, "project_allowed", lambda _: False)
+    assert client.get(path, headers=headers).json()["reason"] == "subscription_project_not_allowed"
+    monkeypatch.setattr(proxy, "project_allowed", lambda _: True)
+    monkeypatch.setattr(subscription_chain, "route_configured", lambda *_: False)
+    assert client.get(path, headers=headers).json()["reason"] == "subscription_not_configured"
+    monkeypatch.setattr(subscription_chain, "route_configured", lambda *_: True)
+    assert client.get(path, headers=headers).json() == {
+        "ready": True, "reason": "ready", "queue": "agent.office", "version": 1,
+    }
+    async with get_session() as db:
+        assert not (await db.execute(select(DeepJobRow.id))).first()
 
 
 # ─── edge branches ──────────────────────────────────────────────────────────

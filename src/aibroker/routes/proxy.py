@@ -20,6 +20,7 @@ from fastapi import (
     File,
     Header,
     HTTPException,
+    Path,
     Query,
     Response,
     UploadFile,
@@ -83,7 +84,14 @@ from aibroker.routes.queue_refusal import QUEUE_ABSENT, QUEUES_OFF, QueueRefused
 from aibroker.routing import chain_for, pin_chain_for, scope_for
 from aibroker.routing.chains import TEXT_ONLY_CAPABILITIES
 from aibroker.routing.key_tier import KeyTier, paid_lane
-from aibroker.services import job_wait, route_queues, speech_jobs, transcription_jobs
+from aibroker.routing.queues import NAME_RE, SUBSCRIPTION_PROVIDERS
+from aibroker.services import (
+    job_wait,
+    route_queues,
+    speech_jobs,
+    subscription_chain,
+    transcription_jobs,
+)
 from aibroker.services.deep_jobs import (
     AUDIO_FIELD,
     PRIORITY_BATCH,
@@ -1123,6 +1131,42 @@ async def _queue_capability(name: str, capability: str | None, model: str | None
     if model:
         raise HTTPException(400, "model and queue are exclusive: the queue chooses the models")
     return version.capability
+
+
+class QueueReadiness(BaseModel):
+    ready: bool = False
+    reason: str
+    queue: str
+    version: int | None = None
+
+
+@router.get("/queues/{name}/readiness")
+async def queue_readiness(
+    name: Annotated[str, Path(pattern=NAME_RE.pattern)],
+    require_subscription: bool = False,
+    ctx: ProjectCtx = Depends(require_project),
+) -> QueueReadiness:
+    """Read the current queue and project policy without starting jobs or provider calls."""
+    if not get_settings().ROUTE_QUEUES_ENABLED:
+        return QueueReadiness(queue=name, reason="queues_off")
+    try:
+        queue = await route_queues.resolve(name, fresh=True)
+    except route_queues.QueueUnavailable as e:
+        raise HTTPException(503, "Could not read route queue") from e
+    if queue is None:
+        return QueueReadiness(queue=name, reason="queue_inactive")
+    _require_capability_scope(ctx, scope_for(queue.capability))  # type: ignore[arg-type]
+    models = tuple(s.model for s in queue.steps if s.provider in SUBSCRIPTION_PROVIDERS and s.model)
+    result = QueueReadiness(queue=name, version=queue.version, reason="ready")
+    if require_subscription and not models:
+        result.reason = "subscription_required"
+    elif models and (not ctx.has_scope(AGENT_SCOPE) or not project_allowed(ctx.project.id)):
+        result.reason = "subscription_project_not_allowed"
+    elif any(not subscription_chain.route_configured(ctx.project, model) for model in models):
+        result.reason = "subscription_not_configured"
+    else:
+        result.ready = True
+    return result
 
 
 @router.post("/jobs", response_model=JobSubmitResponse, status_code=status.HTTP_202_ACCEPTED,
