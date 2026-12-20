@@ -21,6 +21,7 @@ from aibroker.db import get_session
 from aibroker.db.models import ApiKeyRow, ProjectRow
 from aibroker.providers.registry import get_spec, provider_names
 from aibroker.routes.dashboard_scopes import _KNOWN_SCOPES, _PROJECT_SCOPES
+from aibroker.routing.chains import usable_scopes_for_provider
 from aibroker.telemetry import audit
 
 # include_in_schema=False (2026-10-02): keeps the public /openapi.json to the
@@ -263,8 +264,15 @@ class ApiKeyOut(BaseModel):
 async def create_key(body: ApiKeyCreate, request: Request) -> ApiKeyOut:
     # Only min/max length was checked, so any string became a provider name and
     # was later rendered into the dashboard (2026-10-02 review).
-    if get_spec(body.provider) is None:
+    spec = get_spec(body.provider)
+    if spec is None:
         raise HTTPException(400, f"unknown provider; known: {', '.join(sorted(provider_names()))}")
+    if spec.required_key_tier:
+        tier = body.tier if "tier" in body.model_fields_set else spec.required_key_tier
+        if (tier != spec.required_key_tier or not body.scopes
+                or set(body.scopes) - usable_scopes_for_provider(body.provider)):
+            raise HTTPException(422, f"Provider requires its own scopes and {spec.required_key_tier} tier")
+        body = body.model_copy(update={"tier": tier})
     _reject_bad_grant(body.scopes, _KNOWN_SCOPES,
                       daily_cost_cap_usd=body.daily_cost_cap_usd,
                       monthly_cost_cap_usd=body.monthly_cost_cap_usd)

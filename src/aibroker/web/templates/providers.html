@@ -48,14 +48,18 @@
           <div class="pills">
             {% for en, ru in mo.group_labels %}<span class="chip info plain">{{ t(en, ru) }}</span>{% endfor %}
             {% if mo.rotation %}<span class="chip plain" title="in the rotation pool of its lane">{{ t("rotation", "ротация") }}</span>{% endif %}
-            {% if not mo.routed %}<span class="chip off plain" title="known but in no routing chain for its capability">{{ t("unrouted", "не в маршруте") }}</span>{% endif %}
+            {% if mo.pin_only %}<span class="chip info plain">{{ t("Explicit pin", "Явный выбор") }}</span>
+            {% elif not mo.routed %}<span class="chip off plain" title="known but in no routing chain for its capability">{{ t("unrouted", "не в маршруте") }}</span>{% endif %}
             {% if mo.cooling_keys %}<span class="chip warn plain">{{ tn(mo.cooling_keys, "key cooling", "keys cooling", "ключ на паузе", "ключа на паузе", "ключей на паузе") }}</span>{% endif %}
           </div>
         </div>
         <div class="mrow-price mono">
+          {% if mo.per_minute is none and mo.per_kchar is none %}
           <small class="dim">{{ t("price per 1M in / out", "цена за 1M вх / исх") }}</small>
+          {% endif %}
           {% if mo.free %}<span class="good">{{ t("free", "бесплатно") }}</span>
           {% elif mo.per_minute is not none %}<span>${{ "%.4f"|format(mo.per_minute) }}{{ t("/min", "/мин") }}</span>
+          {% elif mo.per_kchar is not none %}<span>${{ "%.2f"|format(mo.per_kchar) }}{{ t("/1K chars", "/1 тыс. знаков") }}</span>
           {% elif mo.price_in is none %}<span class="dim">—</span>
           {% else %}<span>${{ "%.2f"|format(mo.price_in) }} / {{ ("$%.2f"|format(mo.price_out)) if mo.price_out is not none else "—" }}</span>{% endif %}
         </div>

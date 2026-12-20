@@ -889,13 +889,42 @@ cost_usd, latency_ms, key_label, request_id}`. `mime_type` is `audio/wav` (24 kH
 live 2026-11-11); `audio_s` is the duration in seconds.
 
 - **`key_tier`** (optional): `auto` or `paid`; `free` is `422` because speech runs on paid keys only. See [Key tier](#key-tier-2026-11-21). `/v1/speech/jobs` takes the same field.
-- **Paid keys only.** The lane rotates gemini keys with `tier='paid'` and scope `llm:speech` (`run_speech`). A free key is never picked.
+- **Paid keys only.** The default lane rotates Gemini keys with `tier='paid'` and scope `llm:speech` (`run_speech`). A free key is never picked.
 - **Caps apply.** The reservation goes through `run_attempt` like the other lanes. A spent project or global daily cap returns `502` with the cap message (not `503`).
 - **Price.** `gemini-3.8-flash-tts`: $0.50 per million text tokens in, $9.00 per million audio tokens out (25 audio tokens per second, about $0.0135 per minute of speech). Google list price through 2026-12-31; it doubles from 2027-01-01. The lite model is $0.50 / $6.00 per million (about $0.009 per minute). See [pricing.md](pricing.md).
 - **No audio.** A `200` reply with no audio (blocked or empty) is a failed attempt. If Google reported `usageMetadata`, that attempt books the reported tokens and their cost (the same price as a successful call); without it, `$0`.
 - **Timeout.** `GEMINI_TTS_TIMEOUT_S` (default 60 s).
 - **Bad key.** Only a 400 whose JSON body has `error.details[].reason` `API_KEY_INVALID` marks the key as bad (expired keys too); the walk then tries the next paid key. Other HTTP 400 responses are not read as a bad key.
 - **Errors.** `403` without `llm:speech`; `422` invalid body or unknown voice; `400` pinned model that does not serve speech; `503` no paid key carries `llm:speech`; `502` every key failed, or a spent cap.
+
+#### ElevenLabs explicit speech
+
+To use ElevenLabs, pin `elevenlabs/eleven_multilingual_v2` on synchronous `POST /v1/speech`
+and supply a voice ID from your ElevenLabs workspace in `voice`. Leave `style` blank for this
+provider. `is_elevenlabs_pin` and `valid_elevenlabs_voice` enforce the provider-specific
+inputs. `speech_pin_providers` allows the explicit model while the default still uses Gemini.
+Streaming and queued speech continue to use Gemini.
+
+```json
+{"text":"Привет", "model":"elevenlabs/eleven_multilingual_v2", "voice":"YOUR_ELEVENLABS_VOICE_ID"}
+```
+
+In Providers, choose `elevenlabs` and enter an ElevenLabs API key. The catalogue supplies
+`default_scope: "llm:speech"` and `default_tier: "paid"`. The selected project also needs
+`llm:speech`. The key test uses the broker's read-only catalog probe and checks access to
+Multilingual v2. An active synthesis request requires the key's text-to-speech permission.
+Account ID is optional in the common form and ElevenLabs does not use it.
+[Authentication and key permissions](https://elevenlabs.io/docs/api-reference/authentication).
+[Models endpoint](https://elevenlabs.io/docs/api-reference/models/list).
+
+`ElevenLabsTtsTransport` uses the vendor's [Create speech API](https://elevenlabs.io/docs/api-reference/text-to-speech/convert)
+and returns 24 kHz mono PCM in the existing WAV response. `character_cost` prices the
+vendor's reported `character-cost` at the [public Multilingual v2 rate](https://elevenlabs.io/pricing/api)
+of $0.08 per thousand characters. The standard paid ledger reserves against a conservative
+UTF-8 byte count. Speech usage records its dollar cost with zero language-model tokens.
+An ambiguous response retains its reservation without sending another synthesis request.
+Known usage is recorded even when the returned audio could not be used.
+[Generation cost headers](https://elevenlabs.io/docs/api-reference/introduction/).
 
 ### `/v1/speech/stream` — streamed text to speech (2026-12-13)
 
@@ -1198,7 +1227,7 @@ Errors: `{"type": "error", "code": ..., "detail": "..."}` then close with `4000 
 
 **Constraints:**
 
-- **Paid keys only.** The lane rotates gemini keys with `tier='paid'` and scope `llm:live` (`run_live`). A free key is never picked.
+- **Paid keys only.** The default lane rotates Gemini keys with `tier='paid'` and scope `llm:live` (`run_live`). A free key is never picked.
 - **Session ceiling.** `LIVE_MAX_SESSION_S` (default 540 s / 9 min). Google's Live socket closes with `goAway` after ~10 min; we enforce a hard wall-clock timeout at the session ceiling. Reservation covers the full ceiling.
 - **Key rotation only while connecting.** Once the session is set up (`ready` sent), the caller's audio has committed to that key. An upstream failure later ends the call (booked with usage so far) instead of silently rotating to another key. If sending the greeting upstream fails, the upstream session is closed and the next paid key is tried. If sending `ready` to the caller fails (the caller hung up first), the call ends with `end_reason` `caller_hung_up`: the key is not penalised, no other key is tried, the greeting is not sent, the upstream session is closed, and the usage row is booked as an ok call with whatever usage the session reports (zero, as nothing was sent). If closing the upstream session itself fails on either of these two early exits, the close failure is only logged and does not change the outcome.
 - **Costs split by modality.** Text tokens in/out are billed at the text rate; audio tokens in/out at the audio rate. See [pricing.md](pricing.md).

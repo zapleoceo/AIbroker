@@ -5,7 +5,7 @@ from datetime import datetime, timedelta
 from typing import Any
 from zoneinfo import ZoneInfo
 
-from aibroker.providers.registry import default_models
+from aibroker.providers.registry import default_models, spec_or_default
 from aibroker.routes import dashboard_queries as q
 from aibroker.routes import dashboard_views as views
 from aibroker.routes.dashboard_data import _fetch_keys, _fetch_tokens_today
@@ -26,6 +26,7 @@ def provider_catalogue() -> list[dict[str, Any]]:
                  "llm:deep" if caps == ["chat:deep"] else "llm:chat")
         out.append({"provider": p, "capabilities": caps,
                     "default_scope": scope if scope in usable else usable[0],
+                    "default_tier": spec_or_default(p).required_key_tier or "free",
                     "scopes": usable, "models": models})
     order = ["cerebras", "groq", "gemini", "cohere", "openrouter", "deepseek", "openai",
              "anthropic", "voyage", "sambanova", "nvidia", "cloudflare", "zai", "local"]

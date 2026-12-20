@@ -14,7 +14,7 @@ from aibroker.providers.catalog import price_info
 from aibroker.providers.quotas import axes_for_key, severity_class
 from aibroker.providers.registry import all_models, get_spec, provider_names, spec_or_default
 from aibroker.routes.dashboard_labels import KeyStatus, key_status, reason_labels
-from aibroker.routing.chains import CAPABILITY_CHAINS
+from aibroker.routing.chains import CAPABILITY_CHAINS, speech_pin_providers
 from aibroker.web import format as fmt
 
 NEAR_CAP_PCT = 85
@@ -364,7 +364,9 @@ def _model_view(spec: Any, provider: str, observed: Mapping[tuple[str, str], Map
         "id": spec.id, "caps": caps, "groups": groups,
         "group_labels": [labels.get(g, (g.capitalize(), g.capitalize())) for g in groups],
         "routed": routed, "rotation": spec.id in rotation_ids,
+        "pin_only": not routed and "speech" in caps and provider in speech_pin_providers(),
         "price_in": pin, "price_out": pout, "per_minute": price.get("usd_per_minute"),
+        "per_kchar": price.get("usd_per_kchar"),
         "free": kind in ("free", "local") or (pin == 0 and pout in (0, None)),
         "calls": obs.get("calls", 0), "success": obs.get("success"), "p50": obs.get("p50"),
         "cooling_keys": cooling.get(spec.id, 0),

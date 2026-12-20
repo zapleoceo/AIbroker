@@ -55,6 +55,7 @@ from aibroker.config import get_settings
 from aibroker.providers import catalog
 from aibroker.providers.catalog import UnknownModel
 from aibroker.providers.decisions import DecisionRequestInvalid, validate_questions
+from aibroker.providers.elevenlabs_tts import is_elevenlabs_pin, valid_elevenlabs_voice
 from aibroker.providers.gemini_tts import is_replicated_voice
 from aibroker.providers.gemini_video import VIDEO_MAX_S, VIDEO_MIN_S, VideoRequest
 from aibroker.providers.job_contract import (
@@ -82,7 +83,7 @@ from aibroker.providers.vivix_inputs import VivixJobRequest
 from aibroker.routes.jobs_control import idempotency_conflict, known_job_id
 from aibroker.routes.queue_refusal import QUEUE_ABSENT, QUEUES_OFF, QueueRefused
 from aibroker.routing import chain_for, pin_chain_for, scope_for
-from aibroker.routing.chains import TEXT_ONLY_CAPABILITIES
+from aibroker.routing.chains import TEXT_ONLY_CAPABILITIES, speech_pin_providers
 from aibroker.routing.key_tier import KeyTier, paid_lane
 from aibroker.routing.queues import NAME_RE, SUBSCRIPTION_PROVIDERS
 from aibroker.services import (
@@ -517,8 +518,8 @@ SPEECH_MAX_CHARS = 5000
 
 class SpeechRequest(BaseModel):
     text: str = Field(min_length=1, max_length=SPEECH_MAX_CHARS)
-    voice: str = Field("Kore", description="Gemini prebuilt voice name, e.g. Kore, Aoede, or a "
-                                            "replicated voice id of the project (voice_…).")
+    voice: str = Field("Kore", description="Gemini prebuilt or replicated voice ID. "
+                                            "Required ElevenLabs voice ID with an ElevenLabs model pin.")
     style: str | None = Field(None, max_length=300,
                               description="Delivery hint, e.g. 'warmly, calm pace'.")
     model: str | None = Field(None, description="override the lane model "
@@ -539,13 +540,17 @@ class SpeechRequest(BaseModel):
             raise ValueError("text must not be blank")
         return v
 
-    @field_validator("voice")
-    @classmethod
-    def _known_voice(_cls, v: str) -> str:
-        if v not in SPEECH_VOICES and not is_replicated_voice(v):
-            raise ValueError(f"unknown voice {v!r}; a replicated voice id (voice_…) or one of: "
+    @model_validator(mode="after")
+    def _known_voice(self) -> SpeechRequest:
+        if is_elevenlabs_pin(self.model):
+            if "voice" not in self.model_fields_set or not valid_elevenlabs_voice(self.voice):
+                raise ValueError("An ElevenLabs model requires an explicit ElevenLabs voice ID")
+            if self.style and self.style.strip():
+                raise ValueError("Speech style instructions are supported on Gemini only")
+        elif self.voice not in SPEECH_VOICES and not is_replicated_voice(self.voice):
+            raise ValueError(f"unknown voice {self.voice!r}; a replicated voice id (voice_…) or one of: "
                              f"{', '.join(sorted(SPEECH_VOICES))}")
-        return v
+        return self
 
 
 class SpeechResponse(BaseModel):
@@ -569,10 +574,9 @@ async def speech_endpoint(
     body: SpeechRequest,
     ctx: ProjectCtx = Depends(require_project),
 ) -> SpeechResponse:
-    """Text → speech, SYNCHRONOUS (a voice note renders in seconds). Gemini TTS
-    on paid keys carrying `llm:speech` only; audio comes back base64 (WAV)."""
+    """Synchronous WAV speech on paid llm:speech keys. ElevenLabs requires an explicit model pin."""
     _require_capability_scope(ctx, scope_for("speech"))
-    _validate_pin(body.model, "speech")
+    _validate_pin(body.model, "speech", speech_pin_providers())
     await admit_request(ctx.project)
     try:
         outcome = await run_speech(
@@ -582,9 +586,10 @@ async def speech_endpoint(
     except SpeechFailed as e:
         raise HTTPException(502, f"speech failed: {e}") from e
     if outcome is None:
+        provider = "elevenlabs" if is_elevenlabs_pin(body.model) else "gemini"
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail="no paid gemini key carries llm:speech",
+            detail=f"no paid {provider} key carries llm:speech",
         )
     return SpeechResponse(
         audio_base64=base64.b64encode(outcome.audio).decode(), mime_type=outcome.mime_type,

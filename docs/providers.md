@@ -219,6 +219,16 @@ hold; see [api.md](api.md). Synchronous `/v1/speech` and the stream are unchange
 
 **Not live until the owner approves** (not part of the code change): add scope `llm:speech` to the paid gemini key labelled `demoniwwwe` and to the consuming project (SIM), optionally with a daily cost cap on that key. Until then `/v1/speech` returns `503`.
 
+## ElevenLabs text-to-speech
+
+`elevenlabs` offers Multilingual v2 as an explicit synchronous speech pin. Add its paid
+`llm:speech` key in Providers, then call with a voice ID from the associated workspace.
+The dashboard model card shows the price per thousand characters. The public landing
+provider count describes default routing. The key catalogue also covers explicit pins. The read-only probe
+lists models through `xi-api-key` without generating audio.
+[ElevenLabs authentication](https://elevenlabs.io/docs/api-reference/authentication).
+[Broker speech contract](api.md#elevenlabs-explicit-speech).
+
 ## Gemini Live (live, 2026-11-13)
 
 `gemini` is the only provider in the `live` chain. Model `gemini/gemini-3.8-live`, Google's real-time speech-to-speech model launched on 2026-11-11 and the first GA release of Gemini Live (prior releases were preview). Transport `GeminiLiveTransport` (`providers/gemini_live.py`, raw WebSocket, not LiteLLM): bidirectional audio over `BidiGenerateContent`, caller's audio at 16 kHz mono 16-bit PCM little-endian, model's at 24 kHz mono 16-bit PCM little-endian. The session stays open for the duration of the call and is transcribed both directions (caller and model turns). Token cost is split by modality (text vs audio). Paid keys only; the decision is recorded in [history/provider-choices.md](history/provider-choices.md).

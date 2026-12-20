@@ -155,8 +155,8 @@ def http_status_of(exc: BaseException) -> int | None:
 def with_billed_usage(exc: Exception, meta: dict[str, Any]) -> Exception:
     """Attach the usage the provider reported for an answered call that produced no
     usable result (tokens_in, tokens_out, cost_usd, model), so the attempt's error row
-    books it (services/attempt.py). No tokens reported: nothing is attached."""
-    if meta["tokens_in"] or meta["tokens_out"]:
+    books it (services/attempt.py). Character-priced calls can report cost without tokens."""
+    if meta["tokens_in"] or meta["tokens_out"] or meta["cost_usd"]:
         exc.billed_usage = meta
     return exc
 

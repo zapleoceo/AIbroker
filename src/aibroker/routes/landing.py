@@ -67,7 +67,8 @@ def wired_providers() -> list[str]:
     Deliberately NOT derived from which providers hold active keys: the public
     page must not reveal per-provider key state (see the /v1/health aggregate)."""
     # HeyGen requires an explicit project grant, so it is not advertised publicly.
-    wired = [p for p in provider_names() if p != "heygen" and usable_scopes_for_provider(p)]
+    wired = [p for p in provider_names()
+             if p != "heygen" and usable_scopes_for_provider(p, default_only=True)]
     paid_set = paid_providers()
     free = [p for p in wired if p not in paid_set and p != "local"]
     paid = [p for p in wired if p in paid_set]

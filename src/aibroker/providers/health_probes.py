@@ -66,6 +66,13 @@ async def probe_with_headers(
     h = dict(r.headers)
     b = r.text.lower()
     if 200 <= r.status_code < 300:
+        if cfg.validate_json is not None:
+            try:
+                valid = cfg.validate_json(r.json())
+            except ValueError:
+                valid = False
+            if not valid:
+                return "unknown", r.status_code, "unexpected model catalogue", h
         return "alive", r.status_code, "", h
     # Out of money can arrive as 400/402/429 — never a throttle or a live key.
     if is_billing_error(b):

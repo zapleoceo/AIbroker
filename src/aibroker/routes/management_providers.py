@@ -18,6 +18,7 @@ from aibroker.db.models import ApiKeyRow, AuditLogRow
 from aibroker.providers.auto_discover import discover_and_store
 from aibroker.providers.health_probes import PROBE_TIMEOUT_S, probe
 from aibroker.providers.provider_errors import classify_provider_error
+from aibroker.providers.registry import spec_or_default
 from aibroker.providers.vivix import VivixVideoTransport
 from aibroker.providers.vivix_contract import VivixError
 from aibroker.routes.dashboard_labels import key_status
@@ -119,9 +120,11 @@ class ProviderModel(BaseModel):
     groups: list[str]
     routed: bool
     rotation: bool
+    pin_only: bool
     price_in: float | None
     price_out: float | None
     per_minute: float | None
+    per_kchar: float | None
     free: bool
     calls: int
     success: float | None
@@ -202,9 +205,15 @@ def _scopes(provider: str, values: list[str]) -> list[str]:
     return scopes
 
 
+def _required_tier(provider: str) -> Tier | None:
+    return "paid" if provider == _VIVIX else spec_or_default(provider).required_key_tier
+
+
 def _validate_tier(provider: str, tier: str) -> None:
-    if provider == _VIVIX and tier != "paid":
-        raise HTTPException(422, "Vivix requires a paid key")
+    required = _required_tier(provider)
+    if required is not None and tier != required:
+        name = "Vivix" if provider == _VIVIX else "This provider"
+        raise HTTPException(422, f"{name} requires a {required} key")
 
 
 async def _probe_vivix(clear: str) -> ProbeResult:
@@ -272,11 +281,10 @@ async def console_provider_key_create(body: ProviderKeyCreate, request: Request,
         raise HTTPException(422, "Unknown provider")
     values = body.model_dump(exclude={"token", "scopes"})
     scopes = body.scopes
-    if body.provider == _VIVIX:
-        if "tier" not in body.model_fields_set:
-            values["tier"] = "paid"
-        if "scopes" not in body.model_fields_set:
-            scopes = [_VIVIX_SCOPE]
+    if body.provider == _VIVIX and "scopes" not in body.model_fields_set:
+        scopes = [_VIVIX_SCOPE]
+    if "tier" not in body.model_fields_set:
+        values["tier"] = _required_tier(body.provider) or body.tier
     _validate_tier(body.provider, values["tier"])
     clear = _token(body.token)
     row = ApiKeyRow(**values, scopes=_scopes(body.provider, scopes),
