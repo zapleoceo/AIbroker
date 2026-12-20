@@ -1,6 +1,7 @@
 """Scoped provider inventory and key management for the Vera owner console."""
 from __future__ import annotations
 
+import asyncio
 from datetime import UTC, datetime
 from typing import Annotated, Literal
 
@@ -15,7 +16,10 @@ from aibroker.crypto import decrypt, encrypt
 from aibroker.db import get_session
 from aibroker.db.models import ApiKeyRow, AuditLogRow
 from aibroker.providers.auto_discover import discover_and_store
-from aibroker.providers.health_probes import probe
+from aibroker.providers.health_probes import PROBE_TIMEOUT_S, probe
+from aibroker.providers.provider_errors import classify_provider_error
+from aibroker.providers.vivix import VivixVideoTransport
+from aibroker.providers.vivix_contract import VivixError
 from aibroker.routes.dashboard_labels import key_status
 from aibroker.routes.dashboard_providers import provider_catalogue, provider_inventory
 from aibroker.routes.dashboard_scopes import _KNOWN_SCOPES, _is_known_provider, _validate_scope_list
@@ -34,6 +38,8 @@ Quota = Annotated[int, Field(gt=0, le=2**63 - 1)]
 Cost = Annotated[float, Field(ge=0, allow_inf_nan=False)]
 AccountId = Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9_-]{1,64}$")]
 Token = Annotated[SecretStr, Field(min_length=1, max_length=8192)]
+_VIVIX = "vivix"
+_VIVIX_SCOPE = "llm:video"
 
 
 class ProviderKeyCreate(BaseModel):
@@ -147,6 +153,8 @@ class CatalogueEntry(BaseModel):
     default_scope: str
     scopes: list[str]
     models: dict[str, str]
+    default_tier: Tier = "free"
+    routing_status: Literal["routable", "credential_only"] = "routable"
 
 
 class Providers(BaseModel):
@@ -158,6 +166,7 @@ class Providers(BaseModel):
 class ProbeResult(BaseModel):
     verdict: str
     http_status: int | None
+    entitled_models: list[str] | None = None
 
 
 def _now() -> datetime:
@@ -186,11 +195,40 @@ def _key(row: ApiKeyRow, now: datetime, *, view: dict | None = None) -> Provider
 
 
 def _scopes(provider: str, values: list[str]) -> list[str]:
-    available = usable_scopes_for_provider(provider)
+    available = {_VIVIX_SCOPE} if provider == _VIVIX else usable_scopes_for_provider(provider)
     scopes = _validate_scope_list(values)
     if not available or not scopes or set(scopes) - available:
         raise HTTPException(422, "Invalid scopes for this provider")
     return scopes
+
+
+def _validate_tier(provider: str, tier: str) -> None:
+    if provider == _VIVIX and tier != "paid":
+        raise HTTPException(422, "Vivix requires a paid key")
+
+
+async def _probe_vivix(clear: str) -> ProbeResult:
+    """Read the account's enabled IDs. This operation always uses GET /v1/models."""
+    try:
+        async with asyncio.timeout(PROBE_TIMEOUT_S):
+            models = await VivixVideoTransport().list_models(api_key=clear)
+    except VivixError as exc:
+        if exc.code in {10009, 10012} or exc.status_code == 403:
+            verdict = "denied"
+        else:
+            kind = classify_provider_error(exc, _VIVIX)
+            verdict = {"auth": "dead", "rate_limit": "cooldown"}.get(kind, "unknown")
+        return ProbeResult(verdict=verdict, http_status=exc.status_code)
+    except TimeoutError:
+        return ProbeResult(verdict="neterr", http_status=None)
+    except ValueError:
+        return ProbeResult(verdict="unknown", http_status=None)
+    # Model names may be displayed. Suppress a credential if it appeared in a
+    # vendor response field that was supposed to contain only a model identifier.
+    if any(clear == model or clear in model.split(":", 1) for model in models):
+        return ProbeResult(verdict="unknown", http_status=None)
+    return ProbeResult(verdict="alive" if models else "no_models", http_status=None,
+                       entitled_models=sorted(models))
 
 
 def _token(value: SecretStr) -> str:
@@ -219,7 +257,12 @@ async def console_providers() -> Providers:
     return Providers(
         providers=[Provider.model_validate({**card, "keys": [
             _key(view["key"], now, view=view) for view in card["rows"]]}) for card in cards],
-        scopes=list(_KNOWN_SCOPES), catalogue=provider_catalogue())
+        scopes=list(_KNOWN_SCOPES), catalogue=[
+            *provider_catalogue(),
+            CatalogueEntry(provider=_VIVIX, capabilities=[], default_scope=_VIVIX_SCOPE,
+                           scopes=[_VIVIX_SCOPE], models={}, default_tier="paid",
+                           routing_status="credential_only"),
+        ])
 
 
 @router.post("/keys", status_code=201)
@@ -228,8 +271,15 @@ async def console_provider_key_create(body: ProviderKeyCreate, request: Request,
     if not _is_known_provider(body.provider):
         raise HTTPException(422, "Unknown provider")
     values = body.model_dump(exclude={"token", "scopes"})
+    scopes = body.scopes
+    if body.provider == _VIVIX:
+        if "tier" not in body.model_fields_set:
+            values["tier"] = "paid"
+        if "scopes" not in body.model_fields_set:
+            scopes = [_VIVIX_SCOPE]
+    _validate_tier(body.provider, values["tier"])
     clear = _token(body.token)
-    row = ApiKeyRow(**values, scopes=_scopes(body.provider, body.scopes),
+    row = ApiKeyRow(**values, scopes=_scopes(body.provider, scopes),
                     token_encrypted=encrypt(clear))
     try:
         async with get_session() as session:
@@ -238,8 +288,9 @@ async def console_provider_key_create(body: ProviderKeyCreate, request: Request,
             session.add(_audit(request, "key.create", row, scopes=row.scopes, tier=row.tier))
     except IntegrityError:
         raise HTTPException(409, "A key with that label already exists for this provider") from None
-    background.add_task(discover_and_store, row.id, row.provider, clear,
-                        account_id=row.account_id, expected_ciphertext=row.token_encrypted)
+    if row.provider != _VIVIX:
+        background.add_task(discover_and_store, row.id, row.provider, clear,
+                            account_id=row.account_id, expected_ciphertext=row.token_encrypted)
     return _key(row, _now())
 
 
@@ -258,6 +309,8 @@ async def console_provider_key_patch(key_id: KeyId, body: ProviderKeyPatch, requ
             row = await _find(session, key_id, lock=True)
             if "scopes" in changes:
                 changes["scopes"] = _scopes(row.provider, changes["scopes"])
+            if "tier" in changes:
+                _validate_tier(row.provider, changes["tier"])
             reenable = changes.get("is_active") is True and not row.is_active
             for name, value in changes.items():
                 setattr(row, name, value)
@@ -274,7 +327,7 @@ async def console_provider_key_patch(key_id: KeyId, body: ProviderKeyPatch, requ
             session.add(_audit(request, action, row, fields=sorted(changes), token_rotated=clear is not None))
     except IntegrityError:
         raise HTTPException(409, "A key with that label already exists for this provider") from None
-    if clear is not None:
+    if clear is not None and row.provider != _VIVIX:
         background.add_task(discover_and_store, row.id, row.provider, clear,
                             account_id=row.account_id, expected_ciphertext=row.token_encrypted)
     return _key(row, _now())
@@ -289,16 +342,20 @@ async def console_provider_key_delete(key_id: KeyId, request: Request) -> Respon
     return Response(status_code=204, headers={"Cache-Control": "no-store"})
 
 
-@router.post("/keys/{key_id}/test")
+@router.post("/keys/{key_id}/test", response_model_exclude_unset=True)
 async def console_provider_key_test(key_id: KeyId, request: Request) -> ProbeResult:
     async with get_session() as session:
         row = await _find(session, key_id)
     try:
         clear = decrypt(row.token_encrypted)
     except (InvalidToken, ValueError):
-        verdict, code = "decrypt_failed", 0
+        result = ProbeResult(verdict="decrypt_failed", http_status=None)
     else:
-        verdict, code, _ = await probe(row.provider, clear, row.account_id, billable=row.tier == "paid")
+        if row.provider == _VIVIX:
+            result = await _probe_vivix(clear)
+        else:
+            verdict, code, _ = await probe(row.provider, clear, row.account_id, billable=row.tier == "paid")
+            result = ProbeResult(verdict=verdict, http_status=code or None)
     async with get_session() as session:
-        session.add(_audit(request, "key.test", row, verdict=verdict, http=code or None))
-    return ProbeResult(verdict=verdict, http_status=code or None)
+        session.add(_audit(request, "key.test", row, verdict=result.verdict, http=result.http_status))
+    return result

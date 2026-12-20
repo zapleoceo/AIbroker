@@ -17,7 +17,11 @@ from aibroker.db import get_session
 from aibroker.db.models import AgentLoginSessionRow, AgentLoginStatusRow, ApiKeyRow, AuditLogRow
 from aibroker.main import app
 from aibroker.providers import auto_discover
+from aibroker.providers.registry import default_models
+from aibroker.providers.vivix import VivixVideoTransport
 from aibroker.routes import management_providers, management_subscriptions
+from aibroker.routing.chains import usable_scopes_for_provider
+from aibroker.services import vivix_runtime
 
 PROVIDERS = "/management/providers"
 KEYS = f"{PROVIDERS}/keys"
@@ -83,6 +87,70 @@ async def test_subscription_snapshot_only_returns_current_safe_account_proof(own
     assert accounts["claude-sub", "owner"]["model_evidence"] is None
     assert accounts["claude-sub", "claude-2"]["model_evidence"] is None
     assert all(marker not in response.text for marker in (CREDENTIAL, "candidates", "gpt-6.2-terra"))
+
+
+async def test_vivix_keeps_paid_credentials_separate_from_generation(owner, probe_calls, monkeypatch):
+    response = await owner.get(PROVIDERS)
+    entries = response.json()["catalogue"]
+    assert next(entry for entry in entries if entry["provider"] == "vivix") == {
+        "provider": "vivix", "capabilities": [], "scopes": ["llm:video"], "default_scope": "llm:video",
+        "models": {}, "default_tier": "paid", "routing_status": "credential_only",
+    }
+    assert not default_models()["vivix"] and not usable_scopes_for_provider("vivix")
+    assert vivix_runtime.get_runtime() is None
+
+    requests = []
+
+    def reply(request: httpx.Request) -> httpx.Response:
+        requests.append((request.method, str(request.url)))
+        assert request.headers["Authorization"] == f"Bearer {CREDENTIAL}"
+        return httpx.Response(200, json={"code": 0, "message": CREDENTIAL, "data": {"models": [
+            {"name": "vivix-w1.2"}, {"name": "vivix-a1", "tag": "latest"},
+        ]}})
+
+    monkeypatch.setattr(management_providers, "VivixVideoTransport", lambda: VivixVideoTransport(
+        http_transport=httpx.MockTransport(reply)))
+    payload = {"provider": "vivix", "label": "Fixture Vivix", "token": CREDENTIAL}
+    assert (await owner.post(KEYS, json={**payload, "tier": "free"})).status_code == 422
+    assert (await owner.post(KEYS, json={**payload, "scopes": ["llm:chat"]})).status_code == 422
+    created = await owner.post(KEYS, json=payload)
+    assert created.status_code == 201 and CREDENTIAL not in created.text
+    key = created.json()
+    assert key["tier"] == "paid" and key["scopes"] == ["llm:video"]
+    async with get_session() as db:
+        row = await db.get(ApiKeyRow, key["id"])
+        assert row.token_encrypted != CREDENTIAL and decrypt(row.token_encrypted) == CREDENTIAL
+    assert (await owner.patch(f"{KEYS}/{key['id']}", json={"tier": "trial"})).status_code == 422
+    assert (await owner.patch(f"{KEYS}/{key['id']}", json={"scopes": ["llm:chat"]})).status_code == 422
+    assert not requests and not probe_calls
+    tested = await owner.post(f"{KEYS}/{key['id']}/test")
+    assert tested.json() == {"verdict": "alive", "http_status": None,
+                             "entitled_models": ["vivix-a1:latest", "vivix-w1.2"]}
+    assert CREDENTIAL not in tested.text and tested.headers["cache-control"] == "no-store"
+    assert requests == [("GET", "https://api.vivix.ai/v1/models")] and not probe_calls
+
+
+@pytest.mark.parametrize(("status", "body", "expected"), [
+    (200, {"code": 0, "data": {"models": []}},
+     {"verdict": "no_models", "http_status": None, "entitled_models": []}),
+    (200, {"code": 10009}, {"verdict": "denied", "http_status": None}),
+    (200, {"code": 10003}, {"verdict": "dead", "http_status": None}),
+    (429, {}, {"verdict": "cooldown", "http_status": 429}),
+    (200, {"code": 0, "data": {"models": [{"name": CREDENTIAL}]}},
+     {"verdict": "unknown", "http_status": None}),
+])
+async def test_vivix_probe_distinguishes_entitlement_from_connectivity(
+    owner, monkeypatch, status, body, expected,
+):
+    def reply(request: httpx.Request) -> httpx.Response:
+        assert request.method == "GET" and request.url.path == "/v1/models"
+        return httpx.Response(status, json={**body, "message": CREDENTIAL})
+
+    monkeypatch.setattr(management_providers, "VivixVideoTransport", lambda: VivixVideoTransport(
+        http_transport=httpx.MockTransport(reply)))
+    created = await owner.post(KEYS, json={"provider": "vivix", "label": "Fixture key", "token": CREDENTIAL})
+    tested = await owner.post(f"{KEYS}/{created.json()['id']}/test")
+    assert tested.status_code == 200 and tested.json() == expected and CREDENTIAL not in tested.text
 
 
 async def test_provider_key_management_retains_business_state(owner, probe_calls, monkeypatch):
