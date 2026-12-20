@@ -163,6 +163,7 @@ class RequestFilter:
     kind: str | None = None            # job | direct | agent
     label: str | None = None           # exam_run_id / run_id label of a job
     search: str | None = None          # request id (exact)
+    match_request_id: bool = False     # detail has already resolved the reference
     sort: str = "time"
     desc: bool = True
     page: int = 0
@@ -226,7 +227,7 @@ class RequestFilter:
             conds.append("1 = 0")          # agent runs have no usage_log attempts
         if self.label:
             conds.append(f"u.request_id LIKE '{_JOB_PREFIX}%'")   # labels live on jobs only
-        target = search_target(self.search)
+        target = ("rid", None) if self.match_request_id else search_target(self.search)
         if target:
             kind, num = target
             if kind == "rid":
@@ -242,6 +243,8 @@ class RequestFilter:
     def _job_conditions(self, since: datetime | None) -> tuple[list[str], dict[str, Any]] | None:
         """Conditions for jobs WITHOUT attempts (they only exist in deep_jobs:
         queued, or agent runs), or None when this filter can never match one."""
+        if self.match_request_id:
+            return None
         if self.workflow or self.kind == "direct":
             return None
         conds, p = _win(self.start if since is None else max(since, self.start or since),
@@ -429,7 +432,10 @@ async def request_detail(ref: str) -> dict[str, Any] | None:
         job = None
     if not attempts and job is None:
         return None
-    found, _ = await query_requests(RequestFilter(search=rid or f"u-{ref}"), page_size=1)
+    # An attempt reference already pins its stored request id. A caller can set
+    # X-Request-Id to a number, so do not re-interpret it as a job or usage row id.
+    filters = RequestFilter(search=rid or f"u-{ref}", match_request_id=bool(rid and not job_m))
+    found, _ = await query_requests(filters, page_size=1)
     if not found:
         return None
     return {"summary": found[0], "job": job, "attempts": attempts}
