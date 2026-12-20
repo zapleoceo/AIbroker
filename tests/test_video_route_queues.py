@@ -19,9 +19,11 @@ from aibroker.db.models import ApiKeyRow, DeepJobRow, ProjectRow, UsageLogRow
 from aibroker.providers import gemini_video
 from aibroker.services import job_queue, video_service
 from aibroker.services.deep_jobs import VIDEO_ROUTE_FIELD
-from tests.test_queue_admin import console as console
+from tests.test_queue_admin import console as _console_fixture
 from tests.test_routes_proxy import _make_project
 from tests.test_video_service import MODEL, MP4
+
+console = _console_fixture
 
 QUEUE = "/management/queues/video.generate"
 SUBMIT = "/v1/video/jobs?queue=video.generate"
