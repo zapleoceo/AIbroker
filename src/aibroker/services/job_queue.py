@@ -614,12 +614,14 @@ async def _job_queue_version(row: DeepJobRow, req: dict[str, Any]):
     return queue, None
 
 
-async def _walk_on_queue(queue, trace: list[dict[str, Any]], **chat: Any):
+async def _walk_on_queue(queue, trace: list[dict[str, Any]], *,
+                         deadline_at: float | None = None, **chat: Any):
     """run_chat under the queue's concurrency cap and ONE deadline: the clock starts before the
     slot wait, and the walk gets only what is left of it. No queue (or no cap) = plain run_chat."""
     if queue is None or queue.legacy:
         return await run_chat(queue=queue, trace=trace, **chat)
-    deadline_at = time.monotonic() + queue.deadline_ms / 1000
+    if deadline_at is None:
+        deadline_at = time.monotonic() + queue.deadline_ms / 1000
     async with route_queues.queue_slot(queue, deadline_at) as slot:
         if slot:
             return await run_chat(queue=queue, trace=trace, deadline_at=deadline_at, **chat)
@@ -710,6 +712,8 @@ async def _execute(row: DeepJobRow) -> None:  # pragma: no cover
         return
     custom_queue = queue is not None and not queue.legacy
     trace: list[dict[str, Any]] = []
+    deadline_at = None
+    subscription_deadline_s = None
     # Capability jobs use the project's subscription-first list; a route queue its own leading
     # subscription steps (codex-sub, claude-sub), each with the step's time budget. A failed or
     # exhausted subscription returns the job here and the queue's API steps answer.
@@ -718,10 +722,21 @@ async def _execute(row: DeepJobRow) -> None:  # pragma: no cover
         models = tuple(st.model for st in sub_steps if st.model) if sub_steps is not None else None
         budgets = ({st.model: max(1, -(-st.timeout_ms // 1000)) for st in sub_steps if st.model}
                    if sub_steps else None)
+        if models:
+            # A subscription hand-off can give the same job back to this worker.
+            # Count from creation so waiting and earlier legs cannot reset the clock.
+            subscription_deadline_s = queue.deadline_ms / 1000
+            age = (datetime.now(UTC).replace(tzinfo=None) - row.created_at).total_seconds()
+            deadline_at = time.monotonic() + subscription_deadline_s - max(age, 0)
+            if time.monotonic() >= deadline_at:
+                await _finish(row.id, status="error", error_message=f"route queue {queue.name}: deadline elapsed",
+                              result_meta={"route": _route_meta(queue, trace)},
+                              expect_started_at=row.started_at)
+                return
         if ((not custom_queue or models)
                 and subscription_primary.wants_subscription(row.project_id, row.capability, req, models)
                 and await subscription_primary.hand_off(row, project, req, skipped, models=models,
-                                                        budgets=budgets)):
+                                                        budgets=budgets, queue_deadline_s=subscription_deadline_s)):
             return
     key_tier = normalize_key_tier(req.get("key_tier"))
     # key_tier "paid" is paid-only from the first attempt (run_chat), "free" never escalates.
@@ -742,7 +757,7 @@ async def _execute(row: DeepJobRow) -> None:  # pragma: no cover
                 outcome = await _run_image_job(project, req)
             else:
                 outcome = await _walk_on_queue(
-                    queue, trace,
+                    queue, trace, deadline_at=deadline_at,
                     project=project, capability=row.capability,
                     messages=req["messages"], model=req.get("model"),
                     max_tokens=req["max_tokens"], temperature=req["temperature"],
@@ -830,7 +845,9 @@ async def _execute(row: DeepJobRow) -> None:  # pragma: no cover
             "all providers returned empty/invalid JSON for this prompt",
             expect_started_at=row.started_at, max_retries=_MAX_CONTENT_RETRIES)
         return
-    if outcome is None and custom_queue and queue.deadline_ms <= _QUEUE_NO_RETRY_DEADLINE_MS:
+    if outcome is None and custom_queue and (
+            queue.deadline_ms <= _QUEUE_NO_RETRY_DEADLINE_MS
+            or (deadline_at is not None and time.monotonic() >= deadline_at)):
         await _finish(row.id, status="error",
                       error_message=f"route queue {queue.name}: no step answered within "
                                     f"{queue.deadline_ms} ms",

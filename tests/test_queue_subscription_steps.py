@@ -4,18 +4,19 @@ API steps to answer."""
 from __future__ import annotations
 
 import json
-from datetime import datetime
+from datetime import UTC, datetime, timedelta
 from unittest.mock import AsyncMock, patch
 
 import pytest
+from sqlalchemy import select
 
 from aibroker.agent.events import RunFailed
 from aibroker.agent.runs import append_event
 from aibroker.config import get_settings
 from aibroker.db import get_session
-from aibroker.db.models import DeepJobRow, ProjectRow
+from aibroker.db.models import ApiKeyRow, DeepJobRow, ProjectRow, UsageLogRow
 from aibroker.routing.queues import QueueStep, QueueVersion
-from aibroker.services import job_queue, subscription_chain, subscription_primary
+from aibroker.services import job_queue, llm_service, subscription_chain, subscription_primary
 
 CODEX, CLAUDE = "codex-sub/gpt-6.2-astra", "claude-sub/claude-sonnet-5-5"
 PID = 990951
@@ -79,6 +80,19 @@ async def test_the_first_subscription_step_runs_within_its_own_budget(subscripti
     assert req["client_job"]["fallback_request"]["queue"] == "agent.office"
 
 
+async def test_handoff_is_bounded_by_the_job_deadline(subscriptions):
+    row, project = await _job(990959)
+    row.created_at = datetime.now(UTC).replace(tzinfo=None) - timedelta(seconds=49)
+    assert await subscription_primary.hand_off(
+        row, project, dict(REQ), models=MODELS, budgets=BUDGETS, queue_deadline_s=55,
+    )
+    async with get_session() as s:
+        job = await s.get(DeepJobRow, row.id)
+    assert 0 < job.request["wall_timeout_s"] <= 6
+    assert job.request["deadline_s"] <= 55
+    assert 0 < job.request["client_job"]["queue_timeout_s"] <= 6
+
+
 async def test_exhausted_codex_goes_to_claude_then_to_the_api_steps(subscriptions):
     row, project = await _job(990952)
     assert await subscription_primary.hand_off(row, project, dict(REQ), models=MODELS, budgets=BUDGETS)
@@ -105,7 +119,7 @@ async def test_exhausted_codex_goes_to_claude_then_to_the_api_steps(subscription
 
 async def _dispatch(queue, req, hand):
     row = DeepJobRow(id=1, project_id=PID, capability="chat:smart", status="running", retry_count=0,
-                     request=req)
+                     request=req, created_at=datetime.now(UTC).replace(tzinfo=None))
     walked: list = []
 
     async def fake_walk(q, trace, **kw):
@@ -144,3 +158,64 @@ async def test_a_queue_without_subscription_steps_never_uses_the_hand_off(subscr
     hand = AsyncMock(return_value=True)
     walked = await _dispatch(plain, dict(REQ), hand)
     assert hand.await_count == 0 and walked == ["agent.office"]
+
+
+@pytest.mark.parametrize(("case", "expected_calls"), [
+    ("free", ["free"]), ("capped", []), ("paid", ["paid"]), ("expired", []),
+])
+async def test_api_fallback_respects_tiers_budget_and_original_deadline(
+    subscriptions, monkeypatch, case, expected_calls,
+):
+    """Run the dispatcher, API walk and accounting path with only the provider boundary faked."""
+    monkeypatch.setattr(get_settings(), "ROUTE_QUEUES_ENABLED", True)
+    req = {**REQ, "subscription_tried_models": [CODEX, CLAUDE]}
+    row, _ = await _job(990958, req)
+    if case == "expired":
+        row.created_at = datetime.now(UTC).replace(tzinfo=None) - timedelta(seconds=56)
+    calls = []
+    async with get_session() as s:
+        project = await s.get(ProjectRow, PID)
+        project.daily_cost_cap_usd = 0.001 if case == "capped" else 1.0
+        for tier in ("free", "paid") if case == "free" else ("paid",):
+            s.add(ApiKeyRow(provider="gemini", label=tier, tier=tier, token_encrypted=tier,
+                            scopes=["llm:chat"]))
+
+    async def call(**kwargs):
+        tier = kwargs["api_key"]
+        calls.append(tier)
+        return "fixture answer", {
+            "model": kwargs["model"], "tokens_in": 1, "tokens_out": 1,
+            "cost_usd": float(tier == "paid") / 100,
+            "latency_ms": 1, "cache_read_tokens": 0, "cache_write_tokens": 0,
+        }
+
+    async def pick_fixture_key(provider, scope, *, require_tier, **kwargs):
+        # The production selector uses PostgreSQL SQL. Keep live budget admission
+        # and usage settlement enabled on both test databases.
+        async with get_session() as s:
+            return await s.scalar(select(ApiKeyRow).where(
+                ApiKeyRow.provider == provider, ApiKeyRow.tier == require_tier,
+            ))
+
+    monkeypatch.setattr(job_queue, "_job_queue_version", AsyncMock(return_value=(_office(), None)))
+    monkeypatch.setattr(job_queue, "alert", AsyncMock())
+    monkeypatch.setattr(llm_service, "pick_and_reserve", pick_fixture_key)
+    monkeypatch.setattr(llm_service, "call_llm", call)
+    monkeypatch.setattr(llm_service, "estimate_llm_cost", lambda *args: 0.01)
+    monkeypatch.setattr("aibroker.services.attempt.decrypt", lambda tier: tier)
+
+    await job_queue._execute(row)
+    async with get_session() as s:
+        current = await s.get(DeepJobRow, row.id)
+        assert current.status == ("done" if expected_calls else "error")
+        if case == "expired":
+            assert "deadline elapsed" in current.error_message
+        elif case == "capped":
+            assert "daily budget cap reached" in current.error_message
+        project_costs = list((await s.scalars(
+            select(UsageLogRow.cost_usd).where(
+                UsageLogRow.project_id == PID, UsageLogRow.cost_usd > 0
+            )
+        )).all())
+    assert calls == expected_calls
+    assert project_costs == ([0.01] if case == "paid" else [])

@@ -189,7 +189,8 @@ def _note(notes: list[str] | None, reason: str) -> None:
 
 async def hand_off(row: DeepJobRow, project: ProjectRow, req: dict[str, Any],
                    notes: list[str] | None = None, *, models: tuple[str, ...] | None = None,
-                   budgets: dict[str, int] | None = None) -> bool:
+                   budgets: dict[str, int] | None = None,
+                   queue_deadline_s: float | None = None) -> bool:
     """Turn the claimed chat job into a subscription run in place, on the first listed model
     that can serve now (subscription_chain.choose). True when the job left the API path: handed
     off, or (chat:batch) deferred a few seconds because every usable subscription's lane share
@@ -224,7 +225,8 @@ async def hand_off(row: DeepJobRow, project: ProjectRow, req: dict[str, Any],
             return True
         return _skip(row, notes, "; ".join(choice.skipped) or "no subscription listed")
     budget_s = (budgets or {}).get(choice.candidate.model_id)
-    return await _move(row, project, req, choice.candidate, prompt, attachments, notes, budget_s)
+    return await _move(row, project, req, choice.candidate, prompt, attachments, notes, budget_s,
+                       queue_deadline_s=queue_deadline_s)
 
 
 def _skip(row: DeepJobRow, notes: list[str] | None, reason: str) -> bool:
@@ -304,11 +306,18 @@ async def _fresh_run(s: Any, run_id: int, project_id: int, cand: Candidate) -> N
 
 async def _move(row: DeepJobRow, project: ProjectRow, req: dict[str, Any], cand: Candidate,
                 prompt: str, attachments: list[Any], notes: list[str] | None,
-                budget_s: int | None = None) -> bool:
+                budget_s: int | None = None, *, queue_deadline_s: float | None = None) -> bool:
     wall, idle, deadline = _limits(row, budget_s)
     wait_s = queue_timeout_s(project.id, row.capability)
     if budget_s:
         wait_s = min(wait_s, budget_s)      # waiting for a worker slot is part of the step's time
+    if queue_deadline_s is not None:
+        age = (datetime.now(UTC).replace(tzinfo=None) - row.created_at).total_seconds()
+        remaining_s = int(queue_deadline_s - max(age, 0))
+        if remaining_s <= 0:
+            return _skip(row, notes, "queue deadline elapsed or less than one second remains")
+        wall, idle, wait_s = min(wall, remaining_s), min(idle, remaining_s), min(wait_s, remaining_s)
+        deadline = min(deadline, int(queue_deadline_s))
     request = {
         # Short limits: a slow or queued subscription must fall back to the API walk quickly
         # (deadline_s counts from job creation and holds this leg's budget from the handoff;
