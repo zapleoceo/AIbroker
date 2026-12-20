@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import secrets
-from datetime import timedelta
+from datetime import datetime, timedelta
 
 import httpx
 import pytest
@@ -14,10 +14,10 @@ from aibroker.agent.login_seal import new_key, public_pem, unseal
 from aibroker.config import get_settings
 from aibroker.crypto import decrypt
 from aibroker.db import get_session
-from aibroker.db.models import AgentLoginSessionRow, ApiKeyRow, AuditLogRow
+from aibroker.db.models import AgentLoginSessionRow, AgentLoginStatusRow, ApiKeyRow, AuditLogRow
 from aibroker.main import app
 from aibroker.providers import auto_discover
-from aibroker.routes import management_providers
+from aibroker.routes import management_providers, management_subscriptions
 
 PROVIDERS = "/management/providers"
 KEYS = f"{PROVIDERS}/keys"
@@ -46,6 +46,43 @@ def probe_calls(monkeypatch):
 
     monkeypatch.setattr(auto_discover, "probe_with_headers", discover)
     return calls
+
+
+async def test_subscription_snapshot_only_returns_current_safe_account_proof(owner, monkeypatch):
+    now = datetime(2026, 12, 20, 10)
+    monkeypatch.setattr(management_subscriptions, "_now", lambda: now)
+    codex = AgentLoginStatusRow(provider="codex-sub", account_id="owner", logged_in=True,
+                               checked_at=now, changed_at=now - timedelta(days=1), model_discovery={
+                                   "candidates": ["gpt-6.1-terra", "gpt-6.2-terra"],
+                                   "proof": {"model": "codex-sub/gpt-6.1-terra", "kind": "configured_and_completed",
+                                             "account": "owner", "billing": "subscription",
+                                             "verified_at": now.isoformat(), "unexpected": CREDENTIAL},
+                               })
+    claude = AgentLoginStatusRow(provider="claude-sub", account_id="owner", logged_in=True,
+                                checked_at=now, changed_at=now - timedelta(days=3), model_discovery={
+                                    "candidates": ["claude-haiku-5-5"],
+                                    "proof": {"model": "claude-sub/claude-haiku-5-5", "kind": "response",
+                                              "account": "owner", "billing": "subscription",
+                                              "verified_at": (now - timedelta(days=2)).isoformat()},
+                                })
+    copied = AgentLoginStatusRow(provider="claude-sub", account_id="claude-2", logged_in=True,
+                                checked_at=now, changed_at=now - timedelta(days=1), model_discovery={
+                                    "candidates": claude.model_discovery["candidates"],
+                                    "proof": {**claude.model_discovery["proof"], "verified_at": now.isoformat()},
+                                })
+    async with get_session() as db:
+        db.add_all([codex, claude, copied])
+    response = await owner.get(SUBSCRIPTIONS)
+    assert response.status_code == 200 and response.headers["cache-control"] == "no-store"
+    accounts = {(row["provider"], row["account_id"]): row for row in response.json()["accounts"]}
+    assert accounts["codex-sub", "owner"]["model_evidence"] == {
+        "model_id": "codex-sub/gpt-6.1-terra",
+        "kind": "configured_and_completed",
+        "verified_at": "2026-12-20T10:00:00Z",
+    }
+    assert accounts["claude-sub", "owner"]["model_evidence"] is None
+    assert accounts["claude-sub", "claude-2"]["model_evidence"] is None
+    assert all(marker not in response.text for marker in (CREDENTIAL, "candidates", "gpt-6.2-terra"))
 
 
 async def test_provider_key_management_retains_business_state(owner, probe_calls, monkeypatch):

@@ -1883,6 +1883,10 @@ credential that was tested. Writes and explicit probes are recorded in the audit
   contains each `SubscriptionAccount` with its model provider, worker account ID, login
   health, last check, and the most recent visible sign-in. The existing login status
   evaluator computes the verdict.
+  The nullable `model_evidence` field uses `ModelEvidence` for a fresh proof from that
+  account. It has the exact `model_id`, evidence `kind` (`configured_and_completed`
+  for Codex or `response` for Claude), and UTC `verified_at`. Unverified candidates
+  and expired evidence are omitted. The endpoint retains its existing scope.
 - `console_subscription_login` serves `GET /management/subscriptions/{provider}/{account_id}/login`
   for polling one account. The `LoginPanel` is null if no sign-in is visible. It provides
   the state, activity flags and, while awaiting owner input, the vendor `auth_url` and

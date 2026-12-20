@@ -28,6 +28,15 @@ DOWN_STATES = frozenset({LOGGED_OUT, BROKEN})
 
 
 @dataclass(frozen=True)
+class ModelEvidence:
+    """Safe fields of one current same-account model proof."""
+
+    model_id: str
+    kind: str
+    verified_at: datetime
+
+
+@dataclass(frozen=True)
 class AccountLogin:
     provider: str
     account_id: str
@@ -38,7 +47,7 @@ class AccountLogin:
     state: str
     reason: str
     checked_at: datetime | None
-    discovered_model: str | None = None
+    model_evidence: ModelEvidence | None = None
 
     @property
     def key(self) -> str:
@@ -65,8 +74,7 @@ def verdict(row: AgentLoginStatusRow | None, down_at: datetime | None,
     return OK, ""
 
 
-def current_model_proof(row: AgentLoginStatusRow, now: datetime) -> str | None:
-    """Only fresh completed-turn evidence for this login, never an untested listed model."""
+def _model_evidence(row: AgentLoginStatusRow, now: datetime) -> ModelEvidence | None:
     if (not row.logged_in or not isinstance(row.model_discovery, dict)
             or now - row.checked_at > STALE_AFTER):
         return None
@@ -90,8 +98,14 @@ def current_model_proof(row: AgentLoginStatusRow, now: datetime) -> str | None:
     except ValueError:
         return None
     if verified_at.tzinfo is None and row.changed_at <= verified_at <= now and now - verified_at < MODEL_DISCOVERY_TTL:
-        return model
+        return ModelEvidence(model, kind, verified_at.replace(tzinfo=UTC))
     return None
+
+
+def current_model_proof(row: AgentLoginStatusRow, now: datetime) -> str | None:
+    """Exact ID from the current login's completed-turn evidence, if available."""
+    evidence = _model_evidence(row, now)
+    return evidence.model_id if evidence else None
 
 
 async def record_status(provider: str, account_id: str, report: LoginReport,
@@ -167,7 +181,7 @@ async def account_logins(now: datetime | None = None) -> list[AccountLogin]:
             app=APP_LABEL.get(choice.provider, choice.provider), email=email,
             plan=row.plan if row else None, state=state, reason=reason,
             checked_at=row.checked_at if row else None,
-            discovered_model=current_model_proof(row, now) if row is not None and state == OK else None))
+            model_evidence=_model_evidence(row, now) if row is not None and state == OK else None))
     return out
 
 
