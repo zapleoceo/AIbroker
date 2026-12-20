@@ -722,8 +722,9 @@ async def _execute(row: DeepJobRow) -> None:  # pragma: no cover
     # exhausted subscription returns the job here and the queue's API steps answer.
     if row.capability not in ("transcription", "video", "image"):
         sub_steps = [st for st in queue.steps if st.provider in SUBSCRIPTION_PROVIDERS] if custom_queue else None
+        proofs = await subscription_chain.queue_model_proofs(project, sub_steps) if sub_steps else {}
         models, budgets = (None, None) if sub_steps is None else subscription_chain.queue_subscription_routes(
-            project, sub_steps, subscription_chain.tried_models(req) or frozenset())
+            project, sub_steps, subscription_chain.tried_models(req) or frozenset(), proofs)
         if models:
             # A subscription hand-off can give the same job back to this worker.
             # Count from creation so waiting and earlier legs cannot reset the clock.
@@ -738,7 +739,8 @@ async def _execute(row: DeepJobRow) -> None:  # pragma: no cover
         if ((not custom_queue or models)
                 and subscription_primary.wants_subscription(row.project_id, row.capability, req, models)
                 and await subscription_primary.hand_off(row, project, req, skipped, models=models,
-                                                        budgets=budgets, queue_deadline_s=subscription_deadline_s)):
+                                                        budgets=budgets, proofs=proofs,
+                                                        queue_deadline_s=subscription_deadline_s)):
             return
     key_tier = normalize_key_tier(req.get("key_tier"))
     # key_tier "paid" is paid-only from the first attempt (run_chat), "free" never escalates.

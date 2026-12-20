@@ -1158,13 +1158,15 @@ async def queue_readiness(
     _require_capability_scope(ctx, scope_for(queue.capability))  # type: ignore[arg-type]
     steps = [step for step in queue.steps if step.provider in SUBSCRIPTION_PROVIDERS]
     # The readiness gate and the worker must resolve opt-in family pins the same way.
-    models, _ = subscription_chain.queue_subscription_routes(ctx.project, steps, frozenset())
+    proofs = await subscription_chain.queue_model_proofs(ctx.project, steps)
+    models, _ = subscription_chain.queue_subscription_routes(ctx.project, steps, frozenset(), proofs)
     result = QueueReadiness(queue=name, version=queue.version, reason="ready")
     if require_subscription and not models:
         result.reason = "subscription_required"
     elif models and (not ctx.has_scope(AGENT_SCOPE) or not project_allowed(ctx.project.id)):
         result.reason = "subscription_project_not_allowed"
-    elif any(not subscription_chain.route_configured(ctx.project, model) for model in models):
+    elif any(not subscription_chain.route_configured(ctx.project, model, proofs.get(model, frozenset()))
+             for model in models):
         result.reason = "subscription_not_configured"
     else:
         result.ready = True

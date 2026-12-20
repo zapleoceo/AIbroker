@@ -55,6 +55,10 @@ class ProjectPolicy:
         """An exact model id allowed by this project."""
         return not self.account_only and model is not None and model in self.models
 
+    def allows_family(self, full_id: str) -> bool:
+        family = subscription_family(full_id)
+        return bool(not self.account_only and family and family[0] in self.models)
+
     def allows_candidate(self, model: str | None, capability: str | None) -> bool:
         """A candidate under an explicit provider family grant or the existing wildcard."""
         if model is None or not self.models:
@@ -65,8 +69,7 @@ class ProjectPolicy:
         full_id = f"{provider}/{model}"
         if "*" in self.models:
             return subscription_model(full_id) is not None
-        family = subscription_family(full_id)
-        return bool(family and family[0] in self.models and subscription_model_verified(full_id))
+        return self.allows_family(full_id) and subscription_model_verified(full_id)
 
     def allows_account(self, account_id: str) -> bool:
         return account_id in self.accounts
@@ -138,3 +141,10 @@ def policy_violation(project_id: int, model: str | None, account_id: str,
     if not account_allowed:
         return "account_not_allowed"
     return None
+
+
+def worker_model_allowed(project_id: int, model_id: str, account_id: str) -> bool:
+    """A worker proof is usable only with an explicit family and account grant."""
+    policy = policy_for(project_id)
+    return bool(isinstance(policy, ProjectPolicy) and policy.allows_family(model_id)
+                and policy.allows_account(account_id))

@@ -438,7 +438,7 @@ async def test_queue_readiness_follows_the_same_family_as_dispatch(monkeypatch):
     key, _ = await _make_project(["llm:chat", "llm:agent"])
     monkeypatch.setattr(proxy, "project_allowed", lambda _: True)
     monkeypatch.setattr(subscription_chain, "verified_subscription_ids", lambda: frozenset({latest}))
-    monkeypatch.setattr(subscription_chain, "route_configured", lambda _, model: model == latest)
+    monkeypatch.setattr(subscription_chain, "route_configured", lambda _, model, _proofs=(): model == latest)
 
     response = client.get("/v1/queues/agent.office/readiness?require_subscription=true",
                           headers={"X-Project-Key": key})

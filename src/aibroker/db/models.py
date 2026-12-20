@@ -281,6 +281,8 @@ class AgentLoginStatusRow(Base):
     detail: Mapped[str | None] = mapped_column(String(200))
     checked_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
     changed_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
+    model_discovery_at: Mapped[datetime | None] = mapped_column(DateTime)
+    model_discovery: Mapped[dict[str, Any] | None] = mapped_column(JSONB)
 
 
 class AgentLoginSessionRow(Base):

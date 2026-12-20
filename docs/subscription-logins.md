@@ -254,3 +254,61 @@ out sends its one "dropped" message at the first monitor tick after that.
 The first worker start after this deploy runs `recover_logins()`; nothing has to be run by hand.
 A Claude slot's first dashboard re-login after the deploy goes through the new staging and swap
 (see "Installing a new Claude login"); check it as described there.
+
+## Model discovery for Office
+
+The worker's `refresh_worker_models` runs alongside its login check and attempts discovery
+at most once every 12 hours per login. Set `AGENT_CODEX_DISCOVERY_ENABLED`,
+`AGENT_CLAUDE_DISCOVERY_ENABLED`, or `AGENT_CLAUDE2_DISCOVERY_ENABLED` for the matching
+Compose worker. They map to `AGENT_SUBSCRIPTION_DISCOVERY_ENABLED` inside that worker.
+Apply [migration 041](../infra/sql/migrations/041_subscription_discovery.sql) before the upgrade.
+
+`probe_codex_models` uses the same forced ChatGPT login and `model/list` over App Server.
+Its visible versioned models are candidates. The newest Terra candidate must complete a
+short, no-tool turn on that subscription, with a matching thread model and no reroute. This
+confirms routing as reported by App Server. For Claude, the official `haiku` alias must
+produce a completed turn with an exact Haiku version in the provider's response metadata.
+The prompt is fixed synthetic text in an empty temporary workspace. Both canaries pass
+the existing billing guard and require verified paid continuation off for their own login.
+While the Claude flag is false, Claude discovery never attempts a model call.
+The dispatcher checks the primary login against `AGENT_PAID_CONTINUATION_VERIFIED_OFF`
+and the second login against `AGENT_CLAUDE2_PAID_CONTINUATION_VERIFIED_OFF`.
+Both default to false in the dispatcher. This release leaves those deployment
+settings untouched. Verify Extra usage in the corresponding account before enabling
+its route. A worker flag alone cannot attest to the current account setting.
+
+Before inference, the canary checks the worker account ID and the exact CLI
+authentication method and provider for the subscription. Its proof records the
+worker account and subscription billing alongside the model, evidence kind and
+timestamp. A mismatch invalidates the proof. Codex evidence here establishes
+completion on the configured thread without a reported reroute. It cannot
+populate response-level `model_served`. An empty or incomplete catalog keeps
+the prior evidence with its original expiry.
+
+`current_model_proof` accepts a current login's fresh evidence for up to 36 hours.
+The Subscriptions page shows the verified exact model. A failed refresh leaves earlier
+evidence usable until expiry, subject to a recent login report and the discovered model
+remaining in the latest successful list. A changed login discards prior evidence.
+
+`queue_model_proofs` reads current proof for the account a queue can use. For subscribed
+Terra and Haiku, `follow_latest` chooses the highest verified version above the fallback pin
+in the same family. `allows_family` and `worker_model_allowed` require the corresponding
+explicit project family and account grants. Exact steps and direct calls use configured
+pins. The worker rechecks the proof and billing before a discovered model can serve a
+queue turn. Without current proof, the resolver can still use its configured verified pins.
+
+### Enabling Terra on the Office queue
+
+1. After the release and migration, enable discovery on the existing Codex worker while the
+   active queue still uses its pinned version. Read Subscriptions and verify the `codex-sub/owner`
+   row shows a recent Terra result. The read-only queue readiness endpoint and Office
+   queue statistics can be checked without any user data or billable API calls.
+2. Check the Office project's existing policy has `family:codex-sub/terra` and the proven
+   account. Create a draft under `/management/queues/agent.office/versions` using the active
+   version's settings, with `follow_latest: true` on the Terra step. Keep its verified pin,
+   Gemini free fallback, the deadlines and the other queue settings. Validate the draft with
+   the version's `check` endpoint and activate it once the worker's proof is visible.
+3. Check the active version and the next ordinary Office dispatch's resolved model and billing
+   in the job evidence. The prior queue version is the rollback target if readiness, normal
+   dispatch or the configured free fallback regresses. Claude remains eligible only while
+   its own billing guards and explicit Haiku and account grants pass.
