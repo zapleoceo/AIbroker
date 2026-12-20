@@ -141,6 +141,13 @@ async def test_usage_report_scope_and_parity(console, monkeypatch):
     assert (await console.get("/management/usage")).status_code == 401
 
 
+@pytest.fixture
+async def hub_project(console):
+    async with get_session() as db:
+        db.add(ProjectRow(id=2, name="vera", project_key_hash="sample", project_key_prefix="test"))
+
+
+@pytest.mark.usefixtures("hub_project")
 async def test_hub_key_reads_only_its_own_scopes(console, monkeypatch):
     """Vera's MCP hub has its own key (T1 §18.2): it reads usage, never projects or limits, and
     a write scope or a reused console digest disables it instead of widening anything."""
@@ -173,6 +180,7 @@ async def test_hub_key_reads_only_its_own_scopes(console, monkeypatch):
     assert (await console.get("/management/usage", params=window, headers=hub)).status_code == 503
 
 
+@pytest.mark.usefixtures("hub_project")
 async def test_hub_key_accepts_usage_with_queues_write(console, monkeypatch):
     """Accepted grant: queues:write is allowed for the hub key and does not disable it."""
     settings = get_settings()
@@ -185,22 +193,21 @@ async def test_hub_key_accepts_usage_with_queues_write(console, monkeypatch):
     assert (await console.get(PATH, headers={"X-Console-Key": hub_key})).status_code == 403
 
 
+@pytest.mark.usefixtures("hub_project")
 async def test_h1_read_only_grant_lists_queues_and_cannot_activate(console, monkeypatch):
-    from aibroker.routes import management
+    from aibroker.db.queue_models import RouteQueueRow
 
     settings = get_settings()
     hub_key = secrets.token_hex(32)
     monkeypatch.setattr(settings, "HUB_MANAGEMENT_KEY_SHA256", hashlib.sha256(hub_key.encode()).hexdigest())
     monkeypatch.setattr(settings, "HUB_MANAGEMENT_SCOPES", "usage:read,queues:read")
 
-    async def queue_list():
-        return [{"name": "agent.office"}]
-
-    monkeypatch.setattr(management.queue_admin, "list_queues", queue_list)
+    async with get_session() as db:
+        db.add(RouteQueueRow(name="agent.office", kind="agent", owner_project_id=2))
     headers = {"X-Console-Key": hub_key}
     response = await console.get("/management/queues", headers=headers)
     assert response.status_code == 200
-    assert response.json() == [{"name": "agent.office"}]
+    assert [q["name"] for q in response.json()] == ["agent.office"]
     assert (await console.post("/management/queues/agent.office/versions/1/activate",
                                headers=headers)).status_code == 403
     assert (await console.get(PATH)).status_code == 200

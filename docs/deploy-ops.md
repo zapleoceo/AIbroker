@@ -1509,6 +1509,12 @@ built-in chain, use `rollback` with no body on a system queue with no earlier ve
 The MCP hub of Vera gets its own key, never the console key: `HUB_MANAGEMENT_KEY_SHA256`
 (SHA-256 of a separate 64-hex value) and `HUB_MANAGEMENT_SCOPES`, also API-container only.
 Use `usage:read,queues:read` for the H1 connector's usage, queue and health routes.
+Verify that active project 2 is Vera before enabling the reader. The server checks both
+identity and active status on every request. Only queues with explicit ownership are
+visible. Do not assign shared queues to Vera for this check. H1 accepts GET only.
+Keep the digests distinct. A shared credential is refused for both roles.
+Shared key health remains available in the owner console. This code deployment does
+not provision credentials, register an upstream or enable the connector.
 `projects:read` and `limits:write` are refused for this key (503). The raw value is stored only
 as the encrypted secret of the hub upstream `aib/broker`, never in a file or a message. To
 disable the hub, unset both variables and recreate the API container. The console key stays active.

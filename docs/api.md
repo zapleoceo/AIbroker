@@ -1868,10 +1868,21 @@ See the server-only setup in [deploy-ops](deploy-ops.md).
 A separate key serves Vera's MCP hub connector `aib/broker`.
 Set `HUB_MANAGEMENT_KEY_SHA256` and `HUB_MANAGEMENT_SCOPES`. The connector sends
 its key in `X-Console-Key` and reads usage, queue details and health with
-`usage:read,queues:read`. The hub configuration recognizes an explicit
-`queues:write` scope. Project, limit, and other owner scopes are unavailable to it.
-An empty grant, an unsupported scope or a digest equal to the console digest
-disables the hub credential. `management_clients` lists both grants independently.
+`usage:read,queues:read`. The credential is bound to active project 2 (`vera`).
+A missing, renamed or disabled project returns 503. Only GET is available to this reader,
+even if a legacy grant lists `queues:write`. The owner console keeps its own grants.
+
+- `/management/queues` lists only explicitly owned queues. An unowned, built-in or
+  foreign queue is absent. Its details and statistics return 404. No operator notes
+  or authors are exposed. Statistics count only project jobs and matching project charges.
+- `/management/usage` limits totals, breakdowns, subscriptions and coverage to Vera.
+- `/management/health` reports only Vera traffic, hourly errors and daily spend.
+  It omits shared provider key counters. An idle project can have an empty provider map.
+- Project selectors are refused. Use the usual `from` and `to` dates or `hours` for stats.
+  A management credential cannot launch jobs.
+An empty grant or unsupported scope disables the hub credential.
+If both credentials have the same digest, requests with that credential are
+refused for both roles. `management_clients` lists both grants independently.
 
 ## Owner console project management
 

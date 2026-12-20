@@ -24,6 +24,7 @@ WITH events AS (
            u.cache_read_tokens AS cached
     FROM usage_log u
     WHERE u.created_at >= :start AND u.created_at < :end
+      AND (:all_projects OR u.project_id = :project_id)
     UNION ALL
     SELECT j.project_id, 'job-' || CAST(j.id AS VARCHAR(20)), NULL, j.id,
            j.created_at, j.capability, 1,
@@ -34,6 +35,7 @@ WITH events AS (
            CASE WHEN j.status = 'done' THEN 1 ELSE 0 END, 0, 0, 0, 0
     FROM deep_jobs j LEFT JOIN agent_runs a ON a.run_id = j.id AND a.project_id = j.project_id
     WHERE j.created_at >= :start AND j.created_at < :end
+      AND (:all_projects OR j.project_id = :project_id)
 ), ranked AS (
     SELECT pid, cap, stamp, is_job, sub, sub_ok, job_ok, usd, tin, tout, cached,
            ROW_NUMBER() OVER (PARTITION BY pid, rid, single_id
@@ -51,13 +53,14 @@ GROUP BY p.name, r.cap, date(r.stamp)
 """
 # No request ids, workflow names, labels or account metadata leave the database.
 _COVERAGE = """
-SELECT (SELECT MIN(created_at) FROM usage_log) AS api_first,
-       (SELECT MAX(created_at) FROM usage_log) AS api_last,
-       (SELECT MIN(created_at) FROM deep_jobs) AS jobs_first,
-       (SELECT MAX(created_at) FROM deep_jobs) AS jobs_last,
+SELECT (SELECT MIN(created_at) FROM usage_log WHERE :all_projects OR project_id = :project_id) AS api_first,
+       (SELECT MAX(created_at) FROM usage_log WHERE :all_projects OR project_id = :project_id) AS api_last,
+       (SELECT MIN(created_at) FROM deep_jobs WHERE :all_projects OR project_id = :project_id) AS jobs_first,
+       (SELECT MAX(created_at) FROM deep_jobs WHERE :all_projects OR project_id = :project_id) AS jobs_last,
        MIN(j.created_at) AS subscriptions_first, MAX(j.created_at) AS subscriptions_last
 FROM deep_jobs j LEFT JOIN agent_runs a ON a.run_id = j.id AND a.project_id = j.project_id
-WHERE a.run_id IS NOT NULL OR j.capability LIKE 'agent:%'
+WHERE (a.run_id IS NOT NULL OR j.capability LIKE 'agent:%')
+  AND (:all_projects OR j.project_id = :project_id)
 """
 _COUNTS = ("requests", "jobs", "jobs_done", "calls", "subscription_runs", "subscription_done",
            "tokens_in", "tokens_out", "cache_read_tokens")
@@ -77,12 +80,13 @@ def _utc(value: datetime | str | None) -> str | None:
     return datetime.fromisoformat(str(value)).isoformat() + "Z" if value is not None else None
 
 
-async def owner_usage(start: date, end: date) -> dict[str, Any]:
+async def owner_usage(start: date, end: date, *, project_id: int | None = None) -> dict[str, Any]:
     """Return grouped aggregates for a half-open UTC window and observed source bounds."""
     check_range(start, end)
+    scope = {"all_projects": project_id is None, "project_id": project_id}
     async with get_session() as session:
-        rows = (await session.execute(text(_REPORT), {"start": _at(start), "end": _at(end)})).all()
-        bounds = (await session.execute(text(_COVERAGE))).mappings().one()
+        rows = (await session.execute(text(_REPORT), {**scope, "start": _at(start), "end": _at(end)})).all()
+        bounds = (await session.execute(text(_COVERAGE), scope)).mappings().one()
 
     total = _empty()
     groups: dict[str, dict[str, dict[str, Any]]] = {
@@ -94,7 +98,7 @@ async def owner_usage(start: date, end: date) -> dict[str, Any]:
                 bucket[name] += int(getattr(row, name))
             bucket["cost_usd"] += Decimal(str(row.cost_usd))
     return {
-        "scope": "owner", "from": start.isoformat(), "to": end.isoformat(),
+        "scope": "owner" if project_id is None else "project", "from": start.isoformat(), "to": end.isoformat(),
         "currency": "USD", "subscription_cost_usd": None,
         "coverage": {source: {"first": _utc(bounds[source + "_first"]),
                               "last": _utc(bounds[source + "_last"])}

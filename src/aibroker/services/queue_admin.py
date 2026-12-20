@@ -129,9 +129,31 @@ def _queue_view(q: RouteQueueRow | None, name: str, versions: list[RouteQueueVer
             "versions": views}
 
 
-async def list_queues() -> list[dict[str, Any]]:
+async def _project_queues(db: AsyncSession, project_id: int,
+                          name: str | None = None) -> list[dict[str, Any]]:
+    # Only explicit ownership counts. A job using a shared queue grants
+    # no visibility into its configuration or the other projects using it.
+    query = (select(RouteQueueRow, RouteQueueVersionRow)
+             .outerjoin(RouteQueueVersionRow, RouteQueueVersionRow.name == RouteQueueRow.name)
+             .where(RouteQueueRow.owner_project_id == project_id)
+             .order_by(RouteQueueRow.name, RouteQueueVersionRow.version))
+    if name is not None:
+        query = query.where(RouteQueueRow.name == name)
+    views: dict[str, dict[str, Any]] = {}
+    for q, v in await db.execute(query):
+        view = views.setdefault(q.name, {"name": q.name, "kind": q.kind, "active_version": q.active_version,
+                                         "editable": False, "versions": []})
+        if v is not None:
+            item = _version_view(q.name, q.kind, v)
+            view["versions"].append({k: value for k, value in item.items() if k not in {"note", "created_by"}})
+    return list(views.values())
+
+
+async def list_queues(*, project_id: int | None = None) -> list[dict[str, Any]]:
     try:
         async with get_session() as db:
+            if project_id is not None:
+                return await _project_queues(db, project_id)
             rows = {q.name: q for q in await db.scalars(select(RouteQueueRow))}
             versions: dict[str, list[RouteQueueVersionRow]] = {}
             for v in await db.scalars(select(RouteQueueVersionRow).order_by(
@@ -144,9 +166,14 @@ async def list_queues() -> list[dict[str, Any]]:
         raise HTTPException(503, _UNAVAILABLE) from exc
 
 
-async def get_queue(name: str) -> dict[str, Any]:
+async def get_queue(name: str, *, project_id: int | None = None) -> dict[str, Any]:
     try:
         async with get_session() as db:
+            if project_id is not None:
+                matches = await _project_queues(db, project_id, name)
+                if not matches:
+                    raise HTTPException(404, "Queue not found")
+                return matches[0]
             q = await db.get(RouteQueueRow, name)
             if q is None and not is_system(name):
                 raise HTTPException(404, "Queue not found")
@@ -386,7 +413,7 @@ def _step_name(step: dict[str, Any]) -> str:
     return model if model.startswith(f"{provider}/") else f"{provider}/{model}"
 
 
-async def stats(name: str, hours: int = 24) -> dict[str, Any]:
+async def stats(name: str, hours: int = 24, *, project_id: int | None = None) -> dict[str, Any]:
     """Jobs, per-step share and spend of a queue over the last `hours` (default a day), from the
     `route` the worker stored on each job."""
     since = datetime.now(UTC).replace(tzinfo=None) - timedelta(hours=hours)
@@ -394,6 +421,12 @@ async def stats(name: str, hours: int = 24) -> dict[str, Any]:
         async with get_session() as db:
             queue_jobs = (DeepJobRow.created_at >= since, DeepJobRow.result_meta.is_not(None),
                           DeepJobRow.result_meta["route"]["queue"].as_string() == name)
+            if project_id is not None:
+                owned = select(RouteQueueRow.name).where(
+                    RouteQueueRow.name == name, RouteQueueRow.owner_project_id == project_id)
+                if await db.scalar(owned) is None:
+                    raise HTTPException(404, "Queue not found")
+                queue_jobs += (DeepJobRow.project_id == project_id,)
             metas = list(await db.scalars(select(DeepJobRow.result_meta).where(*queue_jobs)))
             # Both API and subscription workers persist their confirmed identity here.
             # The chosen route model and weaker subscription observations can be aliases.
@@ -407,8 +440,11 @@ async def stats(name: str, hours: int = 24) -> dict[str, Any]:
                          if (m.get("route") or {}).get("chosen", {}) and m["route"]["chosen"].get("usage_id")]
             spend = 0.0
             if usage_ids:
-                spend = float(await db.scalar(select(func.coalesce(func.sum(UsageLogRow.cost_usd), 0.0))
-                                              .where(UsageLogRow.id.in_(usage_ids))) or 0.0)
+                costs = select(func.coalesce(func.sum(UsageLogRow.cost_usd), 0.0)).where(
+                    UsageLogRow.id.in_(usage_ids))
+                if project_id is not None:
+                    costs = costs.where(UsageLogRow.project_id == project_id)
+                spend = float(await db.scalar(costs) or 0.0)
     except SQLAlchemyError as exc:
         raise HTTPException(503, _UNAVAILABLE) from exc
     answered: dict[str, int] = {}
@@ -433,11 +469,31 @@ async def stats(name: str, hours: int = 24) -> dict[str, Any]:
             "attempts": [{"step": k, "outcomes": o} for k, o in sorted(attempts.items())]}
 
 
-async def health() -> dict[str, Any]:
+async def _project_health(db: AsyncSession, project_id: int, now: datetime) -> dict[str, Any]:
+    # Shared provider keys, balances and their health counters belong to the
+    # owner. Report only this project's observed traffic, including across UTC midnight.
+    log_row = UsageLogRow
+    midnight = now.replace(hour=0, minute=0, second=0, microsecond=0)
+    hour = now - timedelta(hours=1)
+    recent = log_row.created_at >= hour
+    rows = await db.execute(
+        select(log_row.provider, func.sum(case((recent, 1), else_=0)),
+               func.sum(case((recent & (log_row.status != "ok"), 1), else_=0)),
+               func.sum(case((log_row.created_at >= midnight, log_row.cost_usd), else_=0)))
+        .where(log_row.project_id == project_id, log_row.created_at >= min(midnight, hour))
+        .group_by(log_row.provider).order_by(log_row.provider))
+    return {"providers": {provider: {"calls_1h": calls, "errors_1h": errors,
+                                     "spend_today_usd": round(float(spend or 0), 6)}
+                          for provider, calls, errors, spend in rows}}
+
+
+async def health(*, project_id: int | None = None) -> dict[str, Any]:
     """Per provider: keys usable now, in cooldown, dead; spend today and the last hour's calls."""
     now = datetime.now(UTC).replace(tzinfo=None)
     try:
         async with get_session() as db:
+            if project_id is not None:
+                return await _project_health(db, project_id, now)
             keys = list(await db.scalars(select(ApiKeyRow).where(ApiKeyRow.is_active.is_(True))))
             hour = (await db.execute(
                 select(UsageLogRow.provider, func.count(),
