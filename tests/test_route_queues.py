@@ -421,6 +421,30 @@ async def test_queue_readiness_checks_project_and_subscription_without_starting_
         assert not (await db.execute(select(DeepJobRow.id))).first()
 
 
+async def test_queue_readiness_follows_the_same_family_as_dispatch(monkeypatch):
+    from fastapi.testclient import TestClient
+
+    from aibroker.main import app
+    from aibroker.routes import proxy
+    from aibroker.services import subscription_chain
+    from tests.test_routes_proxy import _make_project
+
+    pin, latest = "codex-sub/gpt-6.1-terra", "codex-sub/gpt-6.2-terra"
+    await _store("agent.office", [
+        {"provider": "codex-sub", "model": pin, "follow_latest": True, "timeout_ms": 20000},
+        {"provider": "gemini", "tier": "free", "timeout_ms": 10000},
+    ], deadline_ms=30000)
+    client = TestClient(app)
+    key, _ = await _make_project(["llm:chat", "llm:agent"])
+    monkeypatch.setattr(proxy, "project_allowed", lambda _: True)
+    monkeypatch.setattr(subscription_chain, "verified_subscription_ids", lambda: frozenset({latest}))
+    monkeypatch.setattr(subscription_chain, "route_configured", lambda _, model: model == latest)
+
+    response = client.get("/v1/queues/agent.office/readiness?require_subscription=true",
+                          headers={"X-Project-Key": key})
+    assert response.json() == {"ready": True, "reason": "ready", "queue": "agent.office", "version": 1}
+
+
 # ─── edge branches ──────────────────────────────────────────────────────────
 
 

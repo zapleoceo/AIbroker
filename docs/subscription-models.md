@@ -123,6 +123,9 @@ Astra, Sol, Terra and Luna and Claude Opus, Sonnet, Haiku and Fable.
 family from `verified_subscription_ids()`. The selected model still has to
 pass project policy, account access and the subscription billing gate before
 dispatch. If no newer pin is allowed, the existing fallback remains the step.
+A retired fallback pin still identifies the family. The route readiness check
+uses the same resolver as dispatch, so it can report a newly confirmed pin
+even when the original model is gone from the catalog.
 A started attempt consumes that step's budget. The queue uses its next step
 on failure, including quota exhaustion.
 

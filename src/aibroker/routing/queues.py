@@ -141,12 +141,12 @@ def _subscription_step_problems(i: int, s: QueueStep, v: QueueVersion, *, leadin
         out.append(f"step {i}: subscription steps come first, before every API step")
     if v.capability not in PRIMARY_CAPABILITIES:
         out.append(f"step {i}: capability {v.capability} has no subscription route")
-    spec = subscription_model(s.model)
-    if spec is None or spec.provider != s.provider:
+    if s.follow_latest:
+        if not (s.model and s.model.startswith(f"{s.provider}/") and subscription_family(s.model)):
+            out.append(f"step {i}: follow_latest needs a fallback pin of a recognized {s.provider} family")
+    elif (spec := subscription_model(s.model)) is None or spec.provider != s.provider:
         out.append(f"step {i}: a {s.provider} step needs a model of that subscription (model: "
                    f"'{s.provider}/<id>')")
-    if s.follow_latest and (not isinstance(s.model, str) or subscription_family(s.model) is None):
-        out.append(f"step {i}: follow_latest needs a fallback pin of a recognized subscription family")
     return out
 
 

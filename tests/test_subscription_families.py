@@ -98,3 +98,16 @@ def test_queue_opt_in_is_validated_without_widening_api_steps(project):
     assert problems(v) == []
     v = QueueVersion("agent.office", 2, "chat:fast", (QueueStep("gemini", follow_latest=True),), 60_000)
     assert any("only available for subscription" in s for s in problems(v))
+    wrong = QueueStep("codex-sub", HAIKU, follow_latest=True)
+    v = QueueVersion("agent.office", 2, "chat:fast", (wrong,), 60_000)
+    assert any("recognized codex-sub family" in s for s in problems(v))
+
+
+def test_retired_seed_still_identifies_its_family(project, monkeypatch):
+    _grants(monkeypatch, "family:codex-sub/terra")
+    retired = "codex-sub/gpt-6.0-terra"
+    tracking = QueueStep("codex-sub", retired, follow_latest=True)
+    v = QueueVersion("agent.office", 2, "chat:fast", (tracking,), 60_000)
+    assert problems(v) == []
+    assert subscription_chain.queue_subscription_routes(project, [tracking], frozenset())[0] == (
+        "codex-sub/gpt-6.10-terra",)
