@@ -57,6 +57,8 @@ from aibroker.db.engine import get_session
 from aibroker.db.models import AgentRunRow, DeepJobRow, ProjectRow
 from aibroker.providers.job_contract import subscription_prompt_problem
 from aibroker.providers.subscriptions import (
+    NIGHTLY_MODELS,
+    NIGHTLY_QUEUE,
     PROVIDERS,
     VIDEO_MODEL,
     VIDEO_QUEUE,
@@ -258,6 +260,19 @@ async def hand_off(row: DeepJobRow, project: ProjectRow, req: dict[str, Any],
             return await _in_flight(s, project.id, capability) < max_concurrent(
                 project.id, row.capability)
 
+    if (route or {}).get("queue") == NIGHTLY_QUEUE:
+        if models != NIGHTLY_MODELS or req.get("queue") != NIGHTLY_QUEUE or attachments or NIGHTLY_MODELS[-1] in tried:
+            return _skip(row, notes, "invalid nightly handoff")
+        for model in NIGHTLY_MODELS:
+            if model in tried or not subscription_chain.nightly_allowed(project, model):
+                continue
+            provider = model.partition("/")[0]
+            candidate = Candidate(model, provider, subscription_chain.PROVIDERS[provider], "owner")
+            if await subscription_chain.account_block(provider, "owner") or not await has_room(candidate.capability):
+                continue
+            return await _move(row, project, req, candidate, prompt, [], notes, (budgets or {})[model],
+                               queue_deadline_s=queue_deadline_s, route=route)
+        return _skip(row, notes, "no available nightly subscription")
     if video:
         if problem := await subscription_chain.account_block("codex-sub", "owner", video=True):
             return _skip(row, notes, problem)

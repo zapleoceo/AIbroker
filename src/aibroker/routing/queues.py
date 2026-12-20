@@ -21,7 +21,15 @@ from typing import Any
 from aibroker.providers.catalog import UnknownModel, resolve_pin
 from aibroker.providers.job_contract import JOB_CAPABILITIES
 from aibroker.providers.registry import model_for, model_spec, providers_with_json
-from aibroker.providers.subscriptions import VIDEO_MODEL, VIDEO_PROJECT, VIDEO_QUEUE, VIDEO_RESERVE
+from aibroker.providers.subscriptions import (
+    NIGHTLY_MODELS,
+    NIGHTLY_PROJECT,
+    NIGHTLY_QUEUE,
+    VIDEO_MODEL,
+    VIDEO_PROJECT,
+    VIDEO_QUEUE,
+    VIDEO_RESERVE,
+)
 from aibroker.routing.chains import chain_for
 
 # Queue name: what callers put in `?queue=`. Lowercase, dots for namespaces (agent.triage).
@@ -93,6 +101,12 @@ class QueueVersion:
     # Built-in system version: run the capability walk unchanged (see module docstring).
     legacy: bool = False
     note: str | None = field(default=None, compare=False)
+
+
+NIGHTLY = QueueVersion(
+    name=NIGHTLY_QUEUE, version=1, capability="chat:smart", kind="agent", owner_project_id=NIGHTLY_PROJECT,
+    deadline_ms=480_000, steps=tuple(QueueStep(m.split("/")[0], m, timeout_ms=240_000) for m in NIGHTLY_MODELS),
+)
 
 
 def is_system(name: str) -> bool:
@@ -180,6 +194,8 @@ def problems(v: QueueVersion) -> list[str]:
     """Every rule `v` breaks (empty = valid). Checked on save (B2) and again on read, so a row
     edited by hand is refused instead of half-run."""
     out: list[str] = []
+    if v.name == NIGHTLY_QUEUE and v != NIGHTLY:
+        out.append("agent.office.nightly is a fixed subscription-only route")
     if not NAME_RE.match(v.name):
         out.append("name: lowercase letters, digits, '.', '_' or '-', at most 64")
     if v.name == VIDEO_QUEUE:

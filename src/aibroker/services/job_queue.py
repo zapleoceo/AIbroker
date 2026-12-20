@@ -48,7 +48,7 @@ from aibroker.providers.catalog import UnknownModel
 from aibroker.providers.subscriptions import VIDEO_MODEL, VIDEO_QUEUE
 from aibroker.routing.chains import has_paid_tail
 from aibroker.routing.key_tier import normalize as normalize_key_tier
-from aibroker.routing.queues import SUBSCRIPTION_PROVIDERS
+from aibroker.routing.queues import NIGHTLY, SUBSCRIPTION_PROVIDERS
 from aibroker.services import route_queues, speech_jobs, subscription_chain, subscription_primary
 from aibroker.services.attempt import PaidCall, paid_call
 from aibroker.services.deep_jobs import AUDIO_FIELD, JOBS_CHANNEL, VIDEO_ROUTE_FIELD, _finish
@@ -710,6 +710,11 @@ async def _execute(row: DeepJobRow) -> None:  # pragma: no cover
             await _requeue_or_fail(row.id, row.retry_count, str(e),
                                    expect_started_at=row.started_at)
             return
+    nightly = req.get("queue") == NIGHTLY.name
+    if nightly and (queue != NIGHTLY or row.project_id != NIGHTLY.owner_project_id
+                    or row.capability != NIGHTLY.capability or req.get("model") or req.get("key_tier")
+                    or req.get("tools") or req.get("workflow") != "office.nightly"):
+        queue_error = "agent.office.nightly: invalid route"
     video = req.get("queue") == VIDEO_QUEUE
     if video and not queue_error and (
             row.capability != "vision" or queue is None or queue.owner_project_id != row.project_id
@@ -755,6 +760,11 @@ async def _execute(row: DeepJobRow) -> None:  # pragma: no cover
                                                         queue_deadline_s=subscription_deadline_s,
                                                         route=_route_meta(queue, trace) if custom_queue else None)):
             return
+    if nightly:
+        # Terminal on every refusal, even on the final retry and after both CLIs fail.
+        await _finish(row.id, status="error", error_message="agent.office.nightly: subscriptions unavailable",
+                      result_meta={"route": _route_meta(queue, trace)}, expect_started_at=row.started_at)
+        return
     if video:
         # A skipped handoff normally falls through to the API. Here the default
         # is terminal, including a stale claim, unknown failures and policy changes.

@@ -22,6 +22,9 @@ from aibroker.agent.project_access import access_for, snapshot_loaded
 from aibroker.config import get_settings
 from aibroker.providers.subscription_families import subscription_family
 from aibroker.providers.subscriptions import (
+    NIGHTLY_MODELS,
+    NIGHTLY_PROJECT,
+    NIGHTLY_QUEUE,
     PROVIDERS,
     VIDEO_MODEL,
     VIDEO_PROJECT,
@@ -133,6 +136,13 @@ def policy_violation(project_id: int, model: str | None, account_id: str,
     policy = policy_for(project_id)
     if policy is None:
         return "agent_policy_missing"
+    if queue == NIGHTLY_QUEUE:
+        if project_id != NIGHTLY_PROJECT or not any(
+                m.split("/")[1] == model and PROVIDERS[m.split("/")[0]] == capability for m in NIGHTLY_MODELS):
+            return "model_not_allowed"
+        if account_id != "owner" or account_id not in policy.ordered_accounts(capability):
+            return "account_not_allowed"
+        return None
     if queue == VIDEO_QUEUE:
         # The only extra model grant is for the verified video leg. Keep the project
         # gate, snapshot, account grants and billing checks in force.

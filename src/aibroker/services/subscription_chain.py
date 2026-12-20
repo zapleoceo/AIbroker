@@ -34,6 +34,9 @@ from aibroker.db.models import AgentLoginStatusRow, ProjectRow
 from aibroker.providers.job_contract import SUBSCRIPTION_ROLES
 from aibroker.providers.subscription_families import subscription_family
 from aibroker.providers.subscriptions import (
+    NIGHTLY_MODELS,
+    NIGHTLY_PROJECT,
+    NIGHTLY_QUEUE,
     PROVIDERS,
     VIDEO_MODEL,
     VIDEO_PROJECT,
@@ -250,6 +253,16 @@ async def _account(project_id: int, provider: str, accounts_proven: Set[str] = f
     if eligible:
         candidates = eligible
     return await pick_account(tuple(candidates), capability) if candidates else None
+
+
+def nightly_allowed(project: ProjectRow, model: str) -> bool:
+    """Check project, subscription proof, account and owner billing confirmation for this leg."""
+    if (project.id != NIGHTLY_PROJECT or model not in NIGHTLY_MODELS
+            or "llm:chat" not in (project.allowed_scopes or []) or _route_problem(project, model)):
+        return False
+    provider, _, cli_model = model.partition("/")
+    return not _billing_gate(provider) and not policy_violation(
+        project.id, cli_model, "owner", PROVIDERS[provider], queue=NIGHTLY_QUEUE)
 
 
 def video_problem(project: ProjectRow) -> str | None:

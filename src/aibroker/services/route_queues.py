@@ -25,6 +25,7 @@ from aibroker.db.queue_models import RouteQueueRow, RouteQueueVersionRow
 from aibroker.routing import shared_state
 from aibroker.routing.queues import (
     CAPABILITY_SYSTEM_QUEUE,
+    NIGHTLY,
     QueueInvalid,
     QueueVersion,
     builtin_system_version,
@@ -87,6 +88,9 @@ async def resolve(name: str, *, fresh: bool = False) -> QueueVersion | None:
     queue then falls back to its built-in version, any other queue is unknown. `fresh` skips the
     cache (the worker's check right before the walk) and raises QueueUnavailable when a
     non-system queue cannot be read."""
+    # This queue is immutable, including between admission and an agent retry.
+    if name == NIGHTLY.name:
+        return NIGHTLY
     hit = _cache.get(name)
     now = time.monotonic()
     if not fresh and hit is not None and hit[0] > now:

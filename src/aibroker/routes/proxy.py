@@ -75,6 +75,8 @@ from aibroker.providers.media_inputs import media_kinds
 from aibroker.providers.provider_specs.heygen import HEYGEN_MODEL, HEYGEN_SCOPE
 from aibroker.providers.registry import reads_media
 from aibroker.providers.subscriptions import (
+    NIGHTLY_MODELS,
+    NIGHTLY_QUEUE,
     PROVIDERS,
     VIDEO_QUEUE,
     subscription_model,
@@ -87,7 +89,7 @@ from aibroker.routes.queue_refusal import QUEUE_ABSENT, QUEUES_OFF, QueueRefused
 from aibroker.routing import chain_for, pin_chain_for, scope_for
 from aibroker.routing.chains import TEXT_ONLY_CAPABILITIES, speech_pin_providers
 from aibroker.routing.key_tier import KeyTier, paid_lane
-from aibroker.routing.queues import NAME_RE, SUBSCRIPTION_PROVIDERS
+from aibroker.routing.queues import NAME_RE, NIGHTLY, SUBSCRIPTION_PROVIDERS
 from aibroker.services import (
     job_wait,
     route_queues,
@@ -951,6 +953,16 @@ def _require_agent_read_access(ctx: ProjectCtx, row: Any) -> None:
         raise HTTPException(404, "job not found")
     request = row.request or {}
     client = request.get("client_job") or {}
+    if request.get("queue") == NIGHTLY_QUEUE or (client.get("route") or {}).get("queue") == NIGHTLY_QUEUE:
+        if (ctx.project.id != NIGHTLY.owner_project_id or not ctx.has_scope(AGENT_SCOPE)
+                or not ctx.has_scope("llm:chat") or not project_allowed(ctx.project.id)):
+            raise HTTPException(403, "nightly route not available")
+        if row.capability.startswith("agent:"):
+            violation = policy_violation(ctx.project.id, request.get("model"), request.get("account_id", ""),
+                                         row.capability, queue=NIGHTLY_QUEUE)
+            if violation:
+                raise AgentPolicyViolation(violation)
+        return
     if request.get("queue") == VIDEO_QUEUE or client.get("confirm_video_model") is True:
         if (not ctx.has_scope(AGENT_SCOPE) or not ctx.has_scope("llm:vision")
                 or subscription_chain.video_problem(ctx.project)):
@@ -1164,6 +1176,8 @@ async def _queue_capability(name: str, capability: str | None, model: str | None
     version = await route_queues.resolve(name)
     if version is None:
         raise QueueRefused(404, f"unknown route queue {name!r}", QUEUE_ABSENT)
+    if name == NIGHTLY_QUEUE and version != NIGHTLY:
+        raise HTTPException(503, "nightly route changed")
     if capability is not None and capability != version.capability:
         raise HTTPException(400, f"queue {name!r} serves {version.capability}, "
                                  f"not capability={capability}")
@@ -1198,6 +1212,11 @@ async def queue_readiness(
                          and queue.owner_project_id not in (None, ctx.project.id)):
         return QueueReadiness(queue=name, reason="queue_inactive")
     _require_capability_scope(ctx, scope_for(queue.capability))  # type: ignore[arg-type]
+    if name == NIGHTLY_QUEUE:
+        ready = (queue == NIGHTLY and ctx.has_scope(AGENT_SCOPE)
+                 and any(subscription_chain.nightly_allowed(ctx.project, model) for model in NIGHTLY_MODELS))
+        return QueueReadiness(queue=name, version=queue.version, ready=ready,
+                              reason="ready" if ready else "subscription_not_configured")
     if name == VIDEO_QUEUE:
         problem = (subscription_chain.video_problem(ctx.project) if ctx.has_scope(AGENT_SCOPE)
                    else "subscription_project_not_allowed")
@@ -1244,6 +1263,14 @@ async def jobs_submit(
     capability = capability if isinstance(capability, str) else None
     if queue is not None:
         capability = await _queue_capability(queue, capability, body.model)
+        if queue == NIGHTLY_QUEUE:
+            if not ctx.has_scope(AGENT_SCOPE) or not any(
+                    subscription_chain.nightly_allowed(ctx.project, model) for model in NIGHTLY_MODELS):
+                raise HTTPException(403, "nightly subscription not available")
+            if (body.key_tier != "auto" or body.tools or body.tool_choice or body.terminal_tools
+                    or body.workflow != "office.nightly" or (body.labels or {}).get("agent") != "nightly-analyst"
+                    or any(m.tool_calls or m.tool_call_id or not isinstance(m.content, str) for m in body.messages)):
+                raise HTTPException(400, "nightly-analyst expects office.nightly text without tools or key tier")
         if queue == VIDEO_QUEUE:
             if not ctx.has_scope(AGENT_SCOPE) or subscription_chain.video_problem(ctx.project):
                 raise HTTPException(403, "video.recognize is not available to this project")

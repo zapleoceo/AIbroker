@@ -48,6 +48,7 @@ from aibroker.config import get_settings
 from aibroker.db import get_session
 from aibroker.db.models import AgentLoginStatusRow, AgentRunRow, DeepJobRow, ProjectRow
 from aibroker.providers.subscriptions import (
+    NIGHTLY_QUEUE,
     PROVIDERS,
     VIDEO_MODEL,
     VIDEO_QUEUE,
@@ -160,6 +161,24 @@ async def _worker_model_problem(run: AgentRunRow, req: dict[str, Any]) -> tuple[
 
 async def _request_access_problem(run: AgentRunRow, req: dict[str, Any]) -> tuple[str, str] | None:
     client = req.get("client_job") or {}
+    if (client.get("route") or {}).get("queue") == NIGHTLY_QUEUE:
+        from aibroker.services.subscription_chain import nightly_allowed
+
+        model = client.get("model")
+        provider = client.get("provider")
+        if (client.get("capability") != "chat:smart" or client.get("workflow") != "office.nightly"
+                or (client.get("fallback_request") or {}).get("queue") != NIGHTLY_QUEUE
+                or client.get("subscription_first") is not True or client.get("no_shell") is not True
+                or req.get("run_mode") != "autonomous" or req.get("accept_paid_continuation_risk") is not False
+                or client.get("tools") or req.get("allowed_tools") or req.get("attachments") or run.resume_session_id
+                or model != f"{provider}/{run.model}" or PROVIDERS.get(provider) != run.capability
+                or req.get("model") != run.model or req.get("account_id") != run.account_id or run.account_id != "owner"):
+            return "nightly_not_allowed", "invalid nightly handoff"
+        async with get_session() as db:
+            project = await db.get(ProjectRow, run.project_id)
+        if not project or not nightly_allowed(project, model):
+            return "nightly_not_allowed", "nightly access revoked"
+        return None
     if client.get("confirm_video_model") or (client.get("route") or {}).get("queue") == VIDEO_QUEUE:
         if (client.get("confirm_video_model") is not True or client.get("provider") != "codex-sub"
                 or client.get("model") != VIDEO_MODEL or client.get("capability") != "vision"
