@@ -80,7 +80,7 @@ def _reset_of(event_type: str, payload: dict[str, Any],
 
 
 async def quota_resets(accounts: list[str], capability: str,
-                       now: datetime | None = None) -> dict[str, datetime]:
+                       now: datetime | None = None, *, down: set[str] | None = None) -> dict[str, datetime]:
     """{account: when its CURRENT pause ends}; accounts without an active pause are absent.
     One query: the run.waiting_quota / run.failed events of the last QUOTA_LOOKBACK for these
     accounts. Every signal whose reset (`_reset_of`: quota reset, or account-down failure + pause)
@@ -121,6 +121,9 @@ async def quota_resets(accounts: list[str], capability: str,
                 account = stamped or row_account
                 reset = _reset_of(event_type, {"not_before": before, "reset_at": at,
                                                "error_class": failure, "message": message}, ts)
+                if (down is not None and reset is not None and reset > now
+                        and event_type == "run.failed" and failure != "quota_exhausted"):
+                    down.add(account)
                 if reset is not None and reset > now and (account not in paused or reset > paused[account]):
                     paused[account] = reset
             await asyncio.sleep(0)

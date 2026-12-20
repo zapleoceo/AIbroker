@@ -239,7 +239,7 @@ class CodexCLI(SubprocessCLI):
         """
         self._image_session_id = None
         session_seen = False
-        if run.client_tools:
+        if run.client_tools or run.confirm_video_model:
             from aibroker.agent.codex_app_server import run_tool_turn
             stream = run_tool_turn(self, run)
         else:

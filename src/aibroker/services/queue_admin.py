@@ -21,6 +21,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from aibroker.db import get_session
 from aibroker.db.models import ApiKeyRow, AuditLogRow, DeepJobRow, UsageLogRow
 from aibroker.db.queue_models import RouteQueueRow, RouteQueueVersionRow
+from aibroker.providers.subscriptions import VIDEO_PROJECT, VIDEO_QUEUE
 from aibroker.routing.queues import (
     MAX_SYSTEM_STEPS,
     NAME_RE,
@@ -77,6 +78,7 @@ def _candidate(name: str, kind: str, v: RouteQueueVersionRow | VersionIn, versio
     steps = parse_steps(v.steps if isinstance(v, RouteQueueVersionRow) else _steps_json(v.steps))
     return QueueVersion(
         name=name, version=version, capability=v.capability, steps=steps, deadline_ms=v.deadline_ms,
+        owner_project_id=VIDEO_PROJECT if name == VIDEO_QUEUE else None,
         kind=kind, hedge_after_ms=getattr(v, "hedge_after_ms", None), max_concurrency=v.max_concurrency,
         json_required=v.json_required, data_policy=v.data_policy,
         budget_usd_day=float(v.budget_usd_day) if v.budget_usd_day is not None else None)
@@ -169,7 +171,8 @@ async def _locked_queue(db: AsyncSession, name: str, body: VersionIn) -> RouteQu
     kind = "system" if system else body.kind or "request_type"
     # The first save can race another editor before there is a row to lock.
     insert = sqlite_insert if db.get_bind().dialect.name == "sqlite" else pg_insert
-    await db.execute(insert(RouteQueueRow).values(name=name, kind=kind)
+    await db.execute(insert(RouteQueueRow).values(name=name, kind=kind,
+                                                   owner_project_id=VIDEO_PROJECT if name == VIDEO_QUEUE else None)
                      .on_conflict_do_nothing(index_elements=[RouteQueueRow.name]))
     return (await db.execute(select(RouteQueueRow).where(RouteQueueRow.name == name)
                              .with_for_update())).scalar_one()

@@ -21,6 +21,7 @@ from typing import Any
 from aibroker.providers.catalog import UnknownModel, resolve_pin
 from aibroker.providers.job_contract import JOB_CAPABILITIES
 from aibroker.providers.registry import model_for, model_spec, providers_with_json
+from aibroker.providers.subscriptions import VIDEO_MODEL, VIDEO_PROJECT, VIDEO_QUEUE, VIDEO_RESERVE
 from aibroker.routing.chains import chain_for
 
 # Queue name: what callers put in `?queue=`. Lowercase, dots for namespaces (agent.triage).
@@ -141,12 +142,12 @@ def _subscription_step_problems(i: int, s: QueueStep, v: QueueVersion, *, leadin
                    f"under {SUBSCRIPTION_MIN_DEADLINE_MS} ms")
     if not leading:
         out.append(f"step {i}: subscription steps come first, before every API step")
-    if v.capability not in PRIMARY_CAPABILITIES:
+    if v.capability not in PRIMARY_CAPABILITIES and v.name != VIDEO_QUEUE:
         out.append(f"step {i}: capability {v.capability} has no subscription route")
     if s.follow_latest:
         if not (s.model and s.model.startswith(f"{s.provider}/") and subscription_family(s.model)):
             out.append(f"step {i}: follow_latest needs a fallback pin of a recognized {s.provider} family")
-    elif (spec := subscription_model(s.model)) is None or spec.provider != s.provider:
+    elif (spec := subscription_model(s.model, queue=v.name)) is None or spec.provider != s.provider:
         out.append(f"step {i}: a {s.provider} step needs a model of that subscription (model: "
                    f"'{s.provider}/<id>')")
     return out
@@ -181,6 +182,13 @@ def problems(v: QueueVersion) -> list[str]:
     out: list[str] = []
     if not NAME_RE.match(v.name):
         out.append("name: lowercase letters, digits, '.', '_' or '-', at most 64")
+    if v.name == VIDEO_QUEUE:
+        expected = (QueueStep("codex-sub", VIDEO_MODEL, timeout_ms=60_000),
+                    QueueStep("gemini", VIDEO_RESERVE, tier="free", timeout_ms=30_000))
+        if (v.capability != "vision" or v.steps != expected or v.deadline_ms != 90_000
+                or v.owner_project_id != VIDEO_PROJECT or v.kind != "request_type"
+                or v.json_required or v.data_policy != "no_personal"):
+            out.append("video.recognize requires its project, fixed vision steps and free reserve")
     if v.kind not in KINDS:
         out.append(f"kind must be one of {sorted(KINDS)}")
     system_capability = SYSTEM_QUEUES.get(v.name)

@@ -194,7 +194,18 @@ def subscription_tools_advertised(model: str, project_id: int | None) -> bool:
         subscription_tool_model_verified(model) or subscription_tool_model_attested(model))
 
 
-def subscription_model(model: str | None) -> ModelSpec | None:
+# Scoped verification: this model was proven with native PNG input. It must not enter
+# the general candidate list (wildcard projects and follow_latest consume that list).
+VIDEO_QUEUE = "video.recognize"
+VIDEO_PROJECT = 2
+VIDEO_MODEL = "codex-sub/gpt-6.3-astra"
+VIDEO_RESERVE = "gemini/gemini-3.5-flash-lite"
+
+
+def subscription_model(model: str | None, *, queue: str | None = None) -> ModelSpec | None:
+    if queue == VIDEO_QUEUE and model == VIDEO_MODEL:
+        return ModelSpec(id=VIDEO_MODEL, provider="codex-sub", capabilities=frozenset({"vision"}),
+                         transport="agent", pricing="subscription", register=False)
     if model is None:
         return None
     return next((m for m in subscription_models() if m.id == model), None)

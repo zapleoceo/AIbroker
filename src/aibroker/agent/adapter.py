@@ -43,6 +43,7 @@ class AgentRunSpec:
     # The CLI runs with every command/browser/app tool disabled.
     no_shell: bool = False
     sniffer_direct_tools: bool = False
+    confirm_video_model: bool = False
 
 
 @dataclass(frozen=True)

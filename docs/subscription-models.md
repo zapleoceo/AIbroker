@@ -1,5 +1,7 @@
 # Subscription models in the universal jobs API
 
+For the project-specific sampled video route see [Video recognition](video-recognition.md).
+
 `GET /v1/models` (the Broker catalog endpoint; there is no
 `/v1/models/catalog` route) includes explicit route ids such as
 `claude-sub/claude-sonnet-5-5` and `codex-sub/gpt-6.1-sol`. Each row retains

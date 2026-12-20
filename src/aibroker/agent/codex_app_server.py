@@ -139,6 +139,22 @@ def _quota_failure(error: Any) -> ev.RunFailed | None:
                         reset_estimate=parse_reset_estimate(message))
 
 
+def _turn_failure(error: Any, video: bool) -> ev.RunFailed | None:
+    if video and isinstance(error, dict):
+        info = error.get("codexErrorInfo")
+        detail = str(error).lower()
+        if any(code in detail for code in ("401", "403", "auth", "forbidden", "permission",
+                                            "access denied", "not allowed", "billing", "budget")):
+            return ev.RunFailed(error_class="auth_failed", message="Video subscription refused")
+        if isinstance(info, dict):
+            seen = [v.get("httpStatusCode") for v in info.values() if isinstance(v, dict)]
+            if any(code in (502, 503, 504) for code in seen):
+                return ev.RunFailed(error_class="service_unavailable")
+        if info == "serverOverloaded":
+            return ev.RunFailed(error_class="service_unavailable")
+    return _quota_failure(error)
+
+
 def _spent(thread_usage: dict[str, Any] | None) -> list[ev.Usage]:
     """The thread's cumulative token usage as at most one event; nothing when none was reported."""
     if thread_usage is None:
@@ -224,6 +240,9 @@ async def run_tool_turn(adapter: Any, run: AgentRunSpec) -> AsyncIterator[Stream
             raise ClientToolConflict("App Server did not assign a thread")
         yield ev.SessionAssigned(session_id=thread_id)
         configured = started.get("model")
+        if run.confirm_video_model and (not configured or configured != run.model):
+            yield ev.RunFailed(error_class="model_mismatch", message="Unconfirmed video model")
+            return
         if isinstance(configured, str) and configured.strip():
             yield ev.ModelObserved(model=configured.strip()[:200], kind="thread_config",
                                    source="codex.app_server.thread_start")
@@ -275,7 +294,7 @@ async def run_tool_turn(adapter: Any, run: AgentRunSpec) -> AsyncIterator[Stream
                 if turn_id is not None:
                     raise ClientToolConflict("duplicate turn response")
                 if message.get("error"):
-                    if quota := _quota_failure(message["error"]):
+                    if quota := _turn_failure(message["error"], run.confirm_video_model):
                         for usage in _spent(thread_usage):
                             yield usage
                         yield quota
@@ -377,7 +396,7 @@ async def run_tool_turn(adapter: Any, run: AgentRunSpec) -> AsyncIterator[Stream
                 turn = params.get("turn") or {}
                 stopped = stop_deadline is not None
                 if turn.get("status") == "failed" and (
-                        quota := _quota_failure(turn.get("error") or turn_error)):
+                        quota := _turn_failure(turn.get("error") or turn_error, run.confirm_video_model)):
                     for usage in _spent(thread_usage):
                         yield usage
                     yield quota
@@ -411,8 +430,8 @@ async def run_tool_turn(adapter: Any, run: AgentRunSpec) -> AsyncIterator[Stream
         # closed without turn/completed: its last error, else (as `codex exec`) its stderr tail
         with contextlib.suppress(TimeoutError):
             await asyncio.wait_for(asyncio.shield(stderr_task), _STDERR_DRAIN_S)
-        if quota := _quota_failure(turn_error or {
-                "message": adapter._stderr.decode(errors="replace").strip()}):
+        if quota := _turn_failure(turn_error or {
+                "message": adapter._stderr.decode(errors="replace").strip()}, run.confirm_video_model):
             for usage in _spent(thread_usage):
                 yield usage
             yield quota
