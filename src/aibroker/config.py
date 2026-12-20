@@ -54,6 +54,8 @@ class Settings(BaseSettings):
     INTERNAL_SECRET: str = Field(..., min_length=20)
     CONSOLE_MANAGEMENT_KEY_SHA256: str = ""
     CONSOLE_MANAGEMENT_SCOPES: str = ""
+    HUB_MANAGEMENT_KEY_SHA256: str = ""
+    HUB_MANAGEMENT_SCOPES: str = ""
 
     # Alerts + TG login widget for dashboard
     TELEGRAM_BOT_TOKEN: str = ""
