@@ -59,10 +59,9 @@ git log --oneline -1
 
 echo "--- compose build ---"
 docker compose build --quiet
-# Workers are FROM aibroker-api:latest and one `compose build` has no ordering,
-# so a worker could be built on the stale base: build them after the base.
-# Always built, so the image is ready even while a worker is stopped.
-docker compose --profile agent build --quiet $AGENT_SERVICES
+# The three worker services share this image. Build it once, after its API
+# base, so the image is also ready for workers that are currently stopped.
+docker compose --profile agent build --quiet agent-worker
 
 # Stopping a worker is the documented rollback (docs/agent-runs.md): deploy must
 # not start a worker the owner stopped, only refresh the ones that are running.
@@ -116,7 +115,7 @@ fi
 echo "all services match the compose file"
 
 # ── Health gate, every service (not just api) ───────────────────────────────
-# Services without a healthcheck (both agent workers) report an empty Health; for
+# Services without a healthcheck (the agent workers) report an empty Health; for
 # those "running" is all we can assert. `ps -a` so an exited container shows up
 # instead of vanishing from the list. Anything still "starting" keeps us waiting;
 # "unhealthy" or a non-running state fails the deploy. `ps -a` also lists leftover

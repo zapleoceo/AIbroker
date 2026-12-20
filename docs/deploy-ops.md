@@ -43,8 +43,8 @@ starts `deploy`. A new revision of an open PR supersedes its own earlier checks.
    The job sends `GITHUB_SHA` (the commit whose gates just passed) as the ssh command.
    The wrapper (`infra/aibroker-deploy.sh`) receives it in `SSH_ORIGINAL_COMMAND`, checks
    it is a full 40-hex id on `origin/master` and not older than the server checkout, then
-   `git reset --hard` to that exact commit → `docker compose build` → `--profile agent build`
-   of the three agent workers → `up -d --remove-orphans` → recreate of the workers that
+   `git reset --hard` to that exact commit → `docker compose build` → one build of
+   the shared agent worker image → `up -d --remove-orphans` → recreate of the workers that
    were running → drift gate (exit 12) → health gate, up to 180s (exit 11). It prints
    `deployed-sha: <HEAD>` after the health gate, and the job fails unless that equals `GITHUB_SHA`.
    See "Deploy entrypoint" below.
@@ -872,13 +872,14 @@ Services under the compose profile `agent` are invisible to a plain
 them: on 2026-10-13 `aibroker-agent-worker` kept running PR #56 code while master
 was at #62.
 
-- **Build:** both workers are always built, after the base build, because they are
-  `FROM aibroker-api:latest`. A stopped worker is built too, so its image is ready.
+- **Build:** `docker compose --profile agent build --quiet agent-worker` builds
+  `aibroker-agent-worker` once after its API base. All three services use that
+  image, which stays current even when their containers are stopped.
 - **Recreate:** only the workers that were **running** before the deploy are
   recreated (`--profile agent up -d --no-deps`). A worker stopped by the owner (the
   rollback in [agent-runs.md](agent-runs.md#rollback)) stays stopped across deploys.
-- **First start is manual:** `agent-worker-claude2` is built but not started by deploy. It starts only
-  after the owner's login and `docker compose --profile agent up -d agent-worker-claude2` (see
+- **First start is manual:** `agent-worker-claude2` starts after the owner's
+  login and `docker compose --profile agent up -d agent-worker-claude2` (see
   [agent-runs.md](agent-runs.md#multiple-claude-subscription-accounts)).
 - **Interruption:** recreating an active worker interrupts its in-flight run. Docker's
   default 10s stop grace applies, and the interrupted run is later marked
@@ -893,8 +894,8 @@ was at #62.
 - **`AIBROKER_DEPLOY_DIR`** (default `/var/www/aibroker`) exists only so tests can
   run the script. The forced-command SSH cannot set it, so prod always uses the default.
 - `tests/test_deploy_script_profiles.py` guards that every profiled service is listed
-  in the script, that the default build runs before the agent build, and that the
-  health gate uses `ps -a`.
+  in the script, that the services share one image and build definition, that
+  the base builds before the worker image, and that the health gate uses `ps -a`.
 
 ### What it checks, and why
 
