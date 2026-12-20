@@ -262,6 +262,9 @@ services:
       # Subscription-first chat lanes (services/subscription_primary.py, JSON); empty = off
       SUBSCRIPTION_PRIMARY: ${SUBSCRIPTION_PRIMARY:-}
       SNIFFER_SUBSCRIPTION_PROJECT_ID: ${SNIFFER_SUBSCRIPTION_PROJECT_ID:-0}
+      # The primary Claude login is confirmed separately from Claude 2. Zero admits no project.
+      CLAUDE_HANDOFF_PROJECT_ID: ${CLAUDE_HANDOFF_PROJECT_ID:-0}
+      AGENT_PAID_CONTINUATION_VERIFIED_OFF: ${AGENT_PAID_CONTINUATION_VERIFIED_OFF:-false}
       # Read by that handoff only: it skips the subscription while the worker would refuse the run.
       AGENT_CODEX_PAID_CONTINUATION_VERIFIED_OFF: ${AGENT_CODEX_PAID_CONTINUATION_VERIFIED_OFF:-false}
       AGENT_FILES_IN_TABLE: ${AGENT_FILES_IN_TABLE:-false}   # migration 025 rollout flag (docs/deploy-ops.md)

@@ -211,6 +211,22 @@ async def test_haiku_reserve_cannot_reset_the_queue_deadline_after_a_codex_attem
     assert 0 < job.request["wall_timeout_s"] <= 5
 
 
+@pytest.mark.parametrize("admitted", [0, PID + 1, PID])
+async def test_claude_handoff_project_scope_keeps_billing_checks(subscriptions, monkeypatch, admitted):
+    _, project = await _job(990974)
+    settings = get_settings()
+    monkeypatch.setattr(settings, "CLAUDE_HANDOFF_PROJECT_ID", admitted)
+    monkeypatch.setattr(subscription_chain, "policy_for", lambda _: policy.ProjectPolicy(
+        models=frozenset({"claude-sonnet-5-5"}), accounts=frozenset({"owner"})))
+    assert subscription_chain.route_configured(project, CLAUDE) is (admitted == PID)
+    assert subscription_chain.route_configured(project, CODEX)
+    choice = await subscription_chain.choose(project, (CLAUDE,), frozenset(),
+                                             has_room=AsyncMock(return_value=True))
+    assert bool(choice.candidate) is (admitted == PID)
+    monkeypatch.setattr(settings, "AGENT_PAID_CONTINUATION_VERIFIED_OFF", False)
+    assert not subscription_chain.route_configured(project, CLAUDE)
+
+
 async def test_queue_timeout_then_subscription_success_keeps_both_legs(subscriptions, monkeypatch):
     row, project = await _job(990973)
     route = job_queue._route_meta(_office(), [])

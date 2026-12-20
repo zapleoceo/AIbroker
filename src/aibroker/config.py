@@ -162,6 +162,9 @@ class Settings(BaseSettings):
     # refused; a manual run needs its own explicit per-run acknowledgement. We never change
     # account settings.
     AGENT_PAID_CONTINUATION_VERIFIED_OFF: bool = False
+    # Compose sets zero by default (closed). A standalone installation without the
+    # setting keeps its existing project policy and account billing gates.
+    CLAUDE_HANDOFF_PROJECT_ID: int | None = Field(None, ge=0)
     # Dispatcher only. The second worker maps this login's flag to its local primary flag.
     AGENT_CLAUDE2_PAID_CONTINUATION_VERIFIED_OFF: bool = False
     # Separate owner confirmation for the Codex account. Claude's confirmation never
