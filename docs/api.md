@@ -1959,6 +1959,14 @@ needed. A missing configuration or failed transaction gives 503. The worker read
 version fresh before each walk. Submit reads are cached for 10 s per process, so a new active
 version can take up to that long to apply to new `queue=` submits.
 
+The operator may grant one project Codex subscription tool handoff on `agent.sniffer` via
+`SNIFFER_SUBSCRIPTION_PROJECT_ID` (default `0`, disabled). The `chat:sales` job must supply exactly
+the no-argument `catalog_search` and `catalog_coverage` function schemas, with `tool_choice=auto`
+or omitted and `key_tier=free`. Only permitted and tools-enabled Codex subscription models are
+eligible, with command tools disabled. Poll the same job and submit each pending callback through
+`POST /v1/jobs/{job_id}/tool-results`. Free API fallback is available until a callback has been
+published. A failure after publication ends the job without replaying the turn elsewhere.
+
 
 ## Owner console provider and subscription management
 

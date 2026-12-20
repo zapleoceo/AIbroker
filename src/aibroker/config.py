@@ -215,6 +215,8 @@ class Settings(BaseSettings):
     # A matching job runs on the subscription first and falls back to the project's normal API
     # walk only when the subscription fails. "{}" = off.
     SUBSCRIPTION_PRIMARY: str = "{}"
+    # Exact project allowed read-only client tools on agent.sniffer (0 = disabled).
+    SNIFFER_SUBSCRIPTION_PROJECT_ID: int = Field(0, ge=0)
     # Quota failover between subscription providers (agent/failover.py, docs/agent-runs.md):
     # JSON {"<project id>"|"*": {"codex-sub": "claude-sub/<model>", "claude-sub": "codex-sub/<model>"}}.
     # A queued /v1/jobs subscription run whose account is out of quota moves to the other

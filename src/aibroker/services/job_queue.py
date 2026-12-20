@@ -741,7 +741,8 @@ async def _execute(row: DeepJobRow) -> None:  # pragma: no cover
                 and subscription_primary.wants_subscription(row.project_id, row.capability, req, models)
                 and await subscription_primary.hand_off(row, project, req, skipped, models=models,
                                                         budgets=budgets, proofs=proofs,
-                                                        queue_deadline_s=subscription_deadline_s)):
+                                                        queue_deadline_s=subscription_deadline_s,
+                                                        route=_route_meta(queue, []) if custom_queue else None)):
             return
     key_tier = normalize_key_tier(req.get("key_tier"))
     # key_tier "paid" is paid-only from the first attempt (run_chat), "free" never escalates.

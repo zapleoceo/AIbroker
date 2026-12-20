@@ -111,7 +111,7 @@ def subscription_request_problem(body: _JobBody, capability: str, provider: str)
     """Reject controls that the Claude/Codex CLI route cannot apply."""
     if body.no_shell and provider != "codex-sub":
         return "unsupported_for_subscription_model: no_shell"
-    if body.no_shell and body.tools:        # the app-server tool path ignores no_shell
+    if body.no_shell and body.tools:        # reserved for the configured named-queue handoff
         return "unsupported_for_subscription_model: no_shell with tools"
     if body.tools and capability == "vision":
         return "unsupported_for_subscription_model: tools on vision"

@@ -176,6 +176,8 @@ async def publish_call(run_id: int, call_id: str, name: str, arguments: Any,
         meta["client_tool"] = {"call_id": call_id, "name": name, "arguments": raw,
                                "deadline": (_now() + timedelta(seconds=get_settings().AGENT_TOOL_WAIT_S)).isoformat(),
                                "state": "waiting"}
+        if client.get("subscription_first"):
+            meta["client_tool_published"] = True
         job.result_meta = meta
 
 
