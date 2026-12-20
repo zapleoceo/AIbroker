@@ -1,5 +1,5 @@
 """ElevenLabs Multilingual v2 speech, available only through an explicit pin."""
-from aibroker.providers.registry import ProbeSpec, build_provider
+from aibroker.providers.registry import ProbeSpec, Quota, build_provider
 
 PROVIDER = "elevenlabs"
 MODEL = f"{PROVIDER}/eleven_multilingual_v2"
@@ -15,6 +15,7 @@ def _has_model(data: object) -> bool:
 
 SPEC = build_provider(
     PROVIDER, rank=250, paid=True, required_key_tier="paid",
+    quota=Quota(doc="https://elevenlabs.io/docs/overview/models#concurrency-and-priority"),
     probe=ProbeSpec(f"{BASE_URL}/models", auth="elevenlabs", validate_json=_has_model),
     defaults={"speech": MODEL},
     transport_factories={"elevenlabs_tts": "aibroker.providers.elevenlabs_tts:ElevenLabsTtsTransport"},

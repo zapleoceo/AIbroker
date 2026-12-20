@@ -135,12 +135,13 @@ def speech_pin_providers() -> list[str]:
     return [*chain_for("speech"), *_EXPLICIT_SYNC_SPEECH]
 
 
-def usable_scopes_for_provider(provider: str) -> frozenset[str]:
-    """Scopes with a routable model in a default chain or an explicit speech lane."""
+def usable_scopes_for_provider(provider: str, *, default_only: bool = False) -> frozenset[str]:
+    """Scopes served by default chains and, unless requested otherwise, explicit speech pins."""
+    explicit_speech = () if default_only else _EXPLICIT_SYNC_SPEECH
     return frozenset(
         CAPABILITY_SCOPE[cap]
         for cap, chain in CAPABILITY_CHAINS.items()
-        if (provider in chain or (cap == "speech" and provider in _EXPLICIT_SYNC_SPEECH))
+        if (provider in chain or (cap == "speech" and provider in explicit_speech))
         and model_for(provider, cap)
     )
 

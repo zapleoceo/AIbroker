@@ -223,7 +223,8 @@ hold; see [api.md](api.md). Synchronous `/v1/speech` and the stream are unchange
 
 `elevenlabs` offers Multilingual v2 as an explicit synchronous speech pin. Add its paid
 `llm:speech` key in Providers, then call with a voice ID from the associated workspace.
-The dashboard model card shows the price per thousand characters. The read-only probe
+The dashboard model card shows the price per thousand characters. The public landing
+provider count describes default routing. The key catalogue also covers explicit pins. The read-only probe
 lists models through `xi-api-key` without generating audio.
 [ElevenLabs authentication](https://elevenlabs.io/docs/api-reference/authentication).
 [Broker speech contract](api.md#elevenlabs-explicit-speech).
