@@ -62,13 +62,12 @@ lock. Do not install floating project dependencies in a release gate; the
 85% repo-wide coverage floor is checked before deployment.
 
 The release workflow runs its gates for every PR to `master`, with deployment
-disabled and independent concurrency. Diff-only
-quality checks compare the current commit with the last successful master
-deployment, so a merged but not deployed release cannot fall out of Ruff,
-Vulture or the 75% diff-coverage check. Missing deployment evidence or a
-non-ancestor baseline fails the `docs` job, which computes the baseline once for
-`test` and `quality`. The lookup calls the GitHub Actions API with the job's
-`GITHUB_TOKEN` (`actions: read`).
+disabled and independent concurrency. The PR compares with the base of the
+checked merge commit. The production run compares with the last successful
+master deployment, so merged and unshipped changes are covered by Ruff, Vulture
+and the 75% diff-coverage check. The `docs` job computes the baseline once for
+`test` and `quality`, using the GitHub Actions API and `GITHUB_TOKEN`
+(`actions: read`) to verify evidence for production.
 
 The deploy-only Ruff (0.7.4), Vulture (2.13) and diff-cover (9.2.0) tools keep
 their existing versions and run in separate uv tool environments. Their tool

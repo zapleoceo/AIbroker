@@ -59,36 +59,46 @@ jobs:
           fi
           echo "docs gate passed"
 
-      - name: Compute diff base from the last successful deployment
+      - name: Compute the quality-check baseline
         id: base
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
         run: |
           set -euo pipefail
           HEAD="$GITHUB_SHA"
-          # Authenticated: anonymous calls share a small rate limit per runner IP and
-          # returned 403 on three attempts in a row (2026-12-12), blocking the deploy.
-          # A prior push can have failed after merge; include its unshipped code.
-          API="https://api.github.com/repos/$GITHUB_REPOSITORY/actions"
-          AUTH="Authorization: Bearer $GH_TOKEN"
-          LAST="$(curl -fsS --retry 2 --max-time 15 -H "$AUTH" \
-            "$API/workflows/deploy.yml/runs?branch=master&status=success&per_page=20" |
-            jq -er '[.workflow_runs[] | select(.event == "push" or .event == "workflow_dispatch")] | first | select(. != null) | [.id, .head_sha] | @tsv')"
-          read -r LAST_RUN BASE <<< "$LAST"
-          if [[ ! "$LAST_RUN" =~ ^[0-9]+$ || ! "$BASE" =~ ^[0-9a-f]{40}$ ]]; then
-            echo "::error::No successful master deployment found"
-            exit 1
+          if [ "$GITHUB_EVENT_NAME" = "pull_request" ]; then
+            # Use the base of the exact PR merge commit under test. A deployment
+            # completing while this run waits for a runner must not move it.
+            BASE="$PR_BASE"
+          else
+            # Include unshipped code if an earlier master deployment failed.
+            API="https://api.github.com/repos/$GITHUB_REPOSITORY/actions"
+            AUTH="Authorization: Bearer $GH_TOKEN"
+            LAST="$(curl -fsS --retry 2 --max-time 15 -H "$AUTH" \
+              "$API/workflows/deploy.yml/runs?branch=master&status=success&per_page=20" |
+              jq -er '[.workflow_runs[] | select(.event == "push" or .event == "workflow_dispatch")] | first | select(. != null) | [.id, .head_sha] | @tsv')"
+            read -r LAST_RUN BASE <<< "$LAST"
+            if [[ ! "$LAST_RUN" =~ ^[0-9]+$ ]]; then
+              echo "::error::No successful master deployment found"
+              exit 1
+            fi
+            DEPLOYED="$(curl -fsS --retry 2 --max-time 15 -H "$AUTH" "$API/runs/$LAST_RUN/jobs" |
+              jq -r 'any(.jobs[]; .name == "deploy" and .conclusion == "success" and any(.steps[]?; .name == "Trigger restricted deploy" and .conclusion == "success"))')"
+            if [[ "$DEPLOYED" != true ]]; then
+              echo "::error::Run $LAST_RUN has no successful deployment"
+              exit 1
+            fi
+            echo "Verified production run: $LAST_RUN"
           fi
-          DEPLOYED="$(curl -fsS --retry 2 --max-time 15 -H "$AUTH" "$API/runs/$LAST_RUN/jobs" |
-            jq -r 'any(.jobs[]; .name == "deploy" and .conclusion == "success" and any(.steps[]?; .name == "Trigger restricted deploy" and .conclusion == "success"))')"
-          if [[ "$DEPLOYED" != true ]] || ! git merge-base --is-ancestor "$BASE" "$HEAD"; then
-            echo "::error::Could not verify the last successful deployment as an ancestor"
+          if [[ ! "$BASE" =~ ^[0-9a-f]{40}$ ]] || ! git merge-base --is-ancestor "$BASE" "$HEAD"; then
+            echo "::error::The quality-check baseline is not an ancestor of the checked commit"
             exit 1
           fi
           echo "base=$BASE" >> "$GITHUB_OUTPUT"
           echo "head=$HEAD" >> "$GITHUB_OUTPUT"
-          echo "Deploy quality base: $BASE (run $LAST_RUN) → $HEAD"
+          echo "Quality-check baseline: $BASE → $HEAD"
 
   # ─── 2. Test gate ────────────────────────────────────────────────────────
   test:
