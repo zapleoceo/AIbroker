@@ -18,7 +18,6 @@ from aibroker.services.project_usage import default_range
 
 router = APIRouter(prefix="/management", include_in_schema=False)
 _SCOPES = {"projects:read", "limits:write", "usage:read", "queues:read", "queues:write"}
-_SCOPES.update({"providers:manage", "subscriptions:manage"})
 
 
 def _require(scope: str):
@@ -37,6 +36,9 @@ def _require(scope: str):
         response.headers["Cache-Control"] = "no-store"
 
     return Depends(check)
+
+
+_SCOPES.update({"providers:manage", "subscriptions:manage"})
 
 
 @router.get("/projects", dependencies=[_require("projects:read")])

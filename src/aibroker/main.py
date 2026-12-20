@@ -31,13 +31,12 @@ from aibroker.routes import (
     landing,
     live,
     management,
-    management_providers,
-    management_subscriptions,
     proxy,
     speech_stream,
     video_mcp,
     voice_reply,
 )
+from aibroker.routes import management_providers, management_subscriptions
 from aibroker.routes.queue_refusal import QueueRefused
 from aibroker.services import job_wait
 from aibroker.services.job_queue import dispatcher_loop
@@ -240,7 +239,7 @@ app.include_router(agent.router, prefix="/v1")
 app.include_router(live.router, prefix="/v1")
 app.include_router(admin.router, prefix="/admin")
 app.include_router(management.router)
-app.include_router(management_providers.router)
-app.include_router(management_subscriptions.router)
 app.include_router(dashboard.router)
 app.include_router(video_mcp.router)
+app.include_router(management_providers.router)
+app.include_router(management_subscriptions.router)
