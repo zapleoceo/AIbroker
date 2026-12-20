@@ -69,7 +69,7 @@ from aibroker.routing import (
 )
 from aibroker.routing.chains import FREE_THEN_PAID_CAPABILITIES, free_first_walk
 from aibroker.routing.model_cooldown import cooled_models
-from aibroker.routing.queues import QueueVersion
+from aibroker.routing.queues import SUBSCRIPTION_PROVIDERS, QueueVersion
 from aibroker.routing.selector import has_free_key
 from aibroker.services import response_cache
 from aibroker.services.attempt import (
@@ -368,6 +368,11 @@ async def _queue_steps(
     sized = set(await _size_filtered([s.provider for s in queue.steps], est_tokens, capability))
     out: list[_Step] = []
     for qs in queue.steps:
+        if qs.provider in SUBSCRIPTION_PROVIDERS:   # served by the job queue's subscription hand-off
+            if trace is not None:
+                trace.append({"provider": qs.provider, "model": qs.model, "ms": 0,
+                              "outcome": "skipped:subscription"})
+            continue
         model = resolve_pin(qs.model, capability, [qs.provider])[0].model if qs.model else None
         reason = None
         if tools and qs.provider not in TOOL_PROVIDERS:

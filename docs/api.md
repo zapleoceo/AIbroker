@@ -614,7 +614,7 @@ chat job on a named route queue instead of `capability=`. The queue fixes the la
 - `capability`, if also given, must equal the queue's capability, else `400`.
 - A body `model` with `queue` is `400` (the queue chooses the models).
 - An unknown queue is `404`. `owner_project_id` is stored for the console (B2) and is not enforced in B1: any project with the lane's scope may submit to any queue. With `ROUTE_QUEUES_ENABLED=false` (the default until the owner turns it on), `queue=` answers `503`, and capability calls keep their built-in route.
-- A queue has 1..6 steps (`steps` JSONB; see [routing.md](routing.md#route-queues-2026-12-18)).
+- A queue has 1..6 steps (`steps` JSONB; see [routing.md](routing.md#route-queues-2026-12-18)). A step may be a subscription step (`codex-sub` or `claude-sub` with its own `model`), placed before every API step; the API walk skips it (`skipped:subscription` in the `route` trace) and a queue's leading subscription steps run first, each within its own `timeout_ms` (see [routing.md](routing.md#route-queues-2026-12-18)); when they are all used up, the API steps answer.
 - Both refusals happen **before any job exists**: no job id is created. The body keeps FastAPI's `detail` and adds `error`:
 
   ```
@@ -638,7 +638,7 @@ Poll responses of chat jobs carry a `route` object:
 
 `chosen.usage_id` is the `usage_log` row of the answer (absent when nothing answered). The console
 sums queue spend by it. `route` is filled when the job is `done`, and on `error` when a queue deadline failed. `outcome` is
-one of `ok`, `timeout`, `no_key`, `deadline`, `queue_busy`, `skipped:tools|media|json|size|tier`,
+one of `ok`, `timeout`, `no_key`, `deadline`, `queue_busy`, `skipped:tools|media|json|size|tier|subscription`,
 `EmptyBody`, `InvalidJSON`, or the provider error kind. For capability jobs other than `chat:fast`
 and `chat:smart`, `queue` and `version` are `null`. `chat:fast` and `chat:smart` run on the system
 queues `chat-fast` and `chat-smart` (see [routing.md](routing.md#route-queues-2026-12-18)), so a
