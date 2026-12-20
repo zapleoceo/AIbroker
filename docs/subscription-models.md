@@ -248,3 +248,23 @@ A chat job can be answered by a subscription model even though the client asked 
 If the subscription answers, the job finishes as a normal subscription job. If it fails (quota exhausted, 429, CLI or worker error, invalid JSON, timeout), the same job id goes back to the project's normal API walk. Subscription-first runs never wait for a quota reset; they fall back at once. The client-facing contract is in [api.md](api.md#subscription-first-projects-2026-11-26).
 
 From 2026-12-18 a listed lane may name an ordered `"models"` list (codex-sub and/or claude-sub). `choose` (`services/subscription_chain.py`) takes the first model that is routed on and verified, allowed by the project and agent policy, whose account can serve now and whose lane share has room; a model that already failed (`subscription_tried_models`) is skipped, so a failed Codex run goes to Claude before the API walk. chat:batch also has a lane-wide list, `CHAT_BATCH_SUBSCRIPTION_MODELS`, and may wait for a free lane share before the API walk. See [routing.md](routing.md#subscription-first-chat-lanes-2026-11-26).
+
+### Vera nightly analyst
+
+`GET /v1/queues/agent.office.nightly/readiness?require_subscription=true` reports configuration
+readiness for version 1 without reserving a slot or starting inference. Both `llm:chat` and
+`llm:agent` are required. Readiness needs at least one configured subscription and does not
+promise current quota or capacity.
+
+Submit with `POST /v1/jobs?queue=agent.office.nightly`, `workflow=office.nightly`,
+`labels.agent=nightly-analyst` and text messages. Omit model, key tier and tools. The
+built-in chat:smart route is fixed to `codex-sub/gpt-6.2-astra` then
+`claude-sub/claude-opus-5-5`, with up to 240 s per leg and 480 s total from job creation.
+Only Vera's already allowed owner account can run these exact models through this queue.
+The queue-specific authorization does not grant direct model pins or extend any other route.
+The worker rechecks the subscription and paid-continuation guard before launch. A skipped or
+failed final leg ends the job without a key-based API walk, including on the last retry.
+Use the normal job poll route for the outcome and route evidence.
+The `nightly_allowed` check ties `NIGHTLY_QUEUE` to `NIGHTLY_PROJECT` and the two
+`NIGHTLY_MODELS` of the immutable `NIGHTLY` version. Disabling either account's paid
+continuation verification makes the corresponding leg ineligible.
