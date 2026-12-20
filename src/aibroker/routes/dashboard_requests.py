@@ -393,7 +393,7 @@ class RequestFilter:
         return cols, joins
 
     def sql(self, since: datetime | None = None,
-            dialect: str = "postgresql") -> tuple[str, dict[str, Any]]:
+            dialect: str = "postgresql", *, paged: bool = True) -> tuple[str, dict[str, Any]]:
         """The CTE chain up to (and including) the filtered, ordered page
         window `pg`; `take` / `offset` are bound by the caller. `since` keeps
         only requests that started at or after it (see _SLICES)."""
@@ -427,13 +427,13 @@ class RequestFilter:
         oc, op = self._outer_conditions(since)
         p.update(op)
         ranks, lookups = self._ranking_joins()
+        window = f"ORDER BY {self.order_by('r2.')} LIMIT :take OFFSET :offset" if paged else ""
         sql = (
             f"WITH g AS ({grouped}), r AS ({joined}), "
             f"r2 AS (SELECT r.*, {_STATE_SQL} AS state, "
             "COALESCE(r.job_created, r.first_at) AS sort_time, "
             f"COALESCE(r.ok_id, r.last_id) AS served_id{ranks} FROM r{lookups}), "
-            f"pg AS (SELECT * FROM r2 {_where(oc)} ORDER BY {self.order_by('r2.')} "
-            "LIMIT :take OFFSET :offset) "
+            f"pg AS (SELECT * FROM r2 {_where(oc)} {window}) "
         )
         return sql, p
 

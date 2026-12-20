@@ -21,6 +21,7 @@ from aibroker.routes.dashboard_range import resolve_range
 from aibroker.routes.dashboard_scopes import _KNOWN_SCOPES
 from aibroker.routes.dashboard_time import client_tz
 from aibroker.routes.management import _require
+from aibroker.routes.management_overview import _overview_data
 from aibroker.services.job_queue import _USAGE_RETENTION_DAYS
 from aibroker.services.unknown_holds import AGE_AFTER, list_holds
 
@@ -195,6 +196,11 @@ def _job(row: dict[str, Any] | None) -> _Job | None:
     key_tier = row["key_tier"] if row["key_tier"] in ("free", "paid", "auto") else None
     reason = row["pending_reason"] if row["pending_reason"] == "subscription_lane_full" else None
     return _Job.model_validate({**row, "key_tier": key_tier, "pending_reason": reason})
+
+
+@router.get("/overview", dependencies=[_require("usage:read")])
+async def _overview(period: Literal["24h", "7d", "30d"] = "24h") -> dict[str, Any]:
+    return await _overview_data(period)
 
 
 @router.get("/requests")

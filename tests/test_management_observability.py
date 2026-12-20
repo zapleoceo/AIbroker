@@ -34,7 +34,7 @@ async def observation(monkeypatch):
 
 async def test_observability_requires_its_own_server_scope(observation, monkeypatch):
     settings = get_settings()
-    paths = ("requests", "requests/123", "requests.csv", "requests/queue", "audit", "holds", "settings")
+    paths = ("overview", "requests", "requests/123", "requests.csv", "requests/queue", "audit", "holds", "settings")
     observation.headers.pop("X-Console-Key")
     for path in paths:
         assert (await observation.get(f"/management/{path}")).status_code == 401
@@ -248,3 +248,32 @@ async def test_audit_holds_and_settings_have_explicit_safe_projections(observati
     assert settings["time_zone"] == "Asia/Ho_Chi_Minh"
     assert set(settings) == {"version", "global_daily_cap_usd", "usage_retention_days",
                              "public_host", "time_zone", "scopes"}
+
+
+
+async def test_overview_counts_final_requests_and_attempts_separately(observation, monkeypatch):
+    assert (await observation.get("/management/overview")).status_code == 403
+    monkeypatch.setattr(get_settings(), "CONSOLE_MANAGEMENT_SCOPES", "usage:read,observability:read")
+    assert (await observation.get("/management/overview?period=all")).status_code == 422
+    async with get_session() as db:
+        db.add_all([ds.project(1, "Sample"), ds.key(1, label=_PRIVATE, token_encrypted=_PRIVATE)])
+        await db.flush()
+        db.add_all([ds.job(20, status="error", request={"text": _PRIVATE}), ds.job(21),
+                    ds.usage(1, request_id="retry", status="error", latency_ms=5000),
+                    ds.usage(2, request_id="retry", cost=0.15, latency_ms=30),
+                    ds.usage(3, request_id=None, status="error", latency_ms=50),
+                    ds.usage(4, minutes_ago=1500)])
+    response = await observation.get("/management/overview")
+    assert response.status_code == 200 and _PRIVATE not in response.text
+    data = response.json()
+    assert data["attempts"]["calls"] == 3 and data["attempts"]["err_n"] == 2
+    assert data["previous_attempts"]["calls"] == 1 and data["attempts"]["p95_ms"] == 30
+    assert sum(p["requests"] for p in data["series"]) == 4
+    assert sum(p["errors"] for p in data["series"]) == 2
+    assert sum(p["succeeded"] for p in data["series"]) == 1
+    assert data["providers"][0]["alive"] == 1 and data["queue"]["by_status"]["pending"] == 1
+    assert data["projects"][0]["calls"] == 3
+    assert data["models"]["buckets"] == [p["ts"] for p in data["series"]]
+    for period in ("7d", "30d"):
+        daily = (await observation.get(f"/management/overview?period={period}")).json()
+        assert daily["bucket"] == "day" and daily["attempts"]["calls"] == 4

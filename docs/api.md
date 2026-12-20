@@ -1900,6 +1900,7 @@ The `observability:read` scope grants the following server-to-server GET routes,
 
 | Route | Response |
 | --- | --- |
+| `/management/overview?period=24h` | Also requires `usage:read`. Rolling 24h (hourly), 7d or 30d (daily) in UTC. Each series entry reports logical requests, errors (final failed state) and succeeded, plus provider attempts, failed attempts, spend, latency and cache metrics. The two edge buckets can be partial. |
 | `/management/requests` | `items` and `next_page` for grouped requests. Rows include `ref`, outcome, project, provider, model, tokens, spend, wait and latency. Subscription agent runs use `kind: "agent"` and `billing: "subscription"`. |
 | `/management/requests/{ref}` | `summary`, `job` (if queued) and the ordered `attempts`. Use the `ref` returned by the list. |
 | `/management/requests.csv` | Up to 20,000 matching rows with the same summary columns and spreadsheet formula protection. |
