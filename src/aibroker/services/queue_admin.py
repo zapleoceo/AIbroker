@@ -19,6 +19,7 @@ from aibroker.db import get_session
 from aibroker.db.models import ApiKeyRow, AuditLogRow, DeepJobRow, UsageLogRow
 from aibroker.db.queue_models import RouteQueueRow, RouteQueueVersionRow
 from aibroker.routing.queues import (
+    MAX_SYSTEM_STEPS,
     NAME_RE,
     QueueInvalid,
     QueueVersion,
@@ -32,8 +33,6 @@ from aibroker.services import route_queues
 log = logging.getLogger(__name__)
 ACTOR = "console:owner"
 _UNAVAILABLE = "Queues unavailable"
-_SYSTEM_LOCKED = ("System queues (chat-fast, chat-smart) carry every project's plain chat and cannot be "
-                  "changed or activated here")
 
 
 class StepIn(BaseModel):
@@ -50,7 +49,7 @@ class VersionIn(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True, allow_inf_nan=False)
     kind: Literal["request_type", "agent", "system"] | None = None   # used when the queue is new
     capability: str = Field(min_length=1, max_length=30)
-    steps: list[StepIn] = Field(min_length=1, max_length=20)
+    steps: list[StepIn] = Field(min_length=1, max_length=MAX_SYSTEM_STEPS)
     deadline_ms: int = Field(gt=0, le=3_600_000)
     max_concurrency: int | None = Field(default=None, gt=0, le=1000)
     budget_usd_day: float | None = Field(default=None, ge=0)
@@ -106,13 +105,14 @@ async def _versions(db, name: str) -> list[RouteQueueVersionRow]:
 
 def _queue_view(q: RouteQueueRow | None, name: str, versions: list[RouteQueueVersionRow],
                 rollback_to: int | None = None) -> dict[str, Any]:
-    kind = q.kind if q else "system"
+    system = is_system(name)
+    kind = "system" if system else q.kind if q else "request_type"
     views = [_version_view(name, kind, v) for v in versions]
-    if is_system(name):
+    if system:
         views.insert(0, _builtin_view(name))
     active = q.active_version if q else None
     return {"name": name, "kind": kind, "active_version": active if active is not None else
-            (0 if is_system(name) else None),
+            (0 if system else None), "editable": True,
             "owner_project_id": q.owner_project_id if q else None, "rollback_to": rollback_to,
             "versions": views}
 
@@ -153,14 +153,15 @@ async def create_version(name: str, body: VersionIn) -> dict[str, Any]:
     refused with the full list — nothing half-saved."""
     if not NAME_RE.match(name):
         raise HTTPException(422, {"problems": ["name: lowercase letters, digits, '.', '_' or '-', at most 64"]})
-    if is_system(name):
-        raise HTTPException(409, _SYSTEM_LOCKED)
-    if body.kind == "system":
+    system = is_system(name)
+    if system and body.kind not in (None, "system"):
+        raise HTTPException(422, {"problems": [f"kind: {name} is a system queue"]})
+    if not system and body.kind == "system":
         raise HTTPException(422, {"problems": ["kind: 'system' is reserved for the built-in system queues"]})
     try:
         async with get_session() as db:
             q = await db.get(RouteQueueRow, name, with_for_update=True)
-            kind = q.kind if q else (body.kind or "request_type")
+            kind = "system" if system else q.kind if q else (body.kind or "request_type")
             found = _problems(name, kind, body, 0)
             if found:
                 raise HTTPException(422, {"problems": found})
@@ -196,8 +197,6 @@ async def _load_for_change(db, name: str, version: int) -> tuple[RouteQueueRow, 
 async def activate(name: str, version: int, op: str | None = None) -> dict[str, Any]:
     try:
         async with get_session() as db:
-            if is_system(name):
-                raise HTTPException(409, _SYSTEM_LOCKED)
             q, v = await _load_for_change(db, name, version)
             if await _already_applied(db, name, op):
                 versions = await _versions(db, name)

@@ -27,6 +27,7 @@ from aibroker.routing.chains import chain_for
 NAME_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
 
 MAX_STEPS = 6
+MAX_SYSTEM_STEPS = 20
 # Steps 1..DISTINCT_HEAD must each use a provider no earlier step used (T1 §5.1: "steps 2 and 3
 # are other providers than the previous ones") — a queue whose fallback is the same vendor
 # does not survive that vendor's outage.
@@ -158,11 +159,17 @@ def problems(v: QueueVersion) -> list[str]:
         out.append("name: lowercase letters, digits, '.', '_' or '-', at most 64")
     if v.kind not in KINDS:
         out.append(f"kind must be one of {sorted(KINDS)}")
+    system_capability = SYSTEM_QUEUES.get(v.name)
+    if system_capability is not None and v.capability != system_capability:
+        out.append(f"system queue {v.name} requires capability {system_capability}")
+    if v.kind == "system" and system_capability is None:
+        out.append("kind 'system' is reserved for the built-in system queues")
     if v.capability not in QUEUE_CAPABILITIES:
         out.append(f"capability must be one of {sorted(QUEUE_CAPABILITIES)}")
         return out
-    if not 1 <= len(v.steps) <= MAX_STEPS:
-        out.append(f"a queue has 1..{MAX_STEPS} steps")
+    max_steps = MAX_SYSTEM_STEPS if system_capability else MAX_STEPS
+    if not 1 <= len(v.steps) <= max_steps:
+        out.append(f"a queue has 1..{max_steps} steps")
     if v.data_policy not in DATA_POLICIES:
         out.append(f"data_policy must be one of {sorted(DATA_POLICIES)}")
     if v.deadline_ms <= 0:
