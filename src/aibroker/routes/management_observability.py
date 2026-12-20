@@ -164,7 +164,11 @@ def _request_filter(request: Request) -> dashboard_requests.RequestFilter:
         window = resolve_range(params, client_tz(params.get("tz")))
     except (ValueError, OverflowError) as exc:
         raise HTTPException(422, "Invalid request date range") from exc
-    filters = dashboard_requests.RequestFilter.from_params(params, window.start, window.end)
+    try:
+        filters = dashboard_requests.RequestFilter.from_params(
+            params, window.start, window.end, strict_metrics=True)
+    except ValueError as exc:
+        raise HTTPException(422, "Invalid request filters") from exc
     target = dashboard_requests.search_target(filters.search)
     if (filters.project_id is not None and filters.project_id > _MAX_ID
             or target is not None and target[1] is not None and target[1] > _MAX_ID):

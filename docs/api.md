@@ -1879,10 +1879,24 @@ The request list and CSV accept `range=today|7d|30d|all` (default `7d`) or custo
 `from` and `to` calendar days (YYYY-MM-DD, inclusive). `tz` is an IANA time zone,
 defaulting to UTC. Filters are `project` ID, `workflow`, `capability`, `provider`,
 `model`, `status`, `type=job|direct|agent`, job `label` and exact request search `q`.
-The provider and model filters check attempts. Sort by `time`, `cost`, `latency` or
-`tokens`, with `dir=asc|desc`. The request and hold lists use zero-based pages of 50
-results. The audit list uses a cursor and the same page size. Null `next_page` or
-`next_before` means the end of the list.
+The `provider` and `model` filters match any attempt. Use `request_id`,
+`project_name`, `provider_name` and `model_name` for case-insensitive literal
+substring filters on the displayed ID, project, provider and model.
+`request_kind=job|direct|agent` matches the displayed kind exactly, while
+`type=job` covers all queued jobs including subscription agents. The model uses the served value
+when available and the requested model otherwise. Numeric filters accept
+inclusive `latency_min` / `latency_max` (milliseconds), `tokens_min` / `tokens_max`
+(input plus output) and `cost_min` / `cost_max` (USD). Latency and tokens use
+nonnegative integers. Cost accepts nonnegative finite numbers. Reversed ranges
+and invalid bounds return 422.
+
+Sort by `time`, `id` (request ID), `project`, `type`, `status`, `provider`,
+`model`, `latency`, `tokens` or `cost`, with `dir=asc|desc`. The default is
+newest first. Other columns place missing values last and break ties by newest
+request, then by request ID. Filters and sort apply before pagination and export.
+The request and hold lists use zero-based pages of 50 results. The audit list
+uses a cursor and the same page size. Null `next_page` or `next_before` means the
+end of the list.
 
 Projections omit request and result bodies, raw provider error messages, credentials,
 audit metadata and IP addresses, and provider hold references. This scope can only read
