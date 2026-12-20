@@ -55,7 +55,11 @@ from aibroker.config import get_settings
 from aibroker.db.engine import get_session
 from aibroker.db.models import AgentRunRow, DeepJobRow, ProjectRow
 from aibroker.providers.job_contract import subscription_prompt_problem
-from aibroker.providers.subscriptions import PROVIDERS, subscription_model, subscription_tools_accepted
+from aibroker.providers.subscriptions import (
+    PROVIDERS,
+    subscription_model,
+    subscription_tools_accepted,
+)
 from aibroker.services import subscription_chain
 from aibroker.services.project_gate import PROJECT_DISABLED
 from aibroker.services.subscription_chain import BATCH_LANE, Candidate
