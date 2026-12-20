@@ -834,6 +834,9 @@ email, no token): `ClaudeCLI` reads only `authMethod` / `apiProvider` from the p
   `quota_resets` counts a signal stamped with its pool (`pool_account_id`/`pool_capability`) for exactly that
   pool, whatever the run row says now (a run that failed over keeps its old pool's pause on the old pool);
   unstamped (legacy) events are judged by the run row (SQL: OR of the two cases).
+  The eight-day scan streams only the pause fields in batches of 256. It checks every
+  matching signal, including weekly resets and account-down failures, without decoding
+  entire JSON events in the API worker.
   `reported_reset(account, capability)` (`accounts`) is a thin wrapper over `reported_pause(account, capability)`,
   which returns `(reset, CLI wording)` (wording = the event's `reason` or `message`): the latest still-future
   reset the CLI actually reported (`run.waiting_quota` with `reset_reported`, or `run.failed` quota_exhausted with

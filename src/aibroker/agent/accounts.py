@@ -8,10 +8,11 @@ one that resets first (the job then waits honestly). The choice is made ONCE at 
 (executor._wait_for_quota retries on the same one)."""
 from __future__ import annotations
 
+import asyncio
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
-from sqlalchemy import and_, func, or_, select
+from sqlalchemy import and_, case, func, or_, select
 
 from aibroker.agent.job_status import STATUS_ERROR, error_code
 from aibroker.config import get_settings
@@ -91,23 +92,38 @@ async def quota_resets(accounts: list[str], capability: str,
     now = now or _now()
     stamped_account = AgentRunEventRow.payload["pool_account_id"].as_string()
     stamped_capability = AgentRunEventRow.payload["pool_capability"].as_string()
+    paused: dict[str, datetime] = {}
     async with get_session() as s:
-        rows = (await s.execute(
+        # A busy pool can have thousands of signals. Never pass all those JSONB
+        # payloads through asyncpg's JSON decoder on a worker's event loop.
+        def field(name: str):
+            value = AgentRunEventRow.payload[name]
+            if s.get_bind().dialect.name == "postgresql":
+                # ->> would turn a numeric date into a valid ISO date string.
+                return case((func.jsonb_typeof(value) == "string", value.as_string()))
+            return value.as_string()  # SQLite json_extract preserves numeric values
+
+        query = (
             select(stamped_account, AgentRunRow.account_id, AgentRunEventRow.type,
-                   AgentRunEventRow.payload, AgentRunEventRow.ts)
+                   AgentRunEventRow.ts, field("not_before"), field("reset_at"),
+                   field("error_class"), field("message"))
             .join(AgentRunEventRow, AgentRunEventRow.run_id == AgentRunRow.run_id)
             .where(or_(and_(stamped_account.in_(accounts), stamped_capability == capability),
                        and_(stamped_account.is_(None), AgentRunRow.account_id.in_(accounts),
                             AgentRunRow.capability == capability)),
                    AgentRunEventRow.ts >= now - QUOTA_LOOKBACK,
                    AgentRunEventRow.type.in_(("run.waiting_quota", "run.failed")))
-        )).all()
-    paused: dict[str, datetime] = {}
-    for stamped, row_account, event_type, payload, ts in rows:
-        account = stamped or row_account
-        reset = _reset_of(event_type, payload or {}, ts)
-        if reset is not None and reset > now and (account not in paused or reset > paused[account]):
-            paused[account] = reset
+            .execution_options(yield_per=256)
+        )
+        result = await s.stream(query)
+        async for batch in result.partitions(256):
+            for stamped, row_account, event_type, ts, before, at, failure, message in batch:
+                account = stamped or row_account
+                reset = _reset_of(event_type, {"not_before": before, "reset_at": at,
+                                               "error_class": failure, "message": message}, ts)
+                if reset is not None and reset > now and (account not in paused or reset > paused[account]):
+                    paused[account] = reset
+            await asyncio.sleep(0)
     return paused
 
 

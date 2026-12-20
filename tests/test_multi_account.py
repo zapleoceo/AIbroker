@@ -683,3 +683,22 @@ def test_catalog_lists_opus_and_haiku_but_keeps_them_unverified(monkeypatch):
     assert rows["claude-sub/claude-sonnet-5-5"]["available"] is True
     # Fable is an API model (anthropic/, openrouter/) but not a claude-sub candidate.
     assert not any("fable" in r_id for r_id in rows if r_id.startswith("claude-sub/"))
+
+
+async def test_quota_scan_preserves_pool_and_latest_reset_across_batches():
+    pid, _ = await _project()
+    rid = await _run(pid, "owner")
+    now = _now()
+    latest = now + timedelta(days=3)
+    signals = [{"not_before": (now + timedelta(hours=1)).isoformat()} for _ in range(700)]
+    signals[0] = {"not_before": latest.isoformat()}
+    signals[301] = {"not_before": (now + timedelta(days=6)).isoformat(),
+                    "pool_account_id": "claude-2", "pool_capability": CAP}
+    signals[540] = {"not_before": 20991231}
+    signals[-1] = {"not_before": (now + timedelta(days=2)).isoformat()}
+    async with get_session() as db:
+        await db.execute(insert(AgentRunEventRow), [
+            {"run_id": rid, "seq": i, "ts": now, "type": "run.waiting_quota", "payload": payload}
+            for i, payload in enumerate(signals, 100)])
+    assert await quota_resets(["owner", "claude-2"], CAP, now) == {
+        "owner": latest, "claude-2": now + timedelta(days=6)}
