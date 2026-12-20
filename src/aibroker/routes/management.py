@@ -18,6 +18,7 @@ from aibroker.services.project_usage import default_range
 
 router = APIRouter(prefix="/management", include_in_schema=False)
 _SCOPES = {"projects:read", "limits:write", "usage:read", "queues:read", "queues:write"}
+_SCOPES.add("projects:manage")
 
 
 def _require(scope: str):

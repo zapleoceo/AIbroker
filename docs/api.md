@@ -1752,6 +1752,26 @@ missing scope 403, absent project 404, stale version 409 and invalid changes 422
 After a conflict or uncertain response, reload before explicitly retrying.
 See the server-only setup in [deploy-ops](deploy-ops.md).
 
+## Owner console project management
+
+The `projects:manage` scope gives the owner console access to project settings
+and credential lifecycle. It is separate from the existing `projects:read`
+and `limits:write` scopes. All successful responses use `Cache-Control: no-store`.
+
+| Method and path | Handler | Result |
+|---|---|---|
+| `GET /management/project-options` | `console_project_options` | Known project scopes, subscription models and account choices. |
+| `GET /management/projects/{id}` | `console_project_detail` | `ConsoleProjectDetail`, including configuration, usage counters and the key prefix. |
+| `POST /management/projects` | `console_project_create` | `ConsoleProjectCreate` requires name and a nonnegative daily cap, including zero for free-only. Returns a `ConsoleProjectReceipt` with the new key. |
+| `PATCH /management/projects/{id}` | `console_project_edit` | `ConsoleProjectEdit` changes name, contact, notes, scope grants or status. Limits remain writable through their own endpoint. |
+| `PUT /management/projects/{id}/agent` | `console_project_agent` | `ConsoleAgentAccess` selects exact legacy models or switches explicitly to provider-qualified accounts. An empty account-only selection denies access. |
+| `POST /management/projects/{id}/rotate-token` | `console_project_rotate` | Immediately invalidates the old key and returns a `ConsoleProjectReceipt`. |
+| `DELETE /management/projects/{id}` | `console_project_delete` | Removes the project and its queued jobs, using the same lifecycle as the owner dashboard. Usage history remains auditable. |
+
+Creation and rotation reuse `new_project` and `rotate_project_key`. The key is
+returned only in the mutation response. The server stores its hash and prefix,
+and the audit event records the operation without logging the plaintext.
+
 ## Owner console route queues
 
 Served by `services/queue_admin.py` under `/management`, with the same `X-Console-Key` auth
