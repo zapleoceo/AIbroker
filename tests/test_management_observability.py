@@ -287,6 +287,7 @@ async def test_activity_keeps_all_chains_and_attempt_errors(observation, monkeyp
             ds.job(1, status="done", request={"queue": "agent.office.pm", "text": _PRIVATE}),
             ds.job(2, status="error", request={"queue": "agent.office.pm"}),
             ds.job(3, request={"queue": "agent.office.qa"}),
+            ds.job(4, status="error", capability="video", request={"video_route": {"queue": "video-test"}}),
             ds.usage(1, request_id="job-1", status="error", model="retry"),
             ds.usage(2, request_id="job-1", model="winner"),
             ds.usage(3, model=None, provider="fallback", status="error", minutes_ago=1500),
@@ -309,6 +310,7 @@ async def test_activity_keeps_all_chains_and_attempt_errors(observation, monkeyp
         assert sum(chains["agent.office.pm"]["calls"]) == 2
         assert sum(chains["agent.office.pm"]["errors"]) == 1
         assert sum(chains["agent.office.qa"]["errors"]) == 0
+        assert sum(chains["video-test"]["errors"]) == 1
         assert sum(chains["chat-fast"]["errors"]) == (8 if period == "24h" else 9)
         assert sum(models["retry"]["errors"]) == 1
         assert sum(models["winner"]["errors"]) == 0

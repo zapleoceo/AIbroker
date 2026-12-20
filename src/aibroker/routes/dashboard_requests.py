@@ -406,8 +406,12 @@ class RequestFilter:
         grouped = _GROUPED.format(extra=extra, where=_where(uc), gk=_GK)
         job_cols = _JOB_COLS
         if include_queue:
-            job_cols += (", json_extract(j.request, '$.queue') AS route_queue" if dialect == "sqlite"
-                         else ", j.request ->> 'queue' AS route_queue")
+            # Keyed video jobs store the queue in their immutable route snapshot.
+            if dialect == "sqlite":
+                route = "COALESCE(json_extract(j.request, '$.queue'), json_extract(j.request, '$.video_route.queue'))"
+            else:
+                route = "COALESCE(j.request ->> 'queue', j.request -> 'video_route' ->> 'queue')"
+            job_cols += f", {route} AS route_queue"
         prov_cols = ", g.prov_hit" if hit else ""
         joined = (
             "SELECT g.gk, g.first_id, g.last_id, g.ok_id, g.tries, g.first_at, "
