@@ -10,7 +10,7 @@ from pydantic import BaseModel, ConfigDict, Field, SecretStr
 from aibroker.agent import login_sessions as ls
 from aibroker.agent.account_choices import ACCOUNT_CHOICES
 from aibroker.agent.login_identity import parse_login_url
-from aibroker.agent.login_status import LOGGED_OUT, account_logins
+from aibroker.agent.login_status import LOGGED_OUT, ModelEvidence, account_logins
 from aibroker.auth import client_ip
 from aibroker.config import get_settings
 from aibroker.db.models import AgentLoginSessionRow
@@ -57,6 +57,7 @@ class SubscriptionAccount(BaseModel):
     reason: str
     checked_at: datetime | None
     login: LoginPanel | None
+    model_evidence: ModelEvidence | None = None
 
 
 class Subscriptions(BaseModel):
@@ -117,7 +118,7 @@ async def console_subscriptions() -> Subscriptions:
             app=account.app, email=account.email, plan=account.plan, state=account.state,
             reason="Not signed in" if account.state == LOGGED_OUT else account.reason,
             checked_at=account.checked_at.replace(tzinfo=UTC) if account.checked_at else None,
-            login=_panel(row, now)))
+            login=_panel(row, now), model_evidence=account.model_evidence))
     return Subscriptions(accounts=accounts)
 
 
