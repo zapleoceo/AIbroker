@@ -1786,3 +1786,54 @@ needed. A missing configuration or failed transaction gives 503. The worker read
 version fresh before each walk. Submit reads are cached for 10 s per process, so a new active
 version can take up to that long to apply to new `queue=` submits.
 
+
+## Owner console provider and subscription management
+
+These server-to-server routes extend the existing `X-Console-Key` boundary. Enable
+`providers:manage` and `subscriptions:manage` on the Broker's management credential only
+when their owner pages are wired through the console server. Responses use `Cache-Control: no-store`.
+The owner session authenticates at that server. The console server keeps the management key.
+
+### Providers and API keys
+
+- `console_providers` serves `GET /management/providers`. `Providers` contains provider cards
+  (`Provider`), registered models (`ProviderModel`), configured `ProviderKey` records, known
+  scopes, and the applicable choices in each `CatalogueEntry`. Provider status, quotas
+  (`QuotaAxis`), and model cooldowns (`CoolingModel`) are calculated by the same
+  `provider_inventory` as the standalone Providers page. Daily token usage uses UTC.
+- `console_provider_key_create` serves `POST /management/providers/keys`. The `ProviderKeyCreate`
+  body takes `provider`, `label`, `token`, `tier` (`free`, `paid`, or `trial`), plus
+  `scopes`, `is_reserve`, nullable `daily_cost_cap_usd`, nullable `account_id` and nullable
+  manual quotas `manual_req_limit`, `manual_tok_limit`, `manual_tok_in_limit`, `manual_tok_out_limit`.
+  Select scopes from the provider catalogue. A duplicate provider and label returns 409.
+- `console_provider_key_patch` serves `PATCH /management/providers/keys/{id}`. Send changed
+  fields only (`ProviderKeyPatch`). Set `is_active` to enable or disable. Send a replacement
+  `token` to rotate the credential. Use null to clear a cap, quota or account ID.
+- `console_provider_key_test` serves `POST /management/providers/keys/{id}/test`. It runs the
+  same provider probe as the legacy page and returns a `ProbeResult` with `verdict` and
+  `http_status`. Paid keys use the provider's usual billing probe if available.
+- `console_provider_key_delete` serves `DELETE /management/providers/keys/{id}` and returns 204.
+
+The API encrypts new provider credentials before saving. Key data and probe results omit
+credential fields and upstream error text. Background quota discovery applies to the
+credential that was tested. Writes and explicit probes are recorded in the audit log.
+`SecretManagementRoute` returns a generic 422 for invalid credential-bearing HTTP bodies.
+
+### Subscription accounts
+
+- `console_subscriptions` serves `GET /management/subscriptions`. The `Subscriptions` response
+  contains each `SubscriptionAccount` with its model provider, worker account ID, login
+  health, last check, and the most recent visible sign-in. The existing login status
+  evaluator computes the verdict.
+- `console_subscription_login` serves `GET /management/subscriptions/{provider}/{account_id}/login`
+  for polling one account. The `LoginPanel` is null if no sign-in is visible. It provides
+  the state, activity flags and, while awaiting owner input, the vendor `auth_url` and
+  code expiry. `visible_session` keeps finished states visible for one hour.
+- `console_subscription_login_start` serves `POST /management/subscriptions/{provider}/{account_id}/login`.
+  A repeat start returns the account's active flow. Cancel it first to request a fresh one.
+- `console_subscription_login_code` serves `POST /management/subscriptions/login/{session_id}/code`.
+  The `LoginCode` body is `{"code":"..."}`. Paste the Claude sign-in code or the Codex loopback
+  callback address, as required by the worker. Broker seals the input for its worker,
+  which consumes it using the flow in [subscription-logins.md](subscription-logins.md).
+- `console_subscription_login_cancel` serves `POST /management/subscriptions/login/{session_id}/cancel`.
+  A sign-in which has already finished returns 409. The UI can then refresh the account panel.

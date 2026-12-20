@@ -5,9 +5,9 @@ both win a transition (e.g. a cancel racing a code submit). docs/subscription-lo
 """
 from __future__ import annotations
 
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
-from sqlalchemy import select, update
+from sqlalchemy import select, text, update
 
 from aibroker.agent.login_seal import seal
 from aibroker.db import get_session
@@ -17,6 +17,8 @@ REQUESTED, STARTING, AWAITING = "requested", "starting", "awaiting_user"
 CODE_SUBMITTED, VERIFYING = "code_submitted", "verifying"
 DONE, FAILED, EXPIRED, CANCELLED = "done", "failed", "expired", "cancelled"
 ACTIVE = (REQUESTED, STARTING, AWAITING, CODE_SUBMITTED, VERIFYING)
+POLLING = (REQUESTED, STARTING, CODE_SUBMITTED, VERIFYING)
+_SHOW_FINISHED = timedelta(hours=1)
 
 
 def _now() -> datetime:
@@ -33,10 +35,25 @@ async def _swap(session_id: int, expect: tuple[str, ...], **values: object) -> b
         return result.rowcount == 1
 
 
-async def start_session(provider: str, account_id: str) -> int:
-    """Open a new re-login, cancelling any unfinished one of the same account first."""
+async def start_session(provider: str, account_id: str, *, reuse_active: bool = False) -> int:
+    """Open a re-login, reusing the active one when a caller retries a start."""
     now = _now()
     async with get_session() as s:
+        # A subscription account may not have reported status yet, so there is no stable row
+        # for a normal lock. Serialize starts on its canonical provider/account identity.
+        if s.get_bind().dialect.name == "postgresql":
+            await s.execute(
+                text("SELECT pg_advisory_xact_lock(hashtext(:namespace), hashtext(:account))"),
+                {"namespace": "subscription-login-start", "account": f"{provider}/{account_id}"})
+        if reuse_active:
+            existing_id = (await s.execute(
+                select(AgentLoginSessionRow.id)
+                .where(AgentLoginSessionRow.provider == provider,
+                       AgentLoginSessionRow.account_id == account_id,
+                       AgentLoginSessionRow.state.in_(ACTIVE))
+                .order_by(AgentLoginSessionRow.id.desc()).limit(1))).scalar_one_or_none()
+            if existing_id is not None:
+                return int(existing_id)
         await s.execute(
             update(AgentLoginSessionRow)
             .where(AgentLoginSessionRow.provider == provider,
@@ -49,6 +66,12 @@ async def start_session(provider: str, account_id: str) -> int:
         s.add(row)
         await s.flush()
         return int(row.id)
+
+
+def visible_session(row: AgentLoginSessionRow | None, now: datetime) -> AgentLoginSessionRow | None:
+    if row is None or row.state in ACTIVE or now - row.updated_at <= _SHOW_FINISHED:
+        return row
+    return None
 
 
 async def latest_session(provider: str, account_id: str) -> AgentLoginSessionRow | None:

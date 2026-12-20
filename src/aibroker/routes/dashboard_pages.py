@@ -21,7 +21,7 @@ from aibroker import __version__
 from aibroker.auth_session import StoreUnavailable, require_owner_session
 from aibroker.config import get_settings
 from aibroker.crypto import decrypt, encrypt
-from aibroker.providers.registry import default_models, provider_names
+from aibroker.providers.registry import provider_names
 from aibroker.routes import dashboard_queries as q
 from aibroker.routes import dashboard_requests as rq
 from aibroker.routes import dashboard_views as views
@@ -36,10 +36,11 @@ from aibroker.routes.dashboard_data import (
     _range_where,
 )
 from aibroker.routes.dashboard_labels import _friendly_call_error, reason_labels
+from aibroker.routes.dashboard_providers import provider_catalogue, provider_inventory
 from aibroker.routes.dashboard_range import PRESETS, DateRange, resolve_range
 from aibroker.routes.dashboard_scopes import _KNOWN_SCOPES, _scope_checkboxes
 from aibroker.routes.dashboard_time import client_tz, today_in
-from aibroker.routing.chains import CAPABILITY_CHAINS, usable_scopes_for_provider
+from aibroker.routing.chains import CAPABILITY_CHAINS
 from aibroker.services.job_queue import _USAGE_RETENTION_DAYS
 from aibroker.services.unknown_holds import list_holds
 from aibroker.web.render import CONSOLE_ORIGIN, render
@@ -473,27 +474,6 @@ async def project_detail(project_id: int, request: Request) -> Response:
 # ─── keys ───────────────────────────────────────────────────────────────────
 
 
-def provider_catalogue() -> list[dict[str, Any]]:
-    """One entry per routable provider — drives the add-key drawer's provider
-    picker, its scope boxes and its 'models the broker will use' hint."""
-    out = []
-    for p, models in default_models().items():
-        usable = sorted(usable_scopes_for_provider(p))
-        if not usable:
-            continue          # in no chain (mistral since 2026-09-12): a key could never be picked
-        caps = list(models)
-        scope = ("llm:embed" if "embedding" in caps else
-                 "llm:vision" if caps == ["vision"] else
-                 "llm:deep" if caps == ["chat:deep"] else "llm:chat")
-        out.append({"provider": p, "capabilities": caps,
-                    "default_scope": scope if scope in usable else usable[0],
-                    "scopes": usable, "models": models})
-    order = ["cerebras", "groq", "gemini", "cohere", "openrouter", "deepseek", "openai",
-             "anthropic", "voyage", "sambanova", "nvidia", "cloudflare", "zai", "local"]
-    out.sort(key=lambda e: order.index(e["provider"]) if e["provider"] in order else 99)
-    return out
-
-
 def _forward(path: str, request: Request) -> Response:
     """301 to `path`, carrying the query string (flash, deep-link filters)."""
     qs = request.url.query
@@ -526,13 +506,7 @@ async def providers_page(request: Request) -> Response:
     if (r := await _guard(request, console="pool")):
         return r
     tz = _tz(request)
-    now = _utc_now()
-    keys, tokens_today, act, act_1h, observed, cooldowns = await q.gather(
-        _fetch_keys(), _fetch_tokens_today(tz), q.key_activity(now - timedelta(days=1)),
-        q.provider_activity(now - timedelta(hours=1)),
-        q.observed_model_stats(now - timedelta(days=7)), q.model_cooldowns(now))
-    rows = views.build_key_rows(keys, tokens_today, act, now, cooldowns)
-    cards = views.build_providers(views.group_by_provider(rows, act_1h), observed)
+    rows, cards = await provider_inventory(tz, _utc_now())
     p = request.query_params
     filters = views.capability_filters()
     cap = p.get("cap", "")

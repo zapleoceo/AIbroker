@@ -6,7 +6,7 @@ touches a CLI or a credential. docs/subscription-logins.md.
 """
 from __future__ import annotations
 
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 from typing import Any
 from urllib.parse import quote_plus
 
@@ -25,20 +25,10 @@ from aibroker.web.render import render
 
 router = APIRouter()
 PAGE = "/dashboard/subscriptions"
-# A finished sign-in stays visible this long, so its result is read before it disappears.
-SHOW_FINISHED = timedelta(hours=1)
-# Re-render while the owner has nothing to type; never while the paste box is open.
-_POLLING = (ls.REQUESTED, ls.STARTING, ls.CODE_SUBMITTED, ls.VERIFYING)
 
 
 def _known(provider: str, account_id: str) -> bool:
     return any(c.provider == provider and c.account_id == account_id for c in ACCOUNT_CHOICES)
-
-
-def _visible(row: AgentLoginSessionRow | None, now: datetime) -> AgentLoginSessionRow | None:
-    if row is None or row.state in ls.ACTIVE or now - row.updated_at <= SHOW_FINISHED:
-        return row
-    return None
 
 
 def panel_view(provider: str, account_id: str,
@@ -47,7 +37,7 @@ def panel_view(provider: str, account_id: str,
     state = row.state if row else None
     return {"provider": provider, "account_id": account_id, "row": row, "state": state,
             "active": state in ls.ACTIVE,
-            "polling": state in _POLLING,
+            "polling": state in ls.POLLING,
             "wants_code": state == ls.AWAITING,
             "url": f"{PAGE}/{provider}/{account_id}/login"}
 
@@ -63,7 +53,7 @@ async def subscriptions_page(request: Request) -> Response:
     now = datetime.now(UTC).replace(tzinfo=None)
     accounts = []
     for acc in await account_logins(now):
-        row = _visible(await ls.latest_session(acc.provider, acc.account_id), now)
+        row = ls.visible_session(await ls.latest_session(acc.provider, acc.account_id), now)
         accounts.append({"acc": acc, "panel": panel_view(acc.provider, acc.account_id, row)})
     return render("subscriptions.html",
                   **_ctx(request, "subscriptions", ("Subscriptions", "Подписки")),
@@ -78,7 +68,7 @@ async def subscription_login_panel(provider: str, account_id: str,
     if not _known(provider, account_id):
         return Response(status_code=404)
     now = datetime.now(UTC).replace(tzinfo=None)
-    row = _visible(await ls.latest_session(provider, account_id), now)
+    row = ls.visible_session(await ls.latest_session(provider, account_id), now)
     return render("_login_panel.html", p=panel_view(provider, account_id, row))
 
 
