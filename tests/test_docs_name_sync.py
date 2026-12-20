@@ -111,7 +111,7 @@ def test_marker_in_a_commit_message_skips(tmp_path):
 
 def test_the_deploy_workflow_runs_this_script():
     workflow = (ROOT / ".github" / "workflows" / "deploy.yml").read_text(encoding="utf-8")
-    assert 'python3 scripts/docs_name_sync.py "${{ steps.base.outputs.base }}"' in workflow
+    assert 'python3 scripts/docs_name_sync.py "${{ needs.docs.outputs.base }}"' in workflow
 
 
 @pytest.mark.parametrize("doc", [

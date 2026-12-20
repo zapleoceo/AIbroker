@@ -13,7 +13,7 @@ on:
 
 concurrency:
   group: ${{ github.event_name == 'pull_request' && format('aibroker-deploy-check-{0}', github.event.pull_request.number) || 'aibroker-deploy' }}
-  cancel-in-progress: false
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   # ─── 1. Docs gate ────────────────────────────────────────────────────────
@@ -22,6 +22,12 @@ jobs:
   docs:
     runs-on: ubuntu-latest
     timeout-minutes: 3
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      base: ${{ steps.base.outputs.base }}
+      head: ${{ steps.base.outputs.head }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -30,7 +36,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          BASE="${{ github.event.before }}"
+          BASE="${{ github.event.pull_request.base.sha || github.event.before }}"
           HEAD="${{ github.sha }}"
           if [ -z "${BASE:-}" ] || [ "$BASE" = "0000000000000000000000000000000000000000" ] \
              || ! git cat-file -e "${BASE}^{commit}" 2>/dev/null; then
@@ -39,7 +45,7 @@ jobs:
           CHANGED="$(git diff --name-only "$BASE" "$HEAD")"
           echo "changed files:"; echo "$CHANGED"
 
-          if git log --format=%B "${BASE}..${HEAD}" 2>/dev/null | grep -qiF "docs-not-needed"; then
+          if git log --format=%B "${BASE}..${HEAD}" 2>/dev/null | grep -iF "docs-not-needed" >/dev/null; then
             echo "::notice::'docs-not-needed' marker found, skipping docs gate"
             exit 0
           fi
@@ -53,12 +59,56 @@ jobs:
           fi
           echo "docs gate passed"
 
+      - name: Compute the quality-check baseline
+        id: base
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          set -euo pipefail
+          HEAD="$GITHUB_SHA"
+          if [ "$GITHUB_EVENT_NAME" = "pull_request" ]; then
+            # Use the base of the exact PR merge commit under test. A deployment
+            # completing while this run waits for a runner must not move it.
+            BASE="$PR_BASE"
+          else
+            # Include unshipped code if an earlier master deployment failed.
+            API="https://api.github.com/repos/$GITHUB_REPOSITORY/actions"
+            AUTH="Authorization: Bearer $GH_TOKEN"
+            LAST="$(curl -fsS --retry 2 --max-time 15 -H "$AUTH" \
+              "$API/workflows/deploy.yml/runs?branch=master&status=success&per_page=20" |
+              jq -er '[.workflow_runs[] | select(.event == "push" or .event == "workflow_dispatch")] | first | select(. != null) | [.id, .head_sha] | @tsv')"
+            read -r LAST_RUN BASE <<< "$LAST"
+            if [[ ! "$LAST_RUN" =~ ^[0-9]+$ ]]; then
+              echo "::error::No successful master deployment found"
+              exit 1
+            fi
+            DEPLOYED="$(curl -fsS --retry 2 --max-time 15 -H "$AUTH" "$API/runs/$LAST_RUN/jobs" |
+              jq -r 'any(.jobs[]; .name == "deploy" and .conclusion == "success" and any(.steps[]?; .name == "Trigger restricted deploy" and .conclusion == "success"))')"
+            if [[ "$DEPLOYED" != true ]]; then
+              echo "::error::Run $LAST_RUN has no successful deployment"
+              exit 1
+            fi
+            echo "Verified production run: $LAST_RUN"
+          fi
+          if [[ ! "$BASE" =~ ^[0-9a-f]{40}$ ]] || ! git merge-base --is-ancestor "$BASE" "$HEAD"; then
+            echo "::error::The quality-check baseline is not an ancestor of the checked commit"
+            exit 1
+          fi
+          echo "base=$BASE" >> "$GITHUB_OUTPUT"
+          echo "head=$HEAD" >> "$GITHUB_OUTPUT"
+          echo "Quality-check baseline: $BASE → $HEAD"
+
   # ─── 2. Test gate ────────────────────────────────────────────────────────
   test:
+    needs: docs
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - uses: astral-sh/setup-uv@v6
         with:
           python-version: "3.12"
@@ -79,7 +129,22 @@ jobs:
           # (136 passed; dashboard edit added uncov'd HTML render — adjust
           # gate to current floor, raise after adding render integration test)
           # 2026-06-26: 61 → 70 after dashboard render unit tests (198 passed, 70.88%)
-          PYTHONPATH=src uv run --no-sync pytest -x --cov=aibroker --cov-fail-under=85
+          PYTHONPATH=src uv run --no-sync pytest -x -p no:cacheprovider \
+            --cov=aibroker --cov-fail-under=85 --cov-report=term \
+            --cov-report="xml:$RUNNER_TEMP/aibroker-coverage.xml"
+      - name: Diff-cover (≥75% on new lines)
+        shell: bash
+        env:
+          BASE: ${{ needs.docs.outputs.base }}
+          HEAD: ${{ needs.docs.outputs.head }}
+        run: |
+          CHANGED="$(git diff --name-only "$BASE" "$HEAD")"
+          if ! grep -E '^src/.*\.py$' <<< "$CHANGED" >/dev/null; then
+            echo "No src/ .py changes — skip diff-cover"
+            exit 0
+          fi
+          uvx --python 3.12 diff-cover@9.2.0 "$RUNNER_TEMP/aibroker-coverage.xml" \
+            --compare-branch="$BASE" --fail-under=75
 
   # ─── 2b. Postgres integration gate ───────────────────────────────────────
   # The SQLite `test` job can't exercise Postgres-only code (FOR UPDATE SKIP
@@ -137,17 +202,15 @@ jobs:
   #       files this push touched. Legacy code grandfathered. E501/E402
   #       ignored (no formatter on project; tests set env before import).
   #   (b) Vulture — flags dead code in changed files (min-confidence 80).
-  #   (c) Diff-cover — ≥75% line coverage on the diff itself.
-  #   (d) Docs-name sync (scripts/docs_name_sync.py) — every newly-added
+  #   (c) Docs-name sync (scripts/docs_name_sync.py) — every newly-added
   #       public symbol (def foo / class Bar) must appear in docs/; a removed
   #       one must not remain there as code. Opt-out: `docs-not-needed`.
   quality:
+    needs: docs
     runs-on: ubuntu-latest
     timeout-minutes: 8
-    # Read-only. `actions: read` lets the diff-base step ask the Actions API as this repository.
     permissions:
       contents: read
-      actions: read
     steps:
       - uses: actions/checkout@v4
         with:
@@ -156,45 +219,12 @@ jobs:
         with:
           python-version: "3.12"
           enable-cache: true
-      - name: Install locked project dependencies
-        run: uv sync --locked --extra dev
-
-      - name: Compute diff base from the last successful deployment
-        id: base
-        shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          HEAD="$GITHUB_SHA"
-          # Authenticated: anonymous calls share a small rate limit per runner IP and
-          # returned 403 on three attempts in a row (2026-12-12), blocking the deploy.
-          # A prior push can have failed after merge; include its unshipped code.
-          API="https://api.github.com/repos/$GITHUB_REPOSITORY/actions"
-          AUTH="Authorization: Bearer $GH_TOKEN"
-          LAST="$(curl -fsS --retry 2 --max-time 15 -H "$AUTH" \
-            "$API/workflows/deploy.yml/runs?branch=master&status=success&per_page=20" |
-            jq -er '[.workflow_runs[] | select(.event == "push" or .event == "workflow_dispatch")] | first | select(. != null) | [.id, .head_sha] | @tsv')"
-          read -r LAST_RUN BASE <<< "$LAST"
-          if [[ ! "$LAST_RUN" =~ ^[0-9]+$ || ! "$BASE" =~ ^[0-9a-f]{40}$ ]]; then
-            echo "::error::No successful master deployment found"
-            exit 1
-          fi
-          DEPLOYED="$(curl -fsS --retry 2 --max-time 15 -H "$AUTH" "$API/runs/$LAST_RUN/jobs" |
-            jq -r 'any(.jobs[]; .name == "deploy" and .conclusion == "success" and any(.steps[]?; .name == "Trigger restricted deploy" and .conclusion == "success"))')"
-          if [[ "$DEPLOYED" != true ]] || ! git merge-base --is-ancestor "$BASE" "$HEAD"; then
-            echo "::error::Could not verify the last successful deployment as an ancestor"
-            exit 1
-          fi
-          echo "base=$BASE" >> "$GITHUB_OUTPUT"
-          echo "head=$HEAD" >> "$GITHUB_OUTPUT"
-          echo "Deploy quality base: $BASE (run $LAST_RUN) → $HEAD"
 
       - name: Ruff (strict, changed files only)
         shell: bash
         run: |
-          BASE="${{ steps.base.outputs.base }}"
-          HEAD="${{ steps.base.outputs.head }}"
+          BASE="${{ needs.docs.outputs.base }}"
+          HEAD="${{ needs.docs.outputs.head }}"
           CHANGED="$(git diff --name-only --diff-filter=AM "$BASE" "$HEAD" \
                       | grep -E '^(src|tests)/.*\.py$' || true)"
           if [ -z "$CHANGED" ]; then
@@ -213,8 +243,8 @@ jobs:
       - name: Vulture (dead-code on changed files)
         shell: bash
         run: |
-          BASE="${{ steps.base.outputs.base }}"
-          HEAD="${{ steps.base.outputs.head }}"
+          BASE="${{ needs.docs.outputs.base }}"
+          HEAD="${{ needs.docs.outputs.head }}"
           CHANGED="$(git diff --name-only --diff-filter=AM "$BASE" "$HEAD" \
                       | grep -E '^src/.*\.py$' || true)"
           if [ -z "$CHANGED" ]; then
@@ -228,33 +258,10 @@ jobs:
               exit 1
             }
 
-      - name: Diff-cover (≥75% on new lines)
-        shell: bash
-        env:
-          ADMIN_KEY: admin_test_key_for_ci_only
-          INTERNAL_SECRET: internal_test_secret
-          TEST_DATABASE_URL: "sqlite+aiosqlite:///:memory:"
-          OWNER_TELEGRAM_ID: "169510539"
-          SESSION_SECRET: test-session-secret-not-for-prod
-        run: |
-          BASE="${{ steps.base.outputs.base }}"
-          HEAD="${{ steps.base.outputs.head }}"
-          if ! git diff --name-only "$BASE" "$HEAD" | grep -qE '^src/.*\.py$'; then
-            echo "No src/ .py changes — skip diff-cover"
-            exit 0
-          fi
-          export TOKEN_SECRET=$(uv run --no-sync python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())")
-          PYTHONPATH=src uv run --no-sync pytest -q --no-header \
-            --cov=aibroker --cov-report=xml:coverage.xml \
-            -p no:cacheprovider || { echo "pytest exit $?"; exit 1; }
-          uvx --python 3.12 diff-cover@9.2.0 coverage.xml \
-            --compare-branch="$BASE" \
-            --fail-under=75
-
       - name: Docs name-sync
         shell: bash
         run: |
-          python3 scripts/docs_name_sync.py "${{ steps.base.outputs.base }}" "${{ steps.base.outputs.head }}"
+          python3 scripts/docs_name_sync.py "${{ needs.docs.outputs.base }}" "${{ needs.docs.outputs.head }}"
 
   # ─── 4. Deploy ───────────────────────────────────────────────────────────
   # Hard-gated: docs + tests + quality must ALL pass.

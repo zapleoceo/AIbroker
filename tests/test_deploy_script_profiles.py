@@ -16,27 +16,15 @@ import subprocess
 from pathlib import Path
 
 import pytest
+import yaml
 
 ROOT = Path(__file__).resolve().parent.parent
 SCRIPT = (ROOT / "infra" / "aibroker-deploy.sh").read_text(encoding="utf-8")
-COMPOSE = (ROOT / "docker-compose.yml").read_text(encoding="utf-8")
+COMPOSE_SERVICES = yaml.safe_load((ROOT / "docker-compose.yml").read_text(encoding="utf-8"))["services"]
 
 
 def _profiled_services() -> set[str]:
-    found: set[str] = set()
-    in_services = False
-    current = ""
-    for line in COMPOSE.splitlines():
-        if re.match(r"^services:\s*$", line):
-            in_services = True
-        elif re.match(r"^\S", line):
-            in_services = False
-        elif in_services:
-            if m := re.match(r"^  ([\w.-]+):\s*$", line):
-                current = m.group(1)
-            elif current and re.match(r"^    profiles:", line):
-                found.add(current)
-    return found
+    return {name for name, service in COMPOSE_SERVICES.items() if service.get("profiles")}
 
 
 def _agent_services_var() -> set[str]:
@@ -50,16 +38,12 @@ def test_agent_services_list_matches_compose_profiles():
     assert _agent_services_var() == profiled
 
 
-def test_agent_build_line_covers_profiled_services_after_default_build():
-    lines = SCRIPT.splitlines()
-    default = [i for i, ln in enumerate(lines) if re.match(r"^docker compose build\b", ln)]
-    agent = [i for i, ln in enumerate(lines) if re.match(r"^docker compose --profile agent build\b", ln)]
-    assert default, "default `docker compose build` missing"
-    assert agent, "agent-profile build missing"
-    assert max(default) < min(agent), "default services must build before the workers (base image)"
-    assert "$AGENT_SERVICES" in lines[agent[0]] or all(
-        s in lines[agent[0]] for s in _profiled_services()
-    )
+def test_agent_workers_share_the_image_built_from_agent_worker():
+    canonical = COMPOSE_SERVICES["agent-worker"]
+    assert "agent" in canonical["profiles"]
+    for name in _profiled_services():
+        assert COMPOSE_SERVICES[name]["image"] == canonical["image"], name
+        assert COMPOSE_SERVICES[name]["build"] == canonical["build"], name
 
 
 def test_health_gate_sees_exited_containers():
@@ -79,7 +63,7 @@ def test_worker_up_and_dry_run_use_active_agent_only():
 DEPLOY_SH = ROOT / "infra" / "aibroker-deploy.sh"
 needs_bash = pytest.mark.skipif(shutil.which("bash") is None, reason="bash not available")
 AGENT_UP = "docker compose --profile agent up -d --no-deps"
-AGENT_BUILD = "docker compose --profile agent build --quiet agent-worker agent-worker-claude2 agent-worker-codex"
+AGENT_BUILD = "docker compose --profile agent build --quiet agent-worker"
 
 STUB_DOCKER = r"""#!/bin/bash
 echo "docker $*" >> "$STUB_LOG"
@@ -92,7 +76,12 @@ case "$args" in
     echo "api|healthy|running|aibroker-api"
     echo "redis||running|aibroker-redis"
     echo "api||exited|aibroker-api-run-abc123"
-    for s in $STUB_RUNNING; do echo "$s||running|aibroker-$s"; done ;;
+    for s in agent-worker agent-worker-claude2 agent-worker-codex; do
+      case " $STUB_RUNNING " in
+        *" $s "*) echo "$s||running|aibroker-$s" ;;
+        *) echo "$s||exited|aibroker-$s" ;;
+      esac
+    done ;;
 esac
 exit 0
 """
@@ -140,13 +129,14 @@ def _run_deploy(tmp_path: Path, running: str, ps_fail: bool = False):
 @needs_bash
 @pytest.mark.parametrize(
     "running",
-    ["agent-worker agent-worker-claude2 agent-worker-codex", "agent-worker", ""],
-    ids=["all", "one", "none"],
+    ["agent-worker agent-worker-claude2 agent-worker-codex", "agent-worker-codex", ""],
+    ids=["all", "only-codex", "none"],
 )
 def test_deploy_recreates_only_running_workers(tmp_path, running):
     proc, log = _run_deploy(tmp_path, running)
     assert proc.returncode == 0, proc.stdout + proc.stderr
-    assert log.index("docker compose build --quiet") < log.index(AGENT_BUILD)
+    builds = [line for line in log if line.startswith("docker compose ") and " build " in line]
+    assert builds == ["docker compose build --quiet", AGENT_BUILD]
     ups = [ln for ln in log if ln.startswith(AGENT_UP)]
     dry = [ln for ln in log if ln.startswith("docker compose --profile agent up -d --dry-run")]
     if running:
@@ -197,7 +187,7 @@ def test_stopped_workers_get_no_start_or_up_during_deploy(tmp_path):
         touching = [
             ln
             for ln in log
-            if stopped in ln and not ln.startswith(AGENT_BUILD) and " ps " not in ln
+            if stopped in ln and " ps " not in ln
         ]
         assert touching == [], touching
     assert not [ln for ln in log if FORCING.search(ln)], log
