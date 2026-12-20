@@ -252,12 +252,13 @@ async def _rollback_to(db, name: str, q: RouteQueueRow | None, versions) -> int 
     prev = await _was_active_before(db, name, current, versions)
     if prev is not None and any(v.version == prev and v.status == "retired" for v in versions):
         return prev
-    return 0 if is_system(name) else None
+    return 0                                                # nothing earlier: back to inactive / built-in
 
 
 async def rollback(name: str, expected_current: int, to: int, op: str) -> dict[str, Any]:
     """Move the queue from `expected_current` to the explicit target `to` (0 = a system queue's
-    built-in chain). A retry of the same request is harmless: if `to` is already active nothing
+    built-in chain, any other queue back to inactive). A retry of the same request is harmless: if `to`
+    is already active nothing
     is written and the same view comes back. A stale `expected_current` gives 409. Undoing a
     rollback is a new request with the other version as the target. A version that was never
     active (a draft) cannot be a target. `op` is the caller's operation id: one already applied to
@@ -276,7 +277,7 @@ async def rollback(name: str, expected_current: int, to: int, op: str) -> dict[s
             if expected_current != current:
                 raise HTTPException(409, "The queue changed in the meantime; reload and try again")
             if to == 0:
-                if not is_system(name) or current == 0:
+                if current == 0:
                     raise HTTPException(409, "No earlier version to roll back to")
                 for v in versions:
                     if v.status == "active":

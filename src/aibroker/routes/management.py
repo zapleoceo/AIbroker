@@ -70,7 +70,7 @@ class _Activate(BaseModel):
 class _Rollback(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
     expected_current: int = Field(ge=0)   # the version the caller saw as active (0: built-in)
-    to: int = Field(ge=0)                 # explicit target (0: a system queue's built-in chain)
+    to: int = Field(ge=0)                 # explicit target (0: built-in chain of a system queue, inactive for the others)
     op: str = Field(min_length=8, max_length=64, pattern=r"^[A-Za-z0-9_-]+$")   # operation id, one per click
 
 
