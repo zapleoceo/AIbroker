@@ -392,6 +392,7 @@ services:
       AGENT_DRAIN_S: ${AGENT_DRAIN_S:-180}
       # Stays false until the owner has checked the Claude account settings (docs/agent-runs.md).
       AGENT_PAID_CONTINUATION_VERIFIED_OFF: ${AGENT_PAID_CONTINUATION_VERIFIED_OFF:-false}
+      AGENT_SUBSCRIPTION_DISCOVERY_ENABLED: ${AGENT_CLAUDE_DISCOVERY_ENABLED:-false}
       AGENT_ALLOWED_PROJECT_IDS: ${AGENT_ALLOWED_PROJECT_IDS:-}
       AGENT_FILES_IN_TABLE: ${AGENT_FILES_IN_TABLE:-false}   # migration 025 rollout flag (docs/deploy-ops.md)
       AGENT_IMAGES_TOTAL_BYTES: ${AGENT_IMAGES_TOTAL_BYTES:-25165824}
@@ -467,6 +468,7 @@ services:
       # Its OWN confirmation: the owner's check of the first account never covers this Team seat.
       # The container still sees the standard setting name; only the .env source differs.
       AGENT_PAID_CONTINUATION_VERIFIED_OFF: ${AGENT_CLAUDE2_PAID_CONTINUATION_VERIFIED_OFF:-false}
+      AGENT_SUBSCRIPTION_DISCOVERY_ENABLED: ${AGENT_CLAUDE2_DISCOVERY_ENABLED:-false}
       AGENT_ALLOWED_PROJECT_IDS: ${AGENT_ALLOWED_PROJECT_IDS:-}
       AGENT_FILES_IN_TABLE: ${AGENT_FILES_IN_TABLE:-false}   # migration 025 rollout flag (docs/deploy-ops.md)
       AGENT_IMAGES_TOTAL_BYTES: ${AGENT_IMAGES_TOTAL_BYTES:-25165824}
@@ -538,6 +540,7 @@ services:
       CLAUDE_CONFIG_DIR: ""
       # Independent owner check of the Codex account; never inherit Claude's approval.
       AGENT_CODEX_PAID_CONTINUATION_VERIFIED_OFF: ${AGENT_CODEX_PAID_CONTINUATION_VERIFIED_OFF:-false}
+      AGENT_SUBSCRIPTION_DISCOVERY_ENABLED: ${AGENT_CODEX_DISCOVERY_ENABLED:-false}
       # Parallel Codex runs per container; the limits below are sized for 7. The code default is 1.
       AGENT_CONCURRENCY_CODEX: ${AGENT_CONCURRENCY_CODEX:-1}
       # Slots kept for interactive (priority 0) runs, capped at concurrency - 1.

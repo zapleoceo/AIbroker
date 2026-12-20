@@ -17,9 +17,11 @@ from aibroker.agent.job_status import STATUS_ERROR, error_code
 from aibroker.agent.login_identity import APP_LABEL, LoginReport, display_name
 from aibroker.db import get_session
 from aibroker.db.models import AgentLoginStatusRow, AgentRunEventRow, AgentRunRow
+from aibroker.providers.subscription_families import subscription_family
 
 # The worker probes every AGENT_LOGIN_PROBE_S (5 min); four missed probes = the worker is silent.
 STALE_AFTER = timedelta(minutes=20)
+MODEL_DISCOVERY_TTL = timedelta(hours=36)
 
 OK, LOGGED_OUT, BROKEN, STALE, UNKNOWN = "ok", "logged_out", "broken", "stale", "unknown"
 DOWN_STATES = frozenset({LOGGED_OUT, BROKEN})
@@ -36,6 +38,7 @@ class AccountLogin:
     state: str
     reason: str
     checked_at: datetime | None
+    discovered_model: str | None = None
 
     @property
     def key(self) -> str:
@@ -62,8 +65,35 @@ def verdict(row: AgentLoginStatusRow | None, down_at: datetime | None,
     return OK, ""
 
 
+def current_model_proof(row: AgentLoginStatusRow, now: datetime) -> str | None:
+    """Only fresh completed-turn evidence for this login, never an untested listed model."""
+    if not row.logged_in or not row.model_discovery or now - row.checked_at > STALE_AFTER:
+        return None
+    proof = row.model_discovery.get("proof")
+    candidates = row.model_discovery.get("candidates")
+    expected = {"codex-sub": ("configured_and_completed", "terra"),
+                "claude-sub": ("response", "haiku")}.get(row.provider)
+    if not isinstance(proof, dict) or not isinstance(candidates, list) or expected is None:
+        return None
+    kind, family_name = expected
+    model, stamped = proof.get("model"), proof.get("verified_at")
+    if (proof.get("kind") != kind or not isinstance(model, str) or not isinstance(stamped, str)
+            or model.partition("/")[2] not in candidates):
+        return None
+    family = subscription_family(model)
+    if not family or family[0] != f"family:{row.provider}/{family_name}":
+        return None
+    try:
+        verified_at = datetime.fromisoformat(stamped)
+    except ValueError:
+        return None
+    if verified_at.tzinfo is None and row.changed_at <= verified_at <= now < verified_at + MODEL_DISCOVERY_TTL:
+        return model
+    return None
+
+
 async def record_status(provider: str, account_id: str, report: LoginReport,
-                        now: datetime | None = None) -> None:
+                        now: datetime | None = None, *, new_login: bool = False) -> None:
     """Upsert this worker's row. The last known mailbox survives a logout (a logged-out CLI
     reports none), and changed_at moves only when logged_in flips. A probe that could not ask
     the CLI (`report.failed`) writes nothing: the row ages into "stale", never "logged out"."""
@@ -80,6 +110,10 @@ async def record_status(provider: str, account_id: str, report: LoginReport,
             return
         if row.logged_in != report.logged_in:
             row.changed_at = now
+        if (new_login or row.logged_in != report.logged_in
+                or (report.email is not None and row.email != report.email)
+                or (report.plan is not None and row.plan != report.plan)):
+            row.model_discovery = row.model_discovery_at = None
         row.logged_in = report.logged_in
         row.email = report.email or row.email
         row.plan = report.plan or row.plan
@@ -130,7 +164,8 @@ async def account_logins(now: datetime | None = None) -> list[AccountLogin]:
             name=display_name(choice.provider, email, choice.account_id),
             app=APP_LABEL.get(choice.provider, choice.provider), email=email,
             plan=row.plan if row else None, state=state, reason=reason,
-            checked_at=row.checked_at if row else None))
+            checked_at=row.checked_at if row else None,
+            discovered_model=current_model_proof(row, now) if row is not None and state == OK else None))
     return out
 
 

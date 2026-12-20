@@ -11,22 +11,19 @@ import contextlib
 import json
 import os
 import signal
-from collections.abc import Mapping
+from collections.abc import AsyncIterator
 from typing import Any
 
-from aibroker.agent.codex_cli import CODEX_ENV_KEYS, CONFIG_OVERRIDES
+from aibroker.agent.codex_cli import CONFIG_OVERRIDES, codex_env
 from aibroker.agent.login_identity import LoginReport, parse_claude_status, parse_codex_account
 from aibroker.agent.real_cli import cli_env
+from aibroker.providers.subscription_families import subscription_family
 
 PROBE_TIMEOUT_S = 40.0
-_INITIALIZE = {"id": 1, "method": "initialize", "params": {
-    "clientInfo": {"name": "aibroker", "title": "AIbroker", "version": "1"},
-    "capabilities": {"experimentalApi": True}}}
-
-
-def codex_env(source: Mapping[str, str] | None = None) -> dict[str, str]:
-    src = os.environ if source is None else source
-    return {k: src[k] for k in CODEX_ENV_KEYS if k in src}
+_MODEL_LIST_PAGE_SIZE = 50
+_MODEL_LIST_MAX_PAGES = 8
+_INIT_PARAMS = {"clientInfo": {"name": "aibroker", "title": "AIbroker", "version": "1"},
+                "capabilities": {"experimentalApi": True}}
 
 
 def codex_overrides() -> list[str]:
@@ -64,26 +61,87 @@ async def probe_claude(binary: str = "claude") -> LoginReport:
     return parse_claude_status(out.decode(errors="replace"))
 
 
-async def _codex_account(binary: str) -> dict[str, Any] | None:
+class _CodexProbe:
+    def __init__(self, proc: asyncio.subprocess.Process) -> None:
+        self.proc = proc
+
+    async def send(self, message: dict[str, Any]) -> None:
+        assert self.proc.stdin is not None
+        self.proc.stdin.write((json.dumps(message) + "\n").encode())
+        await self.proc.stdin.drain()
+
+    async def request(self, request_id: int, method: str,
+                      params: dict[str, Any]) -> dict[str, Any] | None:
+        assert self.proc.stdout is not None
+        await self.send({"id": request_id, "method": method, "params": params})
+        while raw := await self.proc.stdout.readline():
+            with contextlib.suppress(ValueError):
+                message = json.loads(raw)
+                if (isinstance(message, dict) and type(message.get("id")) is int
+                        and message["id"] == request_id and "method" not in message):
+                    result = message.get("result")
+                    return result if isinstance(result, dict) and "error" not in message else None
+        return None
+
+
+@contextlib.asynccontextmanager
+async def _codex_probe(binary: str) -> AsyncIterator[_CodexProbe | None]:
     proc = await asyncio.create_subprocess_exec(
         binary, "app-server", *codex_overrides(), stdin=asyncio.subprocess.PIPE,
         stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
-        env=codex_env(), cwd="/tmp", start_new_session=True)
-    assert proc.stdin is not None and proc.stdout is not None
+        env=codex_env(), cwd="/tmp", limit=1 << 20, start_new_session=True)
     try:
-        for message in (_INITIALIZE, {"method": "initialized", "params": {}},
-                        {"id": 2, "method": "account/read", "params": {}}):
-            proc.stdin.write((json.dumps(message) + "\n").encode())
-        await proc.stdin.drain()
-        while raw := await proc.stdout.readline():
-            with contextlib.suppress(ValueError):
-                message = json.loads(raw)
-                if isinstance(message, dict) and message.get("id") == 2 and "method" not in message:
-                    result = message.get("result")
-                    return result if isinstance(result, dict) else None
-        return None
+        rpc = _CodexProbe(proc)
+        if await rpc.request(1, "initialize", _INIT_PARAMS) is None:
+            yield None
+        else:
+            await rpc.send({"method": "initialized", "params": {}})
+            yield rpc
     finally:
         await kill_group(proc)
+
+
+async def _codex_account(binary: str) -> dict[str, Any] | None:
+    async with _codex_probe(binary) as rpc:
+        return await rpc.request(2, "account/read", {}) if rpc else None
+
+
+async def _codex_models(binary: str) -> tuple[str, ...] | None:
+    async with _codex_probe(binary) as rpc:
+        if rpc is None:
+            return None
+        account = await rpc.request(2, "account/read", {})
+        if not parse_codex_account(account).logged_in:
+            return None
+        models: set[str] = set()
+        seen: set[str] = set()
+        params: dict[str, Any] = {"limit": _MODEL_LIST_PAGE_SIZE, "includeHidden": False}
+        for page in range(_MODEL_LIST_MAX_PAGES):
+            result = await rpc.request(page + 3, "model/list", params)
+            entries = result.get("data") if result is not None else None
+            if not isinstance(entries, list) or len(entries) > _MODEL_LIST_PAGE_SIZE:
+                return None
+            for entry in entries:
+                model = entry.get("model") if isinstance(entry, dict) else None
+                if (isinstance(model, str) and entry.get("hidden") is False
+                        and subscription_family(f"codex-sub/{model}")):
+                    models.add(model)
+            cursor = result.get("nextCursor")
+            if cursor is None:
+                return tuple(sorted(models))
+            if not isinstance(cursor, str) or not cursor or len(cursor) > 512 or cursor in seen:
+                return None
+            seen.add(cursor)
+            params["cursor"] = cursor
+    return None
+
+
+async def probe_codex_models(binary: str = "codex") -> tuple[str, ...] | None:
+    """Canonical visible candidates from a worker's ChatGPT CLI. Listing is not entitlement."""
+    try:
+        return await asyncio.wait_for(_codex_models(binary), timeout=PROBE_TIMEOUT_S)
+    except (TimeoutError, OSError, ValueError):  # timeout, process unavailable, invalid frame
+        return None
 
 
 async def probe_codex(binary: str = "codex") -> LoginReport:

@@ -373,6 +373,21 @@ CREATE TABLE IF NOT EXISTS media_dispatch (
 );
 CREATE INDEX IF NOT EXISTS ix_media_dispatch_project_id ON media_dispatch(project_id);
 
+-- Subscription worker login status and model discovery (migrations 027 and 041).
+CREATE TABLE IF NOT EXISTS agent_login_status (
+    provider VARCHAR(32) NOT NULL,
+    account_id VARCHAR(64) NOT NULL,
+    logged_in BOOLEAN NOT NULL,
+    email VARCHAR(320),
+    plan VARCHAR(64),
+    detail VARCHAR(200),
+    checked_at TIMESTAMP NOT NULL,
+    changed_at TIMESTAMP NOT NULL,
+    model_discovery_at TIMESTAMP,
+    model_discovery JSONB,
+    PRIMARY KEY (provider, account_id)
+);
+
 -- Route queues (migrations 039-040, T1 §5): named queues of model steps; services/route_queues.py.
 CREATE TABLE IF NOT EXISTS route_queues (
   name VARCHAR(64) PRIMARY KEY,

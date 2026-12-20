@@ -18,7 +18,7 @@ from aibroker.agent.client_tools import (
     publish_call,
     take_result,
 )
-from aibroker.agent.codex_cli import CONFIG_OVERRIDES, permission_overrides
+from aibroker.agent.codex_cli import CONFIG_OVERRIDES, NO_SHELL_FEATURES, permission_overrides
 from aibroker.agent.parsers import classify_failure, parse_reset_at, parse_reset_estimate
 from aibroker.config import get_settings
 
@@ -167,6 +167,8 @@ async def run_tool_turn(adapter: Any, run: AgentRunSpec) -> AsyncIterator[Stream
     argv = [adapter.binary, "app-server"]
     for override in (*CONFIG_OVERRIDES, *permission_overrides(home, run.workspace)):
         argv += ["-c", override]
+    if run.no_shell:
+        argv += [f"--disable={feature}" for feature in NO_SHELL_FEATURES]
     proc = await asyncio.create_subprocess_exec(
         *argv, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE, cwd=run.workspace,

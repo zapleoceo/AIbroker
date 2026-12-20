@@ -14,6 +14,7 @@ from aibroker.agent.account_choices import CAPABILITY_PROVIDER
 from aibroker.agent.login_flow import run_login
 from aibroker.agent.login_probe import probe
 from aibroker.agent.login_status import known_email, record_status
+from aibroker.agent.model_discovery import refresh_worker_models
 from aibroker.config import get_settings
 
 log = logging.getLogger(__name__)
@@ -44,6 +45,8 @@ async def login_step(provider: str, account_id: str, probe_due: bool) -> bool:
             log.warning("login check of %s/%s could not ask the CLI: %s",
                         provider, account_id, report.detail)
         await record_status(provider, account_id, report)
+        if report.logged_in:
+            await refresh_worker_models(provider, account_id)
         return True
     return False
 
