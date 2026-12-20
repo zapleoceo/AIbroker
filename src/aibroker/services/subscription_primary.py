@@ -31,8 +31,9 @@ that cannot be read, the job stays on the API walk at once.
 
 Handoff only happens when the client could have chosen the subscription itself: codex route
 enabled, model VERIFIED, project allowed for agent runs (AGENT_ALLOWED_PROJECT_IDS or the
-dashboard) AND scope llm:agent, policy allows the model, no client tools, expressible request.
-A request that sets `key_tier` explicitly keeps its API path. The CLI cannot apply
+dashboard) AND scope llm:agent, policy allows the model, expressible request. Client tools and
+explicit key tiers keep their API path except the named, project-granted Sniffer read tools.
+The CLI cannot apply
 `max_tokens` / `temperature`; the subscription leg ignores them. The run never gets a shell
 (`no_shell`): triaged chat text is third-party input.
 """
@@ -54,7 +55,7 @@ from aibroker.config import get_settings
 from aibroker.db.engine import get_session
 from aibroker.db.models import AgentRunRow, DeepJobRow, ProjectRow
 from aibroker.providers.job_contract import subscription_prompt_problem
-from aibroker.providers.subscriptions import PROVIDERS, subscription_model
+from aibroker.providers.subscriptions import PROVIDERS, subscription_model, subscription_tools_accepted
 from aibroker.services import subscription_chain
 from aibroker.services.project_gate import PROJECT_DISABLED
 from aibroker.services.subscription_chain import BATCH_LANE, Candidate
@@ -77,6 +78,9 @@ DEFAULT_MAX_CONCURRENT = 2
 DEFAULT_QUEUE_TIMEOUT_S = 20
 _LOCK_NAMESPACE = 0x5B5C   # two-int advisory lock: (namespace, project id)
 _AGENT_CAPABILITIES = tuple(PROVIDERS.values())
+_SNIFFER_TOOLS = frozenset({"catalog_search", "catalog_coverage"})
+_NO_ARGUMENTS = {"type": "object", "properties": {}, "required": [],
+                 "additionalProperties": False}
 
 # Lanes a subscription may serve first (chat:deep stays on its long-context lane).
 PRIMARY_CAPABILITIES = frozenset({"chat:fast", "chat:smart", "chat:sales", "chat:code",
@@ -168,12 +172,39 @@ async def _in_flight(s: Any, project_id: int, capability: str) -> int:
     return sum(1 for (first,) in rows if first in (True, "true"))
 
 
+def _sniffer_client_tools(project_id: int, capability: str, req: dict[str, Any],
+                          models: tuple[str, ...] | None) -> bool:
+    """An explicit grant for the read-only Sniffer tools on its named queue."""
+    grant = get_settings().SNIFFER_SUBSCRIPTION_PROJECT_ID
+    if (not grant or project_id != grant or capability != "chat:sales" or not models
+            or req.get("queue") != "agent.sniffer" or req.get("key_tier") != "free"
+            or req.get("tool_choice") not in (None, "auto")):
+        return False
+    tools = req.get("tools")
+    if not isinstance(tools, list) or len(tools) != len(_SNIFFER_TOOLS):
+        return False
+    names = set()
+    for tool in tools:
+        if not isinstance(tool, dict) or tool.get("type") != "function":
+            return False
+        function = tool.get("function")
+        if not isinstance(function, dict) or function.get("parameters") != _NO_ARGUMENTS:
+            return False
+        name = function.get("name")
+        if not isinstance(name, str) or name not in _SNIFFER_TOOLS:
+            return False
+        names.add(name)
+    return names == _SNIFFER_TOOLS
+
+
 def wants_subscription(project_id: int, capability: str, req: dict[str, Any],
                        models: tuple[str, ...] | None = None) -> bool:
     """True when this claimed chat job should go to a subscription before any API key: an
     untried model is listed for the lane (or, for a route queue, `models`: its leading
-    subscription steps). A job that pins an API `model` or sets `key_tier` keeps its own API path."""
-    if req.get("key_tier") or req.get("model"):
+    subscription steps). An API model pin keeps the API path. An explicit key tier does too,
+    except for the Sniffer read-tool handoff with a free API fallback."""
+    if req.get("model") or (req.get("key_tier") and not _sniffer_client_tools(
+            project_id, capability, req, models)):
         return False
     tried = subscription_chain.tried_models(req)
     if tried is None:
@@ -191,17 +222,22 @@ async def hand_off(row: DeepJobRow, project: ProjectRow, req: dict[str, Any],
                    notes: list[str] | None = None, *, models: tuple[str, ...] | None = None,
                    budgets: dict[str, int] | None = None,
                    proofs: subscription_chain.AccountProofs | None = None,
-                   queue_deadline_s: float | None = None) -> bool:
+                   queue_deadline_s: float | None = None,
+                   route: dict[str, Any] | None = None) -> bool:
     """Turn the claimed chat job into a subscription run in place, on the first listed model
     that can serve now (subscription_chain.choose). True when the job left the API path: handed
     off, or (chat:batch) deferred a few seconds because every usable subscription's lane share
     is full. False leaves the job to the normal API walk; why is logged and added to `notes`."""
+    native_tools = _sniffer_client_tools(project.id, row.capability, req, models)
     # A route queue passes its own subscription steps (in order) and each step's time budget.
     models = primary_models(project.id, row.capability) if models is None else models
+    if native_tools:
+        models = tuple(m for m in models if m.startswith("codex-sub/")
+                       and subscription_tools_accepted(m, project.id))
     tried = subscription_chain.tried_models(req) or frozenset()
     if not models:
         return False
-    if problem := subscription_chain.request_problem(req):
+    if problem := subscription_chain.request_problem(req, allow_client_tools=native_tools):
         return _skip(row, notes, problem)
     try:
         messages, attachments = subscription_messages(list(req.get("messages") or []))
@@ -211,6 +247,8 @@ async def hand_off(row: DeepJobRow, project: ProjectRow, req: dict[str, Any],
             "vision" in (subscription_model(m).capabilities if subscription_model(m) else ())
             for m in models):
         return _skip(row, notes, "image input, no vision")
+    if native_tools and attachments:
+        return _skip(row, notes, "Sniffer tools accept text input only")
     prompt = prompt_for_messages(messages, req.get("response_format"))
     if problem := subscription_prompt_problem(prompt):
         return _skip(row, notes, problem)
@@ -228,7 +266,7 @@ async def hand_off(row: DeepJobRow, project: ProjectRow, req: dict[str, Any],
         return _skip(row, notes, "; ".join(choice.skipped) or "no subscription listed")
     budget_s = (budgets or {}).get(choice.candidate.model_id)
     return await _move(row, project, req, choice.candidate, prompt, attachments, notes, budget_s,
-                       queue_deadline_s=queue_deadline_s)
+                       queue_deadline_s=queue_deadline_s, native_tools=native_tools, route=route)
 
 
 def _skip(row: DeepJobRow, notes: list[str] | None, reason: str) -> bool:
@@ -308,7 +346,8 @@ async def _fresh_run(s: Any, run_id: int, project_id: int, cand: Candidate) -> N
 
 async def _move(row: DeepJobRow, project: ProjectRow, req: dict[str, Any], cand: Candidate,
                 prompt: str, attachments: list[Any], notes: list[str] | None,
-                budget_s: int | None = None, *, queue_deadline_s: float | None = None) -> bool:
+                budget_s: int | None = None, *, queue_deadline_s: float | None = None,
+                native_tools: bool = False, route: dict[str, Any] | None = None) -> bool:
     wall, idle, deadline = _limits(row, budget_s)
     wait_s = queue_timeout_s(project.id, row.capability)
     if budget_s:
@@ -331,13 +370,17 @@ async def _move(row: DeepJobRow, project: ProjectRow, req: dict[str, Any], cand:
         "accept_paid_continuation_risk": False,
         "client_job": {"capability": row.capability, "provider": cand.provider,
                        "model": cand.model_id, "response_format": req.get("response_format"),
-                       "workflow": req.get("workflow"), "tools": [], "tool_choice": None,
+                       "workflow": req.get("workflow"),
+                       "tools": req["tools"] if native_tools else [],
+                       "tool_choice": req.get("tool_choice") if native_tools else None,
                        "terminal_tools": [], "no_shell": True, "subscription_first": True,
                        "queue_timeout_s": wait_s,
                        "fallback_capability": row.capability, "fallback_request": req},
     }
     if cand.worker_verified:
         request["client_job"]["worker_verified_model"] = True
+    if route:
+        request["client_job"]["route"] = route
     cap = max_concurrent(project.id, row.capability)
     async with get_session() as s:
         if s.bind.dialect.name == "postgresql":   # pragma: no cover — Postgres-only lock
@@ -446,12 +489,13 @@ def revert_to_api(job: DeepJobRow, client_job: dict[str, Any], outcome: str,
                   error: str | None, now: datetime) -> bool:
     """Called inside agent/runs.py's terminal-event transaction for a failed / timed-out
     subscription-first run: restore the original chat job and re-queue it for the API walk.
-    False when this job is not a subscription-first job, was cancelled or belongs to a disabled
-    project (the run then ends as usual)."""
+    A published tool call commits the job to its live subscription turn. A failed turn ends
+    there because the client may already have acted on that call."""
     original = client_job.get("fallback_request")
     lane = client_job.get("fallback_capability")
     if (not client_job.get("subscription_first") or not isinstance(original, dict) or not lane
             or job.cancel_requested      # a cancel stays a cancel
+            or (client_job.get("tools") and (job.result_meta or {}).get("client_tool_published"))
             or (error or "").startswith(PROJECT_DISABLED + ":")):
         return False                  # the run ends as usual
     job.capability = lane

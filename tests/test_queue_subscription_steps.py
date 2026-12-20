@@ -11,7 +11,8 @@ import pytest
 from sqlalchemy import select
 
 from aibroker.agent import policy
-from aibroker.agent.events import RunFailed
+from aibroker.agent.client_tools import clear_pending_call, publish_call, submit_result, take_result
+from aibroker.agent.events import ModelObserved, RunCompleted, RunFailed
 from aibroker.agent.runs import append_event
 from aibroker.config import get_settings
 from aibroker.db import get_session
@@ -61,13 +62,13 @@ def subscriptions(monkeypatch):
     monkeypatch.setattr(subscription_primary, "wake_worker", AsyncMock())
 
 
-async def _job(job_id: int, request=None):
+async def _job(job_id: int, request=None, capability="chat:smart"):
     async with get_session() as s:
         if await s.get(ProjectRow, PID) is None:
             s.add(ProjectRow(id=PID, name="office", project_key_hash="h", project_key_prefix="p",
                              allowed_scopes=["llm:chat", "llm:agent"]))
     async with get_session() as s:   # the project is committed first: Postgres enforces the foreign key
-        s.add(DeepJobRow(id=job_id, project_id=PID, capability="chat:smart", status="running",
+        s.add(DeepJobRow(id=job_id, project_id=PID, capability=capability, status="running",
                          retry_count=0, request=dict(request or REQ), started_at=datetime(2026, 12, 19, 13, 0)))
     async with get_session() as s:
         return await s.get(DeepJobRow, job_id), await s.get(ProjectRow, PID)
@@ -75,6 +76,69 @@ async def _job(job_id: int, request=None):
 
 MODELS = (CODEX, CLAUDE)
 BUDGETS = {CODEX: 20, CLAUDE: 15}
+
+
+def _sniffer_request(**overrides):
+    tools = [{"type": "function", "function": {"name": name, "parameters": {
+        "type": "object", "properties": {}, "required": [], "additionalProperties": False,
+    }}} for name in ("catalog_search", "catalog_coverage")]
+    return {**REQ, "queue": "agent.sniffer", "key_tier": "free", "tools": tools,
+            "tool_choice": "auto", **overrides}
+
+
+@pytest.mark.parametrize("success", [True, False])
+async def test_sniffer_subscription_turn_keeps_tools_and_no_shell(subscriptions, monkeypatch, success):
+    monkeypatch.setattr(get_settings(), "SNIFFER_SUBSCRIPTION_PROJECT_ID", PID)
+    monkeypatch.setattr(subscription_primary, "subscription_tools_accepted",
+                        lambda model, project: model == CODEX and project == PID)
+    request = _sniffer_request()
+    row, project = await _job(990971, request, "chat:sales")
+    assert subscription_primary.wants_subscription(PID, row.capability, request, MODELS)
+    route = {"queue": "agent.sniffer", "version": 3, "steps": [], "chosen": None}
+    assert await subscription_primary.hand_off(
+        row, project, request, models=(CLAUDE, CODEX), route=route)
+    async with get_session() as s:
+        job = await s.get(DeepJobRow, row.id)
+        assert job.capability == "agent:codex" and job.status == "pending"
+        client = job.request["client_job"]
+        assert client["tools"] == request["tools"] and client["tool_choice"] == "auto"
+        assert client["no_shell"] is True
+        assert client["fallback_request"]["key_tier"] == "free"
+        job.status = "running"
+    await publish_call(row.id, "call_1", "catalog_search", {})
+    if success:
+        assert await submit_result(row.id, PID, "call_1", True, "read result")
+        assert await take_result(row.id, "call_1") == (True, "read result", False)
+        await append_event(row.id, ModelObserved(
+            model="response-model", kind="response", source="test"))
+        await append_event(row.id, RunCompleted(final_text="answer"))
+    else:
+        await clear_pending_call(row.id)
+        await append_event(row.id, RunFailed(error_class="worker_error", message="test"))
+    async with get_session() as s:
+        job = await s.get(DeepJobRow, row.id)
+        assert job.result_meta["route"] == route
+        if success:
+            assert job.status == "done" and job.result_text == "answer"
+            assert job.result_meta["model_served"] == "response-model"
+            assert job.result_meta["finish_reason"] == "stop"
+        else:
+            assert job.status == "error"
+
+
+@pytest.mark.parametrize("override", [
+    {"queue": "agent.office"}, {"key_tier": "paid"}, {"tools": []},
+    {"tool_choice": "required"},
+    {"tools": [{"type": "function", "function": {"name": "catalog_search"}}]},
+])
+def test_sniffer_named_subscription_grant_is_exact(monkeypatch, override):
+    monkeypatch.setattr(get_settings(), "SNIFFER_SUBSCRIPTION_PROJECT_ID", PID)
+    request = _sniffer_request()
+    assert not subscription_primary.wants_subscription(PID + 1, "chat:sales", request, MODELS)
+    assert not subscription_primary.wants_subscription(PID, "chat:smart", request, MODELS)
+    assert not subscription_primary.wants_subscription(PID, "chat:sales", request, None)
+    assert not subscription_primary.wants_subscription(
+        PID, "chat:sales", _sniffer_request(**override), MODELS)
 
 
 async def test_the_first_subscription_step_runs_within_its_own_budget(subscriptions):

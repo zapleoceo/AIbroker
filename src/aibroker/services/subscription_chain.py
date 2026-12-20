@@ -107,9 +107,9 @@ def tried_models(req: dict[str, Any]) -> frozenset[str] | None:
     return None if req.get("subscription_tried") else frozenset()
 
 
-def request_problem(req: dict[str, Any]) -> str | None:
+def request_problem(req: dict[str, Any], *, allow_client_tools: bool = False) -> str | None:
     """Why the chat request cannot go to a subscription CLI at all (None: it can)."""
-    if req.get("tools"):
+    if req.get("tools") and not allow_client_tools:
         return "client tools stay on the API path"
     if any(not isinstance(m, dict) or m.get("role") not in SUBSCRIPTION_ROLES
            or m.get("tool_calls") or m.get("tool_call_id") for m in req.get("messages") or []):

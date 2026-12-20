@@ -259,6 +259,7 @@ services:
       AGENT_ALLOWED_PROJECT_IDS: ${AGENT_ALLOWED_PROJECT_IDS:-}
       # Subscription-first chat lanes (services/subscription_primary.py, JSON); empty = off
       SUBSCRIPTION_PRIMARY: ${SUBSCRIPTION_PRIMARY:-}
+      SNIFFER_SUBSCRIPTION_PROJECT_ID: ${SNIFFER_SUBSCRIPTION_PROJECT_ID:-0}
       # Read by that handoff only: it skips the subscription while the worker would refuse the run.
       AGENT_CODEX_PAID_CONTINUATION_VERIFIED_OFF: ${AGENT_CODEX_PAID_CONTINUATION_VERIFIED_OFF:-false}
       AGENT_FILES_IN_TABLE: ${AGENT_FILES_IN_TABLE:-false}   # migration 025 rollout flag (docs/deploy-ops.md)
