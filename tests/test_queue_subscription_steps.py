@@ -10,6 +10,7 @@ from unittest.mock import AsyncMock, patch
 import pytest
 from sqlalchemy import select
 
+from aibroker.agent import policy
 from aibroker.agent.events import RunFailed
 from aibroker.agent.runs import append_event
 from aibroker.config import get_settings
@@ -91,6 +92,27 @@ async def test_handoff_is_bounded_by_the_job_deadline(subscriptions):
     assert 0 < job.request["wall_timeout_s"] <= 6
     assert job.request["deadline_s"] <= 55
     assert 0 < job.request["client_job"]["queue_timeout_s"] <= 6
+
+
+async def test_discovered_subscription_handoff_keeps_exact_id_and_worker_proof_marker(
+    subscriptions, monkeypatch,
+):
+    discovered = "codex-sub/gpt-7.2-terra"
+    monkeypatch.setattr(policy, "policy_for", lambda _: policy.ProjectPolicy(
+        frozenset({"family:codex-sub/terra"}), frozenset({"owner"})))
+    monkeypatch.setattr(subscription_chain, "_account", AsyncMock(return_value="owner"))
+    row, project = await _job(990961)
+    assert await subscription_primary.hand_off(
+        row, project, dict(REQ), models=(discovered,), budgets={discovered: 10},
+        proofs={discovered: {"owner"}}, queue_deadline_s=45,
+    )
+    async with get_session() as s:
+        job = await s.get(DeepJobRow, row.id)
+    assert job.request["account_id"] == "owner"
+    assert job.request["client_job"]["worker_verified_model"] is True
+    assert job.request["client_job"]["model"] == discovered
+    assert job.request["client_job"]["no_shell"] is True
+    assert job.request["wall_timeout_s"] == 10
 
 
 async def test_exhausted_codex_goes_to_claude_then_to_the_api_steps(subscriptions):

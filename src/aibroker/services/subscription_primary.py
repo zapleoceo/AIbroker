@@ -190,6 +190,7 @@ def _note(notes: list[str] | None, reason: str) -> None:
 async def hand_off(row: DeepJobRow, project: ProjectRow, req: dict[str, Any],
                    notes: list[str] | None = None, *, models: tuple[str, ...] | None = None,
                    budgets: dict[str, int] | None = None,
+                   proofs: subscription_chain.AccountProofs | None = None,
                    queue_deadline_s: float | None = None) -> bool:
     """Turn the claimed chat job into a subscription run in place, on the first listed model
     that can serve now (subscription_chain.choose). True when the job left the API path: handed
@@ -219,7 +220,8 @@ async def hand_off(row: DeepJobRow, project: ProjectRow, req: dict[str, Any],
             return await _in_flight(s, project.id, capability) < max_concurrent(
                 project.id, row.capability)
 
-    choice = await subscription_chain.choose(project, models, tried, has_room)
+    choice = await (subscription_chain.choose(project, models, tried, has_room, proofs=proofs)
+                    if proofs else subscription_chain.choose(project, models, tried, has_room))
     if choice.candidate is None:
         if choice.lane_full and await _defer(row, project.id):
             return True
@@ -334,6 +336,8 @@ async def _move(row: DeepJobRow, project: ProjectRow, req: dict[str, Any], cand:
                        "queue_timeout_s": wait_s,
                        "fallback_capability": row.capability, "fallback_request": req},
     }
+    if cand.worker_verified:
+        request["client_job"]["worker_verified_model"] = True
     cap = max_concurrent(project.id, row.capability)
     async with get_session() as s:
         if s.bind.dialect.name == "postgresql":   # pragma: no cover — Postgres-only lock

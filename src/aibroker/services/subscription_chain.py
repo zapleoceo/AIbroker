@@ -15,15 +15,18 @@ from __future__ import annotations
 import functools
 import json
 import logging
+from collections.abc import Mapping, Set
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any
 
+from sqlalchemy import select
+
 from aibroker.agent.accounts import pick_account, quota_resets
 from aibroker.agent.billing import paid_continuation_refusal
 from aibroker.agent.constants import AGENT_SCOPE, project_allowed
-from aibroker.agent.login_status import LOGGED_OUT, verdict
-from aibroker.agent.policy import policy_for, policy_violation
+from aibroker.agent.login_status import LOGGED_OUT, current_model_proof, verdict
+from aibroker.agent.policy import ProjectPolicy, policy_for, policy_violation, worker_model_allowed
 from aibroker.agent.subscription_job import response_format_problem
 from aibroker.config import get_settings
 from aibroker.db.engine import get_session
@@ -42,6 +45,7 @@ log = logging.getLogger(__name__)
 
 CODEX_ACCOUNT = "owner"          # Codex has a single login
 BATCH_LANE = "chat:batch"
+AccountProofs = Mapping[str, Set[str]]
 
 
 @dataclass(frozen=True)
@@ -51,6 +55,7 @@ class Candidate:
     provider: str                # codex-sub / claude-sub
     capability: str              # agent:codex / agent:claude
     account_id: str
+    worker_verified: bool = False
 
     @property
     def cli_model(self) -> str:
@@ -112,13 +117,13 @@ def request_problem(req: dict[str, Any]) -> str | None:
     return response_format_problem(req.get("response_format"))
 
 
-def _route_problem(project: ProjectRow, model_id: str) -> str | None:
-    spec = subscription_model(model_id)
-    if spec is None or spec.provider not in PROVIDERS:
+def _route_problem(project: ProjectRow, model_id: str, *, worker_verified: bool = False) -> str | None:
+    provider = model_id.partition("/")[0]
+    if provider not in PROVIDERS or (not worker_verified and subscription_model(model_id) is None):
         return "not a subscription model"
-    if spec.provider == "codex-sub" and not get_settings().AGENT_SUBSCRIPTION_CODEX_ENABLED:
+    if provider == "codex-sub" and not get_settings().AGENT_SUBSCRIPTION_CODEX_ENABLED:
         return "codex subscription route is not enabled"
-    if not subscription_model_verified(model_id):
+    if not worker_verified and not subscription_model_verified(model_id):
         return "not verified"
     if AGENT_SCOPE not in (project.allowed_scopes or []) or not project_allowed(project.id):
         return "project may not use agent runs"
@@ -138,23 +143,59 @@ def _billing_gate(provider: str) -> str | None:
     return None
 
 
-def route_configured(project: ProjectRow, model_id: str) -> bool:
+def route_configured(project: ProjectRow, model_id: str, accounts_proven: Set[str] = frozenset()) -> bool:
     """Can this project's configuration use the subscription, ignoring current quota and load?"""
-    if _route_problem(project, model_id):
+    worker_verified = bool(accounts_proven)
+    if _route_problem(project, model_id, worker_verified=worker_verified):
         return False
-    spec = subscription_model(model_id)
-    if spec is None or _billing_gate(spec.provider):
+    provider = model_id.partition("/")[0]
+    if _billing_gate(provider):
         return False
-    capability = PROVIDERS[spec.provider]
+    capability = PROVIDERS[provider]
     policy = policy_for(project.id)
-    accounts = ((CODEX_ACCOUNT,) if spec.provider == "codex-sub" else
+    accounts = ((CODEX_ACCOUNT,) if provider == "codex-sub" else
                 policy.ordered_accounts(capability) if policy else ())
-    cli_model = model_id.partition("/")[2]
-    return any(not policy_violation(project.id, cli_model, account, capability)
-               for account in accounts)
+    return any(_policy_allows(project.id, model_id, account, worker_verified)
+               for account in accounts if not worker_verified or account in accounts_proven)
 
 
-def _follow_latest(project: ProjectRow, pin: str, tried: frozenset[str]) -> str:
+def _policy_allows(project_id: int, model_id: str, account: str, worker_verified: bool) -> bool:
+    if worker_verified:
+        return worker_model_allowed(project_id, model_id, account)
+    provider, _, cli_model = model_id.partition("/")
+    return not policy_violation(project_id, cli_model, account, PROVIDERS[provider])
+
+
+async def queue_model_proofs(project: ProjectRow, steps: list[QueueStep]) -> AccountProofs:
+    """Read current proofs for the actual account, only for opted-in, permitted families."""
+    policy = policy_for(project.id)
+    if not isinstance(policy, ProjectPolicy):
+        return {}
+    families = {family[0] for step in steps if step.follow_latest and step.model
+                and policy.allows_family(step.model) and not _billing_gate(step.provider)
+                and (family := subscription_family(step.model))}
+    if not families:
+        return {}
+    providers = {family.split(":", 1)[1].split("/", 1)[0] for family in families}
+    now = datetime.now(UTC).replace(tzinfo=None)
+    try:
+        async with get_session() as db:
+            rows = (await db.scalars(select(AgentLoginStatusRow).where(
+                AgentLoginStatusRow.provider.in_(providers),
+                AgentLoginStatusRow.account_id.in_(policy.accounts)))).all()
+    except Exception:  # noqa: BLE001 - a discovery outage leaves ordinary pins available
+        log.warning("subscription model proofs unavailable for project %d", project.id)
+        return {}
+    result: dict[str, set[str]] = {}
+    fixed = {step.model for step in steps if not step.follow_latest}
+    for row in rows:
+        if ((model := current_model_proof(row, now)) and (family := subscription_family(model))
+                and family[0] in families and model not in fixed and not subscription_model_verified(model)):
+            result.setdefault(model, set()).add(row.account_id)
+    return result
+
+
+def _follow_latest(project: ProjectRow, pin: str, tried: frozenset[str], proofs: AccountProofs) -> str:
     family = subscription_family(pin)
     if family is None:
         return pin
@@ -165,14 +206,15 @@ def _follow_latest(project: ProjectRow, pin: str, tried: frozenset[str]) -> str:
                   if (entry := subscription_family(model)) and entry[0] == token), None)
     if prior is not None:
         return prior
-    newer = [(entry[1], model) for model in verified_subscription_ids()
+    newer = [(entry[1], model) for model in verified_subscription_ids() | proofs.keys()
              if (entry := subscription_family(model)) and entry[0] == token and entry[1] > baseline]
     return next((model for _, model in sorted(newer, reverse=True)
-                 if route_configured(project, model)), pin)
+                 if route_configured(project, model, proofs.get(model, frozenset()))), pin)
 
 
 def queue_subscription_routes(
     project: ProjectRow, steps: list[QueueStep], tried: frozenset[str],
+    proofs: AccountProofs | None = None,
 ) -> tuple[tuple[str, ...], dict[str, int]]:
     """Resolve opted-in steps to exact verified pins, retaining a budget per step."""
     models: list[str] = []
@@ -180,19 +222,21 @@ def queue_subscription_routes(
     for step in steps:
         if step.model is None:
             continue
-        pin = _follow_latest(project, step.model, tried) if step.follow_latest else step.model
+        pin = _follow_latest(project, step.model, tried, proofs or {}) if step.follow_latest else step.model
         models.append(pin)
         budgets[pin] = max(1, -(-step.timeout_ms // 1000))
     return tuple(models), budgets
 
 
-async def _account(project_id: int, provider: str) -> str | None:
+async def _account(project_id: int, provider: str, accounts_proven: Set[str] = frozenset()) -> str | None:
     """The account a new run of this provider would use (Claude rotates logins by load and pause)."""
     capability = PROVIDERS[provider]
     if provider == "codex-sub":
-        return CODEX_ACCOUNT
+        return CODEX_ACCOUNT if not accounts_proven or CODEX_ACCOUNT in accounts_proven else None
     policy = policy_for(project_id)
     candidates = policy.ordered_accounts(capability) if policy is not None else ()
+    if accounts_proven:
+        candidates = tuple(account for account in candidates if account in accounts_proven)
     return await pick_account(tuple(candidates), capability) if candidates else None
 
 
@@ -217,7 +261,7 @@ async def account_block(provider: str, account: str) -> str | None:
 
 
 async def choose(project: ProjectRow, models: tuple[str, ...], tried: frozenset[str],
-                 has_room: Any) -> Choice:
+                 has_room: Any, *, proofs: AccountProofs | None = None) -> Choice:
     """The first model of `models` that can take the job now. `has_room(capability)` is an async
     predicate for the project's lane share on that agent capability."""
     choice = Choice()
@@ -225,19 +269,22 @@ async def choose(project: ProjectRow, models: tuple[str, ...], tried: frozenset[
         if model_id in tried:
             choice.skipped.append(f"{model_id}: already tried")
             continue
-        if problem := _route_problem(project, model_id):
+        accounts_proven = (proofs or {}).get(model_id, frozenset())
+        worker_verified = bool(accounts_proven)
+        if problem := _route_problem(project, model_id, worker_verified=worker_verified):
             choice.skipped.append(f"{model_id}: {problem}")
             continue
-        spec = subscription_model(model_id)
-        account = await _account(project.id, spec.provider)
+        provider = model_id.partition("/")[0]
+        account = await (_account(project.id, provider, accounts_proven) if worker_verified
+                         else _account(project.id, provider))
         if account is None:
             choice.skipped.append(f"{model_id}: no account in the project policy")
             continue
-        candidate = Candidate(model_id, spec.provider, PROVIDERS[spec.provider], account)
-        if policy_violation(project.id, candidate.cli_model, account, candidate.capability):
+        candidate = Candidate(model_id, provider, PROVIDERS[provider], account, worker_verified)
+        if not _policy_allows(project.id, model_id, account, worker_verified):
             choice.skipped.append(f"{model_id}: agent policy forbids the model")
             continue
-        if problem := await account_block(spec.provider, account):
+        if problem := await account_block(provider, account):
             choice.skipped.append(f"{model_id}: {problem}")
             continue
         if not await has_room(candidate.capability):

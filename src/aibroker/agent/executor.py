@@ -31,7 +31,8 @@ from aibroker.agent.codex_refresh_proof import RefreshProof
 from aibroker.agent.constants import project_allowed
 from aibroker.agent.images import collect_out_images
 from aibroker.agent.lock import Lease, StaleLease, check_fence, run_ownership, session_lock
-from aibroker.agent.policy import policy_violation
+from aibroker.agent.login_status import current_model_proof
+from aibroker.agent.policy import policy_violation, worker_model_allowed
 from aibroker.agent.project_access import refresh_access
 from aibroker.agent.registry import make_adapter
 from aibroker.agent.runs import (
@@ -45,7 +46,7 @@ from aibroker.agent.runs import (
 from aibroker.agent.workspace import cleanup_workspace, collect_files, create_workspace
 from aibroker.config import get_settings
 from aibroker.db import get_session
-from aibroker.db.models import AgentRunRow, DeepJobRow, ProjectRow
+from aibroker.db.models import AgentLoginStatusRow, AgentRunRow, DeepJobRow, ProjectRow
 from aibroker.providers.subscriptions import (
     PROVIDERS,
     subscription_tools_accepted,
@@ -133,6 +134,34 @@ def _access_problem(run: AgentRunRow) -> tuple[str, str] | None:
     return None
 
 
+async def _worker_model_problem(run: AgentRunRow, req: dict[str, Any]) -> tuple[str, str] | None:
+    """Recheck the same exact account proof before a queued discovery handoff can start."""
+    client = req.get("client_job") or {}
+    provider = client.get("provider")
+    model = f"{provider}/{run.model}"
+    reason = ("discovered_model_unverified", "the worker no longer has current proof for this model")
+    if (not isinstance(provider, str) or PROVIDERS.get(provider) != run.capability
+            or not run.model or client.get("model") != model
+            or client.get("subscription_first") is not True or client.get("no_shell") is not True
+            or client.get("tools") or req.get("allowed_tools") or req.get("attachments")
+            or run.resume_session_id or not project_allowed(run.project_id)
+            or not worker_model_allowed(run.project_id, model, run.account_id)):
+        return reason
+    try:
+        async with get_session() as db:
+            login = await db.get(AgentLoginStatusRow, (provider, run.account_id))
+    except Exception:  # noqa: BLE001 - an unconfirmed proof cannot authorize inference
+        log.warning("worker model proof unavailable for run %d", run.run_id)
+        return reason
+    return None if login is not None and current_model_proof(login, _now()) == model else reason
+
+
+async def _request_access_problem(run: AgentRunRow, req: dict[str, Any]) -> tuple[str, str] | None:
+    if (req.get("client_job") or {}).get("worker_verified_model") is True:
+        return await _worker_model_problem(run, req)
+    return _access_problem(run)
+
+
 async def _end_disabled(run: AgentRunRow, job: DeepJobRow, lease: Lease | None = None) -> str:
     """The project was deactivated: end the claimed run before its CLI starts."""
     await end_disabled_run(run.run_id, run.project_id, lease=lease,
@@ -163,7 +192,7 @@ async def execute_run(run_id: int, cfg: ExecConfig) -> str | None:
         return await _finish(run_id, ev.RunFailed(
             error_class="route_disabled", message="client tools are not verified"), {})
     totals: dict[str, int | None] = {}
-    problem = _access_problem(run)          # access removed while the run was queued
+    problem = await _request_access_problem(run, req)    # access removed while queued
     if problem is not None:
         # The dashboard snapshot can be REFRESH_S old (a box ticked a moment ago): confirm against
         # the database before a terminal failure.
@@ -171,7 +200,7 @@ async def execute_run(run_id: int, cfg: ExecConfig) -> str | None:
             await refresh_access()
         except Exception:  # noqa: BLE001 - decide on the snapshot we have
             log.exception("agent access refresh failed before refusing run %s", run_id)
-        problem = _access_problem(run)
+        problem = await _request_access_problem(run, req)
     if problem is not None:
         return await _finish(run_id, ev.RunFailed(error_class=problem[0], message=problem[1]), totals)
     if _now() >= job.created_at + timedelta(seconds=float(req.get("deadline_s", 21600))):
@@ -448,6 +477,10 @@ async def _drive_held_gate(run: AgentRunRow, job: DeepJobRow, adapter: AgentCLI,
         # again: the auth-gate wait may have outlived the check in execute_run
         if is_disabled(project):
             return await _end_disabled(run, job, lease)
+        if ((req.get("client_job") or {}).get("worker_verified_model") is True
+                and (problem := await _worker_model_problem(run, req))):
+            return await _finish(run_id, ev.RunFailed(error_class=problem[0], message=problem[1]),
+                                 totals, mode, lease)
         await append_event(run_id, ev.BillingAttested(
             auth_method=auth.auth_method, api_provider=auth.api_provider,
             paid_continuation_verified_off=verified_off,

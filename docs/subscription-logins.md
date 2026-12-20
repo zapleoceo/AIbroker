@@ -275,6 +275,27 @@ While the Claude flag is false, Claude discovery never attempts a model call.
 `current_model_proof` accepts a current login's fresh evidence for up to 36 hours.
 The Subscriptions page shows the verified exact model. A failed refresh leaves earlier
 evidence usable until expiry, subject to a recent login report and the discovered model
-remaining in the latest successful list. A changed login discards prior evidence. This
-phase leaves queues on their configured verified pins; the next integration must use
-the proof for the same account and the explicitly selected family.
+remaining in the latest successful list. A changed login discards prior evidence.
+
+`queue_model_proofs` reads current proof for the account a queue can use. For subscribed
+Terra and Haiku, `follow_latest` chooses the highest verified version above the fallback pin
+in the same family. `allows_family` and `worker_model_allowed` require the corresponding
+explicit project family and account grants. Exact steps and direct calls use configured
+pins. The worker rechecks the proof and billing before a discovered model can serve a
+queue turn. Without current proof, the resolver can still use its configured verified pins.
+
+### Enabling Terra on the Office queue
+
+1. After the release and migration, enable discovery on the existing Codex worker while the
+   active queue still uses its pinned version. Read Subscriptions and verify the `codex-sub/owner`
+   row shows a recent Terra result. The read-only queue readiness endpoint and Office
+   queue statistics can be checked without any user data or billable API calls.
+2. Check the Office project's existing policy has `family:codex-sub/terra` and the proven
+   account. Create a draft under `/management/queues/agent.office/versions` using the active
+   version's settings, with `follow_latest: true` on the Terra step. Keep its verified pin,
+   Gemini free fallback, the deadlines and the other queue settings. Validate the draft with
+   the version's `check` endpoint and activate it once the worker's proof is visible.
+3. Check the active version and the next ordinary Office dispatch's resolved model and billing
+   in the job evidence. The prior queue version is the rollback target if readiness, normal
+   dispatch or the configured free fallback regresses. Claude remains eligible only while
+   its own billing guards and explicit Haiku and account grants pass.
