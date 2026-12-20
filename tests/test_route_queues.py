@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import time
 from datetime import UTC, datetime
 from types import SimpleNamespace
@@ -364,6 +365,7 @@ async def test_http_submit_on_queue_stores_it_and_poll_returns_route():
 async def test_queue_readiness_checks_project_and_subscription_without_starting_jobs(monkeypatch):
     from fastapi.testclient import TestClient
 
+    from aibroker.config import get_settings
     from aibroker.db.models import DeepJobRow
     from aibroker.main import app
     from aibroker.routes import proxy
@@ -371,15 +373,20 @@ async def test_queue_readiness_checks_project_and_subscription_without_starting_
     from tests.test_routes_proxy import _make_project
 
     steps = [{"provider": "codex-sub", "model": "codex-sub/gpt-6.2-astra", "timeout_ms": 15000},
-             {"provider": "gemini", "tier": "free", "timeout_ms": 15000}]
-    await _store("agent.office", steps, deadline_ms=30000)
+             {"provider": "claude-sub", "model": "claude-sub/claude-sonnet-5-5", "timeout_ms": 10000},
+             {"provider": "gemini", "tier": "free", "timeout_ms": 10000}]
+    await _store("agent.office", steps, deadline_ms=35000)
     await _store("agent.api", [{"provider": "gemini", "timeout_ms": 1000}])
     client = TestClient(app)
     key, _ = await _make_project(["llm:chat", "llm:agent"])
     headers = {"X-Project-Key": key}
     path = "/v1/queues/agent.office/readiness?require_subscription=true"
+    settings = get_settings()
 
     assert client.get(path).status_code == 401
+    monkeypatch.setattr(settings, "ROUTE_QUEUES_ENABLED", False)
+    assert client.get(path, headers=headers).json()["reason"] == "queues_off"
+    monkeypatch.setattr(settings, "ROUTE_QUEUES_ENABLED", True)
     assert client.get("/v1/queues/unknown/readiness", headers=headers).json()["reason"] == "queue_inactive"
     assert client.get("/v1/queues/agent.api/readiness?require_subscription=true", headers=headers).json() == {
         "ready": False, "reason": "subscription_required", "queue": "agent.api", "version": 1,
@@ -387,12 +394,29 @@ async def test_queue_readiness_checks_project_and_subscription_without_starting_
     monkeypatch.setattr(proxy, "project_allowed", lambda _: False)
     assert client.get(path, headers=headers).json()["reason"] == "subscription_project_not_allowed"
     monkeypatch.setattr(proxy, "project_allowed", lambda _: True)
-    monkeypatch.setattr(subscription_chain, "route_configured", lambda *_: False)
+    monkeypatch.setattr(subscription_chain, "project_allowed", lambda _: True)
+    monkeypatch.setattr(settings, "AGENT_SUBSCRIPTION_VERIFIED_MODELS", json.dumps({
+        "codex-sub": ["gpt-6.2-astra"], "claude-sub": ["claude-sonnet-5-5"],
+    }))
+    monkeypatch.setattr(subscription_chain, "policy_for", lambda _: None)
+    monkeypatch.setattr(subscription_chain, "policy_violation", lambda *_: None)
+    monkeypatch.setattr(settings, "AGENT_SUBSCRIPTION_CODEX_ENABLED", False)
     assert client.get(path, headers=headers).json()["reason"] == "subscription_not_configured"
-    monkeypatch.setattr(subscription_chain, "route_configured", lambda *_: True)
+    monkeypatch.setattr(settings, "AGENT_SUBSCRIPTION_CODEX_ENABLED", True)
+    monkeypatch.setattr(settings, "AGENT_CODEX_PAID_CONTINUATION_VERIFIED_OFF", True)
+    monkeypatch.setattr(settings, "AGENT_PAID_CONTINUATION_VERIFIED_OFF", True)
+    assert client.get(path, headers=headers).json()["reason"] == "subscription_not_configured"
+    monkeypatch.setattr(subscription_chain, "policy_for",
+                        lambda _: SimpleNamespace(ordered_accounts=lambda _: ("fixture-claude",)))
     assert client.get(path, headers=headers).json() == {
         "ready": True, "reason": "ready", "queue": "agent.office", "version": 1,
     }
+
+    async def db_unavailable(*args, **kwargs):
+        raise route_queues.QueueUnavailable("fixture")
+
+    monkeypatch.setattr(route_queues, "resolve", db_unavailable)
+    assert client.get(path, headers=headers).status_code == 503
     async with get_session() as db:
         assert not (await db.execute(select(DeepJobRow.id))).first()
 
