@@ -44,6 +44,7 @@ from aibroker.services.request_cap import admit_keyed_request
 # accumulates. Bounded by the route's own _MAX_AUDIO_BYTES.
 AUDIO_FIELD = "audio_b64"
 VIDEO_MCP_WORKFLOW = "mcp-video"
+VIDEO_ROUTE_FIELD = "video_route"
 
 log = logging.getLogger(__name__)
 
@@ -86,6 +87,13 @@ def payload_hash(project_id: int, capability: str, request: dict[str, Any]) -> s
     canonical = json.dumps(_without_null_message_fields(request), sort_keys=True,
                            separators=(",", ":"))
     return hashlib.md5(f"{project_id}:{capability}:{canonical}".encode()).hexdigest()
+
+
+def keyed_payload_hash(project_id: int, capability: str, request: dict[str, Any]) -> str:
+    """The stable identity of a confirmed media request within its project and lane."""
+    canonical = json.dumps([f"{capability}-keyed-v1", project_id, request],
+                           sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(canonical.encode()).hexdigest()[:32]
 
 
 PRIORITY_INTERACTIVE = 0
@@ -286,6 +294,7 @@ async def submit_job_ex(
     idempotency_key: str | None = None,
     priority: int = PRIORITY_BATCH,
     keyed_admission: bool = False,
+    idempotency_payload: dict[str, Any] | None = None,
     charge_request: bool = False,
 ) -> SubmitOutcome:
     """ENQUEUE a job for any chat `capability` and return its id immediately.
@@ -305,6 +314,9 @@ async def submit_job_ex(
     since the queue's JSONB column can't hold raw bytes. It also participates
     in the dedup hash, so two different voice notes are never deduped into one.
 
+    A named media route can supply its normalized client payload separately for
+    idempotency, so a retry keeps the job originally admitted and its pinned route.
+
     Submit no longer runs the call — it only inserts a `pending` row. The
     dispatcher loop (services/job_queue.py) claims and drains pending rows with
     bounded concurrency. This is what makes the queue survive a worker restart
@@ -315,13 +327,11 @@ async def submit_job_ex(
                             workflow=workflow, extra=extra)
     if keyed_admission and (not idempotency_key or capability not in {"speech", "transcription", "video"}):
         raise ValueError("Keyed admission requires an idempotent typed media request")
-    phash = (
-        hashlib.sha256(
-            json.dumps([f"{capability}-keyed-v1", project.id, request],
-                       sort_keys=True, separators=(",", ":")).encode()
-        ).hexdigest()[:32]
-        if keyed_admission else payload_hash(project.id, capability, request)
-    )
+    if idempotency_payload is not None and not keyed_admission:
+        raise ValueError("An alternate idempotency payload requires keyed admission")
+    phash = (keyed_payload_hash(
+        project.id, capability, request if idempotency_payload is None else idempotency_payload
+    ) if keyed_admission else payload_hash(project.id, capability, request))
     charge = keyed_admission or (charge_request and project.total_request_cap is not None)
     if idempotency_key:
         existing = await replayed_job_id(project.id, idempotency_key, phash)
@@ -454,7 +464,7 @@ async def _finish(
 
 class JobView(NamedTuple):
     """The slice of a deep_jobs row the poll routes read. `request` holds ONLY the
-    keys they use (`model`, `account_id`, `client_job`) — never the prompt or the
+    keys they use (including the model and route snapshot) — never the prompt or the
     base64 audio that make the full JSONB up to ~80 KB and more."""
     id: int
     project_id: int
@@ -474,7 +484,7 @@ class JobView(NamedTuple):
     request: dict[str, Any]
 
 
-_POLL_REQUEST_KEYS = ("model", "account_id", "client_job")
+_POLL_REQUEST_KEYS = ("model", "account_id", "client_job", VIDEO_ROUTE_FIELD)
 
 
 async def get_jobs(job_ids: list[int], project_id: int, *,

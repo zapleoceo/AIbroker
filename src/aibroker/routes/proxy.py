@@ -28,7 +28,7 @@ from fastapi import (
 )
 from fastapi.encoders import jsonable_encoder
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel, Field, field_validator, model_validator
+from pydantic import BaseModel, Field, StrictBool, field_validator, model_validator
 
 from aibroker.agent.accounts import pick_account
 from aibroker.agent.auth_health import codex_auth_available
@@ -97,10 +97,12 @@ from aibroker.services.deep_jobs import (
     AUDIO_FIELD,
     PRIORITY_BATCH,
     VIDEO_MCP_WORKFLOW,
+    VIDEO_ROUTE_FIELD,
     IdempotencyConflict,
     build_request,
     get_job,
     get_jobs,
+    keyed_payload_hash,
     next_poll_after_s,
     payload_hash,
     priority_name,
@@ -123,7 +125,7 @@ from aibroker.services.project_usage import Bucket, default_range, project_usage
 from aibroker.services.request_cap import RequestCapExhausted, admit_request
 from aibroker.services.speech_service import SpeechFailed, run_speech
 from aibroker.services.tool_contract import ToolDefinition, tool_model_provider, validate_choice
-from aibroker.services.video_service import VIDEO_FIELD, video_job_payload
+from aibroker.services.video_service import VIDEO_FIELD, video_job_payload, video_route_meta
 from aibroker.services.vision_payload import inline_image_problem, inline_media_problem
 from aibroker.services.vivix_jobs import VivixDisabled
 from aibroker.services.vivix_jobs import submit as submit_vivix
@@ -701,8 +703,8 @@ class DeepJobResponse(BaseModel):
     finish_reason: str | None = None
     refusal: str | None = None
     route: dict[str, Any] | None = Field(
-        None, description="chat jobs: {queue, version, steps: [{provider, model, ms, outcome}], "
-                          "chosen} — the route queue that ran and every step tried")
+        None, description="route queue name, version and execution result. Named video jobs "
+                          "report the route pinned at admission, with the chosen step after completion")
     files: list[dict[str, Any]] | None = None
     video_base64: str | None = Field(
         None, description="video jobs only: the finished clip (base64); `text` stays null")
@@ -852,6 +854,7 @@ def _job_response(row: Any, files: Any = _SYNC_FILES) -> DeepJobResponse:
                        or (request.get("client_job") or {}).get("model") or request.get("model"))
     # Subscription runs only: the account is chosen at creation and never changes.
     account_id = request.get("account_id") if request.get("client_job") else None
+    named_video_route = video_route_meta(request.get(VIDEO_ROUTE_FIELD))
     now = datetime.now(UTC).replace(tzinfo=None)
     queued_ms, run_ms = job_timing(getattr(row, "created_at", None), meta.get("first_started_at"),
                                    getattr(row, "started_at", None),
@@ -866,12 +869,12 @@ def _job_response(row: Any, files: Any = _SYNC_FILES) -> DeepJobResponse:
         return DeepJobResponse(job_id=row.id, status="error", error=row.error_message,
                                requested_model=requested_model, account_id=account_id,
                                evidence=_job_evidence(row.result_meta or {}, request, "failed"),
-                               route=meta.get("route"), **tags)
+                               route=meta.get("route") or named_video_route, **tags)
     if row.status == "cancelled":
         return DeepJobResponse(job_id=row.id, status="cancelled",
                                requested_model=requested_model, account_id=account_id,
                                evidence=_job_evidence(row.result_meta or {}, request, "cancelled"),
-                               **tags)
+                               route=named_video_route, **tags)
     if row.status != "done":
         pending_tool = (row.result_meta or {}).get("client_tool") or {}
         call = None
@@ -883,7 +886,7 @@ def _job_response(row: Any, files: Any = _SYNC_FILES) -> DeepJobResponse:
                                           meta.get("pending_reason"), call is not None, now)
         return DeepJobResponse(
             job_id=row.id, status="pending", pending_reason=reason, retry_at=retry_at,
-            requested_model=requested_model, account_id=account_id,
+            requested_model=requested_model, account_id=account_id, route=named_video_route,
             evidence=_job_evidence(row.result_meta or {}, request, str(row.status)),
             cancel_requested=True if getattr(row, "cancel_requested", False) else None, **tags,
             poll_after_s=next_poll_after_s(row.created_at) if call is None else None,
@@ -914,7 +917,7 @@ def _job_response(row: Any, files: Any = _SYNC_FILES) -> DeepJobResponse:
         vision_type=meta.get("vision_type"),
         vision_format=meta.get("vision_format"),
         tool_calls=meta.get("tool_calls"), finish_reason=meta.get("finish_reason"),
-        refusal=meta.get("refusal"), route=meta.get("route"),
+        refusal=meta.get("refusal"), route=meta.get("route") or named_video_route,
         files=live_files(meta.get("files")) if files is _SYNC_FILES else files,
         **tags,
     )
@@ -1133,6 +1136,8 @@ async def _queue_capability(name: str, capability: str | None, model: str | None
     if capability is not None and capability != version.capability:
         raise HTTPException(400, f"queue {name!r} serves {version.capability}, "
                                  f"not capability={capability}")
+    if version.capability == "video":
+        raise HTTPException(400, "Use POST /v1/video/jobs?queue=... for a video queue")
     if model:
         raise HTTPException(400, "model and queue are exclusive: the queue chooses the models")
     return version.capability
@@ -1158,7 +1163,8 @@ async def queue_readiness(
         queue = await route_queues.resolve(name, fresh=True)
     except route_queues.QueueUnavailable as e:
         raise HTTPException(503, "Could not read route queue") from e
-    if queue is None:
+    if queue is None or (queue.capability == "video"
+                         and queue.owner_project_id not in (None, ctx.project.id)):
         return QueueReadiness(queue=name, reason="queue_inactive")
     _require_capability_scope(ctx, scope_for(queue.capability))  # type: ignore[arg-type]
     steps = [step for step in queue.steps if step.provider in SUBSCRIPTION_PROVIDERS]
@@ -1514,6 +1520,8 @@ class VideoJobRequest(BaseModel):
     workflow: str | None = None
     # docs/api.md "Key tier": video runs on paid keys only, so "free" is rejected.
     key_tier: KeyTier = "auto"
+    confirm_paid_generation: StrictBool | None = Field(
+        None, description="Required true for a new paid clip on a named video queue")
 
     @field_validator("key_tier")
     @classmethod
@@ -1548,15 +1556,20 @@ async def video_submit(
     response: Response,
     ctx: ProjectCtx = Depends(require_project),
     idempotency_key: str | None = Header(None, alias="Idempotency-Key"),
+    queue: Annotated[str | None, Query(pattern=NAME_RE.pattern)] = None,
 ) -> JobSubmitResponse:
     """Prompt (+ optional reference image) → short video clip, ASYNC ONLY: returns a
     job_id at once, poll GET /v1/jobs/{id}; a finished job carries `video_base64`.
 
     Gemini Omni Flash on paid keys carrying `llm:video`. A generation takes tens of
     seconds to minutes, so there is no synchronous variant. A refused prompt ends
-    the job in `error` without retries; each finished clip is billed."""
+    the job in `error` without retries; each finished clip is billed.
+    A named video queue pins its model and version at admission. Confirm each new
+    paid clip explicitly using confirm_paid_generation and an Idempotency-Key."""
     _require_capability_scope(ctx, scope_for("video"))
     if isinstance(body, VivixJobRequest):
+        if queue is not None:
+            raise HTTPException(400, "Named video queues serve Gemini clips")
         if not idempotency_key:
             raise HTTPException(400, "Vivix requires Idempotency-Key")
         try:
@@ -1572,7 +1585,8 @@ async def video_submit(
         return JobSubmitResponse(job_id=job_id, poll_url=f"/v1/jobs/{job_id}", poll_after_s=10)
     if body.workflow == VIDEO_MCP_WORKFLOW:
         raise HTTPException(400, "Workflow reserved for video MCP")
-    job_id = await submit_video_clip(body, ctx, idempotency_key, response)
+    job_id = (await _submit_named_video(body, ctx, queue, idempotency_key, response)
+              if queue is not None else await submit_video_clip(body, ctx, idempotency_key, response))
     response.headers[REQUEST_ID_HEADER] = job_request_id(job_id)
     return JobSubmitResponse(job_id=job_id, poll_url=f"/v1/jobs/{job_id}", poll_after_s=10)
 
@@ -1590,40 +1604,91 @@ async def submit_video_clip(body: VideoJobRequest, ctx: ProjectCtx, idempotency_
         if body.duration_s < 5 or body.resolution not in (None, "480p", "768p"):
             raise HTTPException(422, "HeyGen video requires 5–15 seconds and 480p/768p")
         model = model or HEYGEN_MODEL
-    elif body.resolution not in (None, "360p", "720p") or body.aspect_ratio == "1:1":
-        raise HTTPException(422, "Gemini video requires 360p/720p and 9:16 or 16:9")
     _validate_pin(model, "video", [body.provider])
+    payload = video_job_payload(_video_request(body))
+    if idempotency_key is not None:
+        _validate_video_key(idempotency_key)
+        return await _enqueue_keyed_video(ctx, payload, model, body.workflow, idempotency_key, response)
+    return await submit_job(
+        project=ctx.project, capability="video", messages=[], model=model,
+        max_tokens=0, temperature=0.0, response_format=None, workflow=body.workflow,
+        extra={VIDEO_FIELD: payload}, charge_request=True,
+    )
+
+
+def _video_request(body: VideoJobRequest) -> VideoRequest:
+    if body.provider == "gemini" and (
+            body.resolution not in (None, "360p", "720p") or body.aspect_ratio == "1:1"):
+        raise HTTPException(422, "Gemini video requires 360p/720p and 9:16 or 16:9")
     try:
         image = body.reference_image()
     except ValueError as e:
-        raise HTTPException(status.HTTP_400_BAD_REQUEST, str(e)) from e
-    request = VideoRequest(
+        raise HTTPException(400, str(e)) from e
+    return VideoRequest(
         prompt=body.prompt, duration_s=body.duration_s, aspect_ratio=body.aspect_ratio,
         resolution=body.resolution or ("768p" if body.provider == "heygen" else "720p"),
         image=image, image_mime=body.image_mime if image else None, provider=body.provider)
-    if idempotency_key is not None:
-        try:
-            check_token(idempotency_key, "Idempotency-Key")
-        except ValueError as exc:
-            raise HTTPException(400, "Invalid Idempotency-Key") from exc
-        try:
-            outcome = await submit_job_ex(
-                project=ctx.project, capability="video", messages=[], model=model,
-                max_tokens=0, temperature=0.0, response_format=None, workflow=body.workflow,
-                extra={VIDEO_FIELD: video_job_payload(request)},
-                idempotency_key=idempotency_key, keyed_admission=True,
-            )
-        except IdempotencyConflict as exc:
-            raise idempotency_conflict(exc) from exc
-        if outcome.replayed and response is not None:
-            response.headers["Idempotent-Replay"] = "true"
-        return outcome.job_id
-    return await submit_job(
-        project=ctx.project, capability="video",
-        messages=[], model=body.model, max_tokens=0, temperature=0.0,
-        response_format=None, workflow=body.workflow,
-        extra={VIDEO_FIELD: video_job_payload(request)}, charge_request=True,
-    )
+
+
+def _validate_video_key(key: str) -> None:
+    try:
+        check_token(key, "Idempotency-Key")
+    except ValueError as exc:
+        raise HTTPException(400, "Invalid Idempotency-Key") from exc
+
+
+async def _submit_named_video(
+    body: VideoJobRequest, ctx: ProjectCtx, name: str, key: str | None, response: Response,
+) -> int:
+    if body.confirm_paid_generation is not True:
+        raise HTTPException(422, "confirm_paid_generation must be true for each named video request")
+    if not key:
+        raise HTTPException(400, "Named video queues require Idempotency-Key")
+    _validate_video_key(key)
+    if body.model is not None or body.provider != "gemini":
+        raise HTTPException(400, "The named video queue chooses the model and provider")
+    payload = video_job_payload(_video_request(body))
+    # Internal queue activation must not change the identity of a client retry.
+    client_payload = {VIDEO_FIELD: payload, "queue": name, "workflow": body.workflow}
+    phash = keyed_payload_hash(ctx.project.id, "video", client_payload)
+    if (known := await known_job_id(ctx.project.id, key, phash)) is not None:
+        response.headers["Idempotent-Replay"] = "true"
+        return known
+    if not get_settings().ROUTE_QUEUES_ENABLED:
+        raise QueueRefused(503, "route queues are switched off", QUEUES_OFF)
+    try:
+        version = await route_queues.resolve(name, fresh=True)
+    except route_queues.QueueUnavailable as exc:
+        raise HTTPException(503, "Could not read route queue") from exc
+    if version is None or version.owner_project_id not in (None, ctx.project.id):
+        raise QueueRefused(404, f"unknown route queue {name!r}", QUEUE_ABSENT)
+    if version.capability != "video":
+        raise HTTPException(400, f"queue {name!r} does not serve video")
+    step = version.steps[0]  # The version was validated when it was loaded.
+    snapshot = {"queue": name, "version": version.version, "timeout_ms": step.timeout_ms}
+    return await _enqueue_keyed_video(ctx, payload, step.model, body.workflow, key, response,
+                                      snapshot=snapshot, client_payload=client_payload)
+
+
+async def _enqueue_keyed_video(
+    ctx: ProjectCtx, payload: dict[str, Any], model: str | None, workflow: str | None,
+    key: str, response: Response | None, *, snapshot: dict[str, Any] | None = None,
+    client_payload: dict[str, Any] | None = None,
+) -> int:
+    extra = {VIDEO_FIELD: payload}
+    if snapshot is not None:
+        extra[VIDEO_ROUTE_FIELD] = snapshot
+    try:
+        outcome = await submit_job_ex(
+            project=ctx.project, capability="video", messages=[], model=model,
+            max_tokens=0, temperature=0.0, response_format=None, workflow=workflow, extra=extra,
+            idempotency_key=key, keyed_admission=True, idempotency_payload=client_payload,
+        )
+    except IdempotencyConflict as exc:
+        raise idempotency_conflict(exc) from exc
+    if outcome.replayed and response is not None:
+        response.headers["Idempotent-Replay"] = "true"
+    return outcome.job_id
 
 
 def _too_many_waiters() -> HTTPException:
