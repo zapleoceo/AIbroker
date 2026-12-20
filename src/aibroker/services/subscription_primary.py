@@ -385,6 +385,7 @@ async def _move(row: DeepJobRow, project: ProjectRow, req: dict[str, Any], cand:
         request["client_job"]["worker_verified_model"] = True
     if route:
         request["client_job"]["route"] = route
+        request["client_job"]["route_started_at"] = datetime.now(UTC).replace(tzinfo=None).isoformat()
     cap = max_concurrent(project.id, row.capability)
     async with get_session() as s:
         if s.bind.dialect.name == "postgresql":   # pragma: no cover — Postgres-only lock
@@ -489,6 +490,17 @@ def without_fallback_request(job: DeepJobRow, client_job: dict[str, Any]) -> Non
                                       if k != "fallback_request"}}
 
 
+def subscription_route(client_job: dict[str, Any], outcome: str, now: datetime) -> dict[str, Any]:
+    """Append the actual subscription leg, including its worker wait. Legacy jobs lack a start."""
+    route = client_job["route"]
+    selected = {"provider": client_job["provider"], "model": client_job["model"]}
+    started = client_job.get("route_started_at")
+    ms = max(0, int((now - datetime.fromisoformat(started)).total_seconds() * 1000)) if started else None
+    status = {"completed": "ok", "timed_out": "timeout"}.get(outcome, outcome)
+    step = {**selected, "ms": ms, "outcome": status}
+    return {**route, "steps": [*route["steps"], step], "chosen": selected if status == "ok" else None}
+
+
 def revert_to_api(job: DeepJobRow, client_job: dict[str, Any], outcome: str,
                   error: str | None, now: datetime) -> bool:
     """Called inside agent/runs.py's terminal-event transaction for a failed / timed-out
@@ -502,6 +514,8 @@ def revert_to_api(job: DeepJobRow, client_job: dict[str, Any], outcome: str,
             or (client_job.get("tools") and (job.result_meta or {}).get("client_tool_published"))
             or (error or "").startswith(PROJECT_DISABLED + ":")):
         return False                  # the run ends as usual
+    if client_job.get("route"):
+        job.result_meta = {**(job.result_meta or {}), "route": subscription_route(client_job, outcome, now)}
     job.capability = lane
     tried = original.get("subscription_tried_models")
     tried = [m for m in tried if isinstance(m, str)] if isinstance(tried, list) else []

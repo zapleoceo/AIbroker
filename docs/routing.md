@@ -2335,6 +2335,14 @@ the walk under the lease and under the one deadline.
 `services/llm_service.py` `run_chat(queue=, trace=, deadline_at=)` walks a queue; `routes/proxy.py` and
 `services/job_queue.py` take `queue=` on submit and set `route` on the job.
 
+For subscription steps, `services/subscription_primary.py` records the handoff time.
+At the terminal event, `subscription_route` appends the selected provider, routing model,
+elapsed milliseconds including worker wait (null for older handoffs without a timestamp)
+and outcome to `route.steps`. A successful step sets `route.chosen`. Only separate evidence
+from the worker can establish `model_served`. After a failed step the dispatcher preserves
+attempts across subscription and API fallback within the same queue version. A new version
+starts its own trace.
+
 **System queues.** `chat-fast` and `chat-smart` mirror `chat:fast` and `chat:smart`. With no active
 version in `route_queues`, the broker runs the built-in version 0 (`builtin_system_version`, flag
 `legacy`): exactly the old capability walk (free-first, JSON and deepseek reshaping, affinity), so

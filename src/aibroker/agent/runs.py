@@ -39,7 +39,11 @@ from aibroker.services.deep_jobs import (
 )
 from aibroker.services.project_gate import PROJECT_DISABLED
 from aibroker.services.request_cap import admit_keyed_request, return_request
-from aibroker.services.subscription_primary import revert_to_api, without_fallback_request
+from aibroker.services.subscription_primary import (
+    revert_to_api,
+    subscription_route,
+    without_fallback_request,
+)
 
 IN_FLIGHT = ("pending", "running")
 
@@ -422,8 +426,8 @@ async def append_event(run_id: int, event: AnyEvent, lease: Lease | None = None,
                         "app_server_path": bool(client_job.get("tools"))
                         and run.capability == "agent:codex",
                     }
-                    if route := client_job.get("route"):
-                        evidence_meta["route"] = route
+                    if client_job.get("route"):
+                        evidence_meta["route"] = subscription_route(client_job, run.outcome, now)
                 job.status = ("done" if event.type == "run.completed"
                               else "cancelled" if event.type == "run.cancelled" else "error")
                 job.completed_at = now

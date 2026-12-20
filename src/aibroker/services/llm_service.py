@@ -369,7 +369,9 @@ async def _queue_steps(
     out: list[_Step] = []
     for qs in queue.steps:
         if qs.provider in SUBSCRIPTION_PROVIDERS:   # served by the job queue's subscription hand-off
-            if trace is not None:
+            if trace is not None and not any(
+                s["provider"] == qs.provider and s["model"] == qs.model for s in trace
+            ):
                 trace.append({"provider": qs.provider, "model": qs.model, "ms": 0,
                               "outcome": "skipped:subscription"})
             continue

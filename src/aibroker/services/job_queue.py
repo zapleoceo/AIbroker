@@ -716,6 +716,10 @@ async def _execute(row: DeepJobRow) -> None:  # pragma: no cover
         return
     custom_queue = queue is not None and not queue.legacy
     trace: list[dict[str, Any]] = []
+    previous = (row.result_meta or {}).get("route")
+    if (custom_queue and previous and previous.get("queue") == queue.name
+            and previous.get("version") == queue.version and req.get("subscription_tried")):
+        trace.extend(previous.get("steps") or [])
     deadline_at = None
     subscription_deadline_s = None
     # Capability jobs use the project's subscription-first list; a route queue its own leading
@@ -742,7 +746,7 @@ async def _execute(row: DeepJobRow) -> None:  # pragma: no cover
                 and await subscription_primary.hand_off(row, project, req, skipped, models=models,
                                                         budgets=budgets, proofs=proofs,
                                                         queue_deadline_s=subscription_deadline_s,
-                                                        route=_route_meta(queue, []) if custom_queue else None)):
+                                                        route=_route_meta(queue, trace) if custom_queue else None)):
             return
     key_tier = normalize_key_tier(req.get("key_tier"))
     # key_tier "paid" is paid-only from the first attempt (run_chat), "free" never escalates.
@@ -826,7 +830,8 @@ async def _execute(row: DeepJobRow) -> None:  # pragma: no cover
         # is visible, not just invisibly stalled until 00:00 UTC.
         await _finish(row.id, status="error",
                        error_message=cap_message(outcome.window),
-                       result_meta={"error_class": "budget_exhausted"},
+                       result_meta={"error_class": "budget_exhausted",
+                                    **({"route": _route_meta(queue, trace)} if custom_queue else {})},
                        expect_started_at=row.started_at)
         await alert(f"budget:{row.project_id}",
                     f"project <b>{project.name}</b> hit its {outcome.window} budget cap — "
@@ -842,6 +847,7 @@ async def _execute(row: DeepJobRow) -> None:  # pragma: no cover
         await _finish(row.id, status="error",
                       error_message=f"provider {outcome.provider} rejected the request "
                                     f"(HTTP 400): {outcome.message}",
+                      result_meta={"route": _route_meta(queue, trace)} if custom_queue else None,
                       expect_started_at=row.started_at)
         return
     if (outcome is None or outcome is CONTENT_FAILED) and await _ended_after_send(row, walk):

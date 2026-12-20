@@ -12,7 +12,7 @@ from sqlalchemy import select
 
 from aibroker.agent import policy
 from aibroker.agent.client_tools import clear_pending_call, publish_call, submit_result, take_result
-from aibroker.agent.events import ModelObserved, RunCompleted, RunFailed
+from aibroker.agent.events import ModelObserved, RunCompleted, RunFailed, RunTimedOut
 from aibroker.agent.runs import append_event
 from aibroker.config import get_settings
 from aibroker.db import get_session
@@ -117,7 +117,13 @@ async def test_sniffer_subscription_turn_keeps_tools_and_no_shell(subscriptions,
         await append_event(row.id, RunFailed(error_class="worker_error", message="test"))
     async with get_session() as s:
         job = await s.get(DeepJobRow, row.id)
-        assert job.result_meta["route"] == route
+        actual = job.result_meta["route"]
+        assert actual["version"] == 3 and actual["queue"] == "agent.sniffer"
+        selected = {"provider": "codex-sub", "model": CODEX}
+        assert actual["chosen"] == (selected if success else None)
+        step, = actual["steps"]
+        assert step["outcome"] == ("ok" if success else "failed") and step["ms"] >= 0
+        assert step["model"] == CODEX
         if success:
             assert job.status == "done" and job.result_text == "answer"
             assert job.result_meta["model_served"] == "response-model"
@@ -204,15 +210,41 @@ async def test_haiku_reserve_cannot_reset_the_queue_deadline_after_a_codex_attem
     assert 0 < job.request["wall_timeout_s"] <= 5
 
 
+async def test_queue_timeout_then_subscription_success_keeps_both_legs(subscriptions, monkeypatch):
+    row, project = await _job(990973)
+    route = job_queue._route_meta(_office(), [])
+    assert await subscription_primary.hand_off(row, project, dict(REQ), models=MODELS,
+                                               budgets=BUDGETS, route=route)
+    await append_event(row.id, RunTimedOut())
+    async with get_session() as s:
+        current = await s.get(DeepJobRow, row.id)
+        current.status, current.started_at = "running", datetime.now(UTC).replace(tzinfo=None)
+    monkeypatch.setattr(job_queue, "_job_queue_version", AsyncMock(return_value=(_office(), None)))
+    await job_queue._execute(current)
+    await append_event(row.id, RunCompleted(final_text="ok"))
+    async with get_session() as s:
+        result = await s.get(DeepJobRow, row.id)
+        assert result.status == "done"
+        route = result.result_meta["route"]
+        assert route["chosen"] == {"provider": "claude-sub", "model": CLAUDE}
+        assert [(s["model"], s["outcome"]) for s in route["steps"]] == [(CODEX, "timeout"), (CLAUDE, "ok")]
+        assert result.result_meta.get("model_served") is None
+
+
 async def test_exhausted_codex_goes_to_claude_then_to_the_api_steps(subscriptions):
     row, project = await _job(990952)
-    assert await subscription_primary.hand_off(row, project, dict(REQ), models=MODELS, budgets=BUDGETS)
+    route = job_queue._route_meta(_office(), [])
+    assert await subscription_primary.hand_off(row, project, dict(REQ), models=MODELS,
+                                               budgets=BUDGETS, route=route)
     await append_event(990952, RunFailed(error_class="quota_exhausted", message="limit"))
     async with get_session() as s:
         job = await s.get(DeepJobRow, 990952)
     assert (job.capability, job.status) == ("chat:smart", "pending")           # back to the queue
     assert job.request["subscription_tried_models"] == [CODEX] and job.request["queue"] == "agent.office"
 
+    failed, = job.result_meta["route"]["steps"]
+    assert failed["model"] == CODEX and failed["outcome"] == "failed"
+    assert job.result_meta["route"]["chosen"] is None
     row2, project = await _job(990953, job.request)
     assert subscription_primary.wants_subscription(PID, "chat:smart", job.request, MODELS)
     assert await subscription_primary.hand_off(row2, project, dict(job.request), models=MODELS, budgets=BUDGETS)
@@ -289,7 +321,13 @@ async def test_api_fallback_respects_tiers_budget_and_original_deadline(
         monkeypatch.setattr(get_settings(), "AGENT_PAID_CONTINUATION_VERIFIED_OFF", False)
         monkeypatch.setattr(subscription_chain, "account_block", subscription_account_block)
     expired = case in ("expired", "closed_reserve_deadline")
+    failed = {"provider": "codex-sub", "model": CODEX, "outcome": "failed", "ms": 124}
+    if case in ("free", "paid"):
+        req["subscription_tried"] = {"model": CODEX, "outcome": "failed"}
     row, _ = await _job(990958, req)
+    if case in ("free", "paid"):
+        prior = _office(version=2) if case == "paid" else queue
+        row.result_meta = {"route": job_queue._route_meta(prior, [failed])}
     if expired:
         row.created_at = datetime.now(UTC).replace(tzinfo=None) - timedelta(seconds=queue.deadline_ms / 1000 + 1)
     calls = []
@@ -329,6 +367,12 @@ async def test_api_fallback_respects_tiers_budget_and_original_deadline(
     async with get_session() as s:
         current = await s.get(DeepJobRow, row.id)
         assert current.status == ("done" if expected_calls else "error")
+        if case in ("free", "paid"):
+            route = current.result_meta["route"]
+            assert route["chosen"]["provider"] == "gemini"
+            assert route["version"] == 1
+            attempts = [step for step in route["steps"] if step["provider"] == "codex-sub"]
+            assert (attempts == [failed]) == (case == "free")
         if expired:
             assert "deadline elapsed" in current.error_message
         elif case == "capped":
