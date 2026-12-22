@@ -12,7 +12,7 @@ import pytest
 from sqlalchemy import select
 from sqlalchemy.exc import SQLAlchemyError
 
-from aibroker.agent.events import RunCompleted, RunFailed, RunTimedOut
+from aibroker.agent.events import ModelObserved, RunCompleted, RunFailed, RunTimedOut
 from aibroker.agent.runs import append_event
 from aibroker.config import get_settings
 from aibroker.db import get_session
@@ -132,6 +132,40 @@ async def test_a_failed_subscription_run_goes_back_to_the_api_walk(primary_on, e
     assert job.request["messages"] == _REQ["messages"]
     assert job.request["subscription_tried"]["model"] == MODEL
     assert not subscription_primary.wants_subscription(PID, "chat:smart", job.request)
+
+
+async def test_a_reverted_run_drops_the_failed_attempts_model(primary_on):
+    project = await _project(["llm:chat", "llm:agent"])
+    row = await _running_job(990930)
+    assert await subscription_primary.hand_off(row, project, dict(_REQ))
+    await append_event(990930, ModelObserved(model="claude-sonnet-5-5", kind="response",
+                                             source="claude.assistant"))
+    await append_event(990930, RunFailed(error_class="quota_exhausted", message="limit reached"))
+    async with get_session() as s:
+        job = await s.get(DeepJobRow, 990930)
+    assert job.status == "pending"
+    assert "model_observations" not in (job.result_meta or {})
+
+
+@pytest.mark.parametrize(("meta", "route", "kept"), [
+    (None, None, None),
+    ({"first_started_at": "t", "model_observations": [{}], "observations_truncated": True},
+     None, {"first_started_at": "t"}),
+    ({"first_started_at": "t", "model_observations": [{}]}, {"queue": "q", "steps": []},
+     {"first_started_at": "t"}),
+])
+def test_revert_keeps_the_rest_of_result_meta(meta, route, kept):
+    client = {"subscription_first": True, "fallback_request": dict(_REQ), "provider": "codex-sub",
+              "fallback_capability": "chat:smart", "model": MODEL, "route": route}
+    job = DeepJobRow(id=1, project_id=PID, capability="agent:codex", status="running",
+                     request={}, result_meta=meta)
+    assert subscription_primary.revert_to_api(job, client, "failed", "quota_exhausted: x",
+                                              datetime(2026, 12, 22))
+    if route is None:
+        assert job.result_meta == kept
+    else:
+        assert {k: v for k, v in job.result_meta.items() if k != "route"} == kept
+        assert job.result_meta["route"]["queue"] == "q"
 
 
 async def test_a_completed_subscription_run_finishes_the_job(primary_on):
