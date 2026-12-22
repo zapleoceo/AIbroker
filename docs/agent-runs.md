@@ -1582,8 +1582,8 @@ With the file in use, the profile is still off while `AGENT_EXECUTOR_REPOS` is e
 - (b) One write deploy key per repository, placed as a 0400 file `<name>` in the credentials
   directory next to a pinned `known_hosts`. Never a shared key, never a token, never committed,
   never in env.
-- (c) Network egress from the worker containers to `github.com:22` (SSH) only. Today's compose does
-  not grant it, and this change does not alter it.
+- (c) The executor needs network egress to `github.com:22` (SSH). The Codex worker already has it
+  with the default compose network (checked on 2026-12-22); no extra setting is needed.
 - (d) A volume for `AGENT_EXECUTOR_WORKSPACE_ROOT` per worker container (compose has it for Codex). A
   new volume takes its owner from the image directory (uid 10001). One created before that directory
   existed in the image belongs to root: check it, every run fails with `workspace_sync_failed` there.
