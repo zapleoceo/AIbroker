@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from functools import lru_cache
-from typing import Annotated
+from typing import Annotated, Literal
 
 from pydantic import AfterValidator, Field, computed_field
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -303,6 +303,11 @@ class Settings(BaseSettings):
     # A named volume has no size limit, so the worker keeps these two itself (agent/executor_disk.py)
     AGENT_EXECUTOR_MIN_FREE_MB: int = Field(4096, ge=0)
     AGENT_EXECUTOR_MAX_WORKSPACE_MB: int = Field(2048, ge=1)
+    # The ONE project key the Claude executor serves. Set = login claude-2 runs agent-executor runs of
+    # this project and nothing else, ordinary Claude runs use the other logins (agent/claude_executor.py).
+    AGENT_EXECUTOR_CLAUDE_PROJECT: str = ""
+    # Where the git of the Codex executor runs: in its own worker, or in agent-git (always for Claude)
+    AGENT_EXECUTOR_GIT: Literal["local", "agent-git"] = "local"
     # file:// remotes are for tests only (Dot #9027); production stays False
     AGENT_EXECUTOR_ALLOW_FILE_REMOTES: bool = False
 

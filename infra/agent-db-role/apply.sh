@@ -22,7 +22,7 @@ VAR=AGENT_DATABASE_URL
 PG=aibroker-postgres
 BOUNCER=aibroker-pgbouncer
 API=aibroker-api
-WORKERS="aibroker-agent-worker aibroker-agent-worker-claude2 aibroker-agent-worker-codex"
+WORKERS="aibroker-agent-worker aibroker-agent-worker-claude2 aibroker-agent-worker-codex aibroker-agent-git"
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO="${AIBROKER_DEPLOY_DIR:-$(cd "$HERE/../.." && pwd)}"
 ENV_FILE="$REPO/.env"
@@ -108,7 +108,7 @@ write_env() {   # $1 = set | unset
 next_step() {
     local running
     running="$(cd "$REPO" && docker compose --profile agent ps --status running --services \
-               | grep '^agent-worker' | tr '\n' ' ' || true)"
+               | grep '^agent-' | tr '\n' ' ' || true)"
     if [ -n "$running" ]; then
         echo "NEXT (workers change only when recreated; they drain first):"
         echo "  cd $REPO && docker compose --profile agent up -d --no-deps $running"

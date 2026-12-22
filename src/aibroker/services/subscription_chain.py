@@ -25,6 +25,7 @@ from sqlalchemy import select
 from aibroker.agent.accounts import pick_account, quota_resets
 from aibroker.agent.billing import paid_continuation_refusal
 from aibroker.agent.constants import AGENT_SCOPE, project_allowed
+from aibroker.agent.executor_profile import reserved_accounts
 from aibroker.agent.login_status import LOGGED_OUT, current_model_proof, verdict
 from aibroker.agent.policy import ProjectPolicy, policy_for, policy_violation, worker_model_allowed
 from aibroker.agent.subscription_job import response_format_problem
@@ -164,7 +165,8 @@ def route_configured(project: ProjectRow, model_id: str, accounts_proven: Set[st
     capability = PROVIDERS[provider]
     policy = policy_for(project.id)
     accounts = ((CODEX_ACCOUNT,) if provider == "codex-sub" else
-                policy.ordered_accounts(capability) if policy else ())
+                tuple(a for a in policy.ordered_accounts(capability) if a not in reserved_accounts())
+                if policy else ())
     return any(not _billing_gate(provider, account)
                and _policy_allows(project.id, model_id, account, worker_verified)
                for account in accounts if not worker_verified or account in accounts_proven)

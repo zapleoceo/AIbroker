@@ -20,7 +20,12 @@ import yaml
 
 ROOT = Path(__file__).resolve().parent.parent
 SCRIPT = (ROOT / "infra" / "aibroker-deploy.sh").read_text(encoding="utf-8")
-COMPOSE_SERVICES = yaml.safe_load((ROOT / "docker-compose.yml").read_text(encoding="utf-8"))["services"]
+COMPOSE_SERVICES = {
+    # the base file last: an override repeats only parts of a service the base defines
+    name: service
+    for file in ("docker-compose.executor-claude.yml", "docker-compose.yml")
+    for name, service in yaml.safe_load((ROOT / file).read_text(encoding="utf-8"))["services"].items()
+}
 
 
 def _profiled_services() -> set[str]:
@@ -76,7 +81,7 @@ case "$args" in
     echo "api|healthy|running|aibroker-api"
     echo "redis||running|aibroker-redis"
     echo "api||exited|aibroker-api-run-abc123"
-    for s in agent-worker agent-worker-claude2 agent-worker-codex; do
+    for s in agent-worker agent-worker-claude2 agent-worker-codex agent-git; do
       case " $STUB_RUNNING " in
         *" $s "*) echo "$s||running|aibroker-$s" ;;
         *) echo "$s||exited|aibroker-$s" ;;
@@ -135,7 +140,7 @@ def _run_deploy(tmp_path: Path, running: str, ps_fail: bool = False):
 @needs_bash
 @pytest.mark.parametrize(
     "running",
-    ["agent-worker agent-worker-claude2 agent-worker-codex", "agent-worker-codex", ""],
+    ["agent-worker agent-worker-claude2 agent-worker-codex agent-git", "agent-worker-codex", ""],
     ids=["all", "only-codex", "none"],
 )
 def test_deploy_recreates_only_running_workers(tmp_path, running):
@@ -189,7 +194,7 @@ def test_only_the_guarded_up_can_create_a_profiled_worker():
 def test_stopped_workers_get_no_start_or_up_during_deploy(tmp_path):
     proc, log = _run_deploy(tmp_path, "agent-worker")  # claude2 and codex were stopped by the owner
     assert proc.returncode == 0, proc.stdout + proc.stderr
-    for stopped in ("agent-worker-claude2", "agent-worker-codex"):
+    for stopped in ("agent-worker-claude2", "agent-worker-codex", "agent-git"):
         touching = [
             ln
             for ln in log

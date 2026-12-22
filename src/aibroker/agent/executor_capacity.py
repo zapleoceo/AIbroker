@@ -54,7 +54,7 @@ async def executor_capacity(cfg: ExecutorProfileConfig, capability: str,
     """`free` = profile slots minus unfinished executor runs of this capability (a run parked
     in waiting_quota still holds its slot and is counted in `waiting_quota` too). `projects`
     lists the keys bound to THIS project that no unfinished executor run of ANY capability holds.
-    A capability outside EXECUTOR_CAPABILITIES reads enabled=false, free=0."""
+    A capability the profile does not allow reads enabled=false, free=0."""
     enabled = cfg.enabled_for(capability)
     async with get_session() as s:
         every = (await s.execute(_unfinished_executor_runs())).all()
@@ -66,4 +66,5 @@ async def executor_capacity(cfg: ExecutorProfileConfig, capability: str,
         profile=PROFILE_EXECUTOR, capability=capability, enabled=enabled, slots=cfg.slots,
         in_flight=in_flight, waiting_quota=waiting,
         free=max(0, cfg.slots - in_flight) if enabled else 0,
-        projects=[k for k in cfg.keys_of(project_id) if k not in busy_projects])
+        projects=[k for k in cfg.keys_of(project_id)
+                  if k not in busy_projects and (not enabled or cfg.serves(capability, k))])

@@ -931,13 +931,13 @@ script installed on the server at that moment is the old one. So the migration g
 ### Agent workers in every deploy (since 2026-10-13)
 
 Services under the compose profile `agent` are invisible to a plain
-`docker compose up -d`, so the script names `agent-worker`, `agent-worker-claude2` and
-`agent-worker-codex` explicitly. Before the fix, deploy never rebuilt them and the gates did not check
+`docker compose up -d`, so the script names `agent-worker`, `agent-worker-claude2`,
+`agent-worker-codex` and `agent-git` (only with `docker-compose.executor-claude.yml`) explicitly. Before the fix, deploy never rebuilt them and the gates did not check
 them: on 2026-10-13 `aibroker-agent-worker` kept running PR #56 code while master
 was at #62.
 
 - **Build:** `docker compose --profile agent build --quiet agent-worker` builds
-  `aibroker-agent-worker` once after its API base. All three services use that
+  `aibroker-agent-worker` once after its API base. All these services use that
   image, which stays current even when their containers are stopped.
 - **Recreate:** only the workers that were **running** before the deploy are
   recreated (`--profile agent up -d --no-deps`). A worker stopped by the owner (the
@@ -1460,7 +1460,11 @@ Obsolete `SIGNUP_*` variables (settings of the removed public registration) may 
 | `AGENT_EXECUTOR_GIT_TIMEOUT_S` | agent workers (default 300, range 10-1800): timeout of each git call in the workspace sync and in the publish push (`workspace.published`) |
 | `AGENT_EXECUTOR_MIN_FREE_MB` | executor worker (default 4096, `0` = no check): free disk an agent-executor run or workspace check needs before it fetches; half of it must stay free while the run works, otherwise `workspace_disk_full` |
 | `AGENT_EXECUTOR_MAX_WORKSPACE_MB` | executor worker (default 2048): most one executor workspace may hold; over it the run ends `workspace_too_large` and publishes nothing |
-| `COMPOSE_FILE` | server `.env`, read by docker compose itself: unset = `docker-compose.yml` only; `docker-compose.yml:docker-compose.executor.yml` adds the agent-executor profile for Codex (settings, volume, deploy-key mount) |
+| `COMPOSE_FILE` | server `.env`, read by docker compose itself: unset = `docker-compose.yml` only; `docker-compose.yml:docker-compose.executor.yml` adds the agent-executor profile for Codex (settings, volume, deploy-key mount); adding `:docker-compose.executor-claude.yml` turns the Claude executor on (see [agent-runs.md](agent-runs.md#profile-agent-executor)) |
+| `AGENT_EXECUTOR_CLAUDE_PROJECT` | api, agent workers, agent-git (default empty = off): the one project key of the Claude executor. Set = login `claude-2` serves only agent-executor runs of it and ordinary Claude runs use `owner`. Reaches containers only through `docker-compose.executor-claude.yml`, which refuses an empty value |
+| `AGENT_EXECUTOR_GIT` | Codex worker (`local` default, or `agent-git`): where the git of its executor runs happens; compose does not set it yet |
+| `AGENT_GIT_CREDENTIALS_HOST_DIR` | compose host path (default `/var/www/aibroker-secrets/agent-git`), mounted read-only in `agent-git` only: deploy key of the Claude executor project and `known_hosts`. Keep it apart from `AGENT_EXECUTOR_CREDENTIALS_HOST_DIR` |
+| `AGENT_GIT_MEM_LIMIT` | compose (default `384m`): memory limit of `agent-git` |
 | `AGENT_EXECUTOR_ALLOW_FILE_REMOTES` | api and agent workers (bool, default `false`): accepts `file://` remotes in `AGENT_EXECUTOR_REPOS`; `true` only in tests, production keeps `false` |
 | `AGENT_EXECUTOR_CREDENTIALS_HOST_DIR` | compose host path (default `/var/www/aibroker-secrets/agent-executor`), bind-mounted read-only by `docker-compose.executor.yml` at `/run/secrets/aibroker-executor` in `agent-worker-codex` (the agent-executor credentials dir): holds the per-repo deploy-key files `<credential>` (0400, owned by uid 10001, one write key per repo; used by the sync and by the publish push) plus a pinned `known_hosts`. Never committed, never an env value. Set on the server only; the repo keeps no keys |
 

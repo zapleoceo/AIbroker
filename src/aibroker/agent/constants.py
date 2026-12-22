@@ -10,6 +10,11 @@ RPC_SOCKETS = {
     "agent:claude": Path("/run/aibroker-agent-rpc/claude/worker.sock"),
     "agent:codex": Path("/run/aibroker-agent-rpc/codex/worker.sock"),
 }
+# Sockets of agent-git (agent/git_service.py). The workers' one takes every call, the API's only
+# health and the workspace check.
+GIT_WORKER_SOCKET = Path("/run/aibroker-agent-git/worker/git.sock")
+GIT_API_SOCKET = Path("/run/aibroker-agent-git/api/git.sock")
+GIT_STORES_ROOT = Path("/var/lib/aibroker/git-stores")      # mounted in agent-git only
 
 
 class AgentProjectNotAllowed(Exception):

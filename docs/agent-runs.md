@@ -1298,12 +1298,13 @@ edits, the worker publishes them as a new branch (see Publish below). Opt-in: th
   hashes are unchanged.
 
 **Submit rules** (agent-executor only, checked in this order; the ephemeral path has none of them):
-- 503: `agent:claude` (off for this profile whatever the settings say, see Claude support below), or the profile disabled (`AGENT_EXECUTOR_REPOS` empty or malformed, including a repo without a
+- 503: `agent:claude` while the Claude executor is off or not ready (see Claude executor below), or the profile disabled (`AGENT_EXECUTOR_REPOS` empty or malformed, including a repo without a
   `project_ids` or with a non-positive or non-integer id, or no repo bound to any broker project, i.e. all `project_ids` empty, or `AGENT_EXECUTOR_SLOTS=0`).
 - 403: the broker project is in no repo's `project_ids`, or the `project_key`'s repo does not list it
   (`this project is not bound to that project_key`).
 - 422: unknown `project_key`; non-empty `allowed_tools` (the profile's list is used instead);
-  `project_key` or `publish_message` with the ephemeral profile.
+  `project_key` or `publish_message` with the ephemeral profile; with the Claude executor on also a key the other CLI
+  serves, and `agent:claude` with another `account_id` than `claude-2`.
 - 409 `project_workspace_busy`: an unfinished agent-executor run of any capability holds the
   project. The database enforces this: `ux_agent_runs_executor_project` (migration 036) is a unique
   index on `agent_runs.executor_project_key` WHERE `outcome IS NULL`, and a violation in
@@ -1465,7 +1466,8 @@ Failures before the CLI starts end the run with `run.failed` and
 - `workspace_unconfigured`: the key left `AGENT_EXECUTOR_REPOS` after submit.
 - `workspace_sync_failed`: git error or timeout (`ExecutorRepoTimeout`), unreadable or malformed
   credential, a different remote, or a workspace directory the worker cannot create or write.
-- `workspace_not_allowed` also ends an `agent:claude` executor run that reached the queue.
+- `workspace_not_allowed` also ends an `agent:claude` executor run that reached the queue while the Claude executor is
+  off, and a run whose key the other CLI serves.
 - `workspace_disk_full`: too little free disk space (also possible while the CLI works). `workspace_lost`: the files of a
   run parked for quota are gone.
 
@@ -1478,7 +1480,7 @@ Failures before the CLI starts end the run with `run.failed` and
 - `slots` = `AGENT_EXECUTOR_SLOTS` (default 1), the profile's own budget.
 - `in_flight`: unfinished executor runs of this capability. A run waiting on quota still holds
   its slot and is counted in `waiting_quota` as well. `free` = `slots - in_flight` (0 when off).
-- `agent:claude` always reads `enabled: false`, `free: 0` (`EXECUTOR_CAPABILITIES`).
+- `agent:claude` reads `enabled: false`, `free: 0` while the Claude executor is off or not ready (`claude_executor_ready`).
 - `projects`: the caller project's keys (`keys_of`) that no unfinished executor run of any capability holds.
 - Needs `llm:agent`, and the caller's project in some repo's `project_ids` (else 403).
 
@@ -1499,7 +1501,7 @@ the CLI login works. The route is `agent_executor_workspace_check`.
 - *Nonce.* 16-200 characters of `A-Z a-z 0-9 _ -`. It stays in the API process: returned as sent, never
   logged, stored or passed to the worker.
 - *Refusals before the worker is asked*, in the order of submit: 401, 403 (scope or project gate), 503
-  (Codex route or profile off, `agent:claude`), 403 / 422 (binding / unknown key), 409
+  (Codex route or profile off, Claude executor off), 403 / 422 (binding / unknown key), 409
   `project_workspace_busy` while the project has an unfinished run. Submit's policy on model and account
   does not apply: the request names neither.
 - *From the worker:* 403 (not bound in its config), 409 (a run took the project meanwhile), 429 with
@@ -1523,7 +1525,8 @@ the CLI login works. The route is `agent_executor_workspace_check`.
 `ExecutorProjectBusy` (raised by `create_run` on the migration 036 index violation). `agent/events.py`:
 `WorkspaceReady`, `WorkspacePublished`. `agent/executor_publish.py`: `publish_project_changes`,
 `run_branch`, `commit_message`, `PublishedBranch`, `AUTHOR_NAME`, `AUTHOR_EMAIL`. `agent/run_workspace.py`:
-`publish_run_workspace` (the worker's publish step). `routes/agent.py`: `_executor_tools` (submit,
+`publish_run_workspace` (the worker's publish step). `agent/rpc.py`: `listen_private`, `close_private`, `json_reply` (the private
+sockets, shared by the workers and agent-git). `routes/agent.py`: `_executor_tools` (submit,
 also checks `publish_message`) and `agent_executor_capacity` (capacity route). `agent/executor.py` opens,
 prepares, publishes (completed runs only) and closes the workspace around `run.started`.
 
@@ -1553,66 +1556,106 @@ With the file in use, the profile is still off while `AGENT_EXECUTOR_REPOS` is e
 - (g) Deploy key write access on each repo (the publish push needs it, not only the sync), and the
   `AGENT_EXECUTOR_CREDENTIALS_HOST_DIR` secrets directory on the server (see [deploy-ops.md](deploy-ops.md)).
 
-**Claude support (design, not implemented).** The owner wants both CLIs as executors. `agent:claude`
-stays off because three things are missing, and none of them is a setting:
-1. *Key.* The Claude CLI runs as the worker's own uid without an OS sandbox. Its tool deny list does
-   not cover the credentials directory or the stores, and a deny list inside the process being
-   confined is not a boundary for a write key.
-2. *Other workspaces.* Every directory of that uid is readable to it, siblings included.
-3. *Project settings.* `settings_guard.py` refuses a workspace whose `.claude/settings*.json` has
-   permissions or hooks, so such a repo would end every run with `settings_refused`.
+**Claude executor.** Off by default. The owner decided on 2026-12-22: login `claude-2` serves only the executor, its first
+project is `muai`, and Codex starts with another project. Claude Code has no OS sandbox here and runs with the worker's
+uid, so the container is the boundary: it holds the files of ONE project, no deploy key and no git store.
 
-A second uid in the same container is rejected: switching uid needs a capability or a setuid helper,
-and the workers run with `cap_drop: [ALL]` and `no-new-privileges`. The smallest safe path is a second
-container:
-- **`agent-git`**, the only holder of deploy keys and git stores. It runs the existing sync and publish
-  code, has no CLI login, takes no prompt, and serves two calls over a private socket volume, as the
-  agent RPC does: `sync(run_id)` and `publish(run_id)`. It reads project, repo and branch from the run
-  row itself, never from the caller. Network: `github.com:22` and pgbouncer.
-- **The Claude worker** mounts only the workspace of ONE project, not the stores and not the keys. One
-  project per Claude container removes the sibling problem without a sandbox; a second project is a
-  second container and volume. The tool list keeps no Bash.
-- **Settings.** `agent-git` leaves `.claude/settings.json` and `.claude/settings.local.json` out of the
-  Claude workspace, and the publish ignores those two paths, so their absence is not published as a
-  deletion. `settings_guard.py` stays exactly as strict.
+*Containers* (`docker-compose.executor-claude.yml`):
+- `agent-git` (`agent/git_service.py`: `serve_git`, `respond`, `served_projects`) alone has the project's deploy key and
+  the git stores. No model login, no prompt, no port, `mem_limit` 384m. It reads the database and writes nothing to it.
+- `agent-worker-claude2` gets the workspace volume and the worker socket of agent-git. Same hardening as before.
+- `api` gets a second socket that answers only health and the workspace check. It gets no key and cannot sync or push.
 
-**Blocked on an owner decision: which Claude login the executor uses.** The design assumes a Claude
-container that holds one project and nothing else, but both existing ones also serve the ordinary
-`agent:claude` runs of every broker project, and one login must not run in two containers (see
-[Multiple Claude subscription accounts](#multiple-claude-subscription-accounts)). The choice decides the
-compose services, the account routing and the memory, so none of it is built yet:
-- *A. Dedicate `claude-2` to the executor.* No new login, and only `agent-git` is added to memory.
-  Ordinary Claude runs keep one login (`owner`), with no second one to take over while it is paused.
-- *B. A third Claude login in a third container.* Ordinary traffic is untouched. It costs another
-  subscription seat and another worker (the existing ones have `mem_limit: 1g`) next to `agent-git`.
-- *C. Mount the workspace into a worker that keeps its ordinary traffic.* Not recommended: runs of other
-  broker projects would share a uid with the project's code, so only the CLI's own tool permissions
-  would separate them. That is the gap this design exists to close.
+*A run.* The worker clears its workspace and calls `sync_run`. agent-git fetches, makes the checkout beside the store and copies
+it to the workspace volume (`agent/workspace_copy.py`: `copy_project_tree`). After the CLI ends, `publish_run` has agent-git
+copy the files back and commit them (`commit_run_changes`); the worker stores `workspace.publishing`; agent-git pushes
+(`push_run_branch`). After a quota wait `base_kept` (`has_commit`) and the run note (`run_files_kept`) decide
+whether the run can go on. A lost push is looked up through `confirm_push`; after 20 unanswered sweeps (about 10 minutes) the run fails
+without a result. The copy opens directories by descriptor, follows no link and stops at
+`AGENT_EXECUTOR_MAX_WORKSPACE_MB`. Events, branch names and `error_class` values are the same as for Codex.
 
-Also for the owner:
-- *Which project.* A Claude container holds exactly one project key.
-- *Both executors on one project.* `ux_agent_runs_executor_project` allows one unfinished run per
-  project, whatever the capability. Codex and Claude can take turns on a project or work on different
-  ones; the second submit gets 409 `project_workspace_busy`. Working on one project at the same time
-  needs a different index, i.e. a new migration.
+*What a process of the Claude container can do with the socket.* The CLI has no shell and no network tool, but the socket has the same uid. A
+call names only a run id. agent-git takes the project, repo, base commit and message from the database and refuses
+a run that is not running, is not an executor run of this project, or already has its workspace. It pushes only
+the commit of the run's own `workspace.publishing` event to the run's own branch. The CLI gets no database URL. Remaining
+risk: a full escape from the CLI's file tools to the worker's uid could read the worker's own database URL and write such an event.
+It could then push `office/<project>/run-<id>` in this one repo; the key, the stores and other repos stay out of reach.
+Client errors: `GitServiceDown` (call not delivered; the client waits about 20 s for a restart first), `GitServiceSilent` (delivered, no
+answer), `WorkspaceInTheWay`.
 
-Constraints for the build, once decided:
-- `agent-git` also serves the workspace check. It accepts a call only for a run row that is running, is
-  an agent-executor run of `agent:claude` and belongs to the project of that mount, because a
-  process of the Claude container can reach the socket too.
-- The store lock and the busy flag are in-process (`run_workspace.py`), so they must live in `agent-git`.
-- Sync replaces the workspace by a rename and publish hard-links out of it. So the volume holds the
-  workspace as a child directory, and the publish snapshot must sit on that volume, which the Claude
-  container can see, or be a copy checked again after copying.
-- Codex keeps its current layout until a separate setting switches it.
+*Project settings.* `.claude/settings*.json` at the top of the repo is not copied into the workspace
+(`is_claude_settings`), and what a run changes there is not published. `settings_guard.py` is unchanged.
 
-Order: (1) `agent-git`; (2) the Claude mount and the settings rule; (3) `agent:claude` behind an explicit
-setting that takes effect only when the isolation checks pass; (4) optionally Codex as a client, which takes
-the key out of its container. Before (3), prove on the server with canary files that a Claude run cannot
-read a key, a store or another project, and that a repo with `.claude/settings.json` completes.
+*Isolation checks* (`agent/claude_executor.py`: `container_problem`, `refresh_isolation`, `isolation_loop`). At start and every
+15 s the worker checks: only `agent:claude`; the project is bound to a broker project; file tools only; no deploy keys and no stores in the
+container; nothing else on the workspace volume; `no-new-privileges` and an empty capability set; agent-git
+serves the project (`announce_claude_worker`). Until all pass it claims nothing (`claude_executor_open`), capacity reads
+`enabled: false`, and submit answers 503. A later failure closes the claim but does not stop a run that is on. The log names the reason.
 
+*Which login serves what* while `AGENT_EXECUTOR_CLAUDE_PROJECT` is set (`claude_executor_project`, `reserved_accounts`):
+- `claude-2` runs only agent-executor runs of that project (`is_claude_executor_worker`), also while its checks fail.
+- Ordinary Claude runs of every broker project use `owner`. While `owner` is paused or at its usage limit there is no second login:
+  a `/v1/jobs` run waits as `waiting_quota` until the reset and ends `quota_exhausted` past its deadline;
+  a subscription-first job goes back to the API walk; a configured quota failover may still move a job to Codex; a disabled or
+  logged-out `owner` fails the run with its own error. Nothing falls back to `claude-2`.
+- A project whose policy lists only `claude-2` gets 503 for Claude models. `POST /v1/agent/runs` with
+  `account_id: claude-2` and the ephemeral profile gets 503 (`claude_account_problem`).
+- Ordinary runs already queued on `claude-2` end `account_unavailable` within 30 s (`fail_reserved_runs`, `reserved_run_problem`).
+- The Claude project belongs to Claude: Codex gets 422 for it.
+
+*Before enabling, on the server:*
+1. Migration 036 is applied and this release is deployed.
+2. A write deploy key of the `muai` repo only, as file `<credential>` (0400, uid 10001) plus pinned `known_hosts` in
+   `/var/www/aibroker-secrets/agent-git` (`AGENT_GIT_CREDENTIALS_HOST_DIR`). Not in the Codex directory.
+3. `AGENT_EXECUTOR_REPOS` has `muai` with that `credential` and Office's broker project id. That project's policy allows `claude-2`
+   and the model.
+4. The owner checked extra usage of `claude-2`: `AGENT_CLAUDE2_PAID_CONTINUATION_VERIFIED_OFF=true`.
+5. Egress to `github.com:22`. No unfinished run on `claude-2`.
+6. Measure: free memory (about 2 GB were free; agent-git may take 384 MB) and disk (81% was used; one project needs its
+   store plus up to three copies of its files for a moment, and `AGENT_EXECUTOR_MIN_FREE_MB` must stay free). Check that `owner` alone carries the
+   ordinary Claude load: compare the runs of both logins over the last week with its limits.
+
+*Enable:*
+```
+# .env
+AGENT_EXECUTOR_CLAUDE_PROJECT=muai
+COMPOSE_FILE=docker-compose.yml:docker-compose.executor.yml:docker-compose.executor-claude.yml
+
+docker compose --profile agent config --quiet
+docker compose --profile agent up -d --no-deps agent-git
+docker compose --profile agent up -d --no-deps agent-worker-claude2 agent-worker agent-worker-codex
+docker compose up -d --no-deps api
+```
+Leave out `docker-compose.executor.yml` while Codex is not an executor. Name only workers that were running.
+Then in this order: the workspace check for `agent:claude` and `muai` answers 200 with the expected `repo`; capacity reads
+`enabled: true`, `free: 1`; one supervised run with a small edit pushes its branch.
+
+*Measure with the first runs:* peak memory of agent-git during the first clone and a sync (`docker stats`; an OOM kill ends the run
+as `workspace_sync_failed`, then raise `AGENT_GIT_MEM_LIMIT`); time of sync and publish; disk used by both volumes. Prove the
+boundary with canary files, before real work: a run asked to read a canary in the key directory, in the store
+volume and in another project must not get it, and a repo with `.claude/settings.json` must complete.
+
+*Rollback:*
+```
+docker compose --profile agent stop agent-worker-claude2 agent-git
+docker compose --profile agent rm -f agent-git
+# .env: remove docker-compose.executor-claude.yml from COMPOSE_FILE and the AGENT_EXECUTOR_CLAUDE_PROJECT line
+docker compose --profile agent up -d --no-deps agent-worker-claude2 agent-worker agent-worker-codex
+docker compose up -d --no-deps api
+```
+`claude-2` then takes ordinary runs again, without the project's volume. A queued Claude executor run ends
+`workspace_not_allowed`. The volumes stay: `agent_git_stores` may hold the only copy of a branch whose push failed.
+An empty `AGENT_EXECUTOR_CLAUDE_PROJECT` is no rollback; compose refuses it while the file is in use.
+
+*Codex through agent-git.* Its present layout stays. The code supports the switch (`AGENT_EXECUTOR_GIT=agent-git` in the Codex
+worker, `uses_agent_git`), compose does not wire it yet: agent-git would need the Codex workspace volume at
+`/var/lib/aibroker/run-workspaces/codex` and the Codex project's key, the Codex worker the agent-git worker socket and an empty key directory.
+Publish or save unpublished branches of the old store first.
+
+*Both CLIs on one project.* Not supported: the project belongs to one CLI, and `ux_agent_runs_executor_project` allows one unfinished
+run per project anyway.
 **Readiness.** Not verified against a real CLI or GitHub. Only tested on a local bare repo
-(`tests/test_agent_executor_profile.py`), including the publish step; a real push to GitHub is not verified.
+(`tests/test_agent_executor_profile.py`, `tests/test_agent_git_service.py`), including the publish step; a real push to GitHub is not verified.
 
 ## Not done yet
 

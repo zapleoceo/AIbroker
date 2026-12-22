@@ -21,8 +21,9 @@ set -euo pipefail
 # profile-less compose calls never saw them: deploy did not rebuild or recreate
 # them and both gates were blind (prod ran PR #56 code at master #62). They are
 # handled explicitly below. Keep this list equal to the compose services that
-# have `profiles:` (tests/test_deploy_script_profiles.py enforces it).
-AGENT_SERVICES="agent-worker agent-worker-claude2 agent-worker-codex"
+# have `profiles:` (tests/test_deploy_script_profiles.py enforces it). agent-git exists only with
+# docker-compose.executor-claude.yml; without it the name matches nothing.
+AGENT_SERVICES="agent-worker agent-worker-claude2 agent-worker-codex agent-git"
 
 # AIBROKER_DEPLOY_DIR exists only so tests can run this script; the forced-command
 # ssh cannot pass env, so prod always uses the default.
@@ -123,7 +124,7 @@ git log --oneline -1
 
 echo "--- compose build ---"
 docker compose build --quiet
-# The three worker services share this image. Build it once, after its API
+# All services of the agent profile share this image. Build it once, after its API
 # base, so the image is also ready for workers that are currently stopped.
 docker compose --profile agent build --quiet agent-worker
 

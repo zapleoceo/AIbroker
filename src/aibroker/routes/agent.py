@@ -1,6 +1,7 @@
 """Agent runs API (owner-only, scope llm:agent): /v1/agent/runs. See docs/agent-runs.md."""
 from __future__ import annotations
 
+from dataclasses import replace
 from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
@@ -16,8 +17,10 @@ from aibroker.agent.executor_profile import (
     PROJECT_KEY_PATTERN,
     ExecutorProfileRefused,
     check_executor_submit,
+    claude_account_problem,
     executor_profile_config,
 )
+from aibroker.agent.git_client import claude_executor_ready
 from aibroker.agent.job_files import live_files
 from aibroker.agent.policy import AgentPolicyViolation, policy_violation
 from aibroker.agent.rpc import request_workspace_check, wake_worker
@@ -200,6 +203,8 @@ async def agent_run_submit(
     violation = policy_violation(ctx.project.id, body.model, body.account_id, body.capability)
     if violation:
         raise AgentPolicyViolation(violation)
+    if wrong_login := claude_account_problem(body.capability, body.account_id, body.profile):
+        raise HTTPException(*wrong_login)
     if body.capability == "agent:codex":
         _require_codex_route()
         if body.allowed_tools:
@@ -250,8 +255,12 @@ async def _executor_tools(body: AgentRunRequest, project_id: int) -> list[str] |
             raise HTTPException(422, "project_key and publish_message are only for profile "
                                      "agent-executor")
         return None
-    return await _executor_admission(project_id, body.capability, body.project_key,
-                                     body.allowed_tools, body.idempotency_key)
+    tools = await _executor_admission(project_id, body.capability, body.project_key,
+                                      body.allowed_tools, body.idempotency_key)
+    if body.capability == "agent:claude" and not await claude_executor_ready():
+        raise HTTPException(503, "agent-executor for agent:claude is not ready: its worker has not "
+                                 "passed the isolation checks, or agent-git is down")
+    return tools
 
 
 async def _executor_admission(project_id: int, capability: str, project_key: str | None,
@@ -279,7 +288,10 @@ async def agent_executor_capacity(
     cfg = executor_profile_config()
     if ctx.project.id not in cfg.project_ids:
         raise HTTPException(403, "project is not allowed to use the agent-executor profile")
-    return (await executor_capacity(cfg, capability, ctx.project.id)).as_dict()
+    load = await executor_capacity(cfg, capability, ctx.project.id)
+    if capability == "agent:claude" and load.enabled and not await claude_executor_ready():
+        load = replace(load, enabled=False, free=0)
+    return load.as_dict()
 
 
 @router.post("/executor/workspace-check", response_model=WorkspaceCheckResponse)

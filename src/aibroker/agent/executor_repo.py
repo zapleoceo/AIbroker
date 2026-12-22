@@ -380,22 +380,28 @@ def drop_run_note(workspace: Path) -> None:
     _run_note(workspace).unlink(missing_ok=True)
 
 
-async def workspace_kept(workspace: Path, run_id: int, base_sha: str, timeout_s: float) -> bool:
-    """Whether the workspace still holds the files this run left when it was parked, and the store
-    still has the commit it started from."""
+def run_files_kept(workspace: Path, run_id: int, base_sha: str) -> bool:
+    """Whether the workspace still holds the files this run left when it was parked."""
     try:
         if _run_note(workspace).read_text("utf-8") != f"{run_id} {base_sha}":
             return False
     except OSError:
         return False
-    if workspace.is_symlink() or not workspace.is_dir():
-        return False
-    store = project_git_dir(workspace)
+    return not workspace.is_symlink() and workspace.is_dir()
+
+
+async def has_commit(store: Path, base_sha: str, timeout_s: float) -> bool:
     try:
         await _git(["cat-file", "-e", f"{base_sha}^{{commit}}"], store, _git_env({}), timeout_s, store=store)
     except ExecutorRepoError:
         return False
     return True
+
+
+async def workspace_kept(workspace: Path, run_id: int, base_sha: str, timeout_s: float) -> bool:
+    """`run_files_kept`, and the store still has the commit the run started from."""
+    return run_files_kept(workspace, run_id, base_sha) and await has_commit(
+        project_git_dir(workspace), base_sha, timeout_s)
 
 
 async def sync_project_repo(workspace: Path, repo: ExecutorRepo, credentials_dir: str,

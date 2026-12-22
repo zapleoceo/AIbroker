@@ -16,9 +16,19 @@ from typing import Any
 from sqlalchemy import select, update
 
 from aibroker.agent import events as ev
+from aibroker.agent.claude_executor import (
+    claude_executor_open,
+    fail_reserved_runs,
+    is_claude_executor_worker,
+)
 from aibroker.agent.constants import AGENT_CAPABILITIES
 from aibroker.agent.executor import ExecConfig, exec_config_from_settings, execute_run
-from aibroker.agent.executor_profile import executor_profile_config
+from aibroker.agent.executor_profile import (
+    claude_executor_project,
+    executor_profile_config,
+    uses_agent_git,
+)
+from aibroker.agent.git_client import confirm_push
 from aibroker.agent.lock import expired_owner_leases, owner_key
 from aibroker.agent.login_gate import login_pending
 from aibroker.agent.real_cli import register_real_adapters
@@ -36,6 +46,9 @@ STALE_GRACE_S = 300.0
 LOST_PUBLISH_WAIT_S = 900.0
 # Questions to the remote about a lost push, by run id: they can take a minute, the claim loop cannot.
 _CONFIRMING: dict[int, asyncio.Task[None]] = {}
+# Questions that got no answer at all (agent-git away). After this many sweeps the run fails without one.
+CONFIRM_TRIES = 20
+_UNANSWERED: dict[int, int] = {}
 # Housekeeping (stale / overdue-waiting / unclaimed sweeps) deals in minutes-to-hours
 # deadlines, so it runs on this cadence; only the claim runs on every tick.
 HOUSEKEEPING_EVERY_S = 30.0
@@ -94,7 +107,8 @@ async def claim_agent_runs(capability: str, limit: int, *,
     interactive (priority 0) before batch, oldest first within a priority.
     `interactive_only` skips batch runs (the reserved slots). Claims nothing while a re-login
     of this worker's login is writing credentials (login_gate.py)."""
-    if limit <= 0 or await login_pending(capability):
+    executor_only = capability == "agent:claude" and is_claude_executor_worker()
+    if limit <= 0 or (executor_only and not claude_executor_open()) or await login_pending(capability):
         return []
     now = _now()
     stmt = select(DeepJobRow).where(
@@ -108,6 +122,9 @@ async def claim_agent_runs(capability: str, limit: int, *,
         # the ix_deep_jobs_claim_order scan narrows first).
         stmt = stmt.where(DeepJobRow.id.in_(
             select(AgentRunRow.run_id).where(AgentRunRow.account_id == account)))
+    if executor_only:        # no ordinary run ever starts in the container that holds a project
+        stmt = stmt.where(DeepJobRow.id.in_(select(AgentRunRow.run_id).where(
+            AgentRunRow.executor_project_key == claude_executor_project())))
     async with get_session() as s:
         rows = (await s.execute(
             stmt.order_by(DeepJobRow.priority, DeepJobRow.created_at).limit(limit).with_for_update(skip_locked=True)
@@ -177,15 +194,28 @@ async def fail_abandoned_runs() -> int:
     return failed
 
 
-async def _record_lost_publish(publishing: Mapping[str, Any], project_id: int, account_id: str,
-                               key: str, run_id: int) -> None:
-    published = await confirm_lost_publish(publishing, project_id)
-    await append_event(run_id, published, only_if_unowned=(account_id, key))
+async def _record_lost_publish(publishing: Mapping[str, Any], run: AgentRunRow, account_id: str,
+                               key: str) -> None:
+    published = await (confirm_push(run.run_id) if uses_agent_git(run.capability)
+                       else confirm_lost_publish(publishing, run.project_id))
+    await append_event(run.run_id, published, only_if_unowned=(account_id, key))
+
+
+def _can_confirm(run: AgentRunRow) -> bool:
+    """This worker can have the remote asked about a push of this run."""
+    return (run.capability in worker_capabilities()
+            and executor_profile_config().enabled_for(run.capability)
+            and (run.capability != "agent:claude" or is_claude_executor_worker()))
 
 
 def _confirmed(run_id: int, task: asyncio.Task[None]) -> None:
     _CONFIRMING.pop(run_id, None)
-    if not task.cancelled() and (exc := task.exception()) is not None:
+    if task.cancelled():
+        return
+    if (exc := task.exception()) is None:
+        _UNANSWERED.pop(run_id, None)
+    else:
+        _UNANSWERED[run_id] = _UNANSWERED.get(run_id, 0) + 1
         log.error("could not record the lost push of run %d, the next sweep tries again: %s",
                   run_id, type(exc).__name__)
 
@@ -212,14 +242,15 @@ async def _settle_lost_publish(account_id: str, key: str, run_id: int) -> bool:
     if (run is None or run.outcome is not None or last is None
             or last.type != "workspace.publishing"):
         return True
-    if (run.capability not in worker_capabilities()
-            or not executor_profile_config().enabled_for(run.capability)):
+    if _UNANSWERED.get(run_id, 0) >= CONFIRM_TRIES:
+        del _UNANSWERED[run_id]
+        return True
+    if not _can_confirm(run):
         return _now() - last.ts > timedelta(seconds=LOST_PUBLISH_WAIT_S)
     # This process lost the lease but may still be ending its own push: an answer now could say "not
     # there" and the branch would appear a moment later.
     if not workspace_in_use(str(last.payload.get("project_key"))) and run_id not in _CONFIRMING:
-        task = asyncio.create_task(_record_lost_publish(last.payload, run.project_id, account_id, key,
-                                                        run_id))
+        task = asyncio.create_task(_record_lost_publish(last.payload, run, account_id, key))
         _CONFIRMING[run_id] = task
         task.add_done_callback(partial(_confirmed, run_id))
     return False
@@ -383,6 +414,7 @@ async def agent_worker_loop(stop: asyncio.Event, wake: asyncio.Event | None = No
             if housekeeping_due:
                 await fail_stale_agent_runs()
                 await expire_overdue_waiting()
+                await fail_reserved_runs()
             for cap in caps:
                 free = concurrency_for(cap) - len(inflight[cap])
                 for run_id in await claim_for_lane(cap, free, concurrency_for(cap)):

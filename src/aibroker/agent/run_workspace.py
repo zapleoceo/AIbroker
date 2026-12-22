@@ -12,12 +12,12 @@ from typing import Any
 from aibroker.agent import events as ev
 from aibroker.agent.executor_disk import free_space_problem
 from aibroker.agent.executor_profile import (
-    EXECUTOR_CAPABILITIES,
     PROFILE_EXECUTOR,
     ExecutorProfileConfig,
     ExecutorRepo,
     executor_profile_config,
     project_workspace_path,
+    uses_agent_git,
 )
 from aibroker.agent.executor_prune import prune_project_store
 from aibroker.agent.executor_publish import (
@@ -30,14 +30,18 @@ from aibroker.agent.executor_publish import (
 from aibroker.agent.executor_repo import (
     ExecutorRepoError,
     SyncedRepo,
+    _discard,
+    _in_thread,
     drop_run_note,
     empty_project_trash,
     note_workspace_run,
     project_git_dir,
     remote_head,
+    run_files_kept,
     sync_project_repo,
     workspace_kept,
 )
+from aibroker.agent.git_client import WorkspaceInTheWay, base_kept, publish_run, sync_run
 from aibroker.agent.workspace import cleanup_workspace, create_workspace
 
 log = logging.getLogger(__name__)
@@ -64,6 +68,7 @@ class RunWorkspace:
     project_key: str | None = None
     held: bool = False
     run_id: int = 0
+    via_agent_git: bool = False
 
     @property
     def ephemeral(self) -> bool:
@@ -100,6 +105,33 @@ async def _sync_for_run(ws: RunWorkspace, repo: ExecutorRepo,
     return synced
 
 
+async def _sync_through_agent_git(ws: RunWorkspace, cfg: ExecutorProfileConfig) -> SyncedRepo | ev.RunFailed:
+    """This container has no store and no key. It clears its own workspace (agent-git deletes nothing on
+    a volume an agent can write), and agent-git puts the new checkout there."""
+    path = Path(ws.path)
+    beside = project_git_dir(path)           # here only the run note and the trash lie beside it
+    await asyncio.to_thread(empty_project_trash, path)
+    problem = free_space_problem(Path(cfg.workspace_root), cfg.min_free_mb)
+    if problem is not None:
+        return ev.RunFailed(error_class="workspace_disk_full", message=problem)
+    beside.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    drop_run_note(path)
+    await _in_thread(_discard, path, beside)
+    try:
+        synced = await sync_run(ws.run_id)
+    except WorkspaceInTheWay:          # the sync of a run that was stopped ended just now
+        await _in_thread(_discard, path, beside)
+        synced = await sync_run(ws.run_id)
+    note_workspace_run(path, ws.run_id, synced.head_sha)
+    return synced
+
+
+async def _still_there(ws: RunWorkspace, base_sha: str, cfg: ExecutorProfileConfig) -> bool:
+    if ws.via_agent_git:
+        return run_files_kept(Path(ws.path), ws.run_id, base_sha) and await base_kept(ws.run_id)
+    return await workspace_kept(Path(ws.path), ws.run_id, base_sha, cfg.git_timeout_s)
+
+
 async def prepare_run_workspace(ws: RunWorkspace, cfg: ExecutorProfileConfig | None = None, *,
                                 project_id: int | None = None, capability: str,
                                 kept: ev.WorkspaceReady | None = None,
@@ -112,10 +144,10 @@ async def prepare_run_workspace(ws: RunWorkspace, cfg: ExecutorProfileConfig | N
     if not ws.held:
         return ev.RunFailed(error_class="workspace_busy",
                             message="another run holds this project's workspace")
-    if capability not in EXECUTOR_CAPABILITIES:     # a row written around the submit check
+    cfg = cfg or executor_profile_config()
+    if not cfg.allows(capability):     # a row written around the submit check, or the setting is off again
         return ev.RunFailed(error_class="workspace_not_allowed",
                             message=f"agent-executor is not enabled for {capability}")
-    cfg = cfg or executor_profile_config()
     if ws.project_key not in cfg.repos:
         return ev.RunFailed(error_class="workspace_unconfigured",
                             message="project_key is no longer a configured executor project")
@@ -124,14 +156,19 @@ async def prepare_run_workspace(ws: RunWorkspace, cfg: ExecutorProfileConfig | N
     if repo is None:
         return ev.RunFailed(error_class="workspace_not_allowed",
                             message="this project is not bound to the project_key")
+    if not cfg.serves(capability, repo.project_key):
+        return ev.RunFailed(error_class="workspace_not_allowed",
+                            message=f"project_key {repo.project_key} is not served by {capability}")
+    ws.via_agent_git = uses_agent_git(capability)
     try:
         async with store_lock(repo.project_key):       # a running workspace check ends first
             if kept is not None:
-                if await workspace_kept(Path(ws.path), ws.run_id, kept.head_sha, cfg.git_timeout_s):
+                if await _still_there(ws, kept.head_sha, cfg):
                     return kept
                 return ev.RunFailed(error_class="workspace_lost", message=(
                     "the files this run made before the usage limit are gone; submit it again"))
-            synced = await _sync_for_run(ws, repo, cfg)
+            synced = await (_sync_through_agent_git(ws, cfg) if ws.via_agent_git
+                            else _sync_for_run(ws, repo, cfg))
             if isinstance(synced, ev.RunFailed):
                 return synced
     except ExecutorRepoError as exc:
@@ -161,10 +198,15 @@ async def publish_run_workspace(ws: RunWorkspace, ready: ev.WorkspaceReady, run_
         return ev.WorkspacePublished(project_key=ready.project_key, base_sha=ready.head_sha,
                                      error_class="workspace_not_allowed")
     try:
-        pushed = await publish_project_changes(Path(ws.path), repo, cfg.credentials_dir,
-                                               cfg.git_timeout_s, run_id=run_id,
-                                               base_sha=ready.head_sha, message=message,
-                                               before_push=before_push)
+        if ws.via_agent_git:
+            if before_push is None:        # agent-git pushes only what an event announced
+                raise ExecutorRepoError("a push through agent-git must be announced")
+            pushed = await publish_run(run_id, before_push)
+        else:
+            pushed = await publish_project_changes(Path(ws.path), repo, cfg.credentials_dir,
+                                                   cfg.git_timeout_s, run_id=run_id,
+                                                   base_sha=ready.head_sha, message=message,
+                                                   before_push=before_push)
     except ExecutorPublishUnconfirmed as exc:
         log.warning("executor publish of %s has an unknown result", ws.project_key)
         return ev.WorkspacePublished(project_key=ready.project_key, base_sha=ready.head_sha,

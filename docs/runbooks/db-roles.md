@@ -69,7 +69,8 @@ to leave. To remove them fully:
 ## Agent-worker role (aibroker_agent)
 
 The three CLI agent-worker containers (`aibroker-agent-worker`, `aibroker-agent-worker-claude2`,
-`aibroker-agent-worker-codex`; see [agent-runs.md](../agent-runs.md)) connect as `aibroker_agent`.
+`aibroker-agent-worker-codex`; see [agent-runs.md](../agent-runs.md)) connect as `aibroker_agent`. So does
+`aibroker-agent-git`, which only reads, where the Claude executor is on.
 This role is independent of `aibroker_app` above: either can be set up, used or removed without the
 other. The definition is `infra/agent-db-role/role.sql`; the setup script is `infra/agent-db-role/apply.sh`.
 

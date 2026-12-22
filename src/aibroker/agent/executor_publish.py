@@ -111,15 +111,11 @@ def _copy_workspace(workspace: Path, copy: Path, store: Path, skipped: list[str]
         raise ExecutorPathRefused("the workspace has a directory that cannot be read") from exc
 
 
-async def publish_project_changes(workspace: Path, repo: ExecutorRepo, credentials_dir: str,
-                                  timeout_s: float, *, run_id: int, base_sha: str,
-                                  message: object = None,
-                                  before_push: Callable[[PublishedBranch], Awaitable[None]] | None = None,
-                                  ) -> PublishedBranch | None:
-    """None when the run left the tree as it was at `base_sha`; raises ExecutorRepoError (exit code
-    only), ExecutorPathRefused or ExecutorPublishUnconfirmed. Only the push and the question about its
-    result get the deploy key, and they read the store alone. `before_push` is awaited with the exact
-    branch and commit right before the push; what it raises stops the push."""
+async def commit_run_changes(workspace: Path, repo: ExecutorRepo, timeout_s: float, *, run_id: int,
+                             base_sha: str, message: object = None,
+                             leave_out: tuple[str, ...] = ()) -> PublishedBranch | None:
+    """The workspace as one commit on `base_sha`, on the run's branch in the store only. None when
+    nothing changed. `leave_out`: exclude pathspecs whose paths stay as they are in the base."""
     branch = run_branch(repo.project_key, run_id)
     if branch == repo.branch:
         raise ExecutorRepoError("run branch equals the default branch")
@@ -127,34 +123,55 @@ async def publish_project_changes(workspace: Path, repo: ExecutorRepo, credentia
     await refuse_submodules(store, base_sha, timeout_s)
     copy = store.with_name(f"{workspace.name}.publish")
     try:
-        made = await _commit_changes(workspace, copy, store, timeout_s, branch, run_id, base_sha, message)
+        return await _commit_changes(workspace, copy, store, timeout_s, branch, run_id, base_sha, message,
+                                     leave_out)
     finally:
         await _in_thread(_discard, copy, store)
-    if made is None:
-        return None
-    if before_push is not None:
-        await before_push(made)
+
+
+async def push_run_branch(store: Path, repo: ExecutorRepo, credentials_dir: str, timeout_s: float,
+                          made: PublishedBranch) -> None:
+    """Push that commit as that branch. Only the push and the question about its result get the deploy
+    key, and they read the store alone. Raises ExecutorPublishUnconfirmed when nobody knows."""
     try:
-        await _git(["push", "--no-verify", "--", repo.url, f"{made.head_sha}:refs/heads/{branch}"], store,
-                   _git_env(ssh_env(credentials_dir, repo)), timeout_s, store=store)
+        await _git(["push", "--no-verify", "--", repo.url, f"{made.head_sha}:refs/heads/{made.branch}"],
+                   store, _git_env(ssh_env(credentials_dir, repo)), timeout_s, store=store)
     except ExecutorRepoError:       # the remote may have taken it all the same (a timeout, a lost answer)
         try:
-            found = await remote_head(repo, branch, credentials_dir, store.parent,
+            found = await remote_head(repo, made.branch, credentials_dir, store.parent,
                                       min(timeout_s, CONFIRM_TIMEOUT_S))
         except ExecutorRepoError as exc:
             raise ExecutorPublishUnconfirmed(made) from exc
         if found != made.head_sha:
             raise
     try:                            # the remote has it now, so the store need not keep it
-        await _git(["update-ref", "-d", f"refs/heads/{branch}", made.head_sha], store, _git_env({}),
+        await _git(["update-ref", "-d", f"refs/heads/{made.branch}", made.head_sha], store, _git_env({}),
                    timeout_s, store=store)
     except ExecutorRepoError as exc:
-        log.warning("could not drop the published %s from the store: %s", branch, exc)
+        log.warning("could not drop the published %s from the store: %s", made.branch, exc)
+
+
+async def publish_project_changes(workspace: Path, repo: ExecutorRepo, credentials_dir: str,
+                                  timeout_s: float, *, run_id: int, base_sha: str,
+                                  message: object = None,
+                                  before_push: Callable[[PublishedBranch], Awaitable[None]] | None = None,
+                                  ) -> PublishedBranch | None:
+    """None when the run left the tree as it was at `base_sha`; raises ExecutorRepoError (exit code
+    only), ExecutorPathRefused or ExecutorPublishUnconfirmed. `before_push` is awaited with the exact
+    branch and commit right before the push; what it raises stops the push."""
+    made = await commit_run_changes(workspace, repo, timeout_s, run_id=run_id, base_sha=base_sha,
+                                    message=message)
+    if made is None:
+        return None
+    if before_push is not None:
+        await before_push(made)
+    await push_run_branch(project_git_dir(workspace), repo, credentials_dir, timeout_s, made)
     return made
 
 
 async def _commit_changes(workspace: Path, copy: Path, store: Path, timeout_s: float, branch: str,
-                          run_id: int, base_sha: str, message: object) -> PublishedBranch | None:
+                          run_id: int, base_sha: str, message: object,
+                          leave_out: tuple[str, ...]) -> PublishedBranch | None:
     env = _git_env({"GIT_AUTHOR_NAME": AUTHOR_NAME, "GIT_AUTHOR_EMAIL": AUTHOR_EMAIL,
                     "GIT_COMMITTER_NAME": AUTHOR_NAME, "GIT_COMMITTER_EMAIL": AUTHOR_EMAIL})
 
@@ -170,7 +187,7 @@ async def _commit_changes(workspace: Path, copy: Path, store: Path, timeout_s: f
     # The index of the checkout may be gone (a workspace check drops it while a run is parked). Without
     # it, a tracked file that .gitignore matches would look deleted.
     await git("read-tree", base_sha)
-    await git("add", "--all", "--", ".", *(f":(top,exclude){d}" for d in skipped))
+    await git("add", "--all", "--", ".", *(f":(top,exclude){d}" for d in skipped), *leave_out)
     # --no-renames: a file moved out of .github must show its old path too
     diff = await git("diff", "--cached", "--name-only", "--no-renames", "--no-ext-diff", "-z",
                      base_sha)
