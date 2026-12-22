@@ -19,6 +19,7 @@ from aibroker.agent.worker import REQUIRED_HOME, agent_worker_loop, worker_capab
 from aibroker.config import get_settings
 from aibroker.db import close_engine, init_engine
 from aibroker.logging_setup import configure_logging
+from aibroker.services import model_refresh
 
 PR_SET_DUMPABLE = 4
 log = logging.getLogger(__name__)
@@ -63,6 +64,8 @@ async def run_worker() -> None:
             rpc = await start_worker_rpc(caps[0], wake)
         except (OSError, RuntimeError):
             log.exception("worker RPC unavailable; database polling remains active")
+    await model_refresh.refresh_quietly()
+    models = asyncio.create_task(model_refresh.refresh_loop(stop))
     # dashboard agent access: loaded before the first claim, then re-read every few seconds
     try:
         await refresh_access()
@@ -76,6 +79,7 @@ async def run_worker() -> None:
         await agent_worker_loop(stop, wake, drain_s=get_settings().AGENT_DRAIN_S)
     finally:
         access.cancel()
+        models.cancel()
         login.cancel()
         if isolation is not None:
             isolation.cancel()

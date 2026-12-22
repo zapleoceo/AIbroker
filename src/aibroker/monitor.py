@@ -35,6 +35,7 @@ from aibroker.providers.health_probes import probe_all
 from aibroker.providers.provider_errors import is_billing_error
 from aibroker.providers.quotas import quota_for_key
 from aibroker.routing.chains import chain_for, has_paid_tail, scope_for
+from aibroker.services.model_refresh import refresh_quietly
 from aibroker.telemetry import alert, recover
 
 log = logging.getLogger(__name__)
@@ -400,6 +401,7 @@ async def main() -> None:  # pragma: no cover — process entrypoint loop
     try:
         sweep = 0
         while True:
+            await refresh_quietly()       # the owner's model table (/management/models)
             try:
                 await tick(sweep)
             except Exception as e:

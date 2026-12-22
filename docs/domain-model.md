@@ -194,6 +194,10 @@ dashboard re-login with a compare-and-swap `state`, the vendor `verify_url`, the
 worker's one-time `public_key`, and `code_sealed` (the Claude code sealed to
 that key, cleared on use). See [subscription-logins.md](subscription-logins.md).
 
+### `broker_models` and `broker_providers` (migration 042)
+
+The owner's model table (`BrokerModelRow`, `BrokerProviderRow` in `db/model_models.py`). `broker_models`: one row per routing id, with `source` (`code` = kept equal to the list in the code, `owner` = added or edited by the owner), the price (`pricing`, per-token rates, per-minute, per-character), `capabilities`, `tools`, `context_tokens`, `enabled`, `verified` (a real call succeeded), and the probe result (`probe_status`, `probe_error`, `probed_at`). `broker_providers`: one row per added OpenAI-compatible provider, with its `base_url` and a `key_id` pointing at an existing `api_keys` row; no credential is stored. See [model-table.md](model-table.md).
+
 ## Migrations
 
 Hand-applied idempotent `psql` files in `infra/sql/migrations/` — there is

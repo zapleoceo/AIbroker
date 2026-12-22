@@ -15,10 +15,13 @@ from aibroker.agent.login_flow import run_login
 from aibroker.agent.login_probe import probe
 from aibroker.agent.login_status import known_email, record_status
 from aibroker.agent.model_discovery import refresh_worker_models
+from aibroker.agent.model_probe import probe_requested_model
 from aibroker.config import get_settings
 
 log = logging.getLogger(__name__)
 SESSION_POLL_S = 2.0
+MODEL_PROBE_POLL_S = 5.0
+MODEL_PROBE_PAUSE_S = 300.0      # after an error (for example the table is not there yet)
 CODEX_ACCOUNT = "owner"
 
 
@@ -61,6 +64,7 @@ async def login_loop(stop: asyncio.Event, capabilities: tuple[str, ...]) -> None
         await ls.expire_orphans(provider, account_id)
     loop = asyncio.get_running_loop()
     next_probe = 0.0
+    next_model_probe = 0.0
     while not stop.is_set():
         try:
             if await login_step(provider, account_id, loop.time() >= next_probe):
@@ -68,5 +72,12 @@ async def login_loop(stop: asyncio.Event, capabilities: tuple[str, ...]) -> None
         except Exception:  # noqa: BLE001 - the next pass retries; jobs are unaffected
             log.exception("login check failed for %s/%s", provider, account_id)
             next_probe = loop.time() + settings.AGENT_LOGIN_PROBE_S
+        if loop.time() >= next_model_probe:
+            next_model_probe = loop.time() + MODEL_PROBE_POLL_S
+            try:
+                await probe_requested_model(provider, account_id)
+            except Exception:  # noqa: BLE001 - jobs and logins are unaffected
+                log.warning("model probe failed for %s/%s", provider, account_id, exc_info=True)
+                next_model_probe = loop.time() + MODEL_PROBE_PAUSE_S
         with contextlib.suppress(TimeoutError):
             await asyncio.wait_for(stop.wait(), SESSION_POLL_S)

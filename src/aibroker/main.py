@@ -38,10 +38,11 @@ from aibroker.routes import (
     video_mcp,
     voice_reply,
 )
+from aibroker.routes.management_models import router as management_models_router
 from aibroker.routes.management_providers import router as management_providers_router
 from aibroker.routes.management_subscriptions import router as management_subscriptions_router
 from aibroker.routes.queue_refusal import QueueRefused
-from aibroker.services import job_wait
+from aibroker.services import job_wait, model_refresh
 from aibroker.services.job_queue import dispatcher_loop
 from aibroker.services.request_cap import RequestCapExhausted
 from aibroker.telemetry.request_context import new_request_id, request_scope, sanitize_request_id
@@ -74,6 +75,10 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:  # pragma: no cover
     # no separate container. Cancelled cleanly on shutdown; any job left
     # `running` is re-queued by the next worker (see services/job_queue.py).
     stop = asyncio.Event()
+    # The owner's model table (/management/models), before the first job is routed; then re-read
+    # every few seconds in each web worker. A failure keeps the list in the code.
+    await model_refresh.refresh_quietly(seed=True)
+    models = asyncio.create_task(model_refresh.refresh_loop(stop, seed=True))
     dispatcher = asyncio.create_task(dispatcher_loop(stop))
     # dashboard agent access (projects.agent_*): loaded before the in-process agent worker may
     # claim, then re-read every few seconds in each web worker
@@ -104,6 +109,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:  # pragma: no cover
             except (TimeoutError, asyncio.CancelledError):
                 agent_worker.cancel()
         access.cancel()
+        models.cancel()
         await job_wait.stop()
         await close_engine()
 
@@ -246,5 +252,6 @@ app.include_router(management_projects.router)
 app.include_router(dashboard.router)
 app.include_router(management_observability.router)
 app.include_router(video_mcp.router)
+app.include_router(management_models_router)
 app.include_router(management_providers_router)
 app.include_router(management_subscriptions_router)

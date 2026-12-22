@@ -19,6 +19,7 @@ from aibroker.providers.model_scores import intelligence_index
 from aibroker.providers.registry import (
     ModelSpec,
     all_models,
+    disabled_reason,
     model_spec,
     spec_or_default,
 )
@@ -102,6 +103,8 @@ def resolve_pin(model: str, capability: str, chain: list[str]) -> list[PinTarget
         matches = [m for m in pinnable_models() if m.provider not in ("claude-sub", "codex-sub")
                    if canonical_name(m.id) == key
                    or m.id.split("/", 1)[-1].lower().removesuffix(":free") == key]
+    if not matches and (off := disabled_reason(name)):
+        raise UnknownModel(model, [], f"model {model!r} is switched off: {off}")
     if not matches:
         raise UnknownModel(model, _suggest(name, pinnable_models()))
     servable = [m for m in matches if _serves(m, capability)]
@@ -191,6 +194,8 @@ def supports_tools(spec: ModelSpec, project_id: int | None = None) -> bool | Non
     if (spec.provider not in TOOL_PROVIDERS or spec.transport != "litellm"
             or not any(capability_family(cap) == "chat" for cap in spec.capabilities)):
         return False
+    if spec.tools is not None:
+        return spec.tools
     try:
         import litellm
         value = litellm.get_model_info(spec.id).get("supports_function_calling")

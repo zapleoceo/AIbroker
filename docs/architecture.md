@@ -421,6 +421,12 @@ The route handler `jobs_wait` (in `routes/proxy.py`) takes the request model `Jo
 which finished jobs fit one `POST /v1/jobs/wait` response (16 MiB, `MAX_RESPONSE_BYTES`), and only those
 results are loaded.
 
+## Owner model table (migration 042)
+
+The list of models and providers is read from `broker_models` and `broker_providers` and laid over the
+registry (`providers/model_table.py`). Each process re-reads it every 10 seconds
+(`services/model_refresh.py`); the list in `providers/provider_specs/` is the seed and the fallback.
+The owner changes it from the console (`/management/models`). See [model-table.md](model-table.md).
 
 ## Tests & CI
 

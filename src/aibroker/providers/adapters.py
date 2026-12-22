@@ -37,6 +37,10 @@ class ProviderAdapter:
                 _capability: str | None = None) -> None:
         return None
 
+    def wire(self, _model: str) -> dict[str, Any]:
+        """Where and under which name LiteLLM sends the call, when not by the routing id."""
+        return {}
+
     def normalize_json_text(
         self, text: str, _response_format: dict[str, Any] | None
     ) -> str:

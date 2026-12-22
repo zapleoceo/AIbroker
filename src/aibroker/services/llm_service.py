@@ -41,17 +41,21 @@ from aibroker.providers.decisions import (
 from aibroker.providers.media_inputs import media_kinds
 from aibroker.providers.observations import learned_ceilings
 from aibroker.providers.peak_pricing import peak_multiplier
+from aibroker.providers.model_table import key_slot
 from aibroker.providers.prompt_cache import cache_key_for
 
 # Re-exported: tests and services/__init__ import classify_provider_error from here.
 from aibroker.providers.provider_errors import classify_provider_error, is_timeout
 from aibroker.providers.public_errors import public_detail, public_error
 from aibroker.providers.registry import (
+    disabled_reason,
+    exceeds_context,
     max_keys_for,
     model_for,
     paid_providers,
     providers_with_json,
     reads_media,
+    refuses_tools,
     rotation_for,
     spec_or_default,
 )
@@ -377,13 +381,13 @@ async def _queue_steps(
             continue
         model = resolve_pin(qs.model, capability, [qs.provider])[0].model if qs.model else None
         reason = None
-        if tools and qs.provider not in TOOL_PROVIDERS:
+        if tools and (qs.provider not in TOOL_PROVIDERS or refuses_tools(model)):
             reason = "skipped:tools"
         elif media and not _media_pool(qs.provider, capability, model, media):
             reason = "skipped:media"
         elif qs.provider in incapable:
             reason = "skipped:json"
-        elif qs.provider not in sized:
+        elif qs.provider not in sized or exceeds_context(model, est_tokens):
             reason = "skipped:size"
         elif (paid_only and qs.tier == "free") or (free_only and qs.tier == "paid"):
             reason = "skipped:tier"
@@ -430,7 +434,8 @@ async def _free_key_count(provider: str) -> int:
     async with get_session() as s:
         return int(await s.scalar(
             select(func.count()).select_from(ApiKeyRow)
-            .where(ApiKeyRow.provider == provider, ApiKeyRow.tier == "free",
+            .where(ApiKeyRow.provider == provider if (slot := key_slot(provider)) is None
+                   else ApiKeyRow.id == slot, ApiKeyRow.tier == "free",
                    ApiKeyRow.is_active.is_(True), ApiKeyRow.is_alive.is_(True))) or 0)
 
 
@@ -593,6 +598,7 @@ async def run_chat(
                                               f"{'/'.join(sorted(media))}")
         if tools:
             targets = [t for t in targets if t.provider in TOOL_PROVIDERS
+                       and not refuses_tools(t.model)
                        and (pinned_tool_provider is None or t.provider == pinned_tool_provider)]
         if _wants_json(response_format):
             capable = set(deprioritize_for_json([t.provider for t in targets]))
@@ -923,6 +929,8 @@ async def run_embed(
             raise EmbedRequestInvalid(str(e)) from e
     else:
         use_model = model_for(provider, "embedding") or "voyage/voyage-4"
+        if off := disabled_reason(use_model):
+            raise EmbedRequestInvalid(f"model {use_model!r} is switched off: {off}")
     any_key_seen = False
     last_error: str | None = None
     require_tier: str | None = None
@@ -1024,7 +1032,10 @@ async def run_decision(
     capability = "decision"
     use_model = (resolve_pin(model, capability, [provider])[0].model if model
                  else model_for(provider, capability) or "openrouter/typesafe/jev-1.13")
-    use_fallback = model is None and use_model != DECISION_FALLBACK_MODEL
+    if off := disabled_reason(use_model):
+        raise DecisionFailed(f"model {use_model!r} is switched off: {off}")
+    use_fallback = (model is None and use_model != DECISION_FALLBACK_MODEL
+                    and not disabled_reason(DECISION_FALLBACK_MODEL))
     estimated_cost = estimate_tokens(state, questions) * JEV_INPUT_USD_PER_TOKEN
     any_key_seen = False
     last_error: str | None = None

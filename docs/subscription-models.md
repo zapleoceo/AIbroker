@@ -11,7 +11,7 @@ its distinct `id`, `owned_by`, `capabilities`, `source: "broker"`,
 `subscription_fee_excluded: true`. These zeroes describe variable token cost;
 they do not claim the subscription itself is free. Each subscription row
 has `available: true` only after its exact id is in the owner-confirmed
-`AGENT_SUBSCRIPTION_VERIFIED_MODELS` list; a Codex row additionally needs its
+`AGENT_SUBSCRIPTION_VERIFIED_MODELS` list (or, once the owner's model table holds subscription rows, its `verified` flag there, see [model-table.md](model-table.md)); a Codex row additionally needs its
 separately approved worker route enabled. A client merging catalogs should key by `(source, id)`, not the
 bare `name`: an API model and subscription model can have different billing.
 
@@ -23,6 +23,11 @@ selection, so a tested ID missing from the verified list stays unavailable. Visi
 `attachment:<job>` means file-attachment input was proven, not native image input.
 `subscription_model_evidence()` (`src/aibroker/providers/subscriptions.py`) parses it; malformed
 input logs an ERROR and is treated as empty, and the catalog is unaffected.
+
+The settings lists in this section are the seed of the owner's model table. The api seeds its
+subscription rows at start; from then on the table decides which models are listed and usable, and
+the owner adds a model with a probe from the console instead of editing the settings. The probe of a
+subscription model runs on its own worker (`agent/model_probe.py`). See [model-table.md](model-table.md).
 
 Submit using the existing `POST /v1/jobs?capability=chat:fast` and the ordinary
 `ChatRequest`, setting `model` to the exact catalog id. The response keeps
@@ -224,9 +229,12 @@ The default Codex catalog includes `gpt-6.2-astra` and `gpt-6.2-sol`, exposed as
 `codex-sub/gpt-6.2-astra` and `codex-sub/gpt-6.2-sol`. These exact IDs appear in the
 existing Codex account catalog; catalog presence alone does not prove a successful call.
 They remain unverified by default. Before enabling either route, run an exact-ID
-subscription check, record its evidence in `AGENT_SUBSCRIPTION_TESTED_MODELS`, and
-explicitly include the successful ID in `AGENT_SUBSCRIPTION_VERIFIED_MODELS`.
-The evidence field is informational; the verified list remains the availability gate.
+subscription check, then probe the exact ID from the owner console
+(`POST /management/models/probe`). A passing probe marks the row verified and switches it on
+(see [model-table.md](model-table.md)). Where the table has no subscription rows, the settings
+path still applies: record the evidence in `AGENT_SUBSCRIPTION_TESTED_MODELS` and include the
+successful ID in `AGENT_SUBSCRIPTION_VERIFIED_MODELS`. The evidence field is informational; the
+verified state is the availability gate.
 
 The worker Dockerfile pins [Codex CLI 0.171.0](https://github.com/openai/codex/releases/tag/rust-v0.171.0), the release that added both IDs to the bundled catalog. This dependency upgrade does not modify the existing verified-model, project/account, sandbox, or billing gates. Verify the running worker version and its intended ChatGPT account, then check the authenticated App Server `model/list` for the two exact IDs. Use the approved subscription-only agent diagnostic route for a short text request per ID; do not add a pin to `AGENT_SUBSCRIPTION_VERIFIED_MODELS` without a successful exact-ID result. An HTTP 503 with `subscription model availability is not verified` is returned before job creation by `/v1/jobs`; it does not show a provider or CLI failure.
 

@@ -27,6 +27,12 @@
 > [history/llm-service-tuning.md](history/llm-service-tuning.md). Adding a provider/model:
 > [how-to-add-provider.md](how-to-add-provider.md).
 
+> **Migration 042 (owner model table).** The models a process serves are read from `broker_models`
+> and `broker_providers` and laid over `ProviderSpec` (`providers/model_table.py`); the code's lists are
+> the seed and the fallback. Switching a model off moves its lane's default to the next rotation model,
+> drops its queue steps when a queue is read, and makes a pin fail with 400. A model added by the owner
+> needs no release. See [model-table.md](model-table.md).
+
 > **2026-10-03 (exact pinning).** A pinned `model` now resolves through the catalog
 > (`providers/catalog.resolve_pin`): routing id or bare canonical name -> the ordered
 > `(provider, model)` targets that serve it (ranked: free providers by `ProviderSpec.rank`,
