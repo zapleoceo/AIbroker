@@ -20,7 +20,7 @@ from typing import Any
 
 from aibroker.providers.catalog import UnknownModel, resolve_pin
 from aibroker.providers.job_contract import JOB_CAPABILITIES
-from aibroker.providers.registry import model_for, model_spec, providers_with_json
+from aibroker.providers.registry import disabled_reason, model_for, model_spec, providers_with_json
 from aibroker.providers.subscriptions import (
     NIGHTLY_MODELS,
     NIGHTLY_PROJECT,
@@ -159,6 +159,9 @@ def _subscription_step_problems(i: int, s: QueueStep, v: QueueVersion) -> list[s
         if not (s.model and s.model.startswith(f"{s.provider}/") and subscription_family(s.model)):
             out.append(f"step {i}: follow_latest needs a fallback pin of a recognized {s.provider} family")
     elif (spec := subscription_model(s.model, queue=v.name)) is None or spec.provider != s.provider:
+        if off := disabled_reason(s.model):
+            out.append(f"step {i}: model {s.model} is switched off: {off}")
+            return out
         out.append(f"step {i}: a {s.provider} step needs a model of that subscription (model: "
                    f"'{s.provider}/<id>')")
     return out

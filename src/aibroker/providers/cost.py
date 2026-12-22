@@ -16,7 +16,7 @@ from aibroker.config import get_settings
 from aibroker.providers.peak_pricing import peak_multiplier
 from aibroker.providers.pricing import MIN_BILLED_AUDIO_S, audio_surcharge
 from aibroker.providers.prompt_cache import _CACHE_TTL, _CACHE_TTL_RATE_FIELD
-from aibroker.providers.registry import all_models, model_spec
+from aibroker.providers.registry import ModelSpec, all_models, model_spec
 
 log = logging.getLogger(__name__)
 
@@ -29,6 +29,8 @@ def register_price_overrides() -> None:
     counts as a KNOWN free model rather than an unpriced one — into litellm's map."""
     entries = {}
     for m in all_models():
+        if m.owner_price:      # billed by owner_price_cost; the map keeps the code's price
+            continue
         if m.pricing == "free" and m.register:
             entries[m.id] = {"input_cost_per_token": 0.0, "output_cost_per_token": 0.0,
                              "litellm_provider": m.provider, "mode": "chat", **dict(m.litellm_extra)}
@@ -56,9 +58,24 @@ _pricing_warned: set[str] = set()
 def bills_on_free_key(model: str | None) -> bool:
     """A nominally free OpenRouter key may debit credits for a paid route."""
     spec = model_spec(model) if model else None
-    return bool(spec and spec.provider == "openrouter" and spec.pricing == "override"
-                and ((spec.input_usd_per_mtok or 0) > 0
-                     or (spec.output_usd_per_mtok or 0) > 0))
+    if spec is None or spec.provider != "openrouter":
+        return False
+    if spec.pricing == "unknown":      # added without a price: free only when the id says so
+        return not spec.id.endswith(":free")
+    return spec.pricing == "override" and ((spec.input_usd_per_mtok or 0) > 0
+                                           or (spec.output_usd_per_mtok or 0) > 0)
+
+
+def owner_price_cost(spec: ModelSpec, tokens_in: int, tokens_out: int, *,
+                     cache_read_tokens: int = 0, cache_write_tokens: int = 0) -> float:
+    """Cost at the prices the owner typed into the model table. Without a cache price a cache read
+    counts as ordinary input; a write to an explicit cache is billed at twice the input price
+    (the rate of the one-hour cache the Broker asks for), so the caps never see too little."""
+    rate = spec.input_usd_per_mtok or 0.0
+    read_rate = rate if spec.cache_read_usd_per_mtok is None else spec.cache_read_usd_per_mtok
+    plain = max(tokens_in - cache_read_tokens - cache_write_tokens, 0)
+    return (plain * rate + cache_read_tokens * read_rate + cache_write_tokens * rate * 2
+            + tokens_out * (spec.output_usd_per_mtok or 0.0)) / 1_000_000
 
 
 def has_known_price(model: str) -> bool:
@@ -68,6 +85,8 @@ def has_known_price(model: str) -> bool:
     with both token rates at 0 is not: for an unknown model of a known provider
     `get_model_info` answers 0/0 instead of failing."""
     spec = model_spec(model)
+    if spec and spec.pricing == "unknown":
+        return False
     if spec and spec.pricing in ("free", "local"):
         return True
     if spec and spec.pricing == "per_minute":
@@ -124,6 +143,10 @@ def estimate_llm_cost(
     # can report an unknown model (or a zero price) for newly added routes;
     # neither case may turn a paid call into a zero-cost cap reservation.
     spec = model_spec(model)
+    if spec and spec.owner_price:
+        return owner_price_cost(
+            spec, tokens_in or 0, tokens_out or 0, cache_read_tokens=cache_read_tokens,
+            cache_write_tokens=cache_write_tokens) * peak_multiplier(model.split("/", 1)[0], at)
     override_cost = None
     if spec and spec.provider == "openrouter" and spec.pricing == "override":
         override_cost = (

@@ -518,7 +518,7 @@ async def test_everything_else_is_refused(role):
         "OR has_any_column_privilege(c.oid, 'SELECT, INSERT, UPDATE'))")
     assert {r[0] for r in reachable} == {
         "deep_jobs", "agent_runs", "agent_run_events", "agent_session_leases", "deep_job_files",
-        "agent_login_status", "agent_login_sessions"}
+        "agent_login_status", "agent_login_sessions", "broker_models", "broker_providers"}
 
 
 @pg_only

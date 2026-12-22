@@ -103,6 +103,16 @@ def _reset_session_store():
     session_store.reset()
 
 
+@pytest.fixture(autouse=True)
+def _reset_model_table():
+    """The model table lies over the in-memory registry: never leave one test's rows to the next."""
+    from aibroker.providers import model_table
+    from aibroker.services import model_refresh
+    yield
+    model_table.reset()
+    model_refresh.reset()
+
+
 @pytest_asyncio.fixture
 async def writable_audit_log(db):
     """SQLite autoincrements only an INTEGER primary key and audit_log declares BIGINT, so

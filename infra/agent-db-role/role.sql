@@ -51,6 +51,16 @@ GRANT SELECT (job_id) ON public.deep_job_files TO aibroker_agent;
 -- Login health and dashboard re-login (the dashboard, not the worker, inserts sessions).
 GRANT SELECT, INSERT, UPDATE ON public.agent_login_status TO aibroker_agent;
 GRANT SELECT, UPDATE ON public.agent_login_sessions TO aibroker_agent;
+-- Model list (migration 042): read it, and write the result of a probe this worker ran.
+DO $models$
+BEGIN
+  IF to_regclass('public.broker_models') IS NOT NULL THEN
+    GRANT SELECT ON public.broker_models, public.broker_providers TO aibroker_agent;
+    GRANT UPDATE (enabled, verified, probe_status, probe_error, probed_at, updated_at)
+      ON public.broker_models TO aibroker_agent;
+  END IF;
+END
+$models$;
 -- No sequence: the worker never inserts into a table with a generated id.
 
 -- deep_jobs also holds every LLM job of every project (prompts and answers). The agent role

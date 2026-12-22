@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterator
+from collections.abc import Set as AbstractSet
 from typing import Any
 
 from jsonschema import Draft202012Validator
@@ -11,7 +13,22 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 from aibroker.providers.registry import REGISTRY
 from aibroker.strict_json import loads_strict
 
-TOOL_PROVIDERS = frozenset(name for name, spec in REGISTRY.items() if spec.native_tools)
+
+class _ToolProviders(AbstractSet):
+    """Providers with native tools, read from the registry each time: the owner can add one."""
+
+    def __contains__(self, name: object) -> bool:
+        spec = REGISTRY.get(name) if isinstance(name, str) else None
+        return spec is not None and spec.native_tools
+
+    def __iter__(self) -> Iterator[str]:
+        return (name for name, spec in REGISTRY.items() if spec.native_tools)
+
+    def __len__(self) -> int:
+        return sum(1 for _ in self)
+
+
+TOOL_PROVIDERS: AbstractSet[str] = _ToolProviders()
 
 
 def tool_model_provider(model: str | None) -> str | None:

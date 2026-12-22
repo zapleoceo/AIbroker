@@ -22,6 +22,7 @@ from sqlalchemy import select
 from aibroker.config import get_settings
 from aibroker.db.engine import get_session
 from aibroker.db.queue_models import RouteQueueRow, RouteQueueVersionRow
+from aibroker.providers.registry import disabled_reason
 from aibroker.routing import shared_state
 from aibroker.routing.queues import (
     CAPABILITY_SYSTEM_QUEUE,
@@ -60,6 +61,12 @@ def _from_rows(q: RouteQueueRow, v: RouteQueueVersionRow) -> QueueVersion:
         steps = parse_steps(v.steps)
     except QueueInvalid as e:
         raise QueueInvalid(q.name, e.problems) from e
+    # Switching a model off must not break the queues that name it: its step is left out.
+    if left := tuple(s for s in steps if s.follow_latest or not disabled_reason(s.model)):
+        if len(left) < len(steps):
+            log.info("route queue %s: %d step(s) skipped, model switched off", q.name,
+                     len(steps) - len(left))
+        steps = left
     return validated(QueueVersion(
         name=q.name, version=v.version, capability=v.capability, steps=steps,
         deadline_ms=v.deadline_ms, kind=q.kind, hedge_after_ms=v.hedge_after_ms,

@@ -12,13 +12,14 @@ from collections.abc import Sequence
 from datetime import UTC, date, datetime
 from typing import Any
 
-from sqlalchemy import select, text
+from sqlalchemy import or_, select, text
 from sqlalchemy.exc import OperationalError, ProgrammingError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from aibroker.db.engine import get_session
 from aibroker.db.models import ApiKeyRow
 from aibroker.db.resilience import retry_stale_statement, retry_terminal_write
+from aibroker.providers.model_table import key_slot
 from aibroker.providers.registry import cache_sticky_providers
 from aibroker.routing import circuit, shared_state
 from aibroker.routing.affinity import _affinity_for_shared
@@ -249,8 +250,9 @@ async def pick_and_reserve(
             _TIMEOUT_STORM_MIN_KEYS, scope=scope):
         return None
 
+    slot = key_slot(provider)
     conds = [
-        "k.provider = :provider",
+        "k.provider = :provider" if slot is None else "k.id = :key_slot",
         "k.is_active = TRUE",
         "k.is_alive = TRUE",
         "k.scopes ? :scope",
@@ -260,6 +262,8 @@ async def pick_and_reserve(
         f"(k.daily_limit = 0 OR {FRESH_DAILY_USED_SQL} < k.daily_limit)",
     ]
     params: dict[str, object] = {"provider": provider, "scope": scope, **month_params()}
+    if slot is not None:
+        params["key_slot"] = slot
     if require_tier == "free":
         # "trial" keys (free credits, e.g. NVIDIA) cost nothing either: a free pass that
         # skipped them left trial-only providers unreachable by pinned walks (2026-11-21).
@@ -353,9 +357,10 @@ async def pick_and_reserve(
 async def has_free_key(providers: Sequence[str], scope: str) -> bool:
     """Is there a live free-tier key for `scope`? Cooling or out of quota for today still
     counts: it can serve a later attempt."""
+    slots = [slot for p in providers if (slot := key_slot(p)) is not None]
     async with get_session() as s:
         rows = await s.scalars(select(ApiKeyRow.scopes).where(
-            ApiKeyRow.provider.in_(providers), ApiKeyRow.tier == "free",
+            or_(ApiKeyRow.provider.in_(providers), ApiKeyRow.id.in_(slots)), ApiKeyRow.tier == "free",
             ApiKeyRow.is_active.is_(True), ApiKeyRow.is_alive.is_(True)))
         return any(scope in (scopes or []) for scopes in rows)
 

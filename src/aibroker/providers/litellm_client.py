@@ -204,7 +204,8 @@ async def litellm_embed(
     t0 = time.time()
     timeout = get_settings().EMBED_TIMEOUT_S
     resp = await _bounded(
-        litellm.aembedding(model=model, input=texts, api_key=api_key, timeout=timeout),
+        litellm.aembedding(**{"model": model, "input": texts, "api_key": api_key,
+                              "timeout": timeout, **adapter_for(model.split("/", 1)[0]).wire(model)}),
         timeout, f"embedding {model}")
     latency_ms = int((time.time() - t0) * 1000)
     # LiteLLM may return either objects with .embedding or plain dicts

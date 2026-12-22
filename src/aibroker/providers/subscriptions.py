@@ -6,6 +6,7 @@ import logging
 import re
 
 from aibroker.config import Settings, get_settings
+from aibroker.providers.model_table import subscription_table
 from aibroker.providers.registry import ModelSpec
 
 log = logging.getLogger(__name__)
@@ -31,7 +32,14 @@ def _configured_ids(field: str) -> dict[str, list[str]]:
 
 
 def _catalog() -> tuple[list[ModelSpec], frozenset[str]]:
-    """Candidate catalog and verified route ids; malformed configuration fails closed."""
+    """Candidate catalog and verified route ids: the owner's model table, or the settings while
+    the table has no subscription models."""
+    return subscription_table() or configured_catalog()
+
+
+def configured_catalog() -> tuple[list[ModelSpec], frozenset[str]]:
+    """The same from the settings alone (the seed of the table); malformed configuration fails
+    closed."""
     try:
         data = _configured_ids("AGENT_SUBSCRIPTION_MODELS")
         verified = _configured_ids("AGENT_SUBSCRIPTION_VERIFIED_MODELS")

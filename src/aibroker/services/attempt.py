@@ -414,7 +414,7 @@ async def run_attempt(a: Attempt) -> AttemptResult:
     await check_queued_attempt(a.project.id)   # before the hold and the provider call
     a.reservation_id = a.recovered_reservation
     if a.reserve:
-        if (a.key.tier == "paid" and get_settings().REFUSE_UNPRICED_PAID_CALLS
+        if ((a.key.tier == "paid" or bills_on_free_key(a.model)) and get_settings().REFUSE_UNPRICED_PAID_CALLS
                 and not has_known_price(a.model)):
             return await _refuse_unpriced(a)
         try:

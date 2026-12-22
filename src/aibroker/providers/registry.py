@@ -21,7 +21,8 @@ from typing import Any, Literal
 from aibroker.providers.adapters import ProviderAdapter
 
 JsonReliability = Literal["reliable", "unreliable", "incapable"]
-Pricing = Literal["litellm", "override", "per_minute", "per_character", "free", "local", "subscription"]
+Pricing = Literal["litellm", "override", "per_minute", "per_character", "free", "local", "subscription",
+                  "unknown"]
 AuthStyle = Literal["bearer", "anthropic", "gemini", "gemini_key", "elevenlabs"]
 
 DEFAULT_COOLDOWN_S = 300
@@ -46,7 +47,8 @@ class ModelSpec:
     explicitly marked: "litellm" (litellm's pricing map knows it), "override"
     (our own per-token list price, registered into litellm when `register`),
     "per_minute" (audio), "per_character" (speech), "free" (free by construction / no usable meter) or
-    "local" (self-hosted, no bill).
+    "local" (self-hosted, no bill). "unknown" (a model the owner added without a price) is
+    shown as such and never reaches a paid key.
     """
     id: str                                    # routing id, provider prefix included
     provider: str                              # registry provider that serves it
@@ -67,6 +69,10 @@ class ModelSpec:
     # Inline input kinds beyond text/image the model reads on the vision lane
     # ("video", "pdf"); a request carrying one walks only such models.
     media_inputs: frozenset[str] = frozenset()
+    # Set only for models of the owner's table (providers/model_table.py); None = not stated there.
+    tools: bool | None = None
+    context_tokens: int | None = None
+    owner_price: bool = False                  # priced by the owner: bill the prices above as they are
 
 
 @dataclass(frozen=True, slots=True)
@@ -173,6 +179,9 @@ def build_provider(
 
 REGISTRY: dict[str, ProviderSpec] = {}
 
+# Models the table knows but does not serve now: id -> why (providers/model_table.py).
+DISABLED_MODELS: dict[str, str] = {}
+
 
 def register(spec: ProviderSpec) -> ProviderSpec:
     if spec.name in REGISTRY:
@@ -260,6 +269,23 @@ def model_spec(model_id: str) -> ModelSpec | None:
         if model_id in s.models:
             return s.models[model_id]
     return None
+
+
+def disabled_reason(model_id: str | None) -> str | None:
+    """Why the owner's model table does not serve this model now; None when it says nothing."""
+    return DISABLED_MODELS.get(model_id or "")
+
+
+def refuses_tools(model_id: str | None) -> bool:
+    """True when the owner's table says this model has no native tools."""
+    spec = model_spec(model_id) if model_id else None
+    return spec is not None and spec.tools is False
+
+
+def exceeds_context(model_id: str | None, est_tokens: int) -> bool:
+    """True when a prompt of ~est_tokens is larger than the context the table states."""
+    spec = model_spec(model_id) if model_id else None
+    return bool(spec and spec.context_tokens and est_tokens > spec.context_tokens)
 
 
 def all_models() -> list[ModelSpec]:

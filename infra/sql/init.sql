@@ -423,3 +423,36 @@ CREATE TABLE IF NOT EXISTS route_queue_versions (
   CONSTRAINT ck_route_queue_versions_deadline CHECK (deadline_ms > 0),
   CONSTRAINT ck_route_queue_versions_concurrency CHECK (max_concurrency IS NULL OR max_concurrency > 0)
 );
+
+-- Models and OpenAI-compatible providers managed by the owner (migration 042); services/model_refresh.py.
+CREATE TABLE IF NOT EXISTS broker_providers (
+  name VARCHAR(40) PRIMARY KEY,
+  base_url VARCHAR(300) NOT NULL,
+  key_id BIGINT REFERENCES api_keys(id) ON DELETE SET NULL,
+  created_at TIMESTAMP NOT NULL DEFAULT now(),
+  updated_at TIMESTAMP NOT NULL DEFAULT now()
+);
+CREATE TABLE IF NOT EXISTS broker_models (
+  id VARCHAR(160) PRIMARY KEY,
+  provider VARCHAR(50) NOT NULL,
+  source VARCHAR(8) NOT NULL DEFAULT 'owner',
+  pricing VARCHAR(16) NOT NULL DEFAULT 'unknown',
+  input_usd_per_mtok DOUBLE PRECISION,
+  output_usd_per_mtok DOUBLE PRECISION,
+  cache_read_usd_per_mtok DOUBLE PRECISION,
+  usd_per_minute DOUBLE PRECISION,
+  usd_per_kchar DOUBLE PRECISION,
+  capabilities JSONB NOT NULL DEFAULT '[]',
+  tools BOOLEAN,
+  context_tokens INTEGER,
+  enabled BOOLEAN NOT NULL DEFAULT FALSE,
+  verified BOOLEAN NOT NULL DEFAULT FALSE,
+  probe_status VARCHAR(8) NOT NULL DEFAULT 'never',
+  probe_error VARCHAR(400),
+  probed_at TIMESTAMP,
+  note TEXT NOT NULL DEFAULT '',
+  created_at TIMESTAMP NOT NULL DEFAULT now(),
+  updated_at TIMESTAMP NOT NULL DEFAULT now(),
+  CONSTRAINT ck_broker_models_source CHECK (source IN ('code', 'owner')),
+  CONSTRAINT ck_broker_models_probe CHECK (probe_status IN ('never', 'queued', 'running', 'ok', 'failed'))
+);

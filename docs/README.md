@@ -15,6 +15,7 @@ CI fails otherwise. Opt-out: `docs-not-needed` in the commit message
 | [subscription-logins.md](./subscription-logins.md) | Subscription login health, one-shot Telegram alerts, dashboard re-login (CLD_/GPT_ names) |
 | [routing.md](./routing.md) | Capability → provider chains, LRU + cap-aware selector, cost guard |
 | [providers.md](./providers.md) | Per-provider mapping (model defaults, LiteLLM behavior, health probes) |
+| [model-table.md](./model-table.md) | Owner model table in the database (`broker_models`): seed, refresh, switch on/off, prices, probes, `/management/models` console API |
 | [deploy-ops.md](./deploy-ops.md) | Restricted SSH key flow, GH Actions secrets, manual deploy fallback |
 | [security.md](./security.md) | Threat model, encryption at rest, audit log, key leak response |
 | [conventions.md](./conventions.md) | Code style, file layout, naming, test patterns |

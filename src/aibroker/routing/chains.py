@@ -14,6 +14,7 @@ from __future__ import annotations
 
 from typing import Literal
 
+from aibroker.providers.model_table import code_model, is_compatible_provider
 from aibroker.providers.registry import (
     all_models,
     model_for,
@@ -128,6 +129,7 @@ CAPABILITY_SCOPE: dict[Capability, str] = {
 
 
 _EXPLICIT_SYNC_SPEECH = ("elevenlabs",)
+_COMPATIBLE_SCOPES = frozenset({"llm:chat", "llm:edit", "llm:vision", "llm:embed"})
 
 
 def speech_pin_providers() -> list[str]:
@@ -137,6 +139,8 @@ def speech_pin_providers() -> list[str]:
 
 def usable_scopes_for_provider(provider: str, *, default_only: bool = False) -> frozenset[str]:
     """Scopes served by default chains and, unless requested otherwise, explicit speech pins."""
+    if is_compatible_provider(provider):      # added by address, used by pin only: in no default chain
+        return frozenset() if default_only else _COMPATIBLE_SCOPES
     explicit_speech = () if default_only else _EXPLICIT_SYNC_SPEECH
     return frozenset(
         CAPABILITY_SCOPE[cap]
@@ -214,6 +218,10 @@ def pin_chain_for(capability: Capability) -> list[str]:
         for m in all_models():
             if m.provider not in chain and m.capabilities & CHAT_FAMILY:
                 chain.append(m.provider)
+    elif capability == "vision":
+        # A model the owner added is reached by its pin only, whatever the lane walks by default.
+        chain += sorted({m.provider for m in all_models() if capability in m.capabilities
+                         and m.provider not in chain and code_model(m.id) is None})
     return chain
 
 
