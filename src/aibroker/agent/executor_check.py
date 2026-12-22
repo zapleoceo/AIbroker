@@ -8,7 +8,9 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
+from pathlib import Path
 
+from aibroker.agent.executor_disk import free_space_problem
 from aibroker.agent.executor_profile import (
     ExecutorProfileConfig,
     ExecutorRepo,
@@ -38,6 +40,9 @@ async def _heads(cfg: ExecutorProfileConfig, repo: ExecutorRepo) -> tuple[str, s
         # the store cannot be replaced under a run that already has its base commit from it.
         if workspace_in_use(repo.project_key):
             raise _InUse
+        problem = free_space_problem(Path(cfg.workspace_root), cfg.min_free_mb)
+        if problem is not None:
+            raise ExecutorRepoError(problem)
         workspace = project_workspace_path(cfg.workspace_root, repo.project_key)
         return await read_project_heads(workspace, repo, cfg.credentials_dir, cfg.git_timeout_s)
 

@@ -46,6 +46,7 @@ def profile(monkeypatch, tmp_path):
          "sim": {"url": (tmp_path / "o" / "sim.git").as_uri(), "project_ids": [9]}}))
     monkeypatch.setattr(s, "AGENT_EXECUTOR_SLOTS", 1)
     monkeypatch.setattr(s, "AGENT_EXECUTOR_GIT_TIMEOUT_S", 60.0)
+    monkeypatch.setattr(s, "AGENT_EXECUTOR_MIN_FREE_MB", 0)
     monkeypatch.setattr(s, "AGENT_SUBSCRIPTION_CODEX_ENABLED", True)
     state = (executor_check._RUNNING, executor_check._LAST_START, run_workspace._BUSY,
              run_workspace._STORE_LOCKS)
@@ -193,6 +194,16 @@ async def test_a_failed_check_names_no_path_and_does_not_raise(monkeypatch, erro
     monkeypatch.setattr(executor_check, "read_project_heads", heads)
     code, body = await executor_check.check_workspace("agent:codex", 7, "vera3")
     assert code == 502 and text in body["error"] and "/secret" not in body["error"]
+
+
+async def test_a_check_on_a_full_disk_fetches_nothing(profile, monkeypatch):
+    async def never(*_a):
+        raise AssertionError("the first check would build the whole store")
+
+    monkeypatch.setattr(executor_check, "read_project_heads", never)
+    monkeypatch.setattr(profile, "AGENT_EXECUTOR_MIN_FREE_MB", 10**9)
+    code, body = await executor_check.check_workspace("agent:codex", 7, "vera3")
+    assert code == 502 and "disk" in body["error"]
 
 
 async def test_worker_shutdown_ends_a_check(monkeypatch):

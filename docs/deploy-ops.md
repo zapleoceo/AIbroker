@@ -921,8 +921,12 @@ script installed on the server at that moment is the old one. So the migration g
    means that migration was never applied: apply it the same way.
 3. Merge. The deploy (still by the old script) finds the schema in place.
 4. Run `bash /var/www/aibroker/infra/install-deploy.sh` on the server. The gate protects every LATER release.
-5. Keep `AGENT_EXECUTOR_REPOS` empty until the owner steps in
-   [agent-runs.md](agent-runs.md#profile-agent-executor) are done. The merge itself enables nothing.
+5. Leave `COMPOSE_FILE` out of `.env` until the owner steps in
+   [agent-runs.md](agent-runs.md#profile-agent-executor) are done. The merge itself enables nothing: the profile's
+   settings, volume and keys are only in `docker-compose.executor.yml`.
+6. The Codex sandbox now also hides the worker's RPC socket directory from every run. Run one ordinary Codex run
+   right after the deploy: `sandbox_unavailable` there means the sandbox cannot mask that path, and every Codex run
+   fails the same way until the release is reverted.
 
 ### Agent workers in every deploy (since 2026-10-13)
 
@@ -1454,8 +1458,11 @@ Obsolete `SIGNUP_*` variables (settings of the removed public registration) may 
 | `AGENT_EXECUTOR_ALLOWED_TOOLS` | api, read at submit and stored in the run (default `Read(**),Glob(**),Grep(**),Edit(**),Write(**)`): the fixed tool list of every claude run in the profile (`agent:claude` is off there today); one refused entry empties it |
 | `AGENT_EXECUTOR_SLOTS` | api (default `1`, range 0-16, `0` = profile off): the profile's own concurrent-run budget, separate from ephemeral runs |
 | `AGENT_EXECUTOR_GIT_TIMEOUT_S` | agent workers (default 300, range 10-1800): timeout of each git call in the workspace sync and in the publish push (`workspace.published`) |
+| `AGENT_EXECUTOR_MIN_FREE_MB` | executor worker (default 4096, `0` = no check): free disk an agent-executor run or workspace check needs before it fetches; half of it must stay free while the run works, otherwise `workspace_disk_full` |
+| `AGENT_EXECUTOR_MAX_WORKSPACE_MB` | executor worker (default 2048): most one executor workspace may hold; over it the run ends `workspace_too_large` and publishes nothing |
+| `COMPOSE_FILE` | server `.env`, read by docker compose itself: unset = `docker-compose.yml` only; `docker-compose.yml:docker-compose.executor.yml` adds the agent-executor profile for Codex (settings, volume, deploy-key mount) |
 | `AGENT_EXECUTOR_ALLOW_FILE_REMOTES` | api and agent workers (bool, default `false`): accepts `file://` remotes in `AGENT_EXECUTOR_REPOS`; `true` only in tests, production keeps `false` |
-| `AGENT_EXECUTOR_CREDENTIALS_HOST_DIR` | compose host path (default `/var/www/aibroker-secrets/agent-executor`), bind-mounted read-only at `/run/secrets/aibroker-executor` in `agent-worker-codex` (the agent-executor credentials dir): holds the per-repo deploy-key files `<credential>` (0400, owned by uid 10001, one write key per repo; used by the sync and by the publish push) plus a pinned `known_hosts`. Never committed, never an env value. Set on the server only; the repo keeps no keys |
+| `AGENT_EXECUTOR_CREDENTIALS_HOST_DIR` | compose host path (default `/var/www/aibroker-secrets/agent-executor`), bind-mounted read-only by `docker-compose.executor.yml` at `/run/secrets/aibroker-executor` in `agent-worker-codex` (the agent-executor credentials dir): holds the per-repo deploy-key files `<credential>` (0400, owned by uid 10001, one write key per repo; used by the sync and by the publish push) plus a pinned `known_hosts`. Never committed, never an env value. Set on the server only; the repo keeps no keys |
 
 ### GitHub Actions secrets (`zapleoceo/AIbroker`)
 

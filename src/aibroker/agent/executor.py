@@ -24,14 +24,15 @@ from typing import Any
 from aibroker.agent import events as ev
 from aibroker.agent.accounts import QUOTA_RESET_MARGIN_S, reported_pause
 from aibroker.agent.adapter import AgentCLI, AgentRunSpec
-from aibroker.agent.attachments import write_attachments
+from aibroker.agent.attachments import kept_attachments, write_attachments
 from aibroker.agent.billing import check_billing_mode
 from aibroker.agent.client_tools import clear_pending_call
 from aibroker.agent.codex_cli import CODEX_REFRESH_DUE_AFTER_S, CodexCLI, refresh_due
 from aibroker.agent.codex_refresh_proof import PROOF as REFRESH_PROOF
 from aibroker.agent.codex_refresh_proof import RefreshProof
 from aibroker.agent.constants import project_allowed
-from aibroker.agent.executor_profile import profile_tools
+from aibroker.agent.executor_disk import watch_workspace, workspace_problem
+from aibroker.agent.executor_profile import executor_profile_config, profile_tools
 from aibroker.agent.executor_publish import PublishedBranch
 from aibroker.agent.images import collect_out_images
 from aibroker.agent.lock import Lease, StaleLease, check_fence, run_ownership, session_lock
@@ -52,6 +53,7 @@ from aibroker.agent.runs import (
     park_for_quota,
     record_usage,
     requeue_run,
+    stored_workspace_ready,
 )
 from aibroker.agent.workspace import collect_files
 from aibroker.config import get_settings
@@ -511,11 +513,12 @@ async def _drive_held_gate(run: AgentRunRow, job: DeepJobRow, adapter: AgentCLI,
         if run.resume_session_id and not adapter.supports_resume:
             return await _finish(run_id, ev.RunFailed(error_class="resume_unsupported"), totals,
                                  "unverified", lease)
+        kept = None if ws.ephemeral else await stored_workspace_ready(run_id)
         prepared = await prepare_run_workspace(ws, project_id=job.project_id,
-                                               capability=run.capability)
+                                               capability=run.capability, kept=kept)
         if isinstance(prepared, ev.RunFailed):
             return await _finish(run_id, prepared, totals, "unverified", lease)
-        if prepared is not None:
+        if prepared is not None and kept is None:
             await append_event(run_id, prepared, lease)
         verified_off = (cfg.codex_paid_continuation_verified_off
                         if run.capability == "agent:codex"
@@ -550,8 +553,10 @@ async def _drive_held_gate(run: AgentRunRow, job: DeepJobRow, adapter: AgentCLI,
         bad_model = await _check_model(adapter, run.model)
         if bad_model is not None:
             return await _finish(run_id, bad_model, totals, mode, lease)
+        attachments = list(req.get("attachments") or [])
         try:
-            attached = write_attachments(workspace, list(req.get("attachments") or []))
+            attached = (write_attachments(workspace, attachments) if kept is None
+                        else kept_attachments(workspace, attachments))
         except ValueError as exc:
             return await _finish(run_id, ev.RunFailed(error_class="attachment_invalid",
                                                       message=str(exc)[:500]), totals, mode, lease)
@@ -578,7 +583,11 @@ async def _drive_held_gate(run: AgentRunRow, job: DeepJobRow, adapter: AgentCLI,
         terminal, changed = await _stream(
             run_id, adapter, spec, totals, float(req.get("wall_timeout_s", 1800)),
             float(req.get("wall_timeout_s", 1800) if spec.client_tools else
-                  req.get("idle_timeout_s", 300)), cfg, lease, gate)
+                  req.get("idle_timeout_s", 300)), cfg, lease, gate, limited=not ws.ephemeral)
+        if isinstance(terminal, ev.RunCompleted) and not ws.ephemeral:
+            # the last measurement may be older than the last files
+            over = await asyncio.to_thread(workspace_problem, workspace, executor_profile_config())
+            terminal = over or terminal
         if isinstance(terminal, ev.RunFailed) and terminal.error_class == "quota_exhausted":
             return await _wait_for_quota(run, job, terminal, totals, mode, cfg, lease)
         if (isinstance(terminal, ev.RunFailed) and terminal.error_class == "model_unavailable"
@@ -663,7 +672,8 @@ def _collect_out_images(workspace: str, files: list[ev.FileRef], images: list[ev
 async def _stream(run_id: int, adapter: AgentCLI, spec: AgentRunSpec,
                   totals: dict[str, int | None], wall_s: float, idle_s: float,
                   cfg: ExecConfig, lease: Lease | None = None,
-                  gate: _AuthGate | None = None) -> tuple[ev.AnyEvent, list[str]]:
+                  gate: _AuthGate | None = None, limited: bool = False) -> tuple[ev.AnyEvent, list[str]]:
+    """`limited`: the workspace is a project's persistent one, so its disk limits apply."""
     q: asyncio.Queue[ev.AnyEvent | None] = asyncio.Queue()
     changed: list[str] = []
 
@@ -678,6 +688,7 @@ async def _stream(run_id: int, adapter: AgentCLI, spec: AgentRunSpec,
         await q.put(None)
 
     task = asyncio.create_task(pump())
+    size_watch = asyncio.create_task(watch_workspace(spec.workspace)) if limited else None
     t0 = last = last_poll = time.monotonic()
     terminal: ev.AnyEvent | None = None
     lease_lost = False
@@ -690,6 +701,10 @@ async def _stream(run_id: int, adapter: AgentCLI, spec: AgentRunSpec,
                 break
             if gate is not None and gate.lease.lost.is_set():
                 terminal = _AUTH_LEASE_LOST     # refresh must not go on unfenced: stop the CLI now
+                stop_cli = True
+                break
+            if size_watch is not None and size_watch.done():
+                terminal = size_watch.result()
                 stop_cli = True
                 break
             if now - t0 >= wall_s:
@@ -738,6 +753,8 @@ async def _stream(run_id: int, adapter: AgentCLI, spec: AgentRunSpec,
                     item.total_tokens, item.cache_read_tokens, item.reasoning_tokens,
                 )
     finally:
+        if size_watch is not None:
+            size_watch.cancel()
         # Still holding the gate: the CLI ended its start-up by itself (an error before any model
         # event), so make sure it is gone too - cancel() is idempotent - before the gate opens.
         if (terminal is None or stop_cli or gate is not None

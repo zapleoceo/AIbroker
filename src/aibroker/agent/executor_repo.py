@@ -32,6 +32,9 @@ log = logging.getLogger(__name__)
 
 KNOWN_HOSTS = "known_hosts"
 GIT_STORE_DIR = ".git-store"      # a project key cannot start with a dot, so no key collides with it
+PROBE_TIMEOUT_S = 30.0
+FSCK_EVERY_S = 600.0              # a store git found whole is not read through again for this long
+_FOUND_WHOLE: dict[str, float] = {}
 _CONFIG = (f"core.hooksPath={os.devnull}", "core.fsmonitor=false",
            # their defaults are under HOME, which the agent's sandbox may write
            f"core.excludesFile={os.devnull}", f"core.attributesFile={os.devnull}",
@@ -174,13 +177,24 @@ def _empty_trash(trash: Path) -> None:
         log.warning("cannot delete old workspace files in %s: %s", trash.name, exc.strerror)
 
 
+def _trash_dir(store: Path) -> Path:
+    return store.with_name(f"{store.name}.trash")
+
+
+def empty_project_trash(workspace: Path) -> None:
+    """Delete what an interrupted deletion left: files already replaced by a later sync or publish."""
+    trash = _trash_dir(project_git_dir(workspace))
+    if trash.is_dir():
+        _empty_trash(trash)
+
+
 def _discard(path: Path, store: Path) -> None:
     """Take a directory out of the way at once, whatever the agent left in it, then delete it."""
     if path.is_symlink():
         raise ExecutorRepoError("workspace path is a symlink")
     if not path.exists():
         return
-    trash = store.with_name(f"{store.name}.trash")
+    trash = _trash_dir(store)
     trash.mkdir(parents=True, exist_ok=True, mode=0o700)
     path.chmod(0o700)
     path.rename(trash / uuid.uuid4().hex)
@@ -262,8 +276,29 @@ async def _damaged(store: Path, repo: ExecutorRepo, timeout_s: float) -> bool:
         raise
     except ExecutorRepoError:
         log.warning("git store of %s is damaged: rebuilding it", repo.project_key)
+        _FOUND_WHOLE.pop(str(store), None)
         return True
+    _FOUND_WHOLE[str(store)] = time.monotonic()
     return False
+
+
+async def _remote_answers(store: Path, repo: ExecutorRepo, env: dict[str, str],
+                          timeout_s: float) -> bool:
+    try:
+        await _git(["ls-remote", "--", repo.url, f"refs/heads/{repo.branch}"], store.parent, env,
+                   min(timeout_s, PROBE_TIMEOUT_S))
+    except ExecutorRepoError:
+        return False
+    return True
+
+
+async def _damaged_after_fetch(store: Path, repo: ExecutorRepo, env: dict[str, str],
+                               timeout_s: float) -> bool:
+    """Whether the store is the reason a fetch failed. fsck reads the whole store, so it runs only when
+    the remote answers, and not again soon after it found the store whole."""
+    if time.monotonic() - _FOUND_WHOLE.get(str(store), float("-inf")) < FSCK_EVERY_S:
+        return False
+    return await _remote_answers(store, repo, env, timeout_s) and await _damaged(store, repo, timeout_s)
 
 
 async def _refresh_store(store: Path, repo: ExecutorRepo, env: dict[str, str],
@@ -283,7 +318,7 @@ async def _refresh_store(store: Path, repo: ExecutorRepo, env: dict[str, str],
     except ExecutorRepoTimeout:
         raise
     except ExecutorRepoError:
-        if await _damaged(store, repo, timeout_s):
+        if await _damaged_after_fetch(store, repo, env, timeout_s):
             return False
         raise
     return True
@@ -326,6 +361,41 @@ async def _rebuild_store(store: Path, repo: ExecutorRepo, env: dict[str, str],
         except ExecutorRepoError:
             refs_kept = False
     await _in_thread(_swap_store, fresh, store, refs_kept)
+
+
+def _run_note(workspace: Path) -> Path:
+    """Names the run whose files are in the workspace; beside the store, out of the agent's reach."""
+    store = project_git_dir(workspace)
+    return store.with_name(f"{workspace.name}.run")
+
+
+def note_workspace_run(workspace: Path, run_id: int, base_sha: str) -> None:
+    note = _run_note(workspace)
+    part = note.with_name(f"{note.name}.part")
+    part.write_text(f"{run_id} {base_sha}", "utf-8")
+    part.replace(note)
+
+
+def drop_run_note(workspace: Path) -> None:
+    _run_note(workspace).unlink(missing_ok=True)
+
+
+async def workspace_kept(workspace: Path, run_id: int, base_sha: str, timeout_s: float) -> bool:
+    """Whether the workspace still holds the files this run left when it was parked, and the store
+    still has the commit it started from."""
+    try:
+        if _run_note(workspace).read_text("utf-8") != f"{run_id} {base_sha}":
+            return False
+    except OSError:
+        return False
+    if workspace.is_symlink() or not workspace.is_dir():
+        return False
+    store = project_git_dir(workspace)
+    try:
+        await _git(["cat-file", "-e", f"{base_sha}^{{commit}}"], store, _git_env({}), timeout_s, store=store)
+    except ExecutorRepoError:
+        return False
+    return True
 
 
 async def sync_project_repo(workspace: Path, repo: ExecutorRepo, credentials_dir: str,

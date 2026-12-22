@@ -62,6 +62,8 @@ class ExecutorProfileConfig:
     allowed_tools: tuple[str, ...]
     slots: int
     git_timeout_s: float
+    min_free_mb: int = 0
+    max_workspace_mb: int = 2048
 
     @property
     def project_ids(self) -> frozenset[int]:
@@ -135,7 +137,8 @@ def executor_profile_config() -> ExecutorProfileConfig:
                           allow_file_remotes=s.AGENT_EXECUTOR_ALLOW_FILE_REMOTES),
         credentials_dir=s.AGENT_EXECUTOR_CREDENTIALS_DIR,
         allowed_tools=parse_tools(s.AGENT_EXECUTOR_ALLOWED_TOOLS), slots=s.AGENT_EXECUTOR_SLOTS,
-        git_timeout_s=s.AGENT_EXECUTOR_GIT_TIMEOUT_S)
+        git_timeout_s=s.AGENT_EXECUTOR_GIT_TIMEOUT_S, min_free_mb=s.AGENT_EXECUTOR_MIN_FREE_MB,
+        max_workspace_mb=s.AGENT_EXECUTOR_MAX_WORKSPACE_MB)
 
 
 def check_executor_submit(cfg: ExecutorProfileConfig, project_id: int, capability: str,

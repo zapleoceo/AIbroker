@@ -18,15 +18,11 @@ from pathlib import Path
 
 import httpx
 
+from aibroker.agent.constants import RPC_SOCKETS
 from aibroker.agent.executor_check import CHECK_WAIT_S, CheckReply, check_workspace
 from aibroker.providers.subscriptions import PROVIDERS, subscription_models
 
 log = logging.getLogger(__name__)
-
-RPC_SOCKETS = {
-    "agent:claude": Path("/run/aibroker-agent-rpc/claude/worker.sock"),
-    "agent:codex": Path("/run/aibroker-agent-rpc/codex/worker.sock"),
-}
 
 
 async def wake_worker(capability: str, job_id: int) -> None:

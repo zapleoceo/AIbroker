@@ -17,7 +17,15 @@ from httpx import ASGITransport, AsyncClient
 from sqlalchemy import insert
 
 from aibroker.agent import events as ev
-from aibroker.agent import executor_publish, executor_repo, run_workspace, worker
+from aibroker.agent import (
+    executor,
+    executor_disk,
+    executor_publish,
+    executor_repo,
+    run_workspace,
+    worker,
+)
+from aibroker.agent.attachments import kept_attachments
 from aibroker.agent.constants import AGENT_SCOPE
 from aibroker.agent.executor import ExecConfig, execute_run
 from aibroker.agent.executor_capacity import executor_capacity, project_key_in_flight
@@ -31,6 +39,7 @@ from aibroker.agent.executor_profile import (
     profile_tools,
     project_workspace_path,
 )
+from aibroker.agent.executor_prune import prune_project_store, run_refs_in_files
 from aibroker.agent.executor_publish import (
     ExecutorPathRefused,
     ExecutorPublishUnconfirmed,
@@ -91,6 +100,7 @@ def profile(monkeypatch, tmp_path, upstream):
         {"vera3": {"url": upstream[0], "project_ids": []}}))
     monkeypatch.setattr(s, "AGENT_EXECUTOR_SLOTS", 1)
     monkeypatch.setattr(s, "AGENT_EXECUTOR_GIT_TIMEOUT_S", 60.0)
+    monkeypatch.setattr(s, "AGENT_EXECUTOR_MIN_FREE_MB", 0)
     monkeypatch.setattr(s, "AGENT_SUBSCRIPTION_CODEX_ENABLED", True)
     run_workspace._BUSY.clear()
     run_workspace._STORE_LOCKS.clear()       # a lock belongs to the event loop of one test
@@ -297,6 +307,9 @@ async def test_executor_run_syncs_records_workspace_ready_and_keeps_workspace(pr
     assert types[:3] == ["run.started", "workspace.ready", "billing.attested"]
     ready = (await list_events(rid))[1].payload
     assert ready["project_key"] == "vera3" and ready["fresh_clone"] is True
+    # owner/name from the worker's own config, as the workspace check gives it
+    repo = executor_profile_config().repos["vera3"]
+    assert ready["repo"] == repo.slug and ready["repo"].endswith("/up")
     ws = Path(profile.AGENT_EXECUTOR_WORKSPACE_ROOT) / "vera3"
     assert fake.started.workspace == str(ws)
     assert fake.started.allowed_tools == []
@@ -440,6 +453,13 @@ async def test_a_project_directory_named_out_is_still_published(tmp_path, upstre
 # --- recovery after an interrupted git ----------------------------------------
 
 
+def _unpublished(store: Path, base: str, run_id: int = 7) -> str:
+    """A run branch only the store has, as a failed push leaves it."""
+    made = _git(store, "commit-tree", f"{base}^{{tree}}", "-p", base, "-m", f"run {run_id}")
+    _git(store, "update-ref", f"refs/heads/office/vera3/run-{run_id}", made)
+    return made
+
+
 @needs_git
 @pytest.mark.parametrize("damage", ["index-lock", "no-config", "half-clone"])
 async def test_an_interrupted_git_does_not_block_the_next_run(tmp_path, upstream, damage):
@@ -474,7 +494,7 @@ async def test_a_failed_rebuild_keeps_the_old_store(tmp_path, upstream):
 async def test_a_network_error_never_rebuilds_the_store_or_loses_a_branch(tmp_path, upstream):
     repo, ws, base = await _synced(tmp_path, upstream[0])
     store, bare = project_git_dir(ws), tmp_path / "up.git"
-    _git(store, "update-ref", "refs/heads/office/vera3/run-7", base)       # a push that failed
+    made = _unpublished(store, base)
     inode = store.stat().st_ino
     bare.rename(tmp_path / "away.git")
     with pytest.raises(ExecutorRepoError):
@@ -482,7 +502,7 @@ async def test_a_network_error_never_rebuilds_the_store_or_loses_a_branch(tmp_pa
     (tmp_path / "away.git").rename(bare)
     assert not (await sync_project_repo(ws, repo, str(tmp_path), 60)).fresh_clone
     assert store.stat().st_ino == inode
-    assert _git(store, "rev-parse", "refs/heads/office/vera3/run-7") == base
+    assert _git(store, "rev-parse", "refs/heads/office/vera3/run-7") == made
 
 
 @needs_git
@@ -490,8 +510,7 @@ async def test_a_network_error_never_rebuilds_the_store_or_loses_a_branch(tmp_pa
 async def test_a_rebuild_keeps_unpublished_branches(tmp_path, upstream, readable):
     repo, ws, base = await _synced(tmp_path, upstream[0])
     store = project_git_dir(ws)
-    (ws / "notes.txt").write_text("hi")
-    made = await _publish(tmp_path, repo, ws, base)
+    made = _unpublished(store, base)
     if readable:
         (store / "config").unlink()
     else:
@@ -502,9 +521,9 @@ async def test_a_rebuild_keeps_unpublished_branches(tmp_path, upstream, readable
     assert synced.fresh_clone and synced.head_sha == base
     aside = list(store.parent.glob("vera3.git.damaged-*"))
     if readable:
-        assert _git(store, "rev-parse", f"refs/heads/{made.branch}") == made.head_sha and not aside
+        assert _git(store, "rev-parse", "refs/heads/office/vera3/run-7") == made and not aside
     else:
-        assert len(aside) == 1 and (aside[0] / "refs/heads" / made.branch).is_file()
+        assert len(aside) == 1 and (aside[0] / "refs/heads/office/vera3/run-7").is_file()
 
 
 @needs_git
@@ -691,6 +710,13 @@ async def test_the_sweep_records_the_push_of_a_lost_worker(profile, tmp_path, up
     monkeypatch.setattr(profile, "AGENT_WORKER_CAPABILITIES", "agent:claude")
     assert await worker._fail_unowned(*lost) == 0            # left to the worker that has the key
     monkeypatch.setattr(profile, "AGENT_WORKER_CAPABILITIES", "agent:codex")
+    run_workspace._BUSY.add("vera3")
+    assert await worker._fail_unowned(*lost) == 0 and not worker._CONFIRMING    # its own push still runs
+    run_workspace._BUSY.clear()
+    assert await worker._fail_unowned(*lost) == 0            # asked in the background, one question
+    asking = worker._CONFIRMING[rid]
+    assert await worker._fail_unowned(*lost) == 0 and worker._CONFIRMING == {rid: asking}
+    await asking
     assert await worker._fail_unowned(*lost) == 1
     published, failed = (await list_events(rid))[-2:]
     assert failed.payload["error_class"] == "worker_lost"
@@ -927,3 +953,267 @@ async def test_unbinding_revokes_a_queued_run_at_worker_start(profile, cfg):
     assert await execute_run(rid, cfg) == "failed"
     assert (await list_events(rid))[-1].payload["error_class"] == "workspace_not_allowed"
     assert fake.started is None and not run_workspace._BUSY
+
+
+# --- a run parked for quota keeps its files --------------------------------------
+
+
+async def _parked(profile, cfg, monkeypatch) -> tuple[int, Path]:
+    """A run that wrote first.txt, then hit the usage limit; its queue row is claimed again."""
+    _, pid = await _project()
+    rid = await _run(pid)
+    monkeypatch.setattr(executor, "reported_pause", _no_pause)
+    register_adapter("agent:codex", lambda: FakeAgentCLI([
+        ("write", "first.txt", "before the limit"), ev.RunFailed(error_class="quota_exhausted")]))
+    assert await execute_run(rid, cfg) == "waiting_quota"
+    async with get_session() as s:
+        (await s.get(DeepJobRow, rid)).status = "running"
+    return rid, Path(profile.AGENT_EXECUTOR_WORKSPACE_ROOT) / "vera3"
+
+
+async def _no_pause(*_a):
+    return None
+
+
+@needs_git
+async def test_a_run_resumed_after_a_quota_wait_publishes_all_its_edits(profile, cfg, upstream, monkeypatch):
+    rid, ws = await _parked(profile, cfg, monkeypatch)
+    (project_git_dir(ws) / "index").unlink()             # what a workspace check in between does
+    register_adapter("agent:codex", lambda: FakeAgentCLI([
+        ("write", "second.txt", "after it"), ev.RunCompleted(final_text="done")]))
+    assert await execute_run(rid, cfg) == "completed"
+    events = await list_events(rid)
+    assert [e.type for e in events].count("workspace.ready") == 1       # one base for both attempts
+    published = next(e.payload for e in events if e.type == "workspace.published")
+    assert published["files"] == 2 and published["error_class"] is None
+    work = upstream[1]
+    _git(work, "fetch", "origin")
+    changed = _git(work, "diff", "--name-only", published["base_sha"], f"origin/{published['branch']}")
+    assert changed.splitlines() == ["first.txt", "second.txt"]
+
+
+@needs_git
+@pytest.mark.parametrize("lost", ["workspace", "note", "other-run", "base"])
+async def test_a_resumed_run_whose_files_are_gone_fails_clearly(profile, cfg, monkeypatch, lost):
+    rid, ws = await _parked(profile, cfg, monkeypatch)
+    note = ws.parent / ".git-store" / "vera3.run"
+    if lost == "workspace":
+        ws.rename(ws.with_name("moved"))
+    elif lost == "note":
+        note.unlink()
+    elif lost == "other-run":
+        executor_repo.note_workspace_run(ws, rid + 1, note.read_text().split()[1])
+    else:
+        shutil.rmtree(project_git_dir(ws) / "objects")
+        (project_git_dir(ws) / "objects").mkdir()
+    fake = FakeAgentCLI([ev.RunCompleted(final_text="done")])
+    register_adapter("agent:codex", lambda: fake)
+    assert await execute_run(rid, cfg) == "failed"
+    last = (await list_events(rid))[-1].payload
+    assert last["error_class"] == "workspace_lost" and fake.started is None
+
+
+@needs_git
+async def test_a_tracked_file_that_gitignore_matches_is_not_published_as_deleted(tmp_path, upstream):
+    url, work = upstream
+    (work / "kept.log").write_text("tracked")
+    _git(work, "add", "kept.log")
+    (work / ".gitignore").write_text("*.log\n")
+    _git(work, "add", ".gitignore")
+    _git(work, "commit", "-m", "ignore")
+    _git(work, "push", "origin", "HEAD:master")
+    repo, ws, base = await _synced(tmp_path, url)
+    (project_git_dir(ws) / "index").unlink()
+    (ws / "notes.txt").write_text("hi")
+    assert await _publish(tmp_path, repo, ws, base) is not None
+    assert _pushed_files(work, base) == ["notes.txt"]
+
+
+def test_a_resumed_run_gets_only_the_attachments_that_are_still_files(tmp_path):
+    atts = [{"name": n} for n in ("a.png", "gone.png", "link.png")]
+    (tmp_path / "inputs").mkdir()
+    (tmp_path / "inputs" / "a.png").write_bytes(b"x")
+    assert kept_attachments(str(tmp_path), atts[:2]) == ["inputs/a.png"]
+    if os.name == "posix":
+        (tmp_path / "inputs" / "link.png").symlink_to(tmp_path / "inputs" / "a.png")
+        assert kept_attachments(str(tmp_path), atts) == ["inputs/a.png"]
+        (tmp_path / "inputs").rename(tmp_path / "real")
+        (tmp_path / "inputs").symlink_to(tmp_path / "real")
+        assert kept_attachments(str(tmp_path), atts) == []
+
+
+# --- disk limits -------------------------------------------------------------------
+
+
+async def test_a_full_disk_refuses_the_run_before_the_sync(profile, cfg, monkeypatch):
+    async def never(*_a):
+        raise AssertionError("no sync on a full disk")
+
+    monkeypatch.setattr(run_workspace, "sync_project_repo", never)
+    monkeypatch.setattr(profile, "AGENT_EXECUTOR_MIN_FREE_MB", 10**9)
+    _, pid = await _project()
+    rid = await _run(pid)
+    register_adapter("agent:codex", lambda: FakeAgentCLI([ev.RunCompleted(final_text="x")]))
+    assert await execute_run(rid, cfg) == "failed"
+    last = (await list_events(rid))[-1].payload
+    assert last["error_class"] == "workspace_disk_full" and "MB" in last["message"]
+    assert not run_workspace._BUSY
+
+
+def test_tree_bytes_counts_sparse_and_empty_files_and_stops_early(tmp_path):
+    (tmp_path / "sub").mkdir()
+    with (tmp_path / "sub" / "sparse").open("wb") as fh:
+        fh.truncate(5 * executor_disk.MIB)
+    for n in range(10):
+        (tmp_path / f"empty{n}").write_text("")
+    total = executor_disk.tree_bytes(str(tmp_path), 10**12)
+    assert total >= 5 * executor_disk.MIB + 10 * executor_disk.ENTRY_BYTES
+    assert executor_disk.tree_bytes(str(tmp_path), 100) > 100
+    assert executor_disk.tree_bytes(str(tmp_path / "missing"), 100) == 0
+
+
+@needs_git
+@pytest.mark.parametrize("during", [True, False])
+async def test_an_oversized_workspace_ends_the_run_and_publishes_nothing(profile, cfg, upstream, monkeypatch,
+                                                                         during):
+    """Stopped while the CLI works, and also when it finishes before the next measurement."""
+    monkeypatch.setattr(executor_disk, "WATCH_EVERY_S", 0.02 if during else 60.0)
+    monkeypatch.setattr(profile, "AGENT_EXECUTOR_MAX_WORKSPACE_MB", 1)
+    _, pid = await _project()
+    rid = await _run(pid)
+    last_step = ("hang",) if during else ev.RunCompleted(final_text="done")
+    fake = FakeAgentCLI([("write", "big.txt", "x" * (2 * executor_disk.MIB)), last_step])
+    register_adapter("agent:codex", lambda: fake)
+    assert await execute_run(rid, cfg) == "failed"
+    events = await list_events(rid)
+    assert events[-1].payload["error_class"] == "workspace_too_large"
+    assert "workspace.published" not in [e.type for e in events]
+    assert fake.cancel_calls >= during
+    assert (Path(profile.AGENT_EXECUTOR_WORKSPACE_ROOT) / "vera3" / "big.txt").exists()   # not deleted silently
+
+
+async def test_a_disk_that_fills_up_during_a_run_stops_it(profile, tmp_path, monkeypatch):
+    monkeypatch.setattr(executor_disk, "WATCH_EVERY_S", 0.01)
+    monkeypatch.setattr(profile, "AGENT_EXECUTOR_MIN_FREE_MB", 1000)
+    free = iter([900, 400])            # half of the reserve is enough while a run is on
+    monkeypatch.setattr(executor_disk.shutil, "disk_usage",
+                        lambda _p: SimpleNamespace(free=next(free) * executor_disk.MIB))
+    ended = await asyncio.wait_for(executor_disk.watch_workspace(str(tmp_path)), 5)
+    assert ended.error_class == "workspace_disk_full" and "400 MB" in ended.message
+
+
+# --- pruning never loses unpublished work ----------------------------------------------
+
+
+async def _pruned(tmp_path: Path, repo: ExecutorRepo, ws: Path) -> list[str]:
+    await prune_project_store(ws, repo, str(tmp_path), 60)
+    return _git(project_git_dir(ws), "for-each-ref", "--format=%(refname:short)", "refs/heads/office").split()
+
+
+@needs_git
+async def test_a_published_branch_leaves_the_store_and_a_failed_one_stays(tmp_path, upstream, monkeypatch):
+    url, work = upstream
+    repo, ws, base = await _synced(tmp_path, url)
+    (ws / "notes.txt").write_text("hi")
+    _push_then_fail(monkeypatch, really=False)
+    with pytest.raises(ExecutorRepoTimeout):
+        await _publish(tmp_path, repo, ws, base)
+    monkeypatch.undo()
+    assert await _pruned(tmp_path, repo, ws) == ["office/vera3/run-1"]        # the only copy
+    assert await _publish(tmp_path, repo, ws, base) is not None
+    store = project_git_dir(ws)
+    assert _git(store, "for-each-ref", "refs/heads/office") == ""             # dropped by the publish
+    made = _unpublished(store, base)
+    _unpublished(store, base, run_id=8)
+    _git(store, "push", url, f"{made}:refs/heads/office/vera3/run-7")
+    assert await _pruned(tmp_path, repo, ws) == ["office/vera3/run-8"]
+
+
+@needs_git
+async def test_pruning_without_the_remote_keeps_everything(tmp_path, upstream):
+    repo, ws, base = await _synced(tmp_path, upstream[0])
+    store = project_git_dir(ws)
+    made = _unpublished(store, base)
+    _git(store, "push", upstream[0], f"{made}:refs/heads/office/vera3/run-7")
+    aside = store.with_name("vera3.git.damaged-1")
+    shutil.copytree(store, aside)
+    (tmp_path / "up.git").rename(tmp_path / "away.git")
+    assert await _pruned(tmp_path, repo, ws) == ["office/vera3/run-7"] and aside.is_dir()
+
+
+@needs_git
+@pytest.mark.parametrize("state, kept", [
+    ("published", False), ("unpublished", True), ("bad-ref", True), ("empty-packed-refs", True),
+    ("no-heads", True), ("packed", False)])
+async def test_a_damaged_store_goes_only_when_the_remote_has_its_branches(tmp_path, upstream, state, kept):
+    repo, ws, base = await _synced(tmp_path, upstream[0])
+    store = project_git_dir(ws)
+    made = _unpublished(store, base)
+    if state != "unpublished":
+        _git(store, "push", upstream[0], f"{made}:refs/heads/office/vera3/run-7")
+    if state == "packed":
+        _git(store, "pack-refs", "--all")
+    aside = store.with_name("vera3.git.damaged-1")
+    shutil.copytree(store, aside)
+    if state == "bad-ref":
+        (aside / "refs/heads/office/vera3/run-7").write_text("")
+    elif state == "empty-packed-refs":
+        (aside / "packed-refs").write_text("")
+    elif state == "no-heads":
+        shutil.rmtree(aside / "refs")
+    assert (run_refs_in_files(aside) is None) is (state in ("bad-ref", "empty-packed-refs", "no-heads"))
+    await prune_project_store(ws, repo, str(tmp_path), 60)
+    assert aside.exists() is kept
+
+
+# --- fsck is expensive -------------------------------------------------------------------
+
+
+@needs_git
+async def test_an_outage_runs_no_fsck_and_a_whole_store_is_not_checked_again(tmp_path, upstream, monkeypatch):
+    repo, ws, _base = await _synced(tmp_path, upstream[0])
+    calls: list[str] = []
+    real, fetch_fails = executor_repo._git, [False]
+
+    async def git(args, *a, **k):
+        calls.append(args[0])
+        if args[0] == "fetch" and fetch_fails[0]:
+            raise ExecutorRepoError("git fetch failed with exit code 128")
+        return await real(args, *a, **k)
+
+    monkeypatch.setattr(executor_repo, "_git", git)
+    bare = tmp_path / "up.git"
+    bare.rename(tmp_path / "away.git")
+    for _ in range(2):
+        with pytest.raises(ExecutorRepoError, match="fetch"):
+            await sync_project_repo(ws, repo, str(tmp_path), 60)
+    assert "fsck" not in calls                       # the remote is away: the store is not suspected
+    (tmp_path / "away.git").rename(bare)
+    fetch_fails[0] = True
+    for _ in range(3):
+        with pytest.raises(ExecutorRepoError, match="fetch"):
+            await sync_project_repo(ws, repo, str(tmp_path), 60)
+    assert calls.count("fsck") == 1
+
+
+# --- confirming a lost push must not hold the worker -----------------------------------------
+
+
+async def test_worker_shutdown_ends_a_confirmation(profile, monkeypatch):
+    started = asyncio.Event()
+
+    async def confirm(*_a):
+        started.set()
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(worker, "confirm_lost_publish", confirm)
+    monkeypatch.setattr(profile, "AGENT_WORKER_CAPABILITIES", "agent:codex")
+    _, pid = await _project()
+    rid = await _run(pid)
+    await append_event(rid, ev.WorkspacePublishing(
+        project_key="vera3", branch="b", base_sha="a" * 40, head_sha="b" * 40, files=1))
+    async with asyncio.timeout(5):                   # the sweep itself does not wait for the remote
+        assert await worker._settle_lost_publish("acc", "key", rid) is False
+        await started.wait()
+        await worker.stop_confirmations()
+    assert not worker._CONFIRMING

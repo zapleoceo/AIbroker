@@ -10,13 +10,16 @@ from pathlib import Path
 from typing import Any
 
 from aibroker.agent import events as ev
+from aibroker.agent.executor_disk import free_space_problem
 from aibroker.agent.executor_profile import (
     EXECUTOR_CAPABILITIES,
     PROFILE_EXECUTOR,
     ExecutorProfileConfig,
+    ExecutorRepo,
     executor_profile_config,
     project_workspace_path,
 )
+from aibroker.agent.executor_prune import prune_project_store
 from aibroker.agent.executor_publish import (
     CONFIRM_TIMEOUT_S,
     ExecutorPathRefused,
@@ -26,9 +29,14 @@ from aibroker.agent.executor_publish import (
 )
 from aibroker.agent.executor_repo import (
     ExecutorRepoError,
+    SyncedRepo,
+    drop_run_note,
+    empty_project_trash,
+    note_workspace_run,
     project_git_dir,
     remote_head,
     sync_project_repo,
+    workspace_kept,
 )
 from aibroker.agent.workspace import cleanup_workspace, create_workspace
 
@@ -55,6 +63,7 @@ class RunWorkspace:
     path: str
     project_key: str | None = None
     held: bool = False
+    run_id: int = 0
 
     @property
     def ephemeral(self) -> bool:
@@ -70,15 +79,34 @@ def open_run_workspace(root: str, run_id: int, request: dict[str, Any],
     key = str(request.get("project_key") or "")
     path = str(project_workspace_path(cfg.workspace_root, key))
     if key in _BUSY:
-        return RunWorkspace(path=path, project_key=key)
+        return RunWorkspace(path=path, project_key=key, run_id=run_id)
     _BUSY.add(key)
-    return RunWorkspace(path=path, project_key=key, held=True)
+    return RunWorkspace(path=path, project_key=key, held=True, run_id=run_id)
+
+
+async def _sync_for_run(ws: RunWorkspace, repo: ExecutorRepo,
+                        cfg: ExecutorProfileConfig) -> SyncedRepo | ev.RunFailed:
+    """The project's store lock is held. Room is checked after the trash is gone and before anything
+    is fetched; published leftovers go after the sync, when the remote is known to answer."""
+    path = Path(ws.path)
+    await asyncio.to_thread(empty_project_trash, path)
+    problem = free_space_problem(Path(cfg.workspace_root), cfg.min_free_mb)
+    if problem is not None:
+        return ev.RunFailed(error_class="workspace_disk_full", message=problem)
+    drop_run_note(path)
+    synced = await sync_project_repo(path, repo, cfg.credentials_dir, cfg.git_timeout_s)
+    note_workspace_run(path, ws.run_id, synced.head_sha)
+    await prune_project_store(path, repo, cfg.credentials_dir, cfg.git_timeout_s)
+    return synced
 
 
 async def prepare_run_workspace(ws: RunWorkspace, cfg: ExecutorProfileConfig | None = None, *,
                                 project_id: int | None = None, capability: str,
+                                kept: ev.WorkspaceReady | None = None,
                                 ) -> ev.WorkspaceReady | ev.RunFailed | None:
-    """None for an ephemeral run; else the repo sync outcome as an event to record."""
+    """None for an ephemeral run; else the repo sync outcome as an event to record. `kept` is the
+    workspace.ready of an earlier attempt of this run (it was parked for quota): then its files are
+    used as they are, or the run fails. A new sync would drop its edits and publish only later ones."""
     if ws.ephemeral:
         return None
     if not ws.held:
@@ -98,8 +126,14 @@ async def prepare_run_workspace(ws: RunWorkspace, cfg: ExecutorProfileConfig | N
                             message="this project is not bound to the project_key")
     try:
         async with store_lock(repo.project_key):       # a running workspace check ends first
-            synced = await sync_project_repo(Path(ws.path), repo, cfg.credentials_dir,
-                                             cfg.git_timeout_s)
+            if kept is not None:
+                if await workspace_kept(Path(ws.path), ws.run_id, kept.head_sha, cfg.git_timeout_s):
+                    return kept
+                return ev.RunFailed(error_class="workspace_lost", message=(
+                    "the files this run made before the usage limit are gone; submit it again"))
+            synced = await _sync_for_run(ws, repo, cfg)
+            if isinstance(synced, ev.RunFailed):
+                return synced
     except ExecutorRepoError as exc:
         log.warning("executor workspace sync failed for %s: %s", ws.project_key, exc)
         return ev.RunFailed(error_class="workspace_sync_failed", message=str(exc)[:300])
@@ -108,7 +142,7 @@ async def prepare_run_workspace(ws: RunWorkspace, cfg: ExecutorProfileConfig | N
         reason = getattr(exc, "strerror", None) or type(exc).__name__
         return ev.RunFailed(error_class="workspace_sync_failed",
                             message=f"workspace filesystem error: {reason}")
-    return ev.WorkspaceReady(project_key=repo.project_key, head_sha=synced.head_sha,
+    return ev.WorkspaceReady(project_key=repo.project_key, repo=repo.slug, head_sha=synced.head_sha,
                              branch=synced.branch, fresh_clone=synced.fresh_clone)
 
 

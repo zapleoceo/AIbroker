@@ -80,6 +80,16 @@ def write_attachments(workspace: str, atts: list[dict[str, Any]]) -> list[str]:
     return out
 
 
+def kept_attachments(workspace: str, atts: list[dict[str, Any]]) -> list[str]:
+    """The attachments a resumed run still has in its kept workspace. Nothing is written: the agent
+    may have put links there since."""
+    base = Path(workspace) / INPUT_DIR
+    if base.is_symlink():
+        return []
+    files = [base / str(a["name"]) for a in atts]
+    return [f"{INPUT_DIR}/{f.name}" for f in files if f.is_file() and not f.is_symlink()]
+
+
 def strip_attachment_data(atts: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Keep name/type/size, drop the bytes (applied when the run is terminal)."""
     return [{"name": a.get("name"), "media_type": a.get("media_type"), "data_b64": None}

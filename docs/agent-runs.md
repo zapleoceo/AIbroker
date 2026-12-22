@@ -1338,15 +1338,42 @@ The checkout is made beside the store and then moved into the workspace's place,
 a directory a process can write. A process that outlived an earlier run keeps only the old directory. That
 directory is renamed into `.git-store/<project_key>.git.trash/` and deleted there. Deep nesting, long paths
 or odd modes cannot block the project; what cannot be deleted costs disk space, is logged, and is tried again
-at the next sync.
+at the next sync (`empty_project_trash`).
 
 Recovery: a git call that times out or is cancelled is killed with its children (ssh) and reaped. The next
 sync removes stale locks and the index. The store is rebuilt (`fresh_clone: true`) only when it is missing,
-does not name its remote, or `git fsck` fails after a failed fetch or checkout. A network, key or disk error
+does not name its remote, or `git fsck` fails after a failed fetch or checkout. fsck reads the whole store, so
+after a failed fetch it runs only when the remote answers `git ls-remote` (an outage runs none), and not again
+for 10 minutes after it found the store whole (`FSCK_EVERY_S`). A network, key or disk error
 is reported and changes nothing. A rebuild makes the new store beside the old one, copies the `office/*`
 branches over (a failed push leaves them only there), and swaps it in when complete. If those branches cannot
-be read, the old store stays as `<project_key>.git.damaged-<time>` with an error in the log; an operator
-deletes it. A store made for a different URL is refused (`workspace_sync_failed`), not replaced.
+be read, the old store stays as `<project_key>.git.damaged-<time>` with an error in the log.
+A store made for a different URL is refused (`workspace_sync_failed`), not replaced.
+
+**Disk.** The volume has no size limit of its own and shares the disk with the database
+(`agent/executor_disk.py`):
+- Before a sync and before a workspace check, `AGENT_EXECUTOR_MIN_FREE_MB` (default 4096) must be free
+  (`free_space_problem`). Otherwise the run fails with `workspace_disk_full` and nothing is fetched.
+- While the CLI works, the worker measures the workspace every 15 s, less often for a large tree
+  (`watch_workspace`, `workspace_problem`, `tree_bytes`). Over `AGENT_EXECUTOR_MAX_WORKSPACE_MB` (default 2048)
+  the CLI is stopped and the run fails with `workspace_too_large`; below half of the free-space minimum it fails with
+  `workspace_disk_full`. The size is measured once more before the publish. Between two measurements a run
+  can still write more than the limit, so this is a guard, not a quota.
+- After each sync `prune_project_store` (`agent/executor_prune.py`) deletes run branches from the store when
+  the remote has the same commit or the default branch contains it, and damaged stores when the remote has
+  every run branch they name (`run_refs_in_files`). A successful publish drops its branch from the store at once. What
+  cannot be proven published is kept and named in the log: an operator pushes or deletes it. If the remote cannot
+  be asked, everything is kept.
+- The files of a run that failed before its publish are not in any branch. They stay in the workspace until the
+  next run of the project replaces them, also after `workspace_too_large`. If such files leave too little free space
+  for the next run, it is refused too: an operator looks at the directory and removes it.
+
+**Quota wait.** A run parked for quota keeps its workspace: no other run can take the project meanwhile, and the
+next attempt continues in the same files without a new sync (`workspace_kept`), from the base of the first
+`workspace.ready`, which is not repeated (`stored_workspace_ready`). The worker checks a note it wrote beside the store
+(`note_workspace_run`, `drop_run_note`: run id and base) and that the store still has the base commit. If not, the run fails with
+`workspace_lost` instead of publishing only the later edits. Attachments are not written again; the resumed CLI gets those still
+in `inputs/` (`kept_attachments`).
 
 Submodules are not supported: a base with a gitlink (mode 160000) is refused by the sync, the publish and the
 workspace check (`refuse_submodules`), because git would open whatever repository the agent put there.
@@ -1387,9 +1414,11 @@ worker's git, reach the key, or change the next run's files.
   `workspace_publish_unconfirmed` (`ExecutorPublishUnconfirmed`) and `branch`, `head_sha` and `files` name what
   MAY be on the remote: look the branch up before treating the edits as lost.
 - Lost worker (shutdown, lost lease, crash): `workspace.publishing` (`WorkspacePublishing`) with the exact branch
-  and commit is stored before the push. The sweep that fails the run as `worker_lost` first reads the remote and
-  stores the `workspace.published` result (`confirm_lost_publish`). Only the worker with the deploy keys can do
-  it; other workers leave such a run alone for 15 minutes and then fail it without a result.
+  and commit is stored before the push. The sweep that fails the run as `worker_lost` first has the remote read and
+  the `workspace.published` result stored (`confirm_lost_publish`). That happens in the background, so it does not hold
+  up claims and other runs; the run is failed by a later sweep (every 30 s). It waits while this worker still ends its own push of the
+  project, because the answer could be outdated a moment later. `stop_confirmations` ends open questions at shutdown.
+  Only the worker with the deploy keys can do it; other workers leave such a run alone for 15 minutes and then fail it without a result.
 - Cancel: checked right before the push, then nothing is pushed. A cancel during the push does not interrupt
   it: the result is recorded and the run ends `cancelled`.
 
@@ -1409,15 +1438,18 @@ repository by the owner or coordinator: one key per repo, never shared between r
 private part lives only in that worker's own volume (one volume per worker x project). A URL
 outside the two forms above, or a bad key, branch or credential name, turns the profile off at
 load (logged as an error). Git failures expose only the exit code.
-Every Codex run in the container, ephemeral ones included, is denied reads of the credentials
-directory and of the executor workspaces (`executor_private_dirs` in the read-deny profile); an
-executor run gets only its own project directory back.
+Every Codex run in the container, ephemeral ones included, is denied the credentials
+directory, the executor workspaces and the worker's own RPC socket directory (`executor_private_dirs` in the read-deny
+profile); an executor run gets only its own project directory back. Left out are paths that do not exist and, while the
+profile is off, the empty mount point in the image. A path that is mounted, holds anything or cannot be
+listed is denied whatever the settings say.
 `AGENT_EXECUTOR_GIT_TIMEOUT_S` bounds each git call. The same key is used by the sync and by the
 publish push; the worker image (`infra/agent-worker/Dockerfile`) installs `git` and `openssh-client` for both.
 
-**Events.** `workspace.ready` (`WorkspaceReady`: `project_key`, `head_sha`, `branch`,
-`fresh_clone`) is written after `run.started` and before `billing.attested`. It carries no URL,
-path or credential.
+**Events.** `workspace.ready` (`WorkspaceReady`: `project_key`, `repo`, `head_sha`, `branch`,
+`fresh_clone`) is written after `run.started` and before `billing.attested`. `repo` is `owner/name` from the
+worker's own `AGENT_EXECUTOR_REPOS`, in the same form as in the workspace check, so the caller can compare the two and stop on a
+mismatch; it is null on events stored before the field existed. The event carries no URL, path or credential.
 
 `workspace.published` (`WorkspacePublished`: `project_key`, `branch` (null when nothing changed),
 `base_sha` (the `head_sha` of `workspace.ready`), `head_sha` (null when nothing pushed), `files`,
@@ -1434,6 +1466,10 @@ Failures before the CLI starts end the run with `run.failed` and
 - `workspace_sync_failed`: git error or timeout (`ExecutorRepoTimeout`), unreadable or malformed
   credential, a different remote, or a workspace directory the worker cannot create or write.
 - `workspace_not_allowed` also ends an `agent:claude` executor run that reached the queue.
+- `workspace_disk_full`: too little free disk space (also possible while the CLI works). `workspace_lost`: the files of a
+  run parked for quota are gone.
+
+`workspace_too_large` ends a run while its CLI works or right after it. Nothing is published then.
 
 `AgentRunResponse` carries `profile` and `project_key` (`ephemeral` and `null` for older runs).
 
@@ -1491,7 +1527,12 @@ the CLI login works. The route is `agent_executor_workspace_check`.
 also checks `publish_message`) and `agent_executor_capacity` (capacity route). `agent/executor.py` opens,
 prepares, publishes (completed runs only) and closes the workspace around `run.started`.
 
-**Off by default.** The profile is off while `AGENT_EXECUTOR_REPOS` is empty or malformed (a repo without a
+**Off by default.** Nothing of the profile is in `docker-compose.yml`: its settings, volume and key mount are in
+`docker-compose.executor.yml`, so with the profile off the ordinary Codex runs do not depend on them. The owner turns it on
+with `COMPOSE_FILE=docker-compose.yml:docker-compose.executor.yml` in the server's `.env`, which every `docker compose`
+call in the checkout reads (the deploy script too), then recreates `api` and `agent-worker-codex`. Removing the line and
+recreating both turns it off; the volume stays. `AGENT_EXECUTOR_REPOS` in `.env` without that line has no effect.
+With the file in use, the profile is still off while `AGENT_EXECUTOR_REPOS` is empty or malformed (a repo without a
 `project_ids` or with a non-positive or non-integer id makes all of it malformed), or while no repo is bound to any broker project, i.e. all `project_ids` empty, or while `AGENT_EXECUTOR_SLOTS=0`. The ephemeral
 `run-<id>` path is unchanged.
 

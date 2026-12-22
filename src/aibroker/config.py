@@ -300,6 +300,9 @@ class Settings(BaseSettings):
     AGENT_EXECUTOR_ALLOWED_TOOLS: str = "Read(**),Glob(**),Grep(**),Edit(**),Write(**)"
     AGENT_EXECUTOR_SLOTS: int = Field(1, ge=0, le=16)
     AGENT_EXECUTOR_GIT_TIMEOUT_S: float = Field(300.0, ge=10, le=1800)
+    # A named volume has no size limit, so the worker keeps these two itself (agent/executor_disk.py)
+    AGENT_EXECUTOR_MIN_FREE_MB: int = Field(4096, ge=0)
+    AGENT_EXECUTOR_MAX_WORKSPACE_MB: int = Field(2048, ge=1)
     # file:// remotes are for tests only (Dot #9027); production stays False
     AGENT_EXECUTOR_ALLOW_FILE_REMOTES: bool = False
 

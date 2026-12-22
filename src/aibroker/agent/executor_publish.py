@@ -14,6 +14,7 @@ so, and git works on that copy.
 """
 from __future__ import annotations
 
+import logging
 import os
 import stat
 from collections.abc import Awaitable, Callable
@@ -36,6 +37,8 @@ from aibroker.agent.executor_repo import (
     ssh_env,
 )
 from aibroker.agent.images import OUT_DIR
+
+log = logging.getLogger(__name__)
 
 AUTHOR_NAME = "Vera Office executor"
 AUTHOR_EMAIL = "office-executor@users.noreply.github.com"
@@ -142,6 +145,11 @@ async def publish_project_changes(workspace: Path, repo: ExecutorRepo, credentia
             raise ExecutorPublishUnconfirmed(made) from exc
         if found != made.head_sha:
             raise
+    try:                            # the remote has it now, so the store need not keep it
+        await _git(["update-ref", "-d", f"refs/heads/{branch}", made.head_sha], store, _git_env({}),
+                   timeout_s, store=store)
+    except ExecutorRepoError as exc:
+        log.warning("could not drop the published %s from the store: %s", branch, exc)
     return made
 
 
@@ -159,6 +167,9 @@ async def _commit_changes(workspace: Path, copy: Path, store: Path, timeout_s: f
     async def git(*args: str) -> str:
         return await _git(list(args), copy, env, timeout_s, store=store, work_tree=copy)
 
+    # The index of the checkout may be gone (a workspace check drops it while a run is parked). Without
+    # it, a tracked file that .gitignore matches would look deleted.
+    await git("read-tree", base_sha)
     await git("add", "--all", "--", ".", *(f":(top,exclude){d}" for d in skipped))
     # --no-renames: a file moved out of .github must show its old path too
     diff = await git("diff", "--cached", "--name-only", "--no-renames", "--no-ext-diff", "-z",

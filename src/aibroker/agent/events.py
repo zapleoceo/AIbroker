@@ -43,9 +43,11 @@ class RunStarted(_Event):
 
 
 class WorkspaceReady(_Event):
-    """agent-executor profile only: the project repo is synced; no URL, path or credential."""
+    """agent-executor profile only: the project repo is synced; no URL, path or credential.
+    `repo` is owner/name from the worker's own config (None on events stored before it existed)."""
     type: Literal["workspace.ready"] = "workspace.ready"
     project_key: str = Field(min_length=1, max_length=63)
+    repo: str | None = Field(default=None, max_length=300)
     head_sha: str = Field(min_length=7, max_length=64)
     branch: str = Field(min_length=1, max_length=100)
     fresh_clone: bool

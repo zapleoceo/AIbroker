@@ -30,11 +30,12 @@ from datetime import UTC, datetime
 from pathlib import Path, PurePath
 
 from aibroker.agent.adapter import AgentRunSpec, AuthAttestation, BillingMode, StreamEvent
+from aibroker.agent.constants import RPC_SOCKETS
 from aibroker.agent.events import FileRef, SessionAssigned
+from aibroker.agent.executor_profile import executor_profile_config
 from aibroker.agent.images import export_generated_pngs, snapshot_generated_paths
 from aibroker.agent.parsers import CodexParser, parse_codex_login_status, sandbox_failure
 from aibroker.agent.real_cli import Probe, SubprocessCLI
-from aibroker.config import get_settings
 
 CODEX_ENV_KEYS = ("PATH", "HOME", "CODEX_HOME", "LANG", "TMPDIR")
 UUID_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\Z")
@@ -55,12 +56,27 @@ _ABS_PATH = re.compile(r"^/[A-Za-z0-9_./-]+\Z")
 _WORKSPACE_PATH = re.compile(r"^(?:[A-Za-z]:)?/[A-Za-z0-9_./-]+\Z")   # a drive only on a dev box
 
 
+def _empty_image_dir(path: str) -> bool:
+    """A plain empty directory: the volume's mount point in the image while nothing is mounted there.
+    What cannot be listed is not taken for empty."""
+    try:
+        return not os.path.ismount(path) and not os.listdir(path)
+    except OSError:
+        return False
+
+
 def executor_private_dirs() -> list[str]:
-    """Deploy keys and persistent repos of the agent-executor profile, where this container has them.
-    Only existing directories: the sandbox cannot mask a missing path on a read-only root."""
-    s = get_settings()
-    return [d.rstrip("/") for d in (s.AGENT_EXECUTOR_CREDENTIALS_DIR, s.AGENT_EXECUTOR_WORKSPACE_ROOT)
-            if _ABS_PATH.match(d) and os.path.isdir(d)]
+    """What no command of any run may reach, where this container has it: the worker's own RPC socket
+    (it accepts wake-ups and workspace checks), and the deploy keys and repos of the agent-executor
+    profile. Only existing directories: the sandbox cannot mask a missing path on a read-only root.
+    With the profile off and nothing mounted, ordinary runs do not depend on the profile's paths; a
+    path that is mounted or holds anything is denied whatever the settings say."""
+    cfg = executor_profile_config()
+    keys_and_repos = [d for d in (cfg.credentials_dir, cfg.workspace_root)
+                      if _ABS_PATH.match(d) and os.path.isdir(d) and (cfg.enabled or not _empty_image_dir(d))]
+    socket_dir = RPC_SOCKETS["agent:codex"].parent.as_posix()
+    own = [socket_dir] if _ABS_PATH.match(socket_dir) and os.path.isdir(socket_dir) else []
+    return [d.rstrip("/") for d in (*own, *keys_and_repos)]
 
 
 def permission_overrides(codex_home: str | None, workspace: str | None) -> list[str]:
@@ -73,7 +89,8 @@ def permission_overrides(codex_home: str | None, workspace: str | None) -> list[
 
     Runs share one worker and their directories are siblings under the workspace root, so the root
     is denied too and only the run's own `workspace` is opened again (the most specific path wins).
-    `executor_private_dirs` are denied to EVERY run: a write deploy key must not reach a prompt.
+    `executor_private_dirs` are denied to EVERY run: neither a write deploy key nor the worker's
+    socket may reach a prompt.
     ValueError for an unusable CODEX_HOME or workspace."""
     if not codex_home or not _ABS_PATH.match(codex_home) or ".." in codex_home.split("/"):
         raise ValueError("CODEX_HOME must be an absolute plain path to build the read-deny profile")

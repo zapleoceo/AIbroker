@@ -22,6 +22,7 @@ from aibroker.agent.events import (
     RunCancelled,
     RunFailed,
     RunWaitingQuota,
+    WorkspaceReady,
 )
 from aibroker.agent.job_files import store_files
 from aibroker.agent.lock import Lease, check_fence, reap_attempt_session
@@ -614,6 +615,17 @@ def _waiting_payload(not_before: datetime, attempt: int, reset_reported: bool,
                            reason=reason[:300], reset_estimate=reset_estimate,
                            pool_account_id=account_id,
                            pool_capability=capability).model_dump(mode="json")
+
+
+async def stored_workspace_ready(run_id: int) -> WorkspaceReady | None:
+    """What an earlier attempt of this run synced; None when it never got that far. Only a run that
+    was parked for quota starts a second time after it."""
+    async with get_session() as s:
+        payload = (await s.execute(
+            select(AgentRunEventRow.payload).where(
+                AgentRunEventRow.run_id == run_id, AgentRunEventRow.type == "workspace.ready")
+            .order_by(AgentRunEventRow.seq.desc()).limit(1))).scalar_one_or_none()
+    return None if payload is None else WorkspaceReady.model_validate(payload)
 
 
 async def get_attestation(run_id: int) -> dict[str, Any] | None:
