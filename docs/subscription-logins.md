@@ -255,6 +255,49 @@ The first worker start after this deploy runs `recover_logins()`; nothing has to
 A Claude slot's first dashboard re-login after the deploy goes through the new staging and swap
 (see "Installing a new Claude login"); check it as described there.
 
+## Quota measurement
+
+After a login check that finds the login signed in, the worker calls `refresh_quota`
+(`agent/quota_reading.py`) right after `refresh_worker_models`. It measures at most once per
+`QUOTA_REFRESH` (9 min), so at the default `AGENT_LOGIN_PROBE_S` (300 s) every second check takes a
+measurement. It does nothing while a sign-in is pending (`login_pending`). It takes the same lease keys
+as model discovery: `__codex_auth__` / `refresh` for Codex, `__model_discovery__` / `<provider>:<account>`
+for Claude.
+
+`probe_quota` (`agent/quota_probe.py`) asks the worker's own CLI for its usage. No model turn runs:
+
+- Codex: `account/rateLimits/read` over `codex app-server`. `parse_codex_limits` takes the `codex`
+  limit (`rateLimitsByLimitId`, else `rateLimits`). Its primary and secondary windows of 300 and 10080
+  minutes become `5h` and `week`. Other lengths and other limits are left out.
+- Claude Code: the `get_usage` control request of a `claude -p` stream-json session that never gets a
+  prompt. The worker sends `initialize`, then `get_usage`, closes the input and gives the CLI 5 s to exit
+  by itself. It kills the process group in any case. `parse_claude_usage` takes `five_hour` and
+  `seven_day` of `rate_limits` as `5h` and `week`. One-model windows are left out, and
+  `rate_limits_available: false` gives an empty list.
+
+In both, a window without a reset time (it has not started) is left out, and `percent_used` is capped at
+100. A call that times out after `QUOTA_TIMEOUT_S` (40 s), or gives no usable answer, changes nothing:
+the old reading ages out by itself.
+
+The result is stored in `agent_login_status.quota_reading` as `QuotaReading`: `measured_at` (naive UTC)
+and `windows` as `{window, percent_used, resets_at}`. `stored_reading` reads it. `current_reading` returns
+it only while it is at most `QUOTA_STALE_AFTER` (1 h) old and not from before the current sign-in. A
+changed login clears it (`record_status`). The capacity answer uses it; see Capacity in
+[agent-runs.md](agent-runs.md).
+
+Both wire shapes come from the protocol types of the pinned CLI versions (codex 0.171, agent SDK
+0.3.322). They have NOT been verified against a real login yet.
+
+Apply [migration 043](../infra/sql/migrations/043_subscription_quota.sql) **before** the new images
+start. The deploy refuses without the column (`infra/sql/required-schema.txt`):
+
+```sh
+docker exec -i aibroker-postgres psql -v ON_ERROR_STOP=1 -U aibroker aibroker \
+  < /var/www/aibroker/infra/sql/migrations/043_subscription_quota.sql
+```
+
+Then rebuild/restart api and the three `agent-worker*` services.
+
 ## Model discovery for Office
 
 The worker's `refresh_worker_models` runs alongside its login check and attempts discovery

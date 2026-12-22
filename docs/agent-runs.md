@@ -1527,23 +1527,33 @@ Failures before the CLI starts end the run with `run.failed` and
 - Needs `llm:agent`, and the caller's project in some repo's `project_ids` (else 403).
 - `account`: the subscription login behind this capability (`executor_account`), or null when the executor
   is off for the capability, serves no repo of the caller's project, or has no single login
-  (`executor_account_id`). A Claude executor that is only not ready still has it. Shape: `{account_id, plan, quota_windows}`, each window
+  (`executor_account_id`). A Claude executor that is only not ready still has it. Shape:
+  `{account_id, plan, quota_windows, quota_unknown}`, each window
   `{window: "5h"|"week", percent_used, resets_at, measured_at}` with ISO UTC times.
   - `account_id` is the broker's worker id: `claude-2` for `agent:claude`, `owner` for `agent:codex`
     (`executor_account_id`). The mailbox is stored in `agent_login_status` and is never returned.
   - `plan` comes from the login probe (`agent_login_status.plan`). `public_plan` keeps only the plan word: it
     drops the organization name that Claude's stored plan carries (it can contain the mailbox), and a value
     containing `@`. `plan` is null when the login row is missing, not confirmed within `STALE_AFTER` (20 min),
-    or logged out; `quota_windows` is then empty too. The `account` object itself stays.
-  - `quota_windows` is empty when nothing is known: that means unknown, not 0 % used. The broker does not
-    measure usage below a limit. The only evidence is a Claude Code limit message with a confirmed reset
-    that is still ahead (`confirmed_limits`), shown as `percent_used: 100` with `measured_at` = the time of
-    the message. `limit_window` accepts only wording that names an account window (weekly; session or
-    5-hour), so a limit of one model is not shown. `spent_windows` keeps the newest message per window and drops one older than the current
-    login or than the last completed run on it, and does not count a pause adopted from another run as a
-    new measurement.
-  - For Codex `quota_windows` is always empty: its limit message does not say which window is spent. The
+    or logged out; `quota_windows` is then empty too, and `quota_unknown` is `login_unconfirmed`. The
+    `account` object itself stays.
+  - `quota_windows` holds the two account windows, `5h` and `week`, that the worker measured itself
+    ([subscription-logins.md](subscription-logins.md#quota-measurement)), or that a limit message proved.
+    A measurement is left out when it is older than `QUOTA_STALE_AFTER` (1 h), was taken before the
+    current login (`current_reading`), or its window has already reset (`measured_windows`).
+  - For Claude, a limit message counts next to the measurement, and the later one wins per window
+    (`newest_windows`). Without a measurement, a limit message is the only evidence for a Claude window:
+    it is shown as `percent_used: 100` with `measured_at` = the time of the message, and only while its
+    reset is still ahead (`confirmed_limits`). `limit_window` accepts only wording that names an account
+    window (weekly; session or 5-hour), so a limit of one model is not shown. `spent_windows` keeps the
+    newest message per window and drops one older than the current login or than the last completed run
+    on it, and does not count a pause adopted from another run as a new measurement.
+  - For Codex only the measurement counts: its limit message does not say which window is spent. The
     pause itself still works (`reported_pause`).
+  - `quota_unknown` is null when `quota_windows` is not empty. Otherwise it says why nothing is shown:
+    `login_unconfirmed` (no confirmed login, see `plan`), `provider_no_data` (the current measurement
+    named no window), or `not_measured` (no current measurement and no limit message). An empty list
+    means unknown, not 0 % used.
 
 **Workspace check.** `POST /v1/agent/executor/workspace-check` (`WorkspaceCheckRequest`:
 `{capability, project_key, nonce}`) answers whether the executor worker can fetch the project's repo
@@ -1585,7 +1595,10 @@ base in the run note). `agent/run_workspace.py`: `RunWorkspace`,
 `open_run_workspace`, `prepare_run_workspace`, `close_run_workspace`. `agent/executor_capacity.py`:
 `ExecutorCapacity`, `project_key_in_flight`, `executor_capacity`. `agent/executor_account.py`:
 `ExecutorAccount`, `QuotaWindow`, `executor_account`, `executor_account_id`, `public_plan`, `limit_window`,
-`spent_windows`. `agent/accounts.py`: `ConfirmedLimit`, `confirmed_limits` (read by `reported_pause` too),
+`spent_windows`, `measured_windows`, `newest_windows`, `QuotaUnknown`. `agent/quota_reading.py`:
+`QuotaReading`, `QUOTA_REFRESH`, `QUOTA_STALE_AFTER`, `stored_reading`, `current_reading`, `refresh_quota`.
+`agent/quota_probe.py`: `QUOTA_TIMEOUT_S`, `probe_quota`, `parse_codex_limits`, `parse_claude_usage`.
+`agent/accounts.py`: `ConfirmedLimit`, `confirmed_limits` (read by `reported_pause` too),
 `ADOPTED_CLI`. `agent/runs.py`:
 `ExecutorProjectBusy` (raised by `create_run` on the migration 036 index violation). `agent/events.py`:
 `WorkspaceReady`, `WorkspacePublished`. `agent/executor_publish.py`: `publish_project_changes`,

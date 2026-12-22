@@ -377,7 +377,7 @@ CREATE TABLE IF NOT EXISTS media_dispatch (
 );
 CREATE INDEX IF NOT EXISTS ix_media_dispatch_project_id ON media_dispatch(project_id);
 
--- Subscription worker login status and model discovery (migrations 027 and 041).
+-- Subscription worker login status and model discovery (migrations 027, 041 and 043).
 CREATE TABLE IF NOT EXISTS agent_login_status (
     provider VARCHAR(32) NOT NULL,
     account_id VARCHAR(64) NOT NULL,
@@ -389,6 +389,7 @@ CREATE TABLE IF NOT EXISTS agent_login_status (
     changed_at TIMESTAMP NOT NULL,
     model_discovery_at TIMESTAMP,
     model_discovery JSONB,
+    quota_reading JSONB,
     PRIMARY KEY (provider, account_id)
 );
 

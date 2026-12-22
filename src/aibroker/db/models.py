@@ -283,6 +283,7 @@ class AgentLoginStatusRow(Base):
     changed_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
     model_discovery_at: Mapped[datetime | None] = mapped_column(DateTime)
     model_discovery: Mapped[dict[str, Any] | None] = mapped_column(JSONB)
+    quota_reading: Mapped[dict[str, Any] | None] = mapped_column(JSONB)   # migration 043
 
 
 class AgentLoginSessionRow(Base):

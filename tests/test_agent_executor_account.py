@@ -156,7 +156,7 @@ async def test_an_adopted_pause_is_not_a_new_measurement(profile):
 async def test_no_window_without_current_evidence(profile, event):
     await _login(changed_at=NOW - timedelta(days=4))
     await _events(event)
-    assert await _account() == ExecutorAccount("claude-2", "max", [])
+    assert await _account() == ExecutorAccount("claude-2", "max", [], "not_measured")
 
 
 async def test_a_run_completed_after_the_limit_disproves_it(profile):
@@ -179,15 +179,56 @@ async def test_an_unconfirmed_login_shows_only_its_id(profile, login):
     if login is not None:
         await _login(**login)
     await _events(("run.failed", timedelta(hours=1), _failed(WEEKLY, timedelta(days=3))))
-    assert await _account() == ExecutorAccount("claude-2", None, [])
+    assert await _account() == ExecutorAccount("claude-2", None, [], "login_unconfirmed")
 
 
-async def test_codex_has_a_plan_but_no_windows(profile):
+async def test_a_codex_limit_message_names_no_window(profile):
     await _login("codex-sub", "owner", plan="plus")
     await _events(("run.failed", timedelta(hours=1), _failed(
         "You've hit your usage limit. Try again at Dec 23rd, 2026 10:40 AM.", timedelta(days=1))),
         capability="agent:codex", account="owner")
-    assert await _account("agent:codex") == ExecutorAccount("owner", "plus", [])
+    assert await _account("agent:codex") == ExecutorAccount("owner", "plus", [], "not_measured")
+
+
+def _measured(age: timedelta, *windows: tuple[str, float, timedelta]) -> dict:
+    return {"measured_at": (NOW - age).isoformat(), "windows": [
+        {"window": name, "percent_used": used, "resets_at": _iso(resets)}
+        for name, used, resets in windows]}
+
+
+async def test_the_measured_share_is_shown_for_both_clis(profile):
+    reading = _measured(timedelta(minutes=9), ("5h", 37.0, timedelta(hours=2)),
+                        ("week", 81.0, timedelta(days=3)))
+    shown = [QuotaWindow("5h", 37.0, _iso(timedelta(hours=2)), _iso(-timedelta(minutes=9))),
+             QuotaWindow("week", 81.0, _iso(timedelta(days=3)), _iso(-timedelta(minutes=9)))]
+    await _login(quota_reading=reading)
+    await _login("codex-sub", "owner", plan="pro", quota_reading=reading)
+    await _project(BOTH)
+    assert await _account() == ExecutorAccount("claude-2", "max", shown)
+    assert await _account("agent:codex") == ExecutorAccount("owner", "pro", shown)
+
+
+@pytest.mark.parametrize("reading, reason", [
+    (None, "not_measured"), ({"windows": "x"}, "not_measured"),
+    (_measured(timedelta(minutes=61), ("week", 5.0, timedelta(days=3))), "not_measured"),  # old
+    (_measured(timedelta(minutes=9), ("5h", 5.0, -timedelta(minutes=1))), "not_measured"),  # reset
+    (_measured(timedelta(minutes=9)), "provider_no_data")])
+async def test_an_empty_answer_says_why(profile, reading, reason):
+    await _login(quota_reading=reading)
+    assert await _account() == ExecutorAccount("claude-2", "max", [], reason)
+
+
+async def test_a_measurement_of_the_previous_login_is_not_shown(profile):
+    await _login(changed_at=NOW - timedelta(minutes=5), quota_reading=_measured(
+        timedelta(minutes=9), ("week", 5.0, timedelta(days=3))))
+    assert (await _account()).quota_unknown == "not_measured"
+
+
+@pytest.mark.parametrize("hit_ago, share", [(5, 100.0), (30, 40.0)])
+async def test_the_later_of_measurement_and_limit_message_wins(profile, hit_ago, share):
+    await _login(quota_reading=_measured(timedelta(minutes=9), ("week", 40.0, timedelta(days=3))))
+    await _events(("run.failed", timedelta(minutes=hit_ago), _failed(WEEKLY, timedelta(days=3))))
+    assert [w.percent_used for w in (await _account()).quota_windows] == [share]
 
 
 # --- who sees it -------------------------------------------------------------------------
@@ -218,7 +259,8 @@ async def test_the_api_adds_the_account_without_the_mailbox(profile, monkeypatch
         assert both.json() == {
             "profile": "agent-executor", "capability": "agent:claude", "enabled": False, "slots": 1,
             "in_flight": 0, "waiting_quota": 0, "free": 0, "projects": ["muai"],
-            "account": {"account_id": "claude-2", "plan": "max", "quota_windows": []}}
+            "account": {"account_id": "claude-2", "plan": "max", "quota_windows": [],
+                        "quota_unknown": "not_measured"}}
         assert "@" not in both.text
         assert (await get(CODEX_ONLY)).json()["account"] is None
         assert (await get(UNBOUND)).status_code == 403

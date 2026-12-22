@@ -1,5 +1,6 @@
 """The subscription login behind one agent-executor capability, for the capacity answer: account
-id, plan and the quota windows the broker has evidence for. Never the mailbox or a credential."""
+id, plan and the quota windows its worker measured or a limit message proved. Never the mailbox or a
+credential."""
 from __future__ import annotations
 
 import re
@@ -13,10 +14,13 @@ from aibroker.agent.account_choices import ACCOUNT_CHOICES, CAPABILITY_PROVIDER
 from aibroker.agent.accounts import ConfirmedLimit, confirmed_limits
 from aibroker.agent.executor_profile import CLAUDE_EXECUTOR_ACCOUNT, ExecutorProfileConfig
 from aibroker.agent.login_status import STALE_AFTER
+from aibroker.agent.quota_reading import QuotaReading, current_reading
 from aibroker.db import get_session
 from aibroker.db.models import AgentLoginStatusRow, AgentRunEventRow, AgentRunRow
 
 Window = Literal["5h", "week"]
+# Why quota_windows is empty; shown to the owner by Office.
+QuotaUnknown = Literal["login_unconfirmed", "not_measured", "provider_no_data"]
 
 # Claude Code's wording for the two account-wide windows. A limit of one model ("hit your opus
 # limit", "Opus weekly limit reached") is not an account window, so it names none.
@@ -37,6 +41,7 @@ class ExecutorAccount:
     account_id: str
     plan: str | None
     quota_windows: list[QuotaWindow]
+    quota_unknown: QuotaUnknown | None = None
 
     def as_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -71,8 +76,8 @@ def _iso(at: datetime) -> str:
 
 
 def spent_windows(limits: list[ConfirmedLimit], since: datetime) -> list[QuotaWindow]:
-    """One entry per window whose limit was hit after `since`, from its newest message. The CLIs
-    report no percentage before the limit, so 100 is the only value known here."""
+    """One entry per window whose limit was hit after `since`, from its newest message:
+    a limit message says that the window is spent, so the value is always 100."""
     newest: dict[Window, ConfirmedLimit] = {}
     for limit in limits:
         # an adopted pause repeats another run's message later: it is not a new measurement
@@ -84,11 +89,40 @@ def spent_windows(limits: list[ConfirmedLimit], since: datetime) -> list[QuotaWi
             for window, limit in sorted(newest.items())]
 
 
+def measured_windows(reading: QuotaReading | None, now: datetime) -> list[QuotaWindow]:
+    """The measured windows that have not reset since: past the reset the share is unknown."""
+    if reading is None:
+        return []
+    windows = [QuotaWindow(w["window"], w["percent_used"], w["resets_at"],
+                           _iso(reading.measured_at)) for w in reading.windows]
+    return [w for w in windows if datetime.fromisoformat(w.resets_at) > now.replace(tzinfo=UTC)]
+
+
+def newest_windows(windows: list[QuotaWindow]) -> list[QuotaWindow]:
+    """One entry per window, the one measured last."""
+    newest: dict[Window, QuotaWindow] = {}
+    for w in windows:
+        old = newest.get(w.window)
+        if old is None or (datetime.fromisoformat(w.measured_at)
+                           > datetime.fromisoformat(old.measured_at)):
+            newest[w.window] = w
+    return [newest[name] for name in sorted(newest)]
+
+
+def _account(account_id: str, plan: str | None, windows: list[QuotaWindow],
+             reading: QuotaReading | None) -> ExecutorAccount:
+    if windows:
+        return ExecutorAccount(account_id, plan, windows)
+    empty = reading is not None and not reading.windows
+    return ExecutorAccount(account_id, plan, [], "provider_no_data" if empty else "not_measured")
+
+
 async def executor_account(cfg: ExecutorProfileConfig, capability: str, project_id: int,
                            now: datetime | None = None) -> ExecutorAccount | None:
     """None unless the executor serves this capability for a repo of THIS project. Plan and
     windows need a login its worker confirmed within STALE_AFTER; a window also has to be newer
-    than that login and than the last completed run on it (a run that worked disproves it)."""
+    than that login. A limit message counts next to the measurement (the later one wins) unless a
+    run completed after it (a run that worked disproves it)."""
     account_id = executor_account_id(capability)
     if (account_id is None or not cfg.enabled_for(capability)
             or not any(cfg.serves(capability, key) for key in cfg.keys_of(project_id))):
@@ -97,10 +131,12 @@ async def executor_account(cfg: ExecutorProfileConfig, capability: str, project_
     async with get_session() as s:
         row = await s.get(AgentLoginStatusRow, (CAPABILITY_PROVIDER[capability], account_id))
         if row is None or not row.logged_in or now - row.checked_at > STALE_AFTER:
-            return ExecutorAccount(account_id, None, [])
+            return ExecutorAccount(account_id, None, [], "login_unconfirmed")
         plan, since = public_plan(row.plan), row.changed_at
+        reading = current_reading(row, now)
+        measured = measured_windows(reading, now)
         if capability != "agent:claude":   # Codex's limit message never says which window it is
-            return ExecutorAccount(account_id, plan, [])
+            return _account(account_id, plan, measured, reading)
         worked = (await s.execute(
             select(func.max(AgentRunEventRow.ts))
             .join(AgentRunRow, AgentRunRow.run_id == AgentRunEventRow.run_id)
@@ -108,4 +144,5 @@ async def executor_account(cfg: ExecutorProfileConfig, capability: str, project_
                    AgentRunEventRow.type == "run.completed",
                    AgentRunEventRow.ts > since))).scalar_one_or_none()
     limits = await confirmed_limits(account_id, capability, now)
-    return ExecutorAccount(account_id, plan, spent_windows(limits, worked or since))
+    return _account(account_id, plan, newest_windows(
+        measured + spent_windows(limits, worked or since)), reading)

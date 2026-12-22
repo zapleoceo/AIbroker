@@ -16,6 +16,7 @@ from aibroker.agent.login_probe import probe
 from aibroker.agent.login_status import known_email, record_status
 from aibroker.agent.model_discovery import refresh_worker_models
 from aibroker.agent.model_probe import probe_requested_model
+from aibroker.agent.quota_reading import refresh_quota
 from aibroker.config import get_settings
 
 log = logging.getLogger(__name__)
@@ -50,6 +51,7 @@ async def login_step(provider: str, account_id: str, probe_due: bool) -> bool:
         await record_status(provider, account_id, report)
         if report.logged_in:
             await refresh_worker_models(provider, account_id)
+            await refresh_quota(provider, account_id)
         return True
     return False
 
