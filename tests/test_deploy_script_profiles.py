@@ -82,6 +82,15 @@ case "$args" in
         *) echo "$s||exited|aibroker-$s" ;;
       esac
     done ;;
+  *" exec aibroker-postgres psql "*)
+    [ -n "${STUB_DB_FAIL:-}" ] && exit 1
+    for name in ${STUB_DB_INVALID:-}; do
+      case "$args" in *"NOT indisvalid"*"'$name'"*) echo t; exit 0 ;; esac
+    done
+    for name in ${STUB_DB_HAS:-}; do
+      case "$args" in *"'$name'"*) echo t; exit 0 ;; esac
+    done
+    echo f ;;
 esac
 exit 0
 """
@@ -245,13 +254,14 @@ class _Server:
     def head(self) -> str:
         return _git(self.checkout, "rev-parse", "HEAD")
 
-    def deploy(self, command: str | None):
+    def deploy(self, command: str | None, **extra: str):
         env = {
             **os.environ,
             "PATH": str(self.bindir) + os.pathsep + os.environ["PATH"],
             "AIBROKER_DEPLOY_DIR": str(self.checkout),
             "STUB_LOG": str(self.log),
             "STUB_RUNNING": "",
+            **extra,
         }
         env.pop("SSH_ORIGINAL_COMMAND", None)
         if command is not None:
@@ -323,6 +333,121 @@ def test_anything_but_a_full_commit_id_is_refused_before_any_work(tmp_path, comm
                           capture_output=True, text=True, timeout=60, check=False)
     assert proc.returncode == 2, proc.stdout + proc.stderr
     assert log.read_text() == ""
+
+
+# --- schema gate: a missing migration stops the deploy before anything changes -----
+
+SCHEMA_FILE = "infra/sql/required-schema.txt"
+COLUMN = "worker_deaths executor_project_key model_discovery_at model_discovery"      # all of them
+INDEX = "ux_agent_runs_executor_project"
+TABLES = "public.deep_jobs public.agent_runs public.agent_login_status"
+
+
+def _commit_schema_file(server: _Server, text: str) -> str:
+    path = server.origin / SCHEMA_FILE
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(text.encode())
+    _git(server.origin, "add", SCHEMA_FILE)
+    return server.commit("needs schema")
+
+
+@needs_bash
+@needs_git
+@pytest.mark.parametrize("env", [
+    {"STUB_DB_HAS": TABLES}, {"STUB_DB_HAS": f"{TABLES} {COLUMN}"},
+    {"STUB_DB_HAS": f"{TABLES} {INDEX}"},
+    {"STUB_DB_HAS": f"{COLUMN} {INDEX}", "STUB_DB_FAIL": "1"},
+], ids=["nothing", "no-index", "no-column", "database-unreachable"])
+def test_a_missing_migration_stops_the_deploy_before_any_change(tmp_path, env):
+    server = _Server(tmp_path)
+    target = _commit_schema_file(server, (ROOT / SCHEMA_FILE).read_text(encoding="utf-8"))
+    proc = server.deploy(target, **env)
+    assert proc.returncode == 16, proc.stdout + proc.stderr
+    assert server.head() == server.old                    # still the running code
+    log = server.log.read_text().splitlines()
+    assert log and all(ln.startswith("docker exec aibroker-postgres psql ") for ln in log), log
+    assert "deployed-sha:" not in proc.stdout
+    if "STUB_DB_FAIL" not in env:                         # the operator gets the exact command
+        assert f"{target}:infra/sql/migrations/036_agent_runs_executor_project.sql" in proc.stdout
+    else:                                                 # e.g. a new server: how to start it
+        assert "docker compose up -d --wait postgres" in proc.stdout
+
+
+@needs_bash
+@needs_git
+@pytest.mark.parametrize("invalid", [True, False], ids=["invalid", "absent"])
+def test_an_invalid_index_is_dropped_before_the_migration_is_applied(tmp_path, invalid):
+    """The migration has IF NOT EXISTS: alone it would leave the INVALID index as it is."""
+    server = _Server(tmp_path)
+    target = _commit_schema_file(server, (ROOT / SCHEMA_FILE).read_text(encoding="utf-8"))
+    proc = server.deploy(target, STUB_DB_HAS=f"{TABLES} {COLUMN}",
+                         STUB_DB_INVALID=INDEX if invalid else "")
+    assert proc.returncode == 16, proc.stdout + proc.stderr
+    drop = f"DROP INDEX CONCURRENTLY IF EXISTS {INDEX};"
+    assert (drop in proc.stdout) is invalid
+    if invalid:
+        assert proc.stdout.index(drop) < proc.stdout.index("036_agent_runs_executor_project.sql |")
+    assert "DROP" not in server.log.read_text()          # printed for the operator, never run
+
+
+@needs_bash
+@needs_git
+def test_a_missing_table_is_not_answered_with_a_migration_that_needs_it(tmp_path):
+    server = _Server(tmp_path)
+    target = _commit_schema_file(server, (ROOT / SCHEMA_FILE).read_text(encoding="utf-8"))
+    proc = server.deploy(target, STUB_DB_HAS="public.deep_jobs public.agent_login_status")
+    assert proc.returncode == 16, proc.stdout + proc.stderr
+    assert "do not exist at all: agent_runs\n" in proc.stdout
+    assert "docker exec -i" not in proc.stdout            # no command that would fail
+    assert server.head() == server.old
+
+
+@needs_bash
+@needs_git
+@pytest.mark.parametrize("broken", ["ls-tree", "show"])
+def test_a_git_error_does_not_skip_the_schema_gate(tmp_path, broken):
+    server = _Server(tmp_path)
+    target = _commit_schema_file(server, (ROOT / SCHEMA_FILE).read_text(encoding="utf-8"))
+    _stub(server.bindir, "git",
+          f'#!/bin/bash\n[ "$1" = {broken} ] && exit 128\nexec "{shutil.which("git")}" "$@"\n')
+    proc = server.deploy(target, STUB_DB_HAS=f"{TABLES} {COLUMN} {INDEX}")
+    assert proc.returncode == 16, proc.stdout + proc.stderr
+    assert server.head() == server.old and server.log.read_text() == ""
+
+
+@needs_bash
+@needs_git
+def test_an_applied_migration_lets_the_deploy_through(tmp_path):
+    server = _Server(tmp_path)
+    target = _commit_schema_file(server, (ROOT / SCHEMA_FILE).read_text(encoding="utf-8"))
+    proc = server.deploy(target, STUB_DB_HAS=f"{COLUMN} {INDEX}")
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert server.head() == target
+    asked = [ln for ln in server.log.read_text().splitlines() if "psql" in ln]
+    assert len(asked) == 5 and not any(re.search(r"\b(ALTER|CREATE|INSERT)\b", ln) for ln in asked)
+    index = next(ln for ln in asked if INDEX in ln)       # not just any index of that name
+    assert "t.relname = 'agent_runs'" in index and "indisvalid AND i.indisunique" in index
+
+
+@needs_bash
+@needs_git
+def test_an_unreadable_schema_line_never_reaches_the_database(tmp_path):
+    server = _Server(tmp_path)
+    target = _commit_schema_file(server, "column agent_runs.x');DROP 036.sql\n")
+    proc = server.deploy(target)
+    assert proc.returncode == 16, proc.stdout + proc.stderr
+    assert server.head() == server.old and server.log.read_text() == ""
+
+
+def test_the_schema_file_names_real_migrations_and_objects():
+    lines = [ln.split() for ln in (ROOT / SCHEMA_FILE).read_text(encoding="utf-8").splitlines()
+             if ln.strip() and not ln.startswith("#")]
+    assert lines
+    for kind, name, migration in lines:
+        assert kind in ("column", "index", "unique_index")
+        body = (ROOT / "infra/sql/migrations" / migration).read_text(encoding="utf-8")
+        table, _, item = name.partition(".")
+        assert item and table in body and item in body
 
 
 def _trigger_step_script() -> str:

@@ -1,7 +1,8 @@
 """Optional, local-only Unix socket signal from Broker to a subscription worker.
 
 The database remains authoritative. A missing socket merely leaves the existing
-one-second polling path in charge of claiming queued jobs.
+one-second polling path in charge of claiming queued jobs. The exception is
+workspace-check (executor_check.py): its answer matters, so without the socket it is unavailable.
 """
 from __future__ import annotations
 
@@ -12,18 +13,16 @@ import json
 import logging
 import os
 import stat
+from http import HTTPStatus
 from pathlib import Path
 
 import httpx
 
+from aibroker.agent.constants import RPC_SOCKETS
+from aibroker.agent.executor_check import CHECK_WAIT_S, CheckReply, check_workspace
 from aibroker.providers.subscriptions import PROVIDERS, subscription_models
 
 log = logging.getLogger(__name__)
-
-RPC_SOCKETS = {
-    "agent:claude": Path("/run/aibroker-agent-rpc/claude/worker.sock"),
-    "agent:codex": Path("/run/aibroker-agent-rpc/codex/worker.sock"),
-}
 
 
 async def wake_worker(capability: str, job_id: int) -> None:
@@ -39,10 +38,33 @@ async def wake_worker(capability: str, job_id: int) -> None:
         log.debug("worker RPC wake unavailable for %s", capability)
 
 
+async def request_workspace_check(capability: str, project_id: int,
+                                  project_key: str) -> CheckReply:
+    """Ask the worker of `capability` for a workspace check -> (HTTP status, body)."""
+    path = RPC_SOCKETS.get(capability)
+    unavailable: CheckReply = (503, {"error": "the executor worker is not reachable"})
+    if path is None or not path.exists():
+        return unavailable
+    try:
+        transport = httpx.AsyncHTTPTransport(uds=str(path))
+        limit = httpx.Timeout(CHECK_WAIT_S + 5.0, connect=2.0)
+        async with httpx.AsyncClient(transport=transport, timeout=limit) as client:
+            reply = await client.post("http://worker/internal/v1/workspace-check",
+                                      json={"project_id": project_id, "project_key": project_key})
+        body = reply.json()
+    except httpx.ReadTimeout:
+        return 504, {"error": "workspace_check_timeout: no answer from the worker"}
+    except (httpx.HTTPError, OSError, ValueError):
+        log.warning("workspace check: worker RPC unavailable for %s", capability)
+        return unavailable
+    if reply.status_code in (400, 404) or not isinstance(body, dict):   # an older worker image
+        return 503, {"error": "the executor worker does not support workspace checks"}
+    return reply.status_code, body
+
+
 def _reply(status: int, payload: dict[str, object]) -> bytes:
     body = json.dumps(payload, separators=(",", ":")).encode("utf-8")
-    reason = {200: "OK", 202: "Accepted", 400: "Bad Request", 404: "Not Found"}[status]
-    return (f"HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\n"
+    return (f"HTTP/1.1 {status} {HTTPStatus(status).phrase}\r\nContent-Type: application/json\r\n"
             f"Content-Length: {len(body)}\r\nConnection: close\r\n\r\n").encode() + body
 
 
@@ -81,6 +103,13 @@ async def _handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter,
                 raise ValueError("invalid job_id")
             wake.set()
             response = _reply(202, {"accepted": True})
+        elif method == "POST" and path == "/internal/v1/workspace-check":
+            value = json.loads(body)
+            value = value if isinstance(value, dict) else {}
+            project_id, project_key = value.get("project_id"), value.get("project_key")
+            if type(project_id) is not int or not isinstance(project_key, str):
+                raise ValueError("invalid workspace check")
+            response = _reply(*await check_workspace(capability, project_id, project_key))
         else:
             response = _reply(404, {"error": "not_found"})
     except (ValueError, UnicodeError, asyncio.IncompleteReadError,

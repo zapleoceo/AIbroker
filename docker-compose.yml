@@ -271,6 +271,7 @@ services:
       ROUTE_QUEUES_ENABLED: ${ROUTE_QUEUES_ENABLED:-false}   # route queues (B1): off until the owner turns it on, docs/deploy-ops.md
       # Per-project model/account policy (JSON, fail-closed); the agent-worker re-checks it.
       AGENT_PROJECT_POLICY: ${AGENT_PROJECT_POLICY:-}
+      # Profile agent-executor: off here. Its settings, volume and keys are in docker-compose.executor.yml.
       # "default" retains the Settings default without nesting JSON in Compose interpolation.
       AGENT_SUBSCRIPTION_MODELS: ${AGENT_SUBSCRIPTION_MODELS:-default}
       AGENT_SUBSCRIPTION_VERIFIED_MODELS: ${AGENT_SUBSCRIPTION_VERIFIED_MODELS:-default}
@@ -565,6 +566,7 @@ services:
       AGENT_SUBSCRIPTION_VERIFIED_MODELS: ${AGENT_SUBSCRIPTION_VERIFIED_MODELS:-default}
     volumes:
       - agent_codex_auth:/home/app/codex-state
+      # Nothing of the agent-executor profile is mounted here: see docker-compose.executor.yml.
       - agent_codex_rpc:/run/aibroker-agent-rpc/codex
     tmpfs:
       - /var/lib/aibroker/agent-workspaces:size=1024m,uid=10001,gid=10001,mode=0700

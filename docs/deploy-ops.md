@@ -344,6 +344,8 @@ the real spend of the current UTC month from `usage_log` (`created_at` is naive 
 capped key keeps its month-to-date spend. Keys without a monthly cap keep a NULL stamp and
 read as 0. `infra/sql/init.sql` mirrors the DDL of 019 only (the backfill is data, not schema).
 
+Migration 036 (`036_agent_runs_executor_project.sql`) adds the nullable `agent_runs.executor_project_key VARCHAR(63)` and the partial unique index `ux_agent_runs_executor_project` (`WHERE executor_project_key IS NOT NULL AND outcome IS NULL`) that lets the database allow only one unfinished agent-executor run per project. The ORM selects every `agent_runs` column, so it MUST be applied BEFORE this code is deployed. Run it with `psql -v ON_ERROR_STOP=1 -f` and NOT inside a transaction (`psql -1`): the index is built `CONCURRENTLY`, which cannot run in a transaction. Post-check that the index is valid (`indisvalid = t`); if a failed build left it invalid, `DROP INDEX CONCURRENTLY IF EXISTS ux_agent_runs_executor_project;` and re-run. The column add is metadata-only, and all existing rows are NULL, so the index build is tiny. `infra/sql/init.sql` mirrors it. Once `infra/install-deploy.sh` has installed the script that brings the gate, a deploy stops with exit 16 while the column or the valid index is missing (see [schema gate](#schema-gate)). Until then the server runs the old script, which checks nothing: the first release of this code depends on the operator alone. Migration 036 is independent of migration 035 of PR #214 (`035_deep_jobs_worker_deaths.sql`, a different table) and applies on top of it.
+
 Migration 018 (agent session leases) adds `agent_session_leases`. Apply it BEFORE deploying
 code that takes session leases (the agent worker lane); the agent worker itself connects only
 through pgbouncer, so it needs no direct Postgres access for this. The owner checklist is in
@@ -836,6 +838,7 @@ Exit codes (existing 11 and 12 are unchanged):
 | 13 | commit is not on `origin/master` |
 | 14 | server HEAD is not contained in the requested commit (refuses to go backwards) |
 | 15 | another deploy still holds the lock after 300 s |
+| 16 | schema gate (only once `install-deploy.sh` installed it): a required column or index is missing or invalid, or the database did not answer |
 
 Out-of-order deploys, and manual re-runs of an old workflow run, cannot roll the
 server back: they fail red and the `notify-failure` alert fires. Re-deploying the
@@ -863,6 +866,68 @@ forward. Moving the server backwards is a deliberate manual action on the server
 the automated deploy never does it. If someone runs `git pull` or commits by hand in
 the server checkout, deploys of older or diverged commits are refused (exit 14) until
 the deployed commit contains that HEAD. Do not leave hand-made commits in the checkout.
+
+### Schema gate
+
+`infra/sql/required-schema.txt` lists the columns and indexes the code of that commit cannot run
+without, each with its migration. The script reads the file from the commit it is about to deploy and
+asks the database BEFORE `git reset`, the build and any `up`. A missing entry, an INVALID index, an
+unreadable line or a database error ends the deploy with exit 16: the checkout and all containers
+stay as they were. It prints the command that applies the migration and never runs it. For an INVALID
+index it first prints the `DROP INDEX CONCURRENTLY` for it, because `IF NOT EXISTS` in the migration
+skips an index that exists. After the operator applied it, re-run the failed deploy job. A commit without the file is not checked; a git
+error while looking for it ends the deploy with exit 16 too. Add a
+line to the file with every migration that must land before its code. The list starts at migration 035
+and is not a complete schema; its header says what is left out.
+
+Limits:
+- An index is checked by name, table, validity and (kind `unique_index`) uniqueness. Its columns and
+  its `WHERE` are not compared: a wrong index made by hand under the right name passes.
+- A column is checked by name only, not by type or default.
+- If a listed table does not exist at all, the script names the table and prints no command: migration
+  036 needs `agent_runs` from 017, so the older migrations go first, in number order.
+- New server: the gate needs a running database, and `up` comes after it. Start Postgres first with
+  `docker compose up -d --wait postgres` in the checkout. An empty volume gets its schema from
+  `infra/sql/init.sql` of that checkout; what a newer target needs on top, the gate then names.
+
+Like every change of the script, the gate works only after `infra/install-deploy.sh` ran on the
+server. Until then the old copy deploys without this check.
+
+**Release order for the change that brings this gate (migration 036).** The merge deploys at once, and the
+script installed on the server at that moment is the old one. So the migration goes first:
+
+1. On the server, with `SHA` = the full commit id of the reviewed pull request head:
+
+   ```
+   git -C /var/www/aibroker fetch origin "$SHA"
+   git -C /var/www/aibroker show "$SHA":infra/sql/migrations/036_agent_runs_executor_project.sql \
+     | docker exec -i aibroker-postgres psql -v ON_ERROR_STOP=1 -U aibroker aibroker
+   ```
+
+   Only a `fetch`: do not check anything out. The running code ignores the new column.
+2. Verify, on the same server:
+
+   ```
+   docker exec -i aibroker-postgres psql -v ON_ERROR_STOP=1 -U aibroker aibroker <<'SQL'
+   SELECT table_name, column_name FROM information_schema.columns WHERE table_schema = 'public'
+     AND (table_name, column_name) IN (('deep_jobs', 'worker_deaths'),
+       ('agent_runs', 'executor_project_key'), ('agent_login_status', 'model_discovery_at'),
+       ('agent_login_status', 'model_discovery'));
+   SELECT indisvalid FROM pg_index WHERE indexrelid = to_regclass('ux_agent_runs_executor_project');
+   SQL
+   ```
+
+   Four column rows and `indisvalid = t`. **Do not merge otherwise.** For an invalid index: `DROP INDEX
+   CONCURRENTLY IF EXISTS ux_agent_runs_executor_project;`, then step 1 again. A missing 035 or 041 column
+   means that migration was never applied: apply it the same way.
+3. Merge. The deploy (still by the old script) finds the schema in place.
+4. Run `bash /var/www/aibroker/infra/install-deploy.sh` on the server. The gate protects every LATER release.
+5. Leave `COMPOSE_FILE` out of `.env` until the owner steps in
+   [agent-runs.md](agent-runs.md#profile-agent-executor) are done. The merge itself enables nothing: the profile's
+   settings, volume and keys are only in `docker-compose.executor.yml`.
+6. The Codex sandbox now also hides the worker's RPC socket directory from every run. Run one ordinary Codex run
+   right after the deploy: `sandbox_unavailable` there means the sandbox cannot mask that path, and every Codex run
+   fails the same way until the release is reverted.
 
 ### Agent workers in every deploy (since 2026-10-13)
 
@@ -1388,6 +1453,17 @@ Obsolete `SIGNUP_*` variables (settings of the removed public registration) may 
 | `AGENT_CLAUDE_EXCLUDED_ACCOUNTS` | api (comma-separated account ids, default empty): Claude accounts never picked for new `/v1/jobs` runs; when it leaves a project no candidate the submit gets 503. Owner decision, empty in prod (`excluded_accounts`, [account selection](agent-runs.md)) |
 | `AGENT_SUBSCRIPTION_TOOLS_ATTESTED_MODELS` | api (JSON list, default `["claude-sub/claude-sonnet-5-5"]`): canary routes with a recorded live client-tool round-trip; the catalog shows `supports_tools: true` for them to the canary projects. Add an id only with the job id of its live round-trip |
 | `AGENT_TOOL_REQUIRED_REMINDERS` | follow-up turns per run that tell the model to call the required client tool after it finished with plain text (default 1, range 0..3) |
+| `AGENT_EXECUTOR_REPOS` | api and agent workers (JSON `{"<project_key>": {"url", "credential", "branch", "project_ids"}}`, default empty = profile off; compose must not use a `{}` default, its brace corrupts a set value): one repo per project key; `url` is `git@github.com:owner/repo.git` (SSH; an SSH url needs a `credential`); `project_ids` (required list of broker project ids, may be `[]` = nobody; remove an id to revoke that binding) binds the repo to the projects that may submit it; an entry without it, or any other malformed value, turns the whole profile off |
+| `AGENT_EXECUTOR_WORKSPACE_ROOT` | agent workers (default `/var/lib/aibroker/executor-workspaces`): parent of one persistent directory per project key and of `.git-store/` (the git directories, never visible to the agent); one volume per worker container, owned by uid 10001 |
+| `AGENT_EXECUTOR_CREDENTIALS_DIR` | agent workers (default `/run/secrets/aibroker-executor`): directory of named 0400/0600 deploy-key files `<credential>` (one write key per repo) plus a pinned `known_hosts`; never a token, never an env value |
+| `AGENT_EXECUTOR_ALLOWED_TOOLS` | api, read at submit and stored in the run (default `Read(**),Glob(**),Grep(**),Edit(**),Write(**)`): the fixed tool list of every claude run in the profile (`agent:claude` is off there today); one refused entry empties it |
+| `AGENT_EXECUTOR_SLOTS` | api (default `1`, range 0-16, `0` = profile off): the profile's own concurrent-run budget, separate from ephemeral runs |
+| `AGENT_EXECUTOR_GIT_TIMEOUT_S` | agent workers (default 300, range 10-1800): timeout of each git call in the workspace sync and in the publish push (`workspace.published`) |
+| `AGENT_EXECUTOR_MIN_FREE_MB` | executor worker (default 4096, `0` = no check): free disk an agent-executor run or workspace check needs before it fetches; half of it must stay free while the run works, otherwise `workspace_disk_full` |
+| `AGENT_EXECUTOR_MAX_WORKSPACE_MB` | executor worker (default 2048): most one executor workspace may hold; over it the run ends `workspace_too_large` and publishes nothing |
+| `COMPOSE_FILE` | server `.env`, read by docker compose itself: unset = `docker-compose.yml` only; `docker-compose.yml:docker-compose.executor.yml` adds the agent-executor profile for Codex (settings, volume, deploy-key mount) |
+| `AGENT_EXECUTOR_ALLOW_FILE_REMOTES` | api and agent workers (bool, default `false`): accepts `file://` remotes in `AGENT_EXECUTOR_REPOS`; `true` only in tests, production keeps `false` |
+| `AGENT_EXECUTOR_CREDENTIALS_HOST_DIR` | compose host path (default `/var/www/aibroker-secrets/agent-executor`), bind-mounted read-only by `docker-compose.executor.yml` at `/run/secrets/aibroker-executor` in `agent-worker-codex` (the agent-executor credentials dir): holds the per-repo deploy-key files `<credential>` (0400, owned by uid 10001, one write key per repo; used by the sync and by the publish push) plus a pinned `known_hosts`. Never committed, never an env value. Set on the server only; the repo keeps no keys |
 
 ### GitHub Actions secrets (`zapleoceo/AIbroker`)
 
