@@ -12,7 +12,7 @@ separate rollout gates; see `docs/subscription-tool-loop.md`.
 deduped list (one entry per kind and model, max 10; a stronger kind replaces the weakest
 entry when full, otherwise the new one is dropped, and either way `observations_truncated`
 is set, `observations_complete` is `false`, and the top-level `model_served` is `null` when
-more than one distinct `response` model is stored) as `model_observations`, kept on failed, cancelled and timed-out runs too.
+more than one distinct `response` model is stored) as `model_observations`, kept on failed, cancelled and timed-out runs too, except a subscription-first run that goes back to the API walk: its observations are removed from the job so the next leg is not reported under the failed model ([subscription-models.md](subscription-models.md#subscription-first-chat-jobs-2026-11-26)).
 The poll `evidence` carries the strongest kind seen as `model_served`, `model_served_kind`
 and `model_served_source`, while the top-level `model_served` stays strict and is filled
 only by `response`-level evidence:
