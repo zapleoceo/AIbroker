@@ -9,6 +9,7 @@ one that resets first (the job then waits honestly). The choice is made ONCE at 
 from __future__ import annotations
 
 import asyncio
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -26,6 +27,10 @@ _UNFINISHED = ("pending", "queued", "running")
 # not_before); `reported_reset` subtracts it again so a run that adopts another run's pause
 # lands on the same instant instead of adding a second margin on top (#263 review).
 QUOTA_RESET_MARGIN_S = 5.0
+
+# A pause taken over from another run's message is worded `account X usage limit until <reset> (CLI: <text>)`
+# (executor._known_account_pause): this marker tells it from a limit the CLI reported itself.
+ADOPTED_CLI = " (CLI: "
 
 # Bounds the scan of the event log. A session limit resets within hours, but a WEEKLY limit
 # (run.failed quota_exhausted / run.waiting_quota with its reset days ahead) must still pause
@@ -147,6 +152,18 @@ async def stamp_pool(s: Any, run: AgentRunRow) -> None:
                              "pool_capability": run.capability}
 
 
+@dataclass(frozen=True)
+class ConfirmedLimit:
+    """A usage limit whose reset the CLI named; naive UTC, `resets_at` is the CLI's own instant."""
+    reported_at: datetime
+    resets_at: datetime
+    wording: str
+
+    @property
+    def adopted(self) -> bool:
+        return ADOPTED_CLI in self.wording
+
+
 async def reported_reset(account: str, capability: str,
                          now: datetime | None = None) -> datetime | None:
     """When this pool's confirmed usage limit ends (see `reported_pause`), or None."""
@@ -156,23 +173,33 @@ async def reported_reset(account: str, capability: str,
 
 async def reported_pause(account: str, capability: str,
                          now: datetime | None = None) -> tuple[datetime, str] | None:
-    """(reset, the CLI's limit wording) when this pool's usage limit ends, if a CONFIRMED reset time (`run.waiting_quota` with
-    reset_reported, or `run.failed` quota_exhausted carrying reset_at) stamped with exactly this
-    pool (pool_account_id, pool_capability: frozen when the event was written) is still ahead;
-    None otherwise. The run row is not consulted: a run that failed over to another pool never
-    carries its old pause along. A backoff guess or an unconfirmed estimate never counts.
+    """(reset, the CLI's limit wording) of the `confirmed_limits` entry that resets last, or None."""
+    limits = await confirmed_limits(account, capability, now)
+    if not limits:
+        return None
+    last = max(limits, key=lambda limit: limit.resets_at)
+    return last.resets_at, last.wording
+
+
+async def confirmed_limits(account: str, capability: str,
+                           now: datetime | None = None) -> list[ConfirmedLimit]:
+    """This pool's usage limits with a CONFIRMED reset time (`run.waiting_quota` with
+    reset_reported, or `run.failed` quota_exhausted carrying reset_at) that is still ahead, stamped
+    with exactly this pool (pool_account_id, pool_capability: frozen when the event was written).
+    The run row is not consulted: a run that failed over to another pool never carries its old
+    pause along. A backoff guess or an unconfirmed estimate never counts.
     The reset is the CLI's own instant: a waiting run's not_before minus QUOTA_RESET_MARGIN_S."""
     now = now or _now()
     async with get_session() as s:
         rows = (await s.execute(
-            select(AgentRunEventRow.type, AgentRunEventRow.payload)
+            select(AgentRunEventRow.type, AgentRunEventRow.payload, AgentRunEventRow.ts)
             .where(AgentRunEventRow.payload["pool_account_id"].as_string() == account,
                    AgentRunEventRow.payload["pool_capability"].as_string() == capability,
                    AgentRunEventRow.ts >= now - QUOTA_LOOKBACK,
                    AgentRunEventRow.type.in_(("run.waiting_quota", "run.failed")))
         )).all()
-    latest: tuple[datetime, str] | None = None
-    for event_type, payload in rows:
+    limits: list[ConfirmedLimit] = []
+    for event_type, payload, ts in rows:
         payload = payload or {}
         if event_type == "run.waiting_quota" and not payload.get("reset_reported"):
             continue
@@ -181,9 +208,10 @@ async def reported_pause(account: str, capability: str,
         reset = _reset_of(event_type, payload)
         if reset is not None and event_type == "run.waiting_quota":
             reset -= timedelta(seconds=QUOTA_RESET_MARGIN_S)   # not_before = reset + margin
-        if reset is not None and reset > now and (latest is None or reset > latest[0]):
-            latest = reset, str(payload.get("reason") or payload.get("message") or "")
-    return latest
+        if reset is not None and reset > now:
+            limits.append(ConfirmedLimit(
+                ts, reset, str(payload.get("reason") or payload.get("message") or "")))
+    return limits
 
 
 async def unfinished_runs(accounts: list[str], capability: str) -> dict[str, int]:

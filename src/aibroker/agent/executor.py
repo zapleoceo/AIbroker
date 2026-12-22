@@ -22,7 +22,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from aibroker.agent import events as ev
-from aibroker.agent.accounts import QUOTA_RESET_MARGIN_S, reported_pause
+from aibroker.agent.accounts import ADOPTED_CLI, QUOTA_RESET_MARGIN_S, reported_pause
 from aibroker.agent.adapter import AgentCLI, AgentRunSpec
 from aibroker.agent.attachments import kept_attachments, write_attachments
 from aibroker.agent.billing import check_billing_mode
@@ -456,9 +456,6 @@ async def _wait_for_quota(run: AgentRunRow, job: DeepJobRow, failed: ev.RunFaile
     return "waiting_quota"
 
 
-_ADOPTED_CLI = " (CLI: "
-
-
 async def _known_account_pause(run: AgentRunRow, job: DeepJobRow, cfg: ExecConfig,
                                lease: Lease | None = None) -> str | None:
     """The account already reported when its usage limit resets (another run got the CLI's
@@ -475,10 +472,10 @@ async def _known_account_pause(run: AgentRunRow, job: DeepJobRow, cfg: ExecConfi
     reset, wording = pause
     reset_iso = reset.replace(tzinfo=UTC).isoformat()
     message = f"account {run.account_id} usage limit until {reset_iso}"
-    if _ADOPTED_CLI in wording:      # adopted from a run that adopted it: keep only the CLI's text
-        wording = wording.split(_ADOPTED_CLI, 1)[1].removesuffix(")")
+    if ADOPTED_CLI in wording:      # adopted from a run that adopted it: keep only the CLI's text
+        wording = wording.split(ADOPTED_CLI, 1)[1].removesuffix(")")
     if wording:
-        message += f"{_ADOPTED_CLI}{wording})"   # the CLI's own wording, for diagnostics
+        message += f"{ADOPTED_CLI}{wording})"   # the CLI's own wording, for diagnostics
     return await _wait_for_quota(run, job, ev.RunFailed(
         error_class="quota_exhausted", reset_at=reset_iso, message=message),
         {}, run.billing_mode, cfg, lease)
