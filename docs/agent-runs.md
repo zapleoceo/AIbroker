@@ -1174,8 +1174,8 @@ the dedicated seccomp profile it reached Docker's AppArmor `deny mount,` and
 reported `Failed to make / slave`. The earlier seven-rule `aibroker-codex`
 addition below passed one isolated fake-data canary on 2026-10-12. The tested
 profile was loaded in enforce mode on the host. The file has since gained one
-rule (see AppArmor below); that rule is not yet loaded or tested. The Codex
-worker and subscription route remain off.
+rule (see AppArmor below). That rule is now loaded and one executor run passed
+with it. The Codex worker is running.
 
 **Seccomp: `infra/agent-worker/codex-seccomp.json`** = Docker's default profile
 (`moby-seccomp-default.json`, verbatim copy of moby/profiles main `seccomp/default.json`, last commit
@@ -1216,9 +1216,14 @@ The fake-data canary exited 0 with `claude:ABSENT`, `auth:DENIED`, and
 `parent:DENIED`, using the previous file (SHA-256
 `63389ed14e3e9cb0e7c3a610f7625474dc34ee836537099b8c6f98fe94931052`), not the
 file above. No new `aibroker-codex` AppArmor denial appeared in that audit
-window. The new file is not yet loaded on the server, and no executor run has
-been verified with it. This does not verify real login, model billing, text
-completion, or decodable PNG output. The profile file retains historical
+window. The new file was loaded on the server on 2026-12-22 at 16:11 UTC and
+is in enforce mode (SHA-256 above). The previous file (63389ed1...) is backed
+up at /root/backups/aibroker-codex.apparmor.bak-20261222. Executor run 691352
+(Codex, project aibroker) then completed with this profile and pushed a
+branch; the earlier run 691129, with the previous file, had failed with
+sandbox_unavailable. The fake-data canary was not repeated with the new file.
+This does not verify real login, model billing, text completion, or decodable
+PNG output. The profile file retains historical
 pre-canary comments; the tested bytes were the previous file's.
 
 The standard application deploy updates the repository file but does not
