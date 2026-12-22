@@ -46,6 +46,7 @@ from aibroker.agent.project_access import refresh_access
 from aibroker.agent.registry import make_adapter
 from aibroker.agent.run_workspace import (
     close_run_workspace,
+    note_finished_run,
     open_run_workspace,
     prepare_run_workspace,
     publish_run_workspace,
@@ -605,6 +606,7 @@ async def _drive_held_gate(run: AgentRunRow, job: DeepJobRow, adapter: AgentCLI,
                 message=f"{run.model} is not available on this subscription account "
                         f"({terminal.message[:500]})")
         if isinstance(terminal, ev.RunCompleted):
+            note_finished_run(ws)
             paths = changed + [f.path for f in terminal.files]
             files = await asyncio.to_thread(
                 collect_files, workspace, paths, max_bytes=cfg.file_max_bytes,

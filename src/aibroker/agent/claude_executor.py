@@ -71,12 +71,13 @@ def container_problem() -> str | None:
             return f"{what} are mounted in this container"
     root = Path(cfg.workspace_root)
     try:
-        # .git-store holds only this worker's own run note and trash; the stores are in agent-git
+        # .git-store holds only this worker's own notes, trash and unsaved edits; the stores are in agent-git
         found = {p.name for p in root.iterdir()} - {project, GIT_STORE_DIR}
         own = root / GIT_STORE_DIR
         if own.is_dir():
-            found |= {p.name for p in own.iterdir()} - {
-                f"{project}.git.trash", f"{project}.run", f"{project}.run.part"}
+            found |= {p.name for p in own.iterdir()
+                      if not p.name.startswith(f"{project}.unsaved-")} - {
+                f"{project}.git.trash", f"{project}.run", f"{project}.run.part", f"{project}.unsaved"}
     except OSError:
         return "the workspace volume cannot be read"
     if found:

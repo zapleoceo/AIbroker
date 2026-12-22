@@ -27,6 +27,7 @@ log = logging.getLogger(__name__)
 
 CONNECT_TRIES = 10          # a deploy recreates agent-git: wait for it instead of failing the run
 CONNECT_PAUSE_S = 2.0
+COMMIT_WAIT_S = 300.0       # a finished run asks for its commit again for this long
 READY_CACHE_S = 5.0
 _READY = {"until": float("-inf"), "value": False}
 
@@ -115,12 +116,26 @@ async def _push(run_id: int, made: PublishedBranch) -> None:
             raise ExecutorRepoError("the push did not reach the remote") from exc
 
 
+async def _commit(run_id: int) -> dict[str, Any]:
+    """The run's edits exist only in its workspace until this answers, so an agent-git that is away or
+    stopped in the middle is asked again. It may repeat a commit that was not announced yet."""
+    give_up = time.monotonic() + COMMIT_WAIT_S
+    while True:
+        try:
+            return await _run_call("commit", run_id)
+        except (GitServiceDown, GitServiceSilent) as exc:
+            if time.monotonic() >= give_up:
+                raise
+            log.warning("the commit of run %d is tried again: %s", run_id, exc)
+        await asyncio.sleep(CONNECT_PAUSE_S)
+
+
 async def publish_run(run_id: int, before_push: Callable[[PublishedBranch], Awaitable[None]],
                       ) -> PublishedBranch | None:
     """Commit the run's edits in agent-git, record them, push them. `before_push` must store the
     workspace.publishing event: agent-git pushes exactly the commit that event names, and nothing
     without it."""
-    answer = await _run_call("commit", run_id)
+    answer = await _commit(run_id)
     if answer.get("branch") is None:
         return None
     made = PublishedBranch(branch=str(answer["branch"]), head_sha=str(answer["head_sha"]),

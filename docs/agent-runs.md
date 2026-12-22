@@ -1297,7 +1297,9 @@ edits, the worker publishes them as a new branch (see Publish below). Opt-in: th
   Sent with `ephemeral` it is a 422. Stored in the run request only when set, so existing payload
   hashes are unchanged.
 
-**Submit rules** (agent-executor only, checked in this order; the ephemeral path has none of them):
+**Submit rules** (agent-executor only, checked in this order; the ephemeral path has none of them). A repeat with an
+`idempotency_key` that already has a run (`idempotency_key_used`) skips the readiness 503 and the 409 below: it gets that run
+also while agent-git restarts or another run holds the project.
 - 503: `agent:claude` while the Claude executor is off or not ready (see Claude executor below), or the profile disabled (`AGENT_EXECUTOR_REPOS` empty or malformed, including a repo without a
   `project_ids` or with a non-positive or non-integer id, or no repo bound to any broker project, i.e. all `project_ids` empty, or `AGENT_EXECUTOR_SLOTS=0`).
 - 403: the broker project is in no repo's `project_ids`, or the `project_key`'s repo does not list it
@@ -1366,7 +1368,8 @@ A store made for a different URL is refused (`workspace_sync_failed`), not repla
   cannot be proven published is kept and named in the log: an operator pushes or deletes it. If the remote cannot
   be asked, everything is kept.
 - The files of a run that failed before its publish are not in any branch. They stay in the workspace until the
-  next run of the project replaces them, also after `workspace_too_large`. If such files leave too little free space
+  next run of the project replaces them, also after `workspace_too_large`. The edits of a Claude run that finished are set
+  aside instead (see "Edits of a run that was not published"). If such files leave too little free space
   for the next run, it is refused too: an operator looks at the directory and removes it.
 
 **Quota wait.** A run parked for quota keeps its workspace: no other run can take the project meanwhile, and the
@@ -1403,7 +1406,8 @@ worker's git, reach the key, or change the next run's files.
   change under `.github/` (any letter case; additions, edits, deletions and moves), a git
   repository nested below the top of the workspace, a directory the worker cannot list, or more than 100
   directories inside each other. The other edits of that run are not published
-  either, and the next run of the project discards them (see "Edits of a run that was not published" below).
+  either, and the next run of the project discards them (Codex) or sets them aside (Claude): see "Edits of a run that was not
+  published" below.
   This check protects only the broker's path:
   the deploy key itself can still push such a change, so the GitHub ruleset stays an owner step.
 - Refused the same way (`refused_change`), in every directory, because these files run or
@@ -1604,9 +1608,18 @@ whether the run can go on. A lost push is looked up through `confirm_push`; afte
 without a result. The copy opens directories by descriptor, follows no link and stops at
 `AGENT_EXECUTOR_MAX_WORKSPACE_MB`. Events, branch names and `error_class` values are the same as for Codex.
 The CLI's file tools do follow links, so a repo with a link that is absolute or could lead out of the project
-(`link_leaves_project`) fails the run as `workspace_sync_failed`; the message names the link. A run gets one commit. Before
-the copy for it half of `AGENT_EXECUTOR_MIN_FREE_MB` must be free, as while the CLI works; otherwise the
-publish fails and the files stay in the workspace until the next run.
+(`link_leaves_project`) fails the run as `workspace_sync_failed`; the message names the link. Before
+the copy for the commit half of `AGENT_EXECUTOR_MIN_FREE_MB` must be free, as while the CLI works; otherwise the
+publish fails.
+
+*Finished edits.* When the CLI completes, the worker writes a mark beside the workspace (`note_finished_run`, `<key>.unsaved`). It
+goes away when agent-git has answered with the commit, or that nothing changed. If agent-git is away or stops in the middle, the
+worker asks for the commit again for about 5 minutes (`COMMIT_WAIT_S`). agent-git then copies the files anew, at most 3 times per run and
+process (`COMMIT_COPIES`), and refuses once a push was announced. If there is still no commit, the publish fails, the mark stays, and
+the next run moves the files to `.git-store/<key>.unsaved-<run id>` on the workspace volume (`set_unsaved_aside`) instead of
+deleting them. The same holds after `workspace_path_refused` and for a worker that stopped before the commit. Nothing deletes these
+directories. They take disk: below `AGENT_EXECUTOR_MIN_FREE_MB` new runs end `workspace_disk_full` until an operator
+saves and removes them. The worker logs an error for each.
 
 *What a process of the Claude container can do with the socket.* The CLI has no shell and no network tool, but the socket has the same uid. A
 call names only a run id. agent-git takes the project, repo and message from the database and refuses
@@ -1627,7 +1640,7 @@ the escape can publish what it writes into the workspace as `office/<project>/ru
 cross-project part: [db-roles.md](runbooks/db-roles.md#a-role-per-worker-not-built).
 
 Client errors: `GitServiceDown` (call not delivered; the client waits about 20 s for a restart first), `GitServiceSilent` (delivered, no
-answer), `WorkspaceInTheWay`.
+answer), `WorkspaceInTheWay`. Only the commit is repeated after the first two.
 
 *Project settings.* `.claude/settings*.json` at the top of the repo is not copied into the workspace
 (`is_claude_settings`), and what a run changes there is not published. `settings_guard.py` is unchanged.
@@ -1719,7 +1732,9 @@ removed. A store set aside as `<key>.git.damaged-<time>` is read the same way, a
 commands were not run against a real store.
 
 *Edits of a run that was not published* (`workspace_path_refused`, or a `workspace_publish_failed` before the commit) are only in
-the project's workspace, and only until its next run, which starts from the remote again. To save them:
+the project's workspace. The next run starts from the remote again: for Codex it deletes them, for Claude it moves them to
+`.git-store/muai.unsaved-<id>` in the same volume. If that directory exists, skip step 1, use `-C /var/lib/aibroker/executor-workspaces/.git-store`
+and `muai.unsaved-<id>` instead of `muai` below, and remove it once the edits are saved. To save them:
 1. Turn off new work for this project in Office first, and check that no run of it is unfinished.
 2. On the server (for Codex: `agent-worker-codex`):
 ```

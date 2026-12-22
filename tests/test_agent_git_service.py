@@ -342,7 +342,7 @@ async def test_the_base_is_the_commit_agent_git_synced(agent_git, work):
         await git_client._run_call("commit", rid)
 
 
-async def test_a_run_gets_one_commit_and_only_with_free_disk(agent_git, monkeypatch, tmp_path):
+async def test_a_commit_may_be_repeated_a_few_times_and_only_with_free_disk(agent_git, monkeypatch, tmp_path):
     asked: list[float] = []
 
     def full(_root, need):
@@ -359,13 +359,62 @@ async def test_a_run_gets_one_commit_and_only_with_free_disk(agent_git, monkeypa
         await git_client._run_call("commit", rid)
     assert asked == [0] and not (agent_git / "muai").exists()        # nothing was copied
     monkeypatch.setattr(git_service, "free_space_problem", real)
-    (tmp_path / "volume" / "claude" / "muai" / "notes.txt").write_text("hi")
-    assert (await git_client._run_call("commit", rid))["files"] == 1
-    for restarted in (False, True):
-        if restarted:
-            git_service._COPIED.clear()                              # the branch in the store still says so
-        with pytest.raises(ExecutorRepoError, match="already had its commit"):
-            await git_client._run_call("commit", rid)
+    for n in range(1, git_service.COMMIT_COPIES + 1):                # each has the files as they are now
+        (tmp_path / "volume" / "claude" / "muai" / f"notes{n}.txt").write_text("hi")
+        assert (await git_client._run_call("commit", rid))["files"] == n
+    with pytest.raises(ExecutorRepoError, match="too often"):
+        await git_client._run_call("commit", rid)
+
+
+async def test_a_commit_without_an_answer_is_asked_for_again(agent_git, cfg, monkeypatch, tmp_path, work):
+    """agent-git makes the commit, stops before it answers, is away for a moment, and is back."""
+    real, faults = git_client._run_call, ["silent", "down"]
+
+    async def call(name, run_id):
+        if name != "commit" or not faults:
+            return await real(name, run_id)
+        if faults.pop(0) == "down":
+            raise git_client.GitServiceDown("agent-git is not reachable")
+        await real(name, run_id)
+        git_service._COPIED.clear()
+        (agent_git / ".git-store" / "muai.git" / "index.lock").write_text("")       # of a killed git
+        raise git_client.GitServiceSilent("gone")
+
+    monkeypatch.setattr(git_client, "_run_call", call)
+    rid = await _run()
+    register_adapter("agent:claude", lambda: FakeAgentCLI([
+        ("write", "notes.txt", "hi"), ev.RunCompleted(final_text="done")]))
+    assert await execute_run(rid, cfg) == "completed"
+    result = _published(await list_events(rid))
+    assert result["error_class"] is None and result["files"] == 1 and not faults
+    _git(work, "fetch", "origin")
+    assert _git(work, "rev-parse", f"origin/{result['branch']}") == result["head_sha"]
+    assert not list((tmp_path / "volume" / "claude" / ".git-store").glob("muai.unsaved*"))
+
+
+async def test_the_next_run_keeps_finished_edits_that_were_never_committed(agent_git, cfg, monkeypatch, tmp_path):
+    real = git_client._run_call
+
+    async def no_commit(name, run_id):
+        if name == "commit":
+            raise git_client.GitServiceDown("agent-git is not reachable")
+        return await real(name, run_id)
+
+    monkeypatch.setattr(git_client, "COMMIT_WAIT_S", 0.0)
+    monkeypatch.setattr(git_client, "_run_call", no_commit)
+    runs = []
+    for name in ("first.txt", "second.txt", "third.txt"):
+        runs.append(await _run())
+        register_adapter("agent:claude", lambda name=name: FakeAgentCLI([
+            ("write", name, "x"), ev.RunCompleted(final_text="done")]))
+        assert await execute_run(runs[-1], cfg) == "completed"
+        monkeypatch.setattr(git_client, "_run_call", real)           # agent-git is back for the next one
+    assert _published(await list_events(runs[0]))["error_class"] == "workspace_publish_failed"
+    assert _published(await list_events(runs[1]))["error_class"] is None
+    root = tmp_path / "volume" / "claude"
+    assert [p.name for p in (root / ".git-store").glob("muai.unsaved*")] == [f"muai.unsaved-{runs[0]}"]
+    assert (root / ".git-store" / f"muai.unsaved-{runs[0]}" / "first.txt").read_text() == "x"
+    assert (root / "muai" / "third.txt").exists() and not (root / "muai" / "first.txt").exists()
 
 
 async def test_a_repo_link_that_leads_out_of_the_project_stops_the_sync(agent_git, cfg, work):

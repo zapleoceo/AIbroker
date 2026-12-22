@@ -32,11 +32,14 @@ from aibroker.agent.executor_repo import (
     _discard,
     _in_thread,
     drop_run_note,
+    drop_unsaved_mark,
     empty_project_trash,
+    mark_unsaved,
     note_workspace_run,
     project_git_dir,
     remote_head,
     run_files_kept,
+    set_unsaved_aside,
     sync_project_repo,
     workspace_kept,
 )
@@ -111,13 +114,14 @@ async def _sync_through_agent_git(ws: RunWorkspace, cfg: ExecutorProfileConfig) 
     """This container has no store and no key. It clears its own workspace (agent-git deletes nothing on
     a volume an agent can write), and agent-git puts the new checkout there."""
     path = Path(ws.path)
-    beside = project_git_dir(path)           # here only the run note and the trash lie beside it
+    beside = project_git_dir(path)           # no store here: the run note, the trash and unsaved edits
     await asyncio.to_thread(empty_project_trash, path)
     problem = free_space_problem(Path(cfg.workspace_root), cfg.min_free_mb)
     if problem is not None:
         return ev.RunFailed(error_class="workspace_disk_full", message=problem)
     beside.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     drop_run_note(path)
+    await _in_thread(set_unsaved_aside, path)
     await _in_thread(_discard, path, beside)
     try:
         synced = await sync_run(ws.run_id)
@@ -185,6 +189,16 @@ async def prepare_run_workspace(ws: RunWorkspace, cfg: ExecutorProfileConfig | N
                              branch=synced.branch, fresh_clone=synced.fresh_clone)
 
 
+def note_finished_run(ws: RunWorkspace) -> None:
+    """The CLI ended well: until agent-git has the commit, the next run must not delete these files."""
+    if not (ws.held and ws.via_agent_git):
+        return
+    try:
+        mark_unsaved(Path(ws.path), ws.run_id)
+    except OSError:                # the commit may still work, so the run goes on
+        log.exception("cannot mark the finished edits of run %d", ws.run_id)
+
+
 async def publish_run_workspace(ws: RunWorkspace, ready: ev.WorkspaceReady, run_id: int,
                                 message: object, cfg: ExecutorProfileConfig | None = None, *,
                                 project_id: int | None = None,
@@ -203,7 +217,14 @@ async def publish_run_workspace(ws: RunWorkspace, ready: ev.WorkspaceReady, run_
         if ws.via_agent_git:
             if before_push is None:        # agent-git pushes only what an event announced
                 raise ExecutorRepoError("a push through agent-git must be announced")
-            pushed = await publish_run(run_id, before_push)
+
+            async def committed(made: PublishedBranch) -> None:
+                drop_unsaved_mark(Path(ws.path))
+                await before_push(made)
+
+            pushed = await publish_run(run_id, committed)
+            if pushed is None:
+                drop_unsaved_mark(Path(ws.path))
         else:
             pushed = await publish_project_changes(Path(ws.path), repo, cfg.credentials_dir,
                                                    cfg.git_timeout_s, run_id=run_id,

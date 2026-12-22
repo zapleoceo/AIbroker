@@ -30,7 +30,7 @@ from aibroker.agent.executor_profile import (
 from aibroker.agent.fake import FakeAgentCLI
 from aibroker.agent.git_client import GitServiceDown
 from aibroker.agent.registry import clear_adapters, register_adapter
-from aibroker.agent.runs import create_run, list_events
+from aibroker.agent.runs import append_event, create_run, list_events
 from aibroker.auth import generate_project_key, hash_project_key
 from aibroker.config import get_settings
 from aibroker.db import get_session
@@ -178,6 +178,39 @@ async def test_capacity_and_submit_follow_the_containers_checks(switched_on, mon
         assert submitted.status_code == (202 if ready else 503)
 
 
+async def test_a_repeated_submit_finds_its_run_while_agent_git_is_away(switched_on, monkeypatch):
+    ready = [True]
+
+    async def is_ready():
+        return ready[0]
+
+    monkeypatch.setattr(agent_routes, "claude_executor_ready", is_ready)
+    headers, _ = await _project()
+    body = {"capability": "agent:claude", "prompt": "p", "task_id": "T", "account_id": "claude-2",
+            "profile": "agent-executor", "project_key": "muai", "idempotency_key": "k1"}
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://t") as c:
+        async def submit(**change):
+            return await c.post("/v1/agent/runs", json=body | change, headers=headers)
+
+        first = await submit()
+        assert first.status_code == 202 and not first.json()["deduplicated"]
+        rid = first.json()["run_id"]
+
+        async def finds_its_run():
+            again = await submit()
+            return again.status_code == 202 and again.json()["deduplicated"] and again.json()["run_id"] == rid
+
+        ready[0] = False
+        assert await finds_its_run()
+        assert (await submit(prompt="other")).status_code == 409             # the key's run is another one
+        await append_event(rid, ev.RunCancelled())
+        assert await finds_its_run()
+        assert (await submit(idempotency_key="k2")).status_code == 503       # a new run is not taken
+        ready[0] = True
+        assert (await submit(idempotency_key="k2")).status_code == 202
+        assert await finds_its_run()                                         # though k2 holds the project
+
+
 # --- the worker -----------------------------------------------------------------------
 
 
@@ -245,6 +278,8 @@ def test_an_isolated_container_passes_also_after_runs(isolated):
     beside.mkdir()
     (beside / "muai.run").write_text("1 a")
     (beside / "muai.git.trash").mkdir()
+    (beside / "muai.unsaved").write_text("1")
+    (beside / "muai.unsaved-1").mkdir()
     (isolated / "keys").mkdir()                       # an empty mount point of the image is no key
     assert claude_executor.container_problem() is None
 

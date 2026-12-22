@@ -47,6 +47,7 @@ from aibroker.agent.executor_publish import (
 from aibroker.agent.executor_repo import (
     ExecutorRepoError,
     _discard,
+    _drop_leftovers,
     _git,
     _git_env,
     _in_thread,
@@ -75,7 +76,8 @@ STOP_WAIT_S = 45.0
 CLAUDE_SETTINGS_SPEC = ":(top,exclude,glob,icase).claude/settings*.json"
 _CLAUDE_SEEN = {"at": float("-inf")}
 _COMMIT_ID = re.compile(r"[0-9a-f]{40,64}")
-_COPIED: set[int] = set()    # runs whose edits this process has copied for their one commit
+COMMIT_COPIES = 3            # how often this process copies the edits of one run for its commit
+_COPIED: dict[int, int] = {}         # run id -> copies made
 _NOT_SERVED: dict[str, str] = {}      # project key -> the reason in the log, so it is written once
 
 
@@ -209,23 +211,26 @@ async def _keep(run: _Run) -> dict[str, Any]:
 
 
 async def _commit(run: _Run) -> dict[str, Any]:
-    """One commit per run. The worker calls it once, after the CLI ended; a second copy of the files would
-    only cost disk and time, and a second commit could replace the one that is about to be pushed."""
+    """The run's edits as its one commit. The worker asks again when it got no answer; the files are then
+    copied anew, because the commit in the store may be from a call made before the CLI ended. Once a
+    push is announced its commit stays. The copies are limited: each costs disk and time."""
     base = await _base_of(run)
     if await _event(run.run_id, "workspace.publishing") is not None:
         raise _Refused("the run already announced its push")
-    if run.run_id in _COPIED or await _stored_head(run) is not None:
-        raise _Refused("the run already had its commit")
+    copies = _COPIED.get(run.run_id, 0)
+    if copies >= COMMIT_COPIES:
+        raise _Refused("the run asked for its commit too often")
     # half of the start-up reserve, as while the CLI works: a run that was allowed to start can publish
     problem = free_space_problem(Path(run.cfg.workspace_root), run.cfg.min_free_mb / 2)
     if problem is not None:
         raise ExecutorRepoError(problem)
-    _COPIED.add(run.run_id)
+    _COPIED[run.run_id] = copies + 1
 
     def leave_out(parts: tuple[str, ...]) -> bool:
         return parts in ((".git",), (AGENT_HOME_DIR,)) or (run.for_claude and is_claude_settings(parts))
 
     await _drop_staging(run)
+    await _in_thread(_drop_leftovers, project_git_dir(run.staging))      # of a commit that was killed
     try:
         await _in_thread(copy_project_tree, run.shared, run.staging, run.limit_bytes, leave_out)
         made = await commit_run_changes(
