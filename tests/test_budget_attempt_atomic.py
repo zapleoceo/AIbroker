@@ -20,6 +20,12 @@ ordinary = _ordinary_fixture
 binding = _binding_fixture
 
 
+@pytest.fixture(autouse=True)
+def _fake_model_is_priced(monkeypatch):
+    """"fixture" is a fake id; the unpriced refusal is in test_unpriced_refusal.py."""
+    monkeypatch.setattr(att, "has_known_price", lambda m: True)
+
+
 @pytest.mark.parametrize("reject", [False, True])
 async def test_answered_call_keeps_hold_until_atomic_booking_even_if_caller_cancelled(
         ordinary, binding, monkeypatch, reject):

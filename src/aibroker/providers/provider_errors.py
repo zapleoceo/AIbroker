@@ -10,7 +10,9 @@ consumed by routing/cooldown.py.
 """
 from __future__ import annotations
 
+import json
 import re
+from typing import Any
 
 from aibroker.providers.registry import spec_or_default
 
@@ -107,9 +109,12 @@ _AUTH_WORD_RE = re.compile(
     r"|forbidden|permissiondeniederror|permission_denied)\b"
 )
 # Bad-credential phrasings that arrive as HTTP 400 (gemini: 400 "API key not
-# valid") — unconditional, they never describe anything but a bad key.
+# valid") — unconditional, they never describe anything but a bad key. Google's
+# ErrorInfo code counts only as the JSON pair: inside a message string its quotes
+# are escaped, so text echoed from a request cannot form it.
 _BAD_KEY_RE = re.compile(
     r"\b(?:api key not valid|invalid[ _-]?api[ _-]?key|incorrect api key)\b"
+    r'|"reason"\s*:\s*"api_key_invalid"'
 )
 _AUTH_EXC_NAMES = frozenset({"AuthenticationError", "PermissionDeniedError"})
 _RATE_EXC_NAMES = frozenset({"RateLimitError"})
@@ -147,6 +152,31 @@ def http_status_of(exc: BaseException) -> int | None:
     return next((int(c) for c in found if 100 <= int(c) <= 599), None)
 
 
+def with_billed_usage(exc: Exception, meta: dict[str, Any]) -> Exception:
+    """Attach the usage the provider reported for an answered call that produced no
+    usable result (tokens_in, tokens_out, cost_usd, model), so the attempt's error row
+    books it (services/attempt.py). Character-priced calls can report cost without tokens."""
+    if meta["tokens_in"] or meta["tokens_out"] or meta["cost_usd"]:
+        exc.billed_usage = meta
+    return exc
+
+
+def billed_usage_of(exc: BaseException) -> dict[str, Any] | None:
+    """What `with_billed_usage` attached, else None."""
+    return getattr(exc, "billed_usage", None)
+
+
+def is_bad_key(body: str) -> bool:
+    """True when a Google error body refuses the credential itself (an expired one too):
+    `error.details[].reason` is API_KEY_INVALID. For raw transports, which must tell this
+    from a refused request on the same HTTP 400; free text never counts."""
+    try:
+        details = json.loads(body)["error"]["details"]
+        return any(d.get("reason") == "API_KEY_INVALID" for d in details)
+    except (ValueError, KeyError, TypeError, AttributeError):
+        return False
+
+
 def classify_provider_error(exc: Exception, provider: str | None = None) -> str:
     """Map a provider exception to one of: 'rate_limit', 'auth', 'error'.
 
@@ -174,6 +204,10 @@ def classify_provider_error(exc: Exception, provider: str | None = None) -> str:
     # currently too slow is transient overload, not a dead credential.
     if isinstance(exc, TimeoutError):
         return "rate_limit"
+    # The transport already decided the request was refused. Its text may quote the
+    # model's own words, which must never be read as a verdict on the key.
+    if getattr(exc, "request_refused", False):
+        return "error"
     emsg = str(exc).lower()
     # Billing exhaustion first — a "credits depleted" 429 is an out-of-money
     # (auth) state, NOT a throttle; it must not fall through to rate_limit below.

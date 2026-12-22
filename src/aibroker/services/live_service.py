@@ -4,7 +4,8 @@ A phone call between a caller (the client project relays its microphone) and a
 Gemini Live voice. Same money rules as /v1/speech: PAID gemini keys carrying
 `llm:live` only, the project and key caps apply. The whole session is ONE
 key attempt (services/attempt.py): the reservation covers the longest allowed
-session, the booked cost is what Google reports when the session ends.
+session, the booked cost is what Google reports during it, completed with the
+audio counted locally (a turn cut off by the end of the call is never reported).
 
 Key rotation happens only while connecting: once the session is set up, the
 caller's audio has gone to that key, so a later upstream failure ends the call
@@ -64,7 +65,7 @@ class LiveClient(Protocol):
 
     async def receive(self) -> bytes | dict[str, Any] | None:
         """PCM bytes, a control message, or None once the caller hung up."""
-    async def send_audio(self, pcm: bytes) -> None: ...
+    async def send_audio(self, _pcm: bytes) -> None: ...
     async def send_event(self, event: dict[str, Any]) -> None: ...
 
 
@@ -170,6 +171,31 @@ async def relay(session: Any, client: LiveClient, *, max_seconds: float) -> tupl
     return transcript, reason
 
 
+async def _greet(session: Any, client: LiveClient, ready: dict[str, Any],
+                 greeting: str | None) -> bool:
+    """`ready` to the caller, then the greeting upstream. False (session closed) when
+    the caller is already gone: the key did its job, so this must not reach the key
+    error path. An upstream failure raises, with the session closed. A failing close
+    is only logged: it must not change either outcome."""
+    greeted = False
+    try:
+        try:
+            await client.send_event(ready)
+        except Exception as e:  # noqa: BLE001 — whatever the caller's socket raises
+            log.warning("live caller gone before ready: %s", type(e).__name__)
+            return False
+        if greeting and greeting.strip():
+            await session.send_text(greeting)
+        greeted = True
+    finally:
+        if not greeted:            # relay, which closes it, is never reached
+            try:
+                await session.close()
+            except Exception as e:  # noqa: BLE001
+                log.warning("live session close failed: %s", type(e).__name__)
+    return True
+
+
 def _session_call(req: LiveRequest, model: str, client: LiveClient, max_seconds: float,
                   ) -> Callable[[str], Awaitable[tuple[Any, dict[str, Any]]]]:
     async def call(plain: str) -> tuple[Any, dict[str, Any]]:
@@ -177,16 +203,17 @@ def _session_call(req: LiveRequest, model: str, client: LiveClient, max_seconds:
                                   language=req.language, api_key=plain,
                                   timeout=get_settings().LIVE_CONNECT_TIMEOUT_S,
                                   tools=req.tools or None)
-        await client.send_event({"type": "ready", "model": model, "voice": req.voice,
-                                 "input_rate_hz": INPUT_RATE_HZ,
-                                 "output_rate_hz": OUTPUT_RATE_HZ,
-                                 "max_seconds": max_seconds})
-        if req.greeting and req.greeting.strip():
-            await session.send_text(req.greeting)
+        ready = {"type": "ready", "model": model, "voice": req.voice,
+                 "input_rate_hz": INPUT_RATE_HZ, "output_rate_hz": OUTPUT_RATE_HZ,
+                 "max_seconds": max_seconds}
+        answered = await _greet(session, client, ready, req.greeting)
         t0 = time.monotonic()
-        transcript, reason = await relay(session, client, max_seconds=max_seconds)
+        if answered:
+            transcript, reason = await relay(session, client, max_seconds=max_seconds)
+        else:
+            transcript, reason = Transcript(), "caller_hung_up"
         duration = time.monotonic() - t0
-        usage = session.usage
+        usage = session.billed_usage()
         return (transcript, reason), {
             "model": model, "model_served": session.model_served,
             "tokens_in": usage.tokens_in, "tokens_out": usage.tokens_out,
@@ -205,8 +232,13 @@ async def run_live(*, project: ProjectRow, req: LiveRequest,
              else model_for(provider, CAPABILITY))
     if not model:
         return None
-    ceiling = get_settings().LIVE_MAX_SESSION_S
+    settings = get_settings()
+    ceiling = settings.LIVE_MAX_SESSION_S
     max_seconds = min(req.max_seconds or ceiling, ceiling)
+    conservative = settings.CONSERVATIVE_RESERVATIONS
+    hold_usd = estimate_live_cost(model, max_seconds,
+                                  system=req.system if conservative else "",
+                                  tools=req.tools if conservative else None)
     any_key_seen = False
     last_error: str | None = None
     for _ in range(_max_keys(provider)):
@@ -219,7 +251,7 @@ async def run_live(*, project: ProjectRow, req: LiveRequest,
         res = await run_attempt(Attempt(
             key=key, project=project, provider=provider, model=model,
             capability=CAPABILITY, workflow=req.workflow,
-            estimated_cost=estimate_live_cost(model, max_seconds),
+            estimated_cost=hold_usd,
             call=_session_call(req, model, client, max_seconds),
             cap_flow=Flow.NEXT_KEY, pinned_model=req.model, note_affinity=False,
         ))

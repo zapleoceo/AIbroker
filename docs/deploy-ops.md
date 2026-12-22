@@ -2,34 +2,34 @@
 
 ## Auto-deploy
 
-Push to `master` → `.github/workflows/deploy.yml` runs **five jobs** (`docs`,
-`test`, `integration`, `quality`, `deploy`). Every pull request to `master` runs the same
-gates (`docs`, `test`, `integration`, `quality`) before merge; the `deploy` job is skipped for PRs.
+`.github/workflows/deploy.yml` is the release check. It runs `docs`, `test`,
+`integration`, and `quality` on pull requests targeting `master` and repeats those
+gates for the exact commit to be deployed from `master`. Only the production run
+starts `deploy`. A new revision of an open PR supersedes its own earlier checks.
 
 1. **`docs` job** — any file under `src/`, `infra/`, `services/`, or
    `monitor/` changed must be matched by a `docs/` change. Opt-out per
    commit: literal `docs-not-needed`.
 2. **`test` job** — `pytest` on in-memory SQLite, must pass. Repo-wide
-   coverage gate **85%** on the `aibroker` package (raised from 70% on
-   2026-09-07; stair-step, never drops).
+   coverage gate **85%** on the `aibroker` package. The same test run writes the
+   coverage report for **diff-cover**, which requires at least **75%** coverage on
+   changed lines when the baseline diff includes Python under `src/`.
 3. **`integration` job** — the full suite again against a real `postgres:16`
    service container (`aibroker_test` database, health-checked with
    `pg_isready`), so the Postgres-only paths that SQLite skips — selector,
    reserved lane, `SKIP LOCKED` job queue, cost guard — run for real.
    It runs as 3 matrix legs (`pytest-split --splits 3 --group N`, by test count),
    each with its own Postgres service, installed with uv; `deploy` waits for all
-   three. `ci.yml` runs the same split on every push and PR.
+   three. `ci.yml` runs the standalone suites for PRs targeting branches other
+   than `master` and can also run them on demand.
 4. **`quality` job** — strict static analysis on the diff:
    - **Ruff** with `E,F,W,I,B,UP,SIM,C4,RET` (simplify, comprehensions,
-     unreachable-after-return). E501/E402 ignored (no formatter; tests
-     set env before import). Diff-only: legacy code is grandfathered,
+     unreachable-after-return). E501/E402/B008 ignored (no formatter; tests
+     set env before import; a `Depends()` default is FastAPI's idiom). Diff-only: legacy code is grandfathered,
      strict rules apply to whatever this push touched.
    - **Vulture** `--min-confidence 80` on changed files — surfaces dead
      funcs/classes ruff's F401/F841 doesn't see. It checks each changed file as a whole,
      so touching a file can surface unused names that were already in it.
-   - **Diff-cover** — every changed line ≥75% covered by tests in this
-     push (separate from the 85% repo gate). Catches "new function
-     without a test".
    - **Docs name-sync** (`scripts/docs_name_sync.py`) — extract every public
      def/class from the diff (skip `_private`, `test_*`). **Added** symbols must
      be mentioned anywhere in `docs/`. A **removed** symbol is an orphan if `docs/`
@@ -41,27 +41,33 @@ gates (`docs`, `test`, `integration`, `quality`) before merge; the `deploy` job 
 5. **`deploy` job** — `needs: [docs, test, integration, quality]`. SSH to
    `aib.zapleo.com`; key on the server is wired to
    `command="/usr/local/bin/aibroker-deploy"` in `authorized_keys`.
-   The wrapper (`infra/aibroker-deploy.sh`) does `git fetch` +
-   `reset --hard origin/master` → `docker compose build` → `--profile agent build`
-   of the three agent workers → `up -d --remove-orphans` → recreate of the workers that
-   were running → drift gate (exit 12) → health gate, up to 180s (exit 11). See "Deploy entrypoint" below.
+   The job sends `GITHUB_SHA` (the commit whose gates just passed) as the ssh command.
+   The wrapper (`infra/aibroker-deploy.sh`) receives it in `SSH_ORIGINAL_COMMAND`, checks
+   it is a full 40-hex id on `origin/master` and not older than the server checkout, then
+   `git reset --hard` to that exact commit → `docker compose build` → one build of
+   the shared agent worker image → `up -d --remove-orphans` → recreate of the workers that
+   were running → drift gate (exit 12) → health gate, up to 180s (exit 11). It prints
+   `deployed-sha: <HEAD>` after the health gate, and the job fails unless that equals `GITHUB_SHA`.
+   See "Deploy entrypoint" below.
+
+   A commit merged while another one was in its gates is never shipped untested: the server
+   gets the commit that was tested, not whatever `origin/master` points to at deploy time.
 
 ### Dependency parity
 
-PR CI and the deployment test, integration and diff-coverage jobs run on Python
-3.12 and use the checked-in `uv.lock` with lock validation enabled. The Docker
+The release test and integration jobs run on Python 3.12 and use the checked-in
+`uv.lock` with lock validation enabled. The Docker
 runtime installs the production-only `requirements.lock` exported from that same
 lock. Do not install floating project dependencies in a release gate; the
 85% repo-wide coverage floor is checked before deployment.
 
 The release workflow runs its gates for every PR to `master`, with deployment
-disabled and independent concurrency. Diff-only
-quality checks compare the current commit with the last successful master
-deployment, so a merged but not deployed release cannot fall out of Ruff,
-Vulture or the 75% diff-coverage check. Missing deployment evidence or a
-non-ancestor baseline fails the quality job. The baseline lookup calls the GitHub
-Actions API with the job's `GITHUB_TOKEN` (`actions: read`), not anonymously: anonymous
-calls share a small per-IP rate limit and returned HTTP 403, which blocked deploys.
+disabled and independent concurrency. The PR compares with the base of the
+checked merge commit. The production run compares with the last successful
+master deployment, so merged and unshipped changes are covered by Ruff, Vulture
+and the 75% diff-coverage check. The `docs` job computes the baseline once for
+`test` and `quality`, using the GitHub Actions API and `GITHUB_TOKEN`
+(`actions: read`) to verify evidence for production.
 
 The deploy-only Ruff (0.7.4), Vulture (2.13) and diff-cover (9.2.0) tools keep
 their existing versions and run in separate uv tool environments. Their tool
@@ -76,8 +82,8 @@ If any gate fails, deploy is blocked.
 
 If any gate (docs, test, integration, quality) or the deploy itself fails on `master` (not on pull requests), the `notify-failure` job sends a Telegram alert to `OWNER_TELEGRAM_ID` from the bot
 behind the `TELEGRAM_BOT_TOKEN_VERA` GitHub secret (the Vera bot, not
-`@aibzapleo_bot`). `ci.yml` (unit + Postgres integration) and `docs-check.yml` (the docs gate)
-run on every push (including feature branches) so PRs see the verdict early.
+`@aibzapleo_bot`). `docs-check.yml` provides a quick docs check on feature
+branch pushes and PRs targeting branches other than `master`.
 
 ## Restricted SSH key
 
@@ -91,8 +97,9 @@ Public part appended to `/root/.ssh/authorized_keys` on the server:
 command="/usr/local/bin/aibroker-deploy",no-port-forwarding,no-X11-forwarding,no-agent-forwarding,no-pty ssh-ed25519 AAAA…
 ```
 
-If this key leaks, the worst an attacker can do is re-run our deploy
-script. No shell, no scp, no port-forward.
+If this key leaks, the worst an attacker can do is ask the deploy script to
+deploy a commit that is on `origin/master` and not older than the server's
+checkout. No shell, no scp, no port-forward, and no way to roll the server back.
 
 ## Job retention (2026-07-26)
 
@@ -135,6 +142,8 @@ deletes old rows from the broker database:
 because the monthly caps add up the current month's `usage_log` rows. Deleting a `deep_jobs` row
 cascades to `agent_runs`, their events and `deep_job_files`.
 
+Unknown media outcomes do not stop this. The script deletes an unknown image or video job's row like any other finished job, because `media_dispatch` has no foreign key to `deep_jobs`. The receipt and its budget hold survive and are resolved from the admin routes without the job row (`job_allows_resolution`, see api.md); the operator needs the job id and project id, from the server log warning, the audit log or the `media_dispatch` table.
+
 Consequence: `GET /v1/usage` and the dashboard show no history older than the retention window.
 Caps are unaffected: they read the current day and month and the request counter.
 
@@ -175,6 +184,13 @@ The script vacuums with `PARALLEL 0`: parallel vacuum workers do not fit the con
 The older host cron job that prunes `done`/`error` `deep_jobs` after 7 days (see "Job retention")
 is separate. This script does not replace it.
 
+### Host cron jobs
+
+The host runs a few jobs outside docker compose (job pruning, log retention, CLI transcript expiry).
+They are set up by hand on the server.
+A deploy does not install them.
+The file `infra/host/cron-jobs.example` is a disabled, comment-only example.
+
 ## Graceful shutdown returns in-flight jobs (2026-10-13)
 
 A deploy recreates `aibroker-api`. Before this, a job it was executing stayed
@@ -189,7 +205,16 @@ process claimed and has not finished is returned to the queue by
 `run_after = now`, `retry_count` unchanged (an operator restart is not a failed
 attempt). The release is guarded by the claimed `started_at`, so a job that
 finished, or was re-claimed elsewhere, is left alone. Released jobs are picked up
-within seconds; each one logs an INFO line `shutdown: job N returned to pending`.
+within seconds; each one logs an INFO line `shutdown: job N claim resolved`.
+
+The one exception is a paid call. If the job had sent a paid provider call (paid-tier key, or a free
+key on a paid OpenRouter model) that was still in flight, or had answered without the result being
+stored, the release also increments `worker_deaths` (the counter of the stale reclaim, see migration
+035). Past the per-capability cap (video, image and transcription 2, others `JOB_MAX_RETRIES`) the job
+ends in `error` with "gave up after repeated interruptions of a paid call" instead of being released;
+a job with `cancel_requested` is not ended this way. A job that never reached a provider, a free-key
+call and a paid call that had already failed with an error are not counted, except a timed-out paid image call (`ImagePaidTimeout`): it may still have been billed, so a shutdown that cancels before the job is closed counts it (the job then ends `unknown`, see api.md). Video calls under the
+media_dispatch fence follow the receipt rules unchanged.
 
 Shutdown budget (SIGKILL arrives `stop_grace_period` after SIGTERM, so the whole
 sequence must fit in it): uvicorn first drains open HTTP requests, capped by
@@ -207,7 +232,7 @@ The 25-minute stale reclaim now covers only hard crashes (SIGKILL, OOM, host los
 
 Residual risk: a paid provider call that completed but whose finish had not
 committed within the grace is re-run, so double billing is possible in that
-narrow window. Agent jobs are untouched; they are executed by agent workers, not
+narrow window (the `worker_deaths` cap bounds how often one job can repeat it). Agent jobs are untouched; they are executed by agent workers, not
 by this dispatcher.
 
 ## Schema migrations
@@ -333,6 +358,47 @@ warns once) if the code lands first, but apply it before deploying so the trail 
 recorded from the first request. The index line should be run separately with
 `CREATE INDEX CONCURRENTLY` on the live table. Also new, no action needed: setting
 `AFFINITY_TTL_S` (default 7200) and Redis keys `aib:raff:*` (route affinity; fail-open).
+
+### Worker-death counter: migration 035
+
+Migration 035 (`035_deep_jobs_worker_deaths.sql`) adds `deep_jobs.worker_deaths INTEGER NOT NULL DEFAULT 0`: the number
+of dead-worker reclaims (media parkings by the stale reclaim included, and shutdown releases of an interrupted paid call)
+a job has survived. The stale reclaim and the shutdown release compare it, not
+`retry_count`, with the per-capability cap. It is additive and idempotent. Apply it BEFORE deploying the code: the ORM
+model names the column (`DeepJobRow.worker_deaths`), so job claiming and job reads fail without it.
+
+```
+docker exec -i aibroker-postgres psql -v ON_ERROR_STOP=1 -U aibroker aibroker \
+  < /var/www/aibroker/infra/sql/migrations/035_deep_jobs_worker_deaths.sql
+```
+
+`infra/sql/init.sql` mirrors the DDL.
+
+### Route queues: migrations 039-040 (2026-12-18)
+
+Migration 039 (`039_route_queues.sql`) creates `route_queues` (name, kind, `active_version`, `owner_project_id`: NULL = shared; stored for the console (B2), not enforced in B1).
+Migration 040 (`040_route_queue_versions.sql`) creates `route_queue_versions` (one row per version: steps as
+JSONB, `deadline_ms`, `max_concurrency`, `json_required`, `data_policy`, status draft / active / retired).
+Both are new tables that nothing else reads; both are idempotent. Numbers 036-038 are reserved by open PRs.
+
+Apply 039, then 040, BEFORE deploying the code that reads them. Without the tables a `queue=` submit
+for a non-system queue answers 404; the system queues `chat-fast` and `chat-smart` fall back to their
+built-in version, so chat keeps working.
+
+```
+docker exec -i aibroker-postgres psql -v ON_ERROR_STOP=1 -U aibroker aibroker \
+  < /var/www/aibroker/infra/sql/migrations/039_route_queues.sql
+docker exec -i aibroker-postgres psql -v ON_ERROR_STOP=1 -U aibroker aibroker \
+  < /var/www/aibroker/infra/sql/migrations/040_route_queue_versions.sql
+```
+
+`infra/sql/init.sql` mirrors both DDLs. Rollback: deploy the previous code; the tables can stay.
+
+**Setting `ROUTE_QUEUES_ENABLED`** (default `false`, `config.py`: off until the owner turns it on; the tables above can be applied while it is off). `false` makes `POST /v1/jobs?queue=` answer
+`503` and keeps capability calls from reading the tables (they run the built-in system versions; a read error does the same). Leases need no migration: they
+live in Redis (`aib:qslot:<name>`) and are per process without it. Set it
+in the server `.env` and recreate `api` (`docker-compose.yml` passes it to `api` only; the route queue dispatcher runs there), as for any `.env` change. See
+[routing.md](routing.md#route-queues-2026-12-18) for the queue rules. Turning it on is a separate owner decision: named queues then work for any project with the lane's scope.
 
 ### Removing the compare page (migration 034)
 
@@ -645,17 +711,19 @@ runs are fully parallel. A two-run live canary is still worth doing as a smoke t
 
 ## Subscription-first chat lanes (2026-11-26)
 
-`SUBSCRIPTION_PRIMARY` (`config.py`, default `"{}"` = off) lists the projects whose chat lanes try a subscription first. Value: JSON `{"<project id>": {"model": "codex-sub/<verified model>", "capabilities": ["chat:smart"]}}`. Only the lanes listed in [routing.md](routing.md#subscription-first-chat-lanes-2026-11-26) are allowed, never `chat:deep`. Invalid JSON logs one error per raw value (parsed once and cached) and turns the feature off. Each entry may also set `max_concurrent` (the project's share of the codex lane, default 2) and `queue_timeout_s` (how long a handed-off run may wait for a codex slot before the API fallback, default 20). A handoff also needs all of these, otherwise the job goes straight to the API walk with a warning:
+`SUBSCRIPTION_PRIMARY` (`config.py`, default `"{}"` = off) lists the projects whose chat lanes try a subscription first (`"model"`, or an ordered `"models"` list of codex-sub and/or claude-sub models; the first that can serve takes the job). Value: JSON `{"<project id>": {"model": "codex-sub/<verified model>", "capabilities": ["chat:smart"]}}`. Only the lanes listed in [routing.md](routing.md#subscription-first-chat-lanes-2026-11-26) are allowed, never `chat:deep`. Invalid JSON logs one error per raw value (parsed once and cached) and turns the feature off. Each entry may also set `max_concurrent` (the project's share of the codex lane, default 2) and `queue_timeout_s` (how long a handed-off run may wait for a codex slot before the API fallback, default 20). A handoff also needs all of these, otherwise the job goes straight to the API walk with a warning:
 
 - `AGENT_SUBSCRIPTION_CODEX_ENABLED=true`;
 - the model in `AGENT_SUBSCRIPTION_VERIFIED_MODELS`;
-- the project in `AGENT_ALLOWED_PROJECT_IDS` (or allowed on the dashboard), with scope `llm:agent` granted to it.
+- the project in `AGENT_ALLOWED_PROJECT_IDS` (or allowed on the dashboard), with scope `llm:agent` granted to it;
+- `AGENT_CODEX_PAID_CONTINUATION_VERIFIED_OFF=true` (the billing gate; the `api` service reads it for the handoff too);
+- the codex login is not reported logged out in `agent_login_status`, and the account has no active quota or account-down pause (both checked per job, see [routing.md](routing.md#subscription-first-chat-lanes-2026-11-26)).
 
 Capacity: the codex lane is shared, with concurrency `AGENT_CONCURRENCY_CODEX` (10 on prod). A run takes about 13 to 29 s (p50).
 
 Lane share: `max_concurrent` (default 2) caps how many of a project's subscription-first runs may be queued or running in the codex lane. At the cap the job goes straight to the API walk and the log says `lane share full`. vera (project 2) uses the default 2 of the 10 slots. The other projects' observed 7-day peak was 8 concurrent codex runs (project 21 up to 8, project 7 at 1), so vera takes the remaining 2 slots, which the others never used even at their peak. Two slots at about 4 runs/min each is about 8 jobs/min (about 480/h), against vera's roughly 50/h average; bursts of up to about 64/min overflow straight to Gemini.
 
-Slot wait: `queue_timeout_s` (default 20) is how long a handed-off run may stay `pending` without a codex worker slot before `expire_overdue()` times it out and the job goes back to the API walk. `expire_overdue()` runs every 5 s in the LLM dispatcher loop (`_sweep_subscription_first`), works with no agent worker alive, does no query while `SUBSCRIPTION_PRIMARY` is empty, and only reads pending `agent:codex` rows of the configured projects. Worst case before the Gemini fallback starts: about `queue_timeout_s` + up to ~10 s (sweep every 5 s, dispatcher idle up to ~5 s), i.e. about 20-30 s with the default 20 s.
+Slot wait: `queue_timeout_s` (default 20) is how long a handed-off run may stay `pending` without a codex worker slot before `expire_overdue()` times it out and the job goes back to the API walk. `expire_overdue()` runs every 5 s in the LLM dispatcher loop (`_sweep_subscription_first`), works with no agent worker alive, runs even while `SUBSCRIPTION_PRIMARY` is empty, and acts only on pending subscription-first `agent:codex` rows of any project. A job whose project was removed from `SUBSCRIPTION_PRIMARY` uses the default 20 s. Worst case before the Gemini fallback starts: about `queue_timeout_s` + up to ~10 s (sweep every 5 s, dispatcher idle up to ~5 s), i.e. about 20-30 s with the default 20 s. A pending run of an inactive or missing project is not sent back: it ends with `project_disabled` instead.
 
 Baseline before vera's Sol traffic (2026-11-19 to 2026-11-26 16:16 UTC): codex queue wait for project 21 p50 22.7 s, p95 133.3 s; project 7 p50 0.0 s, p95 0.1 s; projects 11, 12 and 13 had no codex runs.
 
@@ -666,9 +734,49 @@ Activation for vera (project 2) on prod, all chat lanes (owner decision 2026-11-
 1. Confirm `codex-sub/gpt-6.1-sol` is in `AGENT_SUBSCRIPTION_VERIFIED_MODELS` and `AGENT_SUBSCRIPTION_CODEX_ENABLED=true`.
 2. Add `2` to `AGENT_ALLOWED_PROJECT_IDS`.
 3. Grant scope `llm:agent` to project 2.
-4. Set `SUBSCRIPTION_PRIMARY={"2":{"model":"codex-sub/gpt-6.1-sol","capabilities":["chat:fast","chat:smart","chat:sales","chat:code","chat:edit","structured","prefilter","translate"],"max_concurrent":2,"queue_timeout_s":20}}` in the server `.env`, then recreate the services that read it, as for any `.env` change.
+4. Set `AGENT_CODEX_PAID_CONTINUATION_VERIFIED_OFF=true` in the server `.env` (the same value the codex worker uses). `docker-compose.yml` passes it to the `api` service as well as `agent-worker-codex`; the `api` container must be recreated on deploy so it reads the value.
+5. Set `SUBSCRIPTION_PRIMARY={"2":{"model":"codex-sub/gpt-6.1-sol","capabilities":["chat:fast","chat:smart","chat:sales","chat:code","chat:edit","structured","prefilter","translate"],"max_concurrent":2,"queue_timeout_s":20}}` in the server `.env`, then recreate the services that read it, as for any `.env` change.
 
-Rollback: set `SUBSCRIPTION_PRIMARY={}` and recreate the same services. Jobs already handed off finish on their subscription run or fall back to the API walk, because the fallback is recorded on each job.
+Rollback: set `SUBSCRIPTION_PRIMARY={}` and recreate the same services. A handed-off run that a codex worker has claimed finishes there, or falls back to the API walk if it fails. One still `pending` after the default 20 s goes back to the API walk, unless its project is inactive or missing: then it ends with `project_disabled`. The fallback is recorded on each job.
+
+## Quota failover (AGENT_QUOTA_FAILOVER)
+
+`AGENT_QUOTA_FAILOVER` (`config.py`, default `"{}"` = off) lets a queued `/v1/jobs` subscription run
+whose account is out of quota move to the other subscription provider (`codex-sub` <-> `claude-sub`)
+when an account there has quota. Rules and guarantees: [agent-runs.md](agent-runs.md#quota-failover).
+Keys are project ids, or `"*"` for all projects; a project's own entry replaces `"*"`. Malformed JSON
+logs one error and turns it off.
+
+Enable in the `api` service env (server `.env`, then recreate `api`):
+
+```
+AGENT_QUOTA_FAILOVER={"21":{"codex-sub":"claude-sub/claude-haiku-5-5"}}
+```
+
+Set it on `api`, not the agent workers: the LLM dispatcher runs the sweep (`_sweep_quota_failover`,
+every 10 s), and the agent workers' DB role cannot rewrite a run's capability, account or model.
+
+Prerequisites, all needed on the target route:
+- the target model is in `AGENT_SUBSCRIPTION_VERIFIED_MODELS`, and its provider is enabled
+  (`AGENT_SUBSCRIPTION_CODEX_ENABLED=true` for `codex-sub`);
+- the project's agent policy allows the target provider's accounts (`llm:agent` and the account list);
+- client tools are accepted on the target model (the tools gate), and image input is verified there;
+- at least one target-provider account has a login reported OK and no quota pause. With login probes
+  off (`AGENT_LOGIN_ENABLED=false`), a run of that capability must have completed on the account within
+  6 h (`POOL_PROOF_WINDOW`); otherwise the account is not a target.
+
+Rollback: set `AGENT_QUOTA_FAILOVER={}` and recreate `api`. Runs already moved keep their new route;
+they are not moved back.
+
+## chat:batch settings and reroute (2026-12-18)
+
+Settings (`config.py`, server `.env`; recreate the `api` and agent worker services after a change, as for any `.env` change):
+
+- `CHAT_BATCH_SUBSCRIPTION_MODELS` (JSON list, default `"[]"` = API walk only): the subscription order for the chat:batch lane when a project's `SUBSCRIPTION_PRIMARY` entry does not list the lane, e.g. `["codex-sub/gpt-6.1-sol","claude-sub/claude-sonnet-5-5"]`. Each model still needs its route enabled, its verified-model entry and its account's billing gate (`AGENT_CODEX_PAID_CONTINUATION_VERIFIED_OFF` or `AGENT_PAID_CONTINUATION_VERIFIED_OFF`). Invalid JSON logs one error and the lane goes straight to the API walk.
+- `CHAT_BATCH_MAX_CONCURRENT` (default 2): the project's share of each subscription lane for chat:batch (`max_concurrent`).
+- `CHAT_BATCH_SLOT_WAIT_S` (default 600): how long a job may be deferred (`subscription_lane_full`) while every usable subscription's share is full, before the API walk.
+
+Reroute of jobs already queued (operator, inside the api container). `python -m aibroker.scripts.reroute_to_batch --project 21` is a dry run: it prints counts and job ids only, never prompt text. `--apply` writes, and `--max-tokens` (default 8192) sets the API `max_tokens` of the moved jobs, since a subscription route forced 1024. The script function `reroute()` moves a project's jobs that are still `pending`, are `agent:codex` or `agent:claude`, and have no client tools, no attachments and no subscription-first mark. Each job keeps its id and becomes `chat:batch` in place; its request is one user message built by `batch_request()` from the stored agent prompt and the original `response_format`, with `retry_count` 0, priority `batch`, `result_meta.lane_since` (the batch slot wait counts from the move) and `agent_runs.quota_waits` 0. The temperature is `client_job.temperature` (stored at submit since 2026-12-19; older jobs get the default). An explicit `key_tier` of the client (`client_job.key_tier`, stored at submit since 2026-12-19 when not `auto`) is kept in the moved request: `free` never reaches the paid key, and any explicit tier keeps the job off the subscription leg. Project, `idempotency_key`, `payload_hash`, `trace_id` and `labels` do not change; the project's `$` cap applies to the API walk as for any job. The move re-reads the job under a row lock (`SELECT ... FOR UPDATE`, same project, still `pending`, no cancel requested), builds the request from that current row, and the UPDATE repeats the same conditions, so a claim, a cancel or a changed request between the steps leaves the job where it is. Run the dry run, check the counts, then `--apply`. Submit rules for the lane (400 on tools, tool history, non-text parts or a `model` pin) are `text_only_problem` in `providers/job_contract.py`; see [api.md](api.md#capabilities-for-v1jobs).
 
 ## Subscription live-test evidence (2026-10-13)
 
@@ -708,6 +816,56 @@ the entrypoint currently executing it. CI does not install it either. The server
 runs the INSTALLED copy, so a change to `infra/aibroker-deploy.sh` takes effect
 only after an operator runs `infra/install-deploy.sh` on the server.
 
+### Deployed commit is the gated commit (since 2026-12-13)
+
+The `deploy` job sends `GITHUB_SHA` as the ssh command. The forced command gets it
+in `SSH_ORIGINAL_COMMAND`; the script never evaluates it and accepts only a full
+40-character lowercase hex id. The script then:
+
+- takes the lock `.git/aibroker-deploy.lock` (flock), waiting up to 300 s;
+- refuses a commit that is not on `origin/master`;
+- refuses a commit that does not contain the server checkout's HEAD (no moving backwards);
+- resets to that commit, deploys, and prints `deployed-sha: <HEAD>` after the health gate.
+  The workflow fails unless that line names `GITHUB_SHA`.
+
+Exit codes (existing 11 and 12 are unchanged):
+
+| Exit | Meaning |
+|---|---|
+| 2 | no commit id, or not a full 40-hex id |
+| 11 | health gate failed |
+| 12 | drift gate failed |
+| 13 | commit is not on `origin/master` |
+| 14 | server HEAD is not contained in the requested commit (refuses to go backwards) |
+| 15 | another deploy still holds the lock after 300 s |
+
+Out-of-order deploys, and manual re-runs of an old workflow run, cannot roll the
+server back: they fail red and the `notify-failure` alert fires. Re-deploying the
+same commit is allowed. A re-run of a run created before this change sends no commit
+id and is refused (exit 2).
+
+**One-time rollout.** The server runs the INSTALLED copy at
+`/usr/local/bin/aibroker-deploy`, and nothing installs it automatically. Until an
+operator runs `bash /var/www/aibroker/infra/install-deploy.sh`, the old entrypoint
+ignores the commit id and still deploys `origin/master`, so the first deploy after
+the merge can ship ungated code just as before. The workflow job then fails with
+"did not confirm". After the merge:
+
+1. run `bash /var/www/aibroker/infra/install-deploy.sh` on the server;
+2. re-run the failed job (if newer commits merged meanwhile, re-run the newest run instead).
+
+**Manual run on the server** (same checks, same lock):
+
+```
+SSH_ORIGINAL_COMMAND=<full 40-hex sha> /usr/local/bin/aibroker-deploy
+```
+
+**Intentional rollback.** The normal way is a revert commit on `master`, which moves
+forward. Moving the server backwards is a deliberate manual action on the server only;
+the automated deploy never does it. If someone runs `git pull` or commits by hand in
+the server checkout, deploys of older or diverged commits are refused (exit 14) until
+the deployed commit contains that HEAD. Do not leave hand-made commits in the checkout.
+
 ### Agent workers in every deploy (since 2026-10-13)
 
 Services under the compose profile `agent` are invisible to a plain
@@ -716,13 +874,14 @@ Services under the compose profile `agent` are invisible to a plain
 them: on 2026-10-13 `aibroker-agent-worker` kept running PR #56 code while master
 was at #62.
 
-- **Build:** both workers are always built, after the base build, because they are
-  `FROM aibroker-api:latest`. A stopped worker is built too, so its image is ready.
+- **Build:** `docker compose --profile agent build --quiet agent-worker` builds
+  `aibroker-agent-worker` once after its API base. All three services use that
+  image, which stays current even when their containers are stopped.
 - **Recreate:** only the workers that were **running** before the deploy are
   recreated (`--profile agent up -d --no-deps`). A worker stopped by the owner (the
   rollback in [agent-runs.md](agent-runs.md#rollback)) stays stopped across deploys.
-- **First start is manual:** `agent-worker-claude2` is built but not started by deploy. It starts only
-  after the owner's login and `docker compose --profile agent up -d agent-worker-claude2` (see
+- **First start is manual:** `agent-worker-claude2` starts after the owner's
+  login and `docker compose --profile agent up -d agent-worker-claude2` (see
   [agent-runs.md](agent-runs.md#multiple-claude-subscription-accounts)).
 - **Interruption:** recreating an active worker interrupts its in-flight run. Docker's
   default 10s stop grace applies, and the interrupted run is later marked
@@ -737,8 +896,8 @@ was at #62.
 - **`AIBROKER_DEPLOY_DIR`** (default `/var/www/aibroker`) exists only so tests can
   run the script. The forced-command SSH cannot set it, so prod always uses the default.
 - `tests/test_deploy_script_profiles.py` guards that every profiled service is listed
-  in the script, that the default build runs before the agent build, and that the
-  health gate uses `ps -a`.
+  in the script, that the services share one image and build definition, that
+  the base builds before the worker image, and that the health gate uses `ps -a`.
 
 ### What it checks, and why
 
@@ -1164,6 +1323,8 @@ between the app containers and `postgres`:
 - **Rollback**: flip `DATABASE_URL` back to `postgres:5432` and redeploy.
   Nothing else in the app knows the pooler exists.
 
+**Second pool for the agent workers.** The CLI agent workers connect through the same pgbouncer with their own URL, `AGENT_DATABASE_URL` (role `aibroker_agent`). pgbouncer keeps a pool per database and user, so the role gets its own pool of `DEFAULT_POOL_SIZE` server connections and the pooler can open more server connections in total. Unset, the workers use the owner URL as before. Setup and the recreate steps: [runbooks/db-roles.md](runbooks/db-roles.md#agent-worker-role-aibroker_agent).
+
 **Why (threshold history, kept as background).** `db/engine.py` runs
 `pool_size=10 + max_overflow=20` = 30 connections max per process; 2
 uvicorn workers in `api` → 60 max from the API alone, plus the `monitor`
@@ -1180,13 +1341,17 @@ connections (hence `DIRECT_DATABASE_URL`), `pool_pre_ping` stays on.
 
 ## Manual deploy fallback
 
+Prefer the entrypoint, which runs the same checks and the same lock as CI:
+
 ```
 ssh hetzner-root
-cd /var/www/aibroker
-git pull
-docker compose build
-docker compose up -d
+SSH_ORIGINAL_COMMAND=<full 40-hex sha of the gated commit> /usr/local/bin/aibroker-deploy
 ```
+
+Only if the entrypoint itself is broken, and only for a commit already on `origin/master`:
+`cd /var/www/aibroker && git fetch origin master && git reset --hard <sha>`, then
+`docker compose build` and `docker compose up -d`. Do not use a bare `git pull`: it moves
+the checkout to the tip of `master` without the gates for that commit.
 
 ## Secrets
 
@@ -1205,8 +1370,10 @@ Obsolete `SIGNUP_*` variables (settings of the removed public registration) may 
 | `TELEGRAM_BOT_USERNAME` | for embedding the widget on `/login` |
 | `OWNER_TELEGRAM_ID` | only this Telegram user can log into dashboard |
 | `GLOBAL_DAILY_CAP_USD` | global daily spend cap |
-| `PUBLIC_HOST` | for absolute URLs on login page |
+| `REFUSE_UNPRICED_PAID_CALLS` | api (set by `docker-compose.yml`; default `true`): a call on a `paid` key whose model has no known price is refused before the provider request (`UnpricedModelError`) instead of booking $0 past every cap; `false` restores the old behaviour. See [pricing](pricing.md) |
+| `PUBLIC_HOST` | for absolute URLs on login page; must be the dashboard's host, matched as the exact origin `https://PUBLIC_HOST` (http and `null` refused), otherwise every dashboard POST answers 403 (`require_same_origin`) |
 | `LOG_LEVEL` | INFO / DEBUG; applied by `aibroker.logging_setup.configure_logging` in the api AND in every agent worker (`run_worker`) - before 2026-10-14 the workers never configured logging and dropped all INFO |
+| `CONSERVATIVE_RESERVATIONS` | `true` (default; api env in `docker-compose.yml`, `.env.example`): larger pre-call money holds for audio transcription, chat and Live prompts; `false` restores the earlier estimates. Affects only the hold, not booked cost or caps. See [budget-reservations.md](budget-reservations.md#conservative-pre-call-holds) |
 | `AGENT_SUBSCRIPTION_IMAGE_OUTPUT_VERIFIED_MODELS` | JSON `{"codex-sub":[...]}` (api; default empty): verified Codex models whose live image generation was confirmed - the catalog lists them with `output_modalities` `["text", "image"]`; prod 2026-10-14: `gpt-6.1-sol` (PNG jobs 551063, 551214) |
 | `DB_POOL_SIZE` / `DB_MAX_OVERFLOW` | per-process SQLAlchemy pool (defaults 10 / 20, the api). `docker-compose.yml` sets 2 / 3 for `monitor` and the two Claude agent workers, which use the DB lightly, and 4 / 6 for `agent-worker-codex`, which runs `AGENT_CONCURRENCY_CODEX` (6-7) runs at once (each run: event writes, 1 s cancel poll, lease/auth-gate heartbeats, client-tool poll); read in `aibroker.db.engine.init_engine` |
 | `AGENT_CODEX_REFRESH_PROOF_S` | codex worker (default 1800, range 0..3600): after a gated run proves the login at the current `last_refresh`, new Codex runs skip the `__codex_auth__` start-up gate this long; 0 = gate every due start-up. See [agent-runs](agent-runs.md) |
@@ -1219,6 +1386,7 @@ Obsolete `SIGNUP_*` variables (settings of the removed public registration) may 
 | `AGENT_SUBSCRIPTION_CLAUDE_TOOLS_VERIFIED_MODELS` | JSON list of exact `claude-sub/<id>` routes advertised with `supports_tools: true` after a live round-trip (default `[]`) |
 | `AGENT_SUBSCRIPTION_CLAUDE_TOOLS_CANARY_MODELS` | JSON list of exact `claude-sub/<id>` routes allowed for the canary projects only (`AGENT_SUBSCRIPTION_CODEX_TOOLS_CANARY_PROJECT_IDS`, default `[]`) |
 | `AGENT_ACCOUNT_DISABLED_PAUSE_S` | api (default 3600, `0` = off; compose passes it since 2026-10-28): after a Claude run fails with `subscription_disabled` or `auth_refresh_failed`, new-run account selection skips that account for this many seconds (`agent/accounts.py`, [account selection](agent-runs.md)) |
+| `AGENT_CLI_TZ` | agent workers (default empty = unknown; prod containers run UTC): IANA zone the subscription CLIs print local times in. Only then a zone-less dated/clock reset (Codex "try again at Dec 23rd, 2026 10:40 AM") is a confirmed pause; an invalid value logs an error and counts as unknown. See [agent-runs](agent-runs.md) (`parsers.cli_tz`) |
 | `AGENT_CLAUDE_EXCLUDED_ACCOUNTS` | api (comma-separated account ids, default empty): Claude accounts never picked for new `/v1/jobs` runs; when it leaves a project no candidate the submit gets 503. Owner decision, empty in prod (`excluded_accounts`, [account selection](agent-runs.md)) |
 | `AGENT_SUBSCRIPTION_TOOLS_ATTESTED_MODELS` | api (JSON list, default `["claude-sub/claude-sonnet-5-5"]`): canary routes with a recorded live client-tool round-trip; the catalog shows `supports_tools: true` for them to the canary projects. Add an id only with the job id of its live round-trip |
 | `AGENT_TOOL_REQUIRED_REMINDERS` | follow-up turns per run that tell the model to call the required client tool after it finished with plain text (default 1, range 0..3) |
@@ -1319,3 +1487,43 @@ including startup and the normal five-second loop; a hung attempt produces no fr
 
 This evidence does not guarantee instantaneous revocation. Verify the whole serving fleet
 (every API and worker process) before relying on account-only policy changes.
+
+## Optional console management
+
+Disabled by default. Only the API container receives `CONSOLE_MANAGEMENT_KEY_SHA256`
+and `CONSOLE_MANAGEMENT_SCOPES`. After a separate access grant, provision a dedicated
+32-byte random value encoded as 64 lowercase hex characters to the console server.
+Set the API digest to the lowercase SHA-256 hex of that ASCII string without a newline.
+The console sends the original string in `X-Console-Key` over HTTPS. Never use the
+project key or admin key, log this header or expose the credential to a browser.
+
+Set only the approved scopes as a comma-separated list. `projects:read` lists
+projects. `limits:write` allows edits. `usage:read` serves `GET /management/usage`, the owner usage
+report. Deploy the code before adding `usage:read` to prod: an older build treats it as
+unknown and answers 503 for the whole management API. Empty or unrecognized scopes disable access.
+Verify an uncredentialed GET is rejected and check the list through the authorized
+console. Test changes on fixtures only. To disable, unset the digest and scopes,
+recreate the API container and verify GET returns 503. While the hub key below is still
+configured, the old console key gets 401 instead (the API is not off, that key is just unknown).
+No schema migration or
+dashboard change is required. Never restore counters or limits from a deployment backup.
+
+**Queue scopes (B2).** `queues:read` serves `GET /management/queues`, `GET /management/queues/{name}`,
+`.../stats`, `GET /management/health` and the static `POST .../check` (rules only). `queues:write` serves only the
+draft, activate and rollback `POST` routes (see [api.md](api.md#owner-console-route-queues)). Each change writes an
+`audit_log` row. Deploy the code before adding either scope to prod: an older build treats it as
+unknown and answers 503 for the whole management API. `check` is static: no provider call, no cost. Live provider tests are not shipped. To take a queue back to its
+built-in chain, use `rollback` with no body on a system queue with no earlier version.
+
+The MCP hub of Vera gets its own key, never the console key: `HUB_MANAGEMENT_KEY_SHA256`
+(SHA-256 of a separate 64-hex value) and `HUB_MANAGEMENT_SCOPES`, also API-container only.
+Use `usage:read,queues:read` for the H1 connector's usage, queue and health routes.
+Verify that active project 2 is Vera before enabling the reader. The server checks both
+identity and active status on every request. Only queues with explicit ownership are
+visible. Do not assign shared queues to Vera for this check. H1 accepts GET only.
+Keep the digests distinct. A shared credential is refused for both roles.
+Shared key health remains available in the owner console. This code deployment does
+not provision credentials, register an upstream or enable the connector.
+`projects:read` and `limits:write` are refused for this key (503). The raw value is stored only
+as the encrypted secret of the hub upstream `aib/broker`, never in a file or a message. To
+disable the hub, unset both variables and recreate the API container. The console key stays active.

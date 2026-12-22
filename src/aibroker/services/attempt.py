@@ -16,20 +16,22 @@ from __future__ import annotations
 import asyncio
 import functools
 import logging
-import re
 from collections.abc import Awaitable, Callable
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from enum import Enum, auto
 from typing import Any
 
+from aibroker.config import get_settings
 from aibroker.crypto import decrypt
 from aibroker.db.engine import get_session
 from aibroker.db.models import ApiKeyRow, ProjectRow
 from aibroker.providers.context_limits import is_too_large_error
-from aibroker.providers.cost import bills_on_free_key
+from aibroker.providers.cost import bills_on_free_key, has_known_price
 from aibroker.providers.observations import record_too_large
 from aibroker.providers.provider_errors import (
+    billed_usage_of,
     classify_provider_error,
     http_status_of,
     is_model_unavailable,
@@ -37,6 +39,7 @@ from aibroker.providers.provider_errors import (
     is_timeout,
     rejection_message,
 )
+from aibroker.providers.public_errors import scrub_secrets as _scrub_secrets
 from aibroker.providers.registry import model_spec
 from aibroker.routing import (
     CostGuardError,
@@ -48,12 +51,25 @@ from aibroker.routing import (
 )
 from aibroker.routing.model_cooldown import mark_model_cooldown
 from aibroker.routing.selector import mark_cooldown, mark_dead, record_usage
+from aibroker.services.project_gate import check_queued_attempt, note_call_sent
 from aibroker.telemetry import audit
 from aibroker.telemetry.request_context import current_request_id
 
 log = logging.getLogger(__name__)
 
 _COOLDOWN = timedelta(minutes=5)
+
+
+@dataclass
+class PaidCall:
+    """True once a paid call went out and may be billed. A failed call resets it, unless its
+    error says `may_still_bill` (no answer, but the provider may charge); media with a
+    dispatch fence is excluded (its receipt rules decide what may be re-run)."""
+    sent: bool = False
+
+
+# Bound per claimed job by the queue. Mutable, so child tasks mark the same object.
+paid_call: ContextVar[PaidCall | None] = ContextVar("aibroker_paid_call", default=None)
 
 
 class Flow(Enum):
@@ -65,24 +81,10 @@ class Flow(Enum):
     SUCCESS = auto()
 
 
-# Key-shaped substrings a provider may echo back in an error body. The dashboard
-# renders `last_error` verbatim and it lands in every DB backup, so scrub BEFORE
-# persisting — docs/security.md promises provider keys are never logged.
-_SECRET_PATTERNS = (
-    re.compile(r"\bsk-[A-Za-z0-9_\-]{8,}"),          # openai/anthropic/deepseek-style
-    re.compile(r"\bAIza[0-9A-Za-z_\-]{20,}"),         # google
-    re.compile(r"\bgsk_[A-Za-z0-9]{16,}"),             # groq
-    re.compile(r"\bcsk-[A-Za-z0-9]{16,}"),             # cerebras
-    re.compile(r"(?i)bearer\s+[A-Za-z0-9._\-]{16,}"),
-    re.compile(r"(?i)(api[_-]?key|token|key)=[^&\s\"']{8,}"),
-)
-
-
-def _scrub_secrets(text: str) -> str:
-    """Replace anything that looks like a credential with a fixed marker."""
-    for pat in _SECRET_PATTERNS:
-        text = pat.sub("[redacted]", text)
-    return text
+def may_be_billed(key: ApiKeyRow, model: str) -> bool:
+    """Can a call of `model` on this key cost money: a paid-tier key, or a free key on a
+    model the provider charges for anyway."""
+    return key.tier != "free" or bills_on_free_key(model)
 
 
 def _billed_cost(key: ApiKeyRow, meta: dict[str, Any], *, model: str | None = None) -> float:
@@ -189,6 +191,17 @@ async def _penalize(key: ApiKeyRow, exc: Exception, *, capability: str | None = 
     return kind
 
 
+class UnpricedModelError(RuntimeError):
+    """A paid-tier call refused because nothing prices its model."""
+
+    public_message = True   # the broker's own text: public_error passes it through
+
+    def __init__(self, model: str) -> None:
+        self.model = model
+        super().__init__(f"model {model!r} has no price, so no cost cap could apply to it: "
+                         "paid call refused (REFUSE_UNPRICED_PAID_CALLS)")
+
+
 @dataclass(frozen=True)
 class Rejection:
     """A billed-but-unusable answer found by a quality gate (`Attempt.check`)."""
@@ -232,6 +245,7 @@ class AttemptResult:
     meta: dict[str, Any] = field(default_factory=dict)
     usage_id: int | None = None
     error: Exception | None = None          # the exception behind a non-SUCCESS flow
+    provider: str = ""                      # who was asked (client-facing failure text)
     rejection: str | None = None            # error_kind of a quality-gate veto (EmptyBody...)
 
 
@@ -239,15 +253,22 @@ class AttemptResult:
 _STATUS_BY_KIND = {"rate_limit": "rate_limit", "auth": "auth_fail"}
 
 
+def _hold_stays(a: Attempt, exc: BaseException) -> bool:
+    """A billable call that got no answer but may still be charged: its hold is not settled
+    at $0 or released, it stays until the outcome is resolved (services/image_unknown)."""
+    return getattr(exc, "may_still_bill", False) and may_be_billed(a.key, a.model)
+
+
 async def _record_error(
     *, key: ApiKeyRow, project: ProjectRow, provider: str, model: str,
     capability: str, workflow: str | None, exc: Exception,
     reservation_id: str | None = None,
 ) -> None:
-    """Book a failed attempt in usage_log. A failed attempt always books $0
-    (the reservation is fully released): answerless calls must not consume
-    admission budget reserved for ANSWERS; real upstream timeout spend is
-    reconciled against the provider invoice out-of-band (2026-07-12 / 07-16).
+    """Book a failed attempt in usage_log. An answerless attempt books $0
+    (the reservation is fully released, except under _hold_stays): it must not consume admission budget
+    reserved for ANSWERS; real upstream timeout spend is reconciled against the
+    provider invoice out-of-band (2026-07-12 / 07-16). An attempt the provider
+    answered with usage but no usable result (`billed_usage_of`) books that usage.
 
     `http_status` is the status the provider REALLY returned (None when the
     exception carries none: timeouts, network errors). It used to be fabricated
@@ -256,10 +277,14 @@ async def _record_error(
     now rides `status` (ok|rate_limit|auth_fail|error): cooldown counts
     `status = 'rate_limit'` rows (plus legacy http_status=429 rows)."""
     kind = classify_provider_error(exc, provider)
+    billed = billed_usage_of(exc)
     await record_usage(
         api_key_id=key.id, project_id=project.id, lease_id=None,
         provider=provider, model=model, capability=capability,
-        workflow=workflow, tokens_in=0, tokens_out=0, cost_usd=0.0,
+        workflow=workflow,
+        tokens_in=billed["tokens_in"] if billed else 0,
+        tokens_out=billed["tokens_out"] if billed else 0,
+        cost_usd=_billed_cost(key, billed, model=model) if billed else 0.0,
         latency_ms=None, status=_STATUS_BY_KIND.get(kind, "error"),
         error_kind=type(exc).__name__, http_status=http_status_of(exc),
         request_id=current_request_id(),
@@ -268,14 +293,21 @@ async def _record_error(
 
 
 async def _book_failed_attempt(a: Attempt, exc: Exception) -> None:
-    """The $0 row that settles a failed attempt's hold. If the row cannot be written the hold
-    is released instead: a held reservation counts against the caps with no expiry."""
+    """The row that settles a failed attempt's hold. If an unbilled row cannot be written the
+    hold is released instead: a held reservation counts against the caps with no expiry. A
+    billed one keeps the hold, like any answered call. Under _hold_stays the row settles
+    nothing and its failure changes nothing."""
+    kept = _hold_stays(a, exc)
     try:
         await _record_error(key=a.key, project=a.project, provider=a.provider, model=a.model,
                             capability=a.capability, workflow=a.workflow, exc=exc,
-                            reservation_id=a.reservation_id)
+                            reservation_id=None if kept else a.reservation_id)
     except Exception:
-        if a.reservation_id is not None:
+        if kept:
+            log.exception("could not book the unanswered call on key %s - hold retained",
+                          a.key.id)
+            return
+        if a.reservation_id is not None and billed_usage_of(exc) is None:
             await _release_reservation(a.key, a.estimated_cost, a.reservation_id)
         raise
 
@@ -295,15 +327,17 @@ async def _failure_verdict(a: Attempt, exc: Exception) -> Flow:
     # other models work and sibling keys run the same dead model. Do NOT penalize
     # the key; move to the next provider.
     if is_model_unavailable(exc):
-        log.warning("provider %s model %s unavailable (%s) — next provider",
-                    a.provider, a.model, type(exc).__name__)
+        log.warning("provider %s model %s unavailable (%s) — next provider request_id=%s: %s",
+                    a.provider, a.model, type(exc).__name__, current_request_id(),
+                    _scrub_secrets(str(exc))[:600])
         return Flow.NEXT_PROVIDER
     # The provider refused the request itself (400 / INVALID_ARGUMENT: schema,
     # payload). Not the key's fault - no penalty - and its sibling keys would refuse
     # it the same way, so the walk leaves this provider (2026-11-22).
     if is_request_rejected(exc, a.provider):
-        log.warning("provider %s rejected the request (model %s, key %s): %s", a.provider,
-                    a.model, a.key.label, _scrub_secrets(rejection_message(exc)))
+        log.warning("provider %s rejected the request (model %s, key %s) request_id=%s: %s",
+                    a.provider, a.model, a.key.label, current_request_id(),
+                    _scrub_secrets(rejection_message(exc)))
         return Flow.REQUEST_REJECTED
     kind = (await _penalize(a.key, exc, capability=a.capability, model=a.model)) if a.penalize else \
         classify_provider_error(exc, a.provider)
@@ -311,9 +345,11 @@ async def _failure_verdict(a: Attempt, exc: Exception) -> Flow:
     # is skipped for prompts >= this size next time (no hardcoded cap).
     if a.est_tokens and is_too_large_error(exc):
         await record_too_large(a.provider, a.est_tokens)
-        log.info("learned: %s rejects ~%d tok prompts", a.provider, a.est_tokens)
+        log.info("learned: %s rejects ~%d tok prompts request_id=%s: %s", a.provider,
+                 a.est_tokens, current_request_id(), _scrub_secrets(str(exc))[:600])
         return Flow.NEXT_PROVIDER  # bigger keys won't help
-    log.warning("provider %s key %s failed (%s): %s", a.provider, a.key.label, kind, exc)
+    log.warning("provider %s key %s failed (%s) request_id=%s: %s", a.provider, a.key.label,
+                kind, current_request_id(), _scrub_secrets(str(exc))[:600])
     return Flow.NEXT_KEY
 
 
@@ -334,6 +370,21 @@ async def _block_on_cap(a: Attempt, e: CostGuardError) -> Flow:
     if e.kind in ("project", "global"):
         return Flow.BUDGET_EXHAUSTED
     return a.cap_flow
+
+
+async def _refuse_unpriced(a: Attempt) -> AttemptResult:
+    """Book the refusal like a cap block ($0, visible in the usage view). No provider
+    request, no hold, no key penalty; NEXT_KEY because a free sibling may serve it."""
+    error = UnpricedModelError(a.model)
+    log.warning("provider %s key %s: %s", a.provider, a.key.label, error)
+    await record_usage(
+        api_key_id=a.key.id, project_id=a.project.id, lease_id=None,
+        provider=a.provider, model=a.model, capability=a.capability,
+        workflow=a.workflow, tokens_in=0, tokens_out=0, cost_usd=0.0,
+        latency_ms=None, status="error", error_kind="UnpricedModel",
+        http_status=None, request_id=current_request_id(),
+    )
+    return AttemptResult(Flow.NEXT_KEY, error=error, provider=a.provider)
 
 
 async def _record_rejection(a: Attempt, rej: Rejection, meta: dict[str, Any]) -> None:
@@ -360,45 +411,64 @@ async def _record_rejection(a: Attempt, rej: Rejection, meta: dict[str, Any]) ->
 
 async def run_attempt(a: Attempt) -> AttemptResult:
     """Run one key attempt to a verdict (see module docstring)."""
+    await check_queued_attempt(a.project.id)   # before the hold and the provider call
     a.reservation_id = a.recovered_reservation
     if a.reserve:
+        if (a.key.tier == "paid" and get_settings().REFUSE_UNPRICED_PAID_CALLS
+                and not has_known_price(a.model)):
+            return await _refuse_unpriced(a)
         try:
             spec = model_spec(a.model)
             a.reservation_id = await reserve_cost(api_key=a.key, project=a.project,
                                estimated_cost=a.estimated_cost,
                                known_free_model=spec is not None and spec.pricing == "free")
         except CostGuardError as e:
-            return AttemptResult(await _block_on_cap(a, e), error=e)
+            return AttemptResult(await _block_on_cap(a, e), error=e, provider=a.provider)
+    mark = paid_call.get() or PaidCall()
+    sent_before = mark.sent
     try:
         # decrypt INSIDE the try: it runs after reserve_cost, so a failure here
         # must release the reservation like any other attempt failure.
         if a.media_dispatch is not None:
             a.media_dispatch.bind(a.key, a.reservation_id, a.model)
         plain = decrypt(a.key.token_encrypted)
+        if a.media_dispatch is None and may_be_billed(a.key, a.model):
+            mark.sent = True
+        note_call_sent()
         payload, meta = await a.call(plain)
         meta["cost_usd"] = _billed_cost(a.key, meta, model=a.model)
     except BaseException as e:  # noqa: BLE001 — classify, cool the key, try next
-        if a.media_dispatch is not None and await a.media_dispatch.started():
+        fenced = a.media_dispatch is not None and await a.media_dispatch.started()
+        # A create the provider refused and documents as unbilled is an ordinary failure.
+        refused = fenced and getattr(e, "unbilled_rejection", False)
+        if fenced and not refused:
             from aibroker.services.media_dispatch import MediaUnknown
             await a.media_dispatch.uncertain()
             if not isinstance(e, Exception):
                 raise
             raise MediaUnknown("media result uncertain; hold retained, no key rotation") from e
+        if isinstance(e, Exception) and not getattr(e, "may_still_bill", False):
+            mark.sent = sent_before    # no answer: left to the normal retry budget
         # The attempt is over however it ends — fully release the reservation so
-        # an answerless call (incl. a paid timeout) consumes NO admission budget.
-        # BaseException so a cancelled request (CancelledError) releases too; it
-        # is re-raised untouched.
+        # an answerless call (incl. a paid timeout) consumes NO admission budget,
+        # unless the provider may still charge for it (_hold_stays).
+        # A transport can attest a cancelled call was already in flight.
         if not isinstance(e, Exception):
-            if a.reservation_id is not None:
+            if a.reservation_id is not None and not _hold_stays(a, e):
                 await _release_reservation(a.key, a.estimated_cost, a.reservation_id)
             raise
-        return AttemptResult(await _handle_call_error(a, e), error=e)
+        flow = await _handle_call_error(a, e)
+        if refused:
+            # After the $0 booking, so that a crash in between leaves the job fenced.
+            await a.media_dispatch.reopen()
+        return AttemptResult(flow, error=e, provider=a.provider)
     # Keep the hold through the quality gate and booking. record_usage swaps it
     # for real spend atomically; a failure leaves a conservative durable hold.
 
     if a.check is not None and (rej := a.check(payload, meta)) is not None:
         await _record_rejection(a, rej, meta)
-        return AttemptResult(rej.flow, payload=payload, meta=meta, rejection=rej.error_kind)
+        return AttemptResult(rej.flow, payload=payload, meta=meta, rejection=rej.error_kind,
+                             provider=a.provider)
 
     # The provider already answered and billed: a client disconnect cancelling the
     # request here must not drop the ledger row. The write runs as its own task, so
@@ -425,7 +495,8 @@ async def run_attempt(a: Attempt) -> AttemptResult:
         await affinity.note_success(a.project.id, a.workflow, a.capability,
                                     a.pinned_model, a.provider, a.model, a.key.id,
                                     prefix=a.prefix)
-    return AttemptResult(Flow.SUCCESS, payload=payload, meta=meta, usage_id=usage_id)
+    return AttemptResult(Flow.SUCCESS, payload=payload, meta=meta, usage_id=usage_id,
+                         provider=a.provider)
 
 
 async def _shield_booking(write: Awaitable[int], a: Attempt) -> int:

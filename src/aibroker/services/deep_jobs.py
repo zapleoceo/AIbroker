@@ -34,6 +34,7 @@ from sqlalchemy.sql.elements import ColumnElement
 from aibroker.db import get_session
 from aibroker.db.models import DeepJobRow, ProjectRow
 from aibroker.db.resilience import retry_stale_statement, retry_terminal_write
+from aibroker.providers.subscriptions import VIDEO_QUEUE
 from aibroker.services.job_meta import log_tag
 from aibroker.services.request_cap import admit_keyed_request
 
@@ -44,6 +45,7 @@ from aibroker.services.request_cap import admit_keyed_request
 # accumulates. Bounded by the route's own _MAX_AUDIO_BYTES.
 AUDIO_FIELD = "audio_b64"
 VIDEO_MCP_WORKFLOW = "mcp-video"
+VIDEO_ROUTE_FIELD = "video_route"
 
 log = logging.getLogger(__name__)
 
@@ -59,6 +61,9 @@ JOBS_CHANNEL = "aib_jobs"
 # pending/running jobs dedup — a done/error job never does: after a failure the
 # client may legitimately want a retry.
 _DEDUP_WINDOW_S = 30 * 60
+# Two-int advisory lock of the keyless dedup: (namespace, payload hash). subscription_primary
+# holds namespace 0x5B5C.
+_DEDUP_LOCK_NAMESPACE = 0x5B5D
 
 # Flips False the first time the dedup lookup hits a missing payload_hash
 # column (code deployed before migration 010 was applied) — degrade to plain
@@ -83,6 +88,13 @@ def payload_hash(project_id: int, capability: str, request: dict[str, Any]) -> s
     canonical = json.dumps(_without_null_message_fields(request), sort_keys=True,
                            separators=(",", ":"))
     return hashlib.md5(f"{project_id}:{capability}:{canonical}".encode()).hexdigest()
+
+
+def keyed_payload_hash(project_id: int, capability: str, request: dict[str, Any]) -> str:
+    """The stable identity of a confirmed media request within its project and lane."""
+    canonical = json.dumps([f"{capability}-keyed-v1", project_id, request],
+                           sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(canonical.encode()).hexdigest()[:32]
 
 
 PRIORITY_INTERACTIVE = 0
@@ -167,32 +179,36 @@ async def replayed_job_id(project_id: int, key: str, phash: str) -> int | None:
     return hit[0]
 
 
+async def _select_inflight(
+    s: AsyncSession, project_id: int, capability: str, phash: str
+) -> int | None:
+    """id of the newest identical pending/running job inside the dedup window, or None."""
+    cutoff = datetime.now(UTC).replace(tzinfo=None) - timedelta(seconds=_DEDUP_WINDOW_S)
+    return (await s.execute(
+        select(DeepJobRow.id)
+        .where(
+            DeepJobRow.project_id == project_id,
+            DeepJobRow.capability == capability,
+            DeepJobRow.payload_hash == phash,
+            DeepJobRow.status.in_(("pending", "running")),
+            DeepJobRow.created_at > cutoff,
+        )
+        .order_by(DeepJobRow.created_at.desc())
+        .limit(1)
+    )).scalars().first()
+
+
 async def _find_inflight_duplicate(
     project_id: int, capability: str, phash: str
 ) -> int | None:
-    """id of an identical pending/running job inside the dedup window, or None.
-
-    Best-effort, not a uniqueness constraint: two truly simultaneous identical
-    submits can still both insert — fine, the target is the serial resubmit
-    storm, not a race window of milliseconds."""
+    """The lock-free first look, which answers a serial resubmit without writing. A miss is
+    not final: `submit_job_ex` looks again under `_lock_identical_submits`."""
     global _dedup_available
     if not _dedup_available:
         return None
-    cutoff = datetime.now(UTC).replace(tzinfo=None) - timedelta(seconds=_DEDUP_WINDOW_S)
     try:
         async with get_session() as s:
-            return (await s.execute(
-                select(DeepJobRow.id)
-                .where(
-                    DeepJobRow.project_id == project_id,
-                    DeepJobRow.capability == capability,
-                    DeepJobRow.payload_hash == phash,
-                    DeepJobRow.status.in_(("pending", "running")),
-                    DeepJobRow.created_at > cutoff,
-                )
-                .order_by(DeepJobRow.created_at.desc())
-                .limit(1)
-            )).scalars().first()
+            return await _select_inflight(s, project_id, capability, phash)
     except (ProgrammingError, OperationalError) as e:
         # Missing column = migration 010 not applied yet. The deploy must not
         # 500 over that — disable dedup until the operator runs the migration.
@@ -203,6 +219,24 @@ async def _find_inflight_duplicate(
             "(dedup stays off until process restart)", e,
         )
         return None
+
+
+async def _lock_identical_submits(s: AsyncSession, phash: str) -> None:
+    """Make the keyless "look, then insert" atomic: identical submits (the hash covers project,
+    capability and payload) take turns until this transaction ends. A transaction-level advisory
+    lock is safe under transaction pooling. Taken before any row lock, so it cannot deadlock
+    with the writers of the project row. No-op on SQLite (tests only)."""
+    if s.bind.dialect.name == "postgresql":
+        await s.execute(text("SELECT pg_advisory_xact_lock(:ns, hashtext(:h))"),
+                        {"ns": _DEDUP_LOCK_NAMESPACE, "h": phash})
+
+
+def _joined(project_id: int, capability: str, job_id: int) -> SubmitOutcome:
+    """An identical request is already in flight: hand back its id, so the client's own
+    resubmit storm polls ONE job (no new row, no charge, no dispatcher wake-up)."""
+    log.info("dedup: project=%s %s resubmitted in-flight job %s — returning it",
+             project_id, capability, job_id)
+    return SubmitOutcome(job_id, False)
 
 
 async def _notify_dispatcher(s: AsyncSession) -> None:
@@ -235,12 +269,13 @@ async def submit_job(  # pragma: no cover
     response_format: dict[str, Any] | None,
     workflow: str | None,
     extra: dict[str, Any] | None = None,
+    charge_request: bool = False,
 ) -> int:
     """`submit_job_ex` for callers that only need the id (no Idempotency-Key)."""
     return (await submit_job_ex(
         project=project, capability=capability, messages=messages, model=model,
         max_tokens=max_tokens, temperature=temperature, response_format=response_format,
-        workflow=workflow, extra=extra,
+        workflow=workflow, extra=extra, charge_request=charge_request,
     )).job_id
 
 
@@ -260,17 +295,28 @@ async def submit_job_ex(
     idempotency_key: str | None = None,
     priority: int = PRIORITY_BATCH,
     keyed_admission: bool = False,
+    idempotency_payload: dict[str, Any] | None = None,
+    charge_request: bool = False,
 ) -> SubmitOutcome:
     """ENQUEUE a job for any chat `capability` and return its id immediately.
 
     `idempotency_key` (unique per project): the same key + payload returns the existing job
     (replayed=True), a different payload raises IdempotencyConflict, and the legacy in-flight
-    payload dedup is OFF for that request. `trace_id`/`labels` are stored on the row only.
+    payload dedup is OFF for that request. Without a key, identical submits inside the dedup
+    window get one job, concurrent ones included (PostgreSQL). `trace_id`/`labels` are stored
+    on the row only.
+
+    `charge_request` (implied by `keyed_admission`) spends one unit of the project's
+    lifetime request cap in the INSERT's transaction: a replay or deduplicated submit is
+    free, and RequestCapExhausted leaves no job behind.
 
     `extra` merges non-chat payload into the stored request — async
     transcription uses it for the base64 audio + filename (see AUDIO_FIELD),
     since the queue's JSONB column can't hold raw bytes. It also participates
     in the dedup hash, so two different voice notes are never deduped into one.
+
+    A named media route can supply its normalized client payload separately for
+    idempotency, so a retry keeps the job originally admitted and its pinned route.
 
     Submit no longer runs the call — it only inserts a `pending` row. The
     dispatcher loop (services/job_queue.py) claims and drains pending rows with
@@ -282,13 +328,13 @@ async def submit_job_ex(
                             workflow=workflow, extra=extra)
     if keyed_admission and (not idempotency_key or capability not in {"speech", "transcription", "video"}):
         raise ValueError("Keyed admission requires an idempotent typed media request")
-    phash = (
-        hashlib.sha256(
-            json.dumps([f"{capability}-keyed-v1", project.id, request],
-                       sort_keys=True, separators=(",", ":")).encode()
-        ).hexdigest()[:32]
-        if keyed_admission else payload_hash(project.id, capability, request)
-    )
+    sampled = capability == "vision" and request.get("queue") == VIDEO_QUEUE
+    if idempotency_payload is not None and not (keyed_admission or sampled):
+        raise ValueError("An alternate idempotency payload requires keyed admission")
+    phash = (keyed_payload_hash(
+        project.id, capability, request if idempotency_payload is None else idempotency_payload
+    ) if keyed_admission else payload_hash(project.id, capability, idempotency_payload or request))
+    charge = keyed_admission or (charge_request and project.total_request_cap is not None)
     if idempotency_key:
         existing = await replayed_job_id(project.id, idempotency_key, phash)
         if existing is not None:
@@ -296,14 +342,15 @@ async def submit_job_ex(
     else:
         existing = await _find_inflight_duplicate(project.id, capability, phash)
         if existing is not None:
-            # Identical request already in flight — hand back its id (the client's
-            # own resubmit storm now polls ONE job) and don't wake the dispatcher.
-            log.info("dedup: project=%s %s resubmitted in-flight job %s — returning it",
-                     project.id, capability, existing)
-            return SubmitOutcome(existing, False)
+            return _joined(project.id, capability, existing)
     if _dedup_available or idempotency_key:
         try:
             async with get_session() as s:
+                if not idempotency_key:   # two submits can both have missed above: look again
+                    await _lock_identical_submits(s, phash)
+                    existing = await _select_inflight(s, project.id, capability, phash)
+                    if existing is not None:
+                        return _joined(project.id, capability, existing)
                 row = DeepJobRow(project_id=project.id, capability=capability,
                                   status="pending", request=request,
                                   payload_hash=phash, trace_id=trace_id, labels=labels,
@@ -311,7 +358,7 @@ async def submit_job_ex(
                 s.add(row)
                 await s.flush()
                 job_id = row.id
-                if keyed_admission:
+                if charge:      # after the flush: the loser of a key race never gets here
                     await admit_keyed_request(s, project.id)
                 await _notify_dispatcher(s)      # delivered at this transaction's commit
         except IntegrityError:
@@ -336,6 +383,8 @@ async def submit_job_ex(
                 "VALUES (:p, :c, 'pending', :r, 0) RETURNING id"
             ), {"p": project.id, "c": capability,
                 "r": _json.dumps(request)})).scalar_one()
+            if charge:
+                await admit_keyed_request(s, project.id)
             await _notify_dispatcher(s)
     # The wake-up NOTIFY (instant claim for an interactive call) was queued inside the
     # INSERT transaction above and is delivered when it commits; best-effort, the
@@ -353,13 +402,14 @@ async def submit_deep_job(  # pragma: no cover
     max_tokens: int,
     temperature: float,
     workflow: str | None,
+    charge_request: bool = False,
 ) -> int:
     """Backward-compatible chat:deep wrapper (POST /v1/deep). nemotron isn't
     JSON-reliable, so response_format is always None here — see chains.py."""
     return await submit_job(
         project=project, capability="chat:deep", messages=messages, model=model,
         max_tokens=max_tokens, temperature=temperature, response_format=None,
-        workflow=workflow,
+        workflow=workflow, charge_request=charge_request,
     )
 
 
@@ -384,8 +434,8 @@ async def _finish(
     result_meta: dict[str, Any] | None = None,
     error_message: str | None = None,
     expect_started_at: datetime | None = None,
-) -> None:
-    """One UPDATE, no row load. Claim guard: if the caller passes the started_at it
+) -> bool:
+    """One UPDATE, no row load -> whether it matched. Claim guard: if the caller passes the started_at it
     claimed the job with and the row now holds a different value, the job was
     re-queued (started_at→NULL) and re-claimed by another worker — this is a stale
     worker returning late; the WHERE then matches nothing and the live claim's
@@ -400,7 +450,7 @@ async def _finish(
     if expect_started_at is not None:
         stmt = stmt.where(DeepJobRow.started_at == expect_started_at)
     async with get_session() as s:
-        await s.execute(stmt.values(
+        res = await s.execute(stmt.values(
             status=status, result_text=result_text,
             # SQL NULL, not JSON 'null', when there is no meta (as the ORM path wrote it)
             result_meta=null() if result_meta is None else result_meta,
@@ -411,11 +461,12 @@ async def _finish(
     if status in ("done", "error", "cancelled"):
         from aibroker.services.job_wait import publish_terminal
         await publish_terminal(job_id)
+    return bool(res.rowcount)
 
 
 class JobView(NamedTuple):
     """The slice of a deep_jobs row the poll routes read. `request` holds ONLY the
-    keys they use (`model`, `account_id`, `client_job`) — never the prompt or the
+    keys they use (including the model and route snapshot) — never the prompt or the
     base64 audio that make the full JSONB up to ~80 KB and more."""
     id: int
     project_id: int
@@ -435,13 +486,14 @@ class JobView(NamedTuple):
     request: dict[str, Any]
 
 
-_POLL_REQUEST_KEYS = ("model", "account_id", "client_job")
+_POLL_REQUEST_KEYS = ("model", "account_id", "client_job", VIDEO_ROUTE_FIELD)
 
 
 async def get_jobs(job_ids: list[int], project_id: int, *,
-                   generic: bool = False) -> dict[int, JobView]:
+                   generic: bool = False, results: bool = True) -> dict[int, JobView]:
     """get_job for many ids in one query (POST /v1/jobs/wait): only the caller's own
-    project's rows; ids of other projects or of pruned jobs are simply absent."""
+    project's rows; ids of other projects or of pruned jobs are simply absent.
+    `results=False` leaves result_text / result_meta in the database (both None)."""
     if not job_ids:
         return {}
     filters = [DeepJobRow.id.in_(job_ids), DeepJobRow.project_id == project_id]
@@ -451,7 +503,9 @@ async def get_jobs(job_ids: list[int], project_id: int, *,
         rows = (await s.execute(
             select(
                 DeepJobRow.id, DeepJobRow.project_id, DeepJobRow.capability,
-                DeepJobRow.status, DeepJobRow.result_text, DeepJobRow.result_meta,
+                DeepJobRow.status,
+                DeepJobRow.result_text if results else null().label("no_text"),
+                DeepJobRow.result_meta if results else null().label("no_meta"),
                 DeepJobRow.error_message, DeepJobRow.created_at, DeepJobRow.trace_id,
                 DeepJobRow.labels, DeepJobRow.cancel_requested,
                 DeepJobRow.started_at, DeepJobRow.completed_at, DeepJobRow.run_after,

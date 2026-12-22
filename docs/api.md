@@ -19,7 +19,7 @@ There is no public registration. The owner creates every project key, in the das
 The owner sets the limits on each key:
 
 - **Cost caps.** `daily_cost_cap_usd = 0` means *free providers only*: a paid-tier key is refused unless the model is registry-known free (an unpriced model counts as paid). Free-tier and `trial` keys are unaffected. `0` is not "unlimited"; `NULL` is.
-- **Lifetime request cap.** `total_request_cap` is a lifetime count of **client requests**: one per `POST` to `/v1/jobs`, `/v1/deep`, `/v1/embed`, `/v1/decisions`, `/v1/speech`, `/v1/transcribe`, `/v1/video/jobs`, `/v1/images/jobs` and `/v1/transcribe/jobs`, however many providers the broker tries behind it. Polling (`GET /v1/jobs/{id}`), `/v1/models` and requests rejected for scope or body errors are free. A request counts once admitted, even if the provider then fails. `NULL` = unlimited. Once the cap is spent, later counted calls get `429` with the body `{"error": "request_cap_exhausted", "limit": 100, "used": 100, "message": "..."}`. A raised cap takes effect on the next request.
+- **Lifetime request cap.** `total_request_cap` is a lifetime count of **client requests**, however many providers the broker tries behind each one. Synchronous calls (`/v1/embed`, `/v1/decisions`, `/v1/speech`, `/v1/transcribe`, and the speech stream and live routes) count once admitted, even if the provider then fails. Queued submits (`/v1/jobs`, including subscription model pins, `/v1/deep`, `/v1/transcribe/jobs`, `/v1/speech/jobs`, `/v1/video/jobs` including Vivix, and `/v1/images/jobs`) count only when the submit creates a new job, charged in the same transaction as the job insert. A refused submit (400, 403, 409 including `idempotency_key_conflict`, 429) creates nothing and returns its error. `Idempotency-Key` replays and deduplicated resubmits of an identical in-flight job are free and return the existing job even when the cap is spent. Polling (`GET /v1/jobs/{id}`), `/v1/models` and requests rejected for scope or body errors are free. `NULL` = unlimited. Once the cap is spent, later counted calls get `429` with the body `{"error": "request_cap_exhausted", "limit": 100, "used": 100, "message": "..."}`. A raised cap takes effect on the next request. A queued job that ends `project_disabled` (see the `project_disabled` error code below) gives its unit back only if no provider was ever tried: not requeued, no worker death, no subscription attempt, nothing submitted, and for an agent run that never started. Otherwise the unit is kept. The job row does not record whether it was charged, so a cap first set after the submit is credited too.
 
 Projects created through the former public registration keep working with their stored caps and are otherwise ordinary projects.
 
@@ -36,10 +36,10 @@ Projects created through the former public registration keep working with their 
 | `GET` | `/healthz` | `{ok: true, service, ts}` — liveness probe |
 | `GET` | `/v1/health` | alive/cooldown/dead/total counts — one aggregate row for anonymous callers, per-provider rows with `X-Admin-Key` or the owner session; content-negotiated (see below) |
 | `GET` | `/login` | Telegram Login Widget for `/dashboard` |
-| `GET` | `/api/tg_login` | TG widget callback — sets HMAC cookie, redirects to `/dashboard` |
-| `POST` | `/logout` | Clears session cookie, redirects to `/login` |
+| `GET` | `/api/tg_login` | TG widget callback — accepts a payload only if `auth_date` is at most 5 minutes old and not yet used; sets HMAC cookie, redirects to `/dashboard`. A refused payload redirects to `/login` with an error. If the database errors or takes more than 3 s: `503` plain text, no session issued, payload not consumed |
+| `POST` | `/logout` | Clears session cookie, redirects to `/login`. A caller with a live session (or `X-Admin-Key`) also ends all sessions issued so far. If that revocation cannot be stored (database errors or takes more than 3 s): `503` plain text saying other sessions were NOT revoked; the local cookie is still cleared. Cross-origin requests get 403 (`require_same_origin`) |
 | `GET` | `/logout` | Does NOT log out (2026-10-02, so a stray `<img src=/logout>` cannot sign the owner out) — redirects to `/dashboard` |
-| `GET` | `/dashboard/assets.css`, `/dashboard/assets.js` | Dashboard CSS/JS, public, versioned by content hash (`?v=`), cached for a year |
+| `GET` | `/dashboard/static/{path}` | Dashboard and public-page CSS/JS and vendored libraries, public, versioned by content hash (`?v=`), cached for a year |
 ### `/v1/health` — content negotiation (2026-07-11)
 
 Same public endpoint, two representations, chosen by `Accept`:
@@ -69,19 +69,41 @@ adaptive cooldowns), so a CDN/browser must never cache a snapshot.
 
 ## Client (X-Project-Key required)
 
+**Agent attribution (observational).** For authenticated model submissions from
+`vera` and `sniffer-bot`, `observe_submit` records whether the request contains
+`labels.agent` and `labels.prompt_version` or a matching `X-Agent-Id` and
+`X-Prompt-Version` header pair. The model endpoint, project ID and fingerprints
+of agent, version, workflow, queue and capability remain separate. A caller's
+labels describe its request and confer no authority. Only the project key authenticates
+the client. Missing, invalid or conflicting values do not block requests.
+`observe_live` checks the same headers once at the start of an authenticated live session.
+The event `agent_attribution_shadow` describes submission attempts, including requests
+that may later be refused. Polls, cancellation and tool results are excluded.
+
+For `POST /v1/embed`, supply an optional JSON `metadata` object with string
+fields `agent`, `prompt_version`, `context` and `task`. The broker records only
+the presence of context and task. Only the original `input` is vectorized.
+
+For `POST /v1/transcribe` include the optional multipart text fields `context`,
+`task` and `prompt` alongside `file`. Only their presence is recorded. Raw text
+does not enter logs or the provider request. The audio-only Gemini ASR endpoint
+cannot accept instructions and Whisper's spelling hint has a different meaning.
+
+
 | Method | Path | Body | Returns |
 |---|---|---|---|
 | `POST` | `/v1/chat?capability=<cap>` | — | **`410 Gone`** — sync chat removed 2026-07-10; use `/v1/jobs` |
-| `POST` | `/v1/jobs?capability=<cap>` | `ChatRequest` (+ `key_tier`) | `JobSubmitResponse` (async — `202` + `job_id`). **The way to do chat.** |
-| `GET` | `/v1/jobs/{job_id}` | — | `JobResponse` (poll: `pending`\|`done`\|`error`\|`cancelled`; also `trace_id`, `labels`) |
-| `GET` | `/v1/jobs/{job_id}?wait=<seconds>` | — | same `JobResponse` as the plain poll; long poll: returns as soon as the job is terminal, else the pending state after `wait` s (optional, number ≥ 0, clamped to 25; default 0 = immediate). See "Long-poll job results" |
-| `POST` | `/v1/jobs/wait` | `{"ids": [int \| numeric string, 1..100], "wait": number ≥ 0 (default 25, clamped to 25)}` | `{done, pending, unknown}`: batch long poll, returns as soon as ANY listed job is terminal. See "Long-poll job results" |
+| `POST` | `/v1/jobs?capability=<cap>` | `ChatRequest` (+ `key_tier`) | `JobSubmitResponse` (async — `202` + `job_id`). **The way to do chat.** `capability` defaults to `chat:fast`. |
+| `POST` | `/v1/jobs?queue=<name>` | `ChatRequest` (+ `key_tier`), no `model` | `JobSubmitResponse`. Runs the chat job on a route queue (see "Route queues" below); `capability`, if given, must match the queue |
+| `GET` | `/v1/jobs/{job_id}` | — | `DeepJobResponse` (poll: `pending`\|`done`\|`error`\|`cancelled`; also `trace_id`, `labels`) |
+| `GET` | `/v1/jobs/{job_id}?wait=<seconds>` | — | same `DeepJobResponse` as the plain poll; long poll: returns as soon as the job is terminal, else the pending state after `wait` s (optional, number ≥ 0, clamped to 25; default 0 = immediate). See "Long-poll job results" |
+| `POST` | `/v1/jobs/wait` | `{"ids": [int \| numeric string, 1..100], "wait": number ≥ 0 (default 25, clamped to 25)}` | `{done, pending, unknown, deferred}`: batch long poll, returns as soon as ANY listed job is terminal. See "Long-poll job results" |
 | `POST` | `/v1/jobs/{job_id}/cancel` | — | `{job_id, state, status}` — `state` is `cancelled`, `cancel_requested` or `already_terminal`; `404` for another project's job. See "Cancel" below |
 | `POST` | `/v1/jobs/cancel` | `{"trace_id": …}` **or** `{"labels": {…}}` | `{cancelled: [ids], cancel_requested: [ids], already_terminal: n}` — bulk cancel of this project's in-flight jobs |
 | `POST` | `/v1/jobs/{job_id}/tool-results` | `{call_id, success, content, terminal?}` (`terminal: true` requires `success: true` and a tool the job named in `terminal_tools`: the job then ends `done` with empty text instead of another model turn) | `202` with `{accepted: bool}` for the authenticated project's pending Codex subscription tool call; an accepted result is always delivered, while a call past its deadline (`AGENT_TOOL_WAIT_S`: 90 s in production, code default 300 s) without a result, or a still-waiting call withdrawn after lease loss, gets `409`; see [subscription tool loop](subscription-tool-loop.md) |
 | `POST` | `/v1/deep` | `DeepRequest` | `DeepSubmitResponse` — **alias** for `/v1/jobs?capability=chat:deep` (backward-compat); same image checks as `/v1/jobs` |
 | `POST` | `/v1/transcribe/jobs` | multipart `file` (+ `?key_tier=`) | `JobSubmitResponse` (async — `202` + `job_id`, poll `GET /v1/jobs/{id}`) |
-| `GET` | `/v1/deep/{job_id}` | — | `JobResponse` — alias for `/v1/jobs/{job_id}`; same agent re-authorization on every read |
+| `GET` | `/v1/deep/{job_id}` | — | `DeepJobResponse` — alias for `/v1/jobs/{job_id}`; same agent re-authorization on every read |
 | `POST`/`GET` | `/v1/agent/runs`, `/v1/agent/runs/{id}`, `/v1/agent/runs/{id}/events`, `/v1/agent/runs/{id}/cancel` | `AgentRunRequest` | Owner-only agent runs require `llm:agent` and the effective project gate/policy. Legacy mode uses `AGENT_ALLOWED_PROJECT_IDS` OR dashboard enable, with dashboard model/account policy overriding `AGENT_PROJECT_POLICY` when nonempty. Converted `accounts-v1` projects use only dashboard enable and provider-qualified account selection, admitting that provider's catalog candidates without env fallback. The request still uses a bare `account_id` with its capability. All projects fail closed before the first snapshot load. Reads re-check the effective policy against the stored model/account/capability (403 `agent_policy_missing`, `model_not_allowed`, `account_not_allowed`). See [agent-runs.md](agent-runs.md#legal--scope-note). |
 | `GET` | `/v1/agent/executor/capacity?capability=` | - | `ExecutorCapacity`: free slots of the agent-executor profile for one capability. `AgentRunRequest` also takes `profile` (`ephemeral` default, or `agent-executor`) and `project_key`; see [agent-runs.md](agent-runs.md#profile-agent-executor). |
 | `POST` | `/v1/embed?provider=<p>` | `EmbedRequest` | `EmbedResponse` (**sync — stays sync**, see below) |
@@ -89,6 +111,7 @@ adaptive cooldowns), so a CDN/browser must never cache a snapshot.
 | `POST` | `/v1/decisions` | `DecisionRequest` | `DecisionResponse` (**sync**, typed choice — see below) |
 | `POST` | `/v1/speech` | `SpeechRequest` (+ `key_tier`) | `SpeechResponse` (**sync**, text → WAV audio as base64 — see below) |
 | `POST` | `/v1/speech/stream` | `SpeechRequest` (+ `key_tier`) | raw PCM `audio/l16;rate=24000;channels=1` in chunks as generated (**streamed**, `X-Audio-Rate: 24000` — see below) |
+| `POST` | `/v1/voice/reply` | `VoiceReplyRequest` | `VoiceReplyResponse` (**sync**, one short spoken reply for a live call; paid gemini only, hard timeout — see below) |
 | `POST` | `/v1/video/jobs` | `VideoJobRequest` (+ `key_tier`) | `JobSubmitResponse` (**async** — `202` + `job_id`, poll `GET /v1/jobs/{id}`; clip as `video_base64`, see below) |
 | `POST` | `/v1/images/jobs` | `ImageJobRequest` (+ `key_tier`) | `202` `{job_id, status: "pending", poll_url, poll_after_s: 5, trace_id, labels}` (**async** — poll `GET /v1/jobs/{id}`; image as `image_base64`, see `/v1/images/jobs` below) |
 | `WebSocket` | `/v1/live` | `LiveStart` + audio/text frames | streaming audio + transcript — see below |
@@ -97,7 +120,9 @@ adaptive cooldowns), so a CDN/browser must never cache a snapshot.
 
 For a subscription job, `requested_model` is the exact route pin from the
 request. Older jobs without a request pin retain `requested_model: null` in
-their poll response. `model_served` is filled only by response-level evidence (an API response message) and
+their poll response. After a [quota failover](agent-runs.md#quota-failover) `requested_model` stays the
+client's original pin, while `evidence.model_requested`, `account_id` and the provider show the new route.
+`model_served` is filled only by response-level evidence (an API response message) and
 otherwise stays `null` (weaker evidence appears only in `evidence`); this
 does not prevent a functional result. `tokens_in`, `tokens_out`,
 `total_tokens`, `cache_read_tokens`, and `reasoning_tokens` contain only counts
@@ -132,7 +157,12 @@ alone is not enough.
 
 `account_id` (additive) names the login that serves a subscription job: `owner` for `codex-sub`, and for
 `claude-sub` the account chosen at submit (for example `claude-2`). It is `null` on other jobs. It does
-not change during the run.
+not change during the run, except a quota failover while the run is still `pending`.
+
+`evidence.failover` is present only on a run moved by quota failover. It holds the from and to
+provider, account and model, `reason` (`quota_wait` | `primary_paused`), `paused_until`, `at`,
+`original_model` (the client's pin) and `hops` (earlier moves, at most 2). See
+[agent-runs.md](agent-runs.md#quota-failover).
 
 ### Agent run billing attestation (`GET /v1/agent/runs/{id}`)
 
@@ -183,7 +213,9 @@ so voice notes never accumulate in the database or the nightly backup. The 25 MB
 Whisper ceiling is enforced before queueing; transport limits are under
 "Request body limits" below.
 
-A transcription job runs under a finish-by budget: it stops starting new attempts once 18 minutes of its wall budget is spent (the same gate as chat, below the 25-minute stale-job window) and fails with `502 TranscribeFailed`. A stale reclaim therefore cannot re-run the paid call and book it twice.
+A transcription job runs under a finish-by budget: it stops starting new attempts once 18 minutes of its wall budget is spent (the same gate as chat, below the 25-minute stale-job window) and fails with `502 TranscribeFailed`. A stale reclaim therefore cannot re-run the paid call and book it twice. If the worker itself dies mid-job (or a graceful shutdown interrupts a paid call), the reclaim or the shutdown release re-queues it only while `worker_deaths` is below 2 (`_TRANSCRIPTION_MAX_WORKER_DEATHS`); failed attempts keep the usual limit.
+
+A spent project/global cap moves the job to free-tier keys. When none can serve at all (or `key_tier=paid`, which never falls back to free), the job ends at once with `error`, the budget cap message and the throttled `budget:{project_id}` owner alert. While a free key exists but is cooling or out of quota, the job is retried; its last retry ends the same way.
 
 #### Recover a keyed asynchronous transcription
 
@@ -199,7 +231,8 @@ is shared with other queued routes in that project.
 
 For a keyed submission, `admit_keyed_request` records the request allowance
 in the same transaction as the winning job insertion. A competing duplicate
-does not spend a second allowance. Replays return the original result or
+does not spend a second allowance. A submit refused by the cap leaves no job
+behind. Replays return the original result or
 status, not a new provider run.
 
 Keyed 202 returns `job_id` and a typed `poll_url`. Read the same ID with
@@ -242,7 +275,7 @@ Before pushing, run `bash scripts/docs_gate.sh` with a fresh `origin/master` (`-
 ### Capabilities (for `/v1/jobs`)
 
 `chat:fast`, `chat:smart`, `chat:sales`, `chat:code`, `chat:edit`,
-`chat:deep`, `prefilter`, `structured`, `translate`, `vision`. (`transcription`
+`chat:deep`, `chat:batch`, `prefilter`, `structured`, `translate`, `vision`. (`transcription`
 goes through `/v1/transcribe/jobs`, `embedding` through `/v1/embed`, `decision`
 through `/v1/decisions`, `speech` through `/v1/speech`, `video` through `/v1/video/jobs`.)
 
@@ -267,6 +300,8 @@ entirely (`provider="cache"` in the response). TTL is per-capability:
 24h for `translate` (a phrase's translation is stable), 10 min for
 `prefilter` (kept short so a prompt/threshold change rolls through
 quickly). Chat capabilities are never cached.
+
+`chat:batch` (2026-12-18, mass text analytics, first client SIM) is text only. `POST /v1/jobs?capability=chat:batch` answers `400` for client `tools` or `tool_choice`, for tool history, for any non-text content part (images, video, files, audio) and for a subscription `model` pin (`omit model; this capability chooses the subscription itself`). Priority is always `batch` (the submit check is `text_only_problem` in `providers/job_contract.py`). `response_format` `json_object` and `json_schema` are accepted: gemini gets it natively; a subscription answer gets it embedded in the prompt and is validated as for any subscription job. Free-tier gemini keys are tried before the paid key, under the project's `$` cap. The job's `result_meta` keeps `key_tier` (tier of the key that answered) and `routing` (subscriptions tried, last failure, skip reasons; `null` when none) for the dashboard request drawer; they are not fields of the poll response. Details: [routing.md](routing.md#subscription-first-chat-lanes-2026-11-26).
 
 ### Request bounds (2026-07-16)
 
@@ -319,7 +354,7 @@ below). Pass
 images as base64 data URLs — anthropic was removed from the vision chain because
 it 400s on fetch-gated image URLs.
 
-A completed chat `JobResponse` carries `cache_read_tokens` and `cache_write_tokens` from the saved job result
+A completed chat `DeepJobResponse` carries `cache_read_tokens` and `cache_write_tokens` from the saved job result
 (`null` for older jobs without the field; 0 when the provider reported no cache read — see
 [providers.md](providers.md#prompt-caching-2026-07-01-wired-end-to-end-2026-07-02))
 and `request_id` (the `usage_log` row id — match your own logs against the
@@ -372,7 +407,7 @@ per-key cap just moves to the provider's next key. Whisper calls are priced
 per audio-minute (`whisper_cost`; the pre-call reservation uses
 `estimate_transcription_cost`) (`openai/whisper-1` $0.006/min; groq whisper at list) from
 the provider-reported duration, or a bitrate estimate when it is absent. Free
-keys are unchanged: $0, no reservation. Live calls reserve `estimate_live_cost` for the whole session ceiling and book `live_cost` after the call ends.
+keys are unchanged: $0, no reservation. Live calls reserve `estimate_live_cost` for the whole session ceiling and book `live_cost` after the call ends, from the larger of Google-reported usage and a local PCM-byte estimate (see `/v1/live` Constraints). With `CONSERVATIVE_RESERVATIONS` on (the default), the holds for transcription (16 kbps audio assumed), chat and live (system instruction and tool declarations included) are larger; they are described in [budget-reservations.md](budget-reservations.md#conservative-pre-call-holds). Booked cost is unchanged.
 
 **Monthly caps (2026-10-13).** `monthly_cost_cap_usd`, on the project and on its keys, is enforced on every reserving endpoint (`/v1/jobs`, `/v1/embed`, `/v1/transcribe`, `/v1/decisions`) over the current UTC calendar month. It was stored but ignored before. `0` means the same as for the daily cap: free providers only at project level, and that key is excluded at key level. A spent monthly cap returns `monthly budget cap reached — retry after the 1st of next month, 00:00 UTC` (a spent daily cap still returns `daily budget cap reached — retry after 00:00 UTC`). On the monthly text, stop resubmitting until the first day of the next UTC month.
 
@@ -391,6 +426,20 @@ at once as a terminal `error`: `provider <name> rejected the request (HTTP 400):
 for example `provider gemini rejected the request (HTTP 400): The specified schema produces a constraint
 that has too many states for serving`. No key rotation and no requeue happen, so resubmit only after the
 request is changed. Bad keys, throttles, billing, gone models and over-size prompts do not produce this error.
+The provider's message is cleaned before it leaves the broker: URLs, keys, account/project ids, e-mail
+addresses and IP addresses are replaced with `[url]` or `[redacted]`, and the text is cut at 300 characters.
+The same cleaning applies to image and video refusal messages (for example `gemini-image HTTP 400: ...`).
+
+**Provider error text in client responses (sync routes, jobs, `/v1/live`).** On the lanes below, a client does not receive the raw
+provider exception (agent and subscription runs are not covered). A failed provider call is reported as
+`provider <name>: <category> (HTTP <status>), retryable|not retryable, request_id=<id>`, used in the 502 body
+of `/v1/embed`, `/v1/decisions`, `/v1/transcribe` and `/v1/speech` (after the route prefix such as `embed failed: `),
+in the `/v1/live` error frame, and in the text of a job `error` (for example `run failed: ...`). `(HTTP <status>)`
+and `request_id` appear only when known. Categories: `timeout` (retryable), `rate_limited` (retryable),
+`provider_auth_error` (retryable; a broker key problem, not the caller's), `provider_error` (retryable),
+`request_too_large` (not retryable), `model_unavailable` (not retryable), `request_rejected` (not retryable).
+Route prefixes, response shapes, status codes and budget-cap messages are unchanged. `/v1/speech/stream` is unchanged.
+The full provider text stays in the server log; attempt warnings there carry the `request_id`.
 
 **json_schema limits on Gemini.** Gemini serves a `json_schema` only within its state limits, and a 400
 "too many states for serving" means the schema is too complex. Keep the schema simple: avoid a large
@@ -404,19 +453,28 @@ body) submitted within **30 minutes** while the prior job is still
 `pending` or `running` returns the SAME `job_id` — the client's resubmit
 storm collapses onto one job it just keeps polling. A `done`/`error`/`cancelled` job
 never dedups: after a failure a resubmit legitimately means "retry".
-Best-effort, not a uniqueness constraint (two truly simultaneous identical
-submits can still both insert). Client contract: resubmitting is harmless —
+On PostgreSQL the plain (keyless) dedup is atomic: two truly simultaneous identical submits get
+the same `job_id` and only one row is inserted. The insert transaction takes a transaction-level
+advisory lock on the payload hash, looks again, and only then inserts. A joined duplicate spends no
+request-cap unit and does not wake the dispatcher. Subscription pins (`claude-sub/...`, `codex-sub/...`)
+use a row lock on the project row and are atomic as well. Client contract: resubmitting is harmless —
 you'll get back the in-flight `job_id`; just poll it. A request that carries an
-`Idempotency-Key` (below) opts OUT of this dedup.
+`Idempotency-Key` (below) opts OUT of this dedup; with a key, one job per (project, key) is guaranteed by the unique index.
+For subscription pins (`claude-sub/…`, `codex-sub/…`) the dedup compares the client's request, not the
+account the broker picks: an identical resubmit within the window returns the in-flight `job_id` whatever
+account the broker would choose now, including a job parked waiting for quota on its account. A keyless
+submit can also return an identical job that was submitted with an `Idempotency-Key`.
+Keyless subscription jobs stored before this change carry a hash that included the account the broker picked.
+When the new comparison finds no in-flight job, the broker also rebuilds that old hash with each in-flight job's own account and returns the matching `job_id`, so a request accepted before the deploy and resubmitted after it does not run a second time (within the usual 30-minute in-flight window). This fallback is permanent, not a temporary rollout switch, and it applies only to keyless subscription pins.
 
 #### Subscription-first projects (2026-11-26)
 
-For a project the owner listed in `SUBSCRIPTION_PRIMARY`, a chat job on an allowed lane (`chat:fast`, `chat:smart`, `chat:sales`, `chat:code`, `chat:edit`, `structured`, `prefilter`, `translate`) may be answered first by a `codex-sub/&` subscription model. The client changes nothing: the same `POST /v1/jobs`, the same `job_id` and the same poll loop.
+For a project the owner listed in `SUBSCRIPTION_PRIMARY`, a chat job on an allowed lane (`chat:fast`, `chat:smart`, `chat:sales`, `chat:code`, `chat:edit`, `structured`, `prefilter`, `translate`, `chat:batch`) may be answered first by a subscription model (`codex-sub/&` or `claude-sub/&`; the first listed model that can serve now takes the job, and a failed one is not tried again). The client changes nothing: the same `POST /v1/jobs`, the same `job_id` and the same poll loop.
 
 - A subscription answer finishes the job as `done`, and the poll shows the subscription evidence as for any subscription job. It is not billed per token and does not count against the project's `$` cap.
 - The poll result has the same response shape as any chat job.
 - `max_tokens` and `temperature` are not applied on the subscription leg, because the CLI cannot set them. A client that needs exact values on every call should not rely on this lane.
-- If the subscription fails, the same `job_id` is answered later by the normal API walk. Keep polling: the job does not fail because of the subscription error. A subscription-first run that no codex worker slot claims within 20 s (`queue_timeout_s`, the default; lane full or worker down) is timed out, and the answer comes from the API walk within about 20-30 s with the default 20 s (`queue_timeout_s` plus up to ~10 s of sweep and dispatcher delay). A project's share of the codex lane is capped too (`max_concurrent`, default 2): when that share is full, the job goes straight to the API walk without queueing.
+- If the subscription fails, the same `job_id` is answered later by the normal API walk. Keep polling: the job does not fail because of the subscription error. A subscription-first run that no codex worker slot claims within 20 s (`queue_timeout_s`, the default; lane full or worker down) is timed out, and the answer comes from the API walk within about 20-30 s with the default 20 s (`queue_timeout_s` plus up to ~10 s of sweep and dispatcher delay). A project's share of the codex lane is capped too (`max_concurrent`, default 2): when that share is full, the job goes straight to the API walk without queueing. The same happens when the subscription account is known to be logged out or paused on quota (see [routing.md](routing.md#subscription-first-chat-lanes-2026-11-26)); the job is still answered, from the API walk.
 - A request that sets `key_tier` explicitly, or pins an API `model`, keeps its API path and is never sent to the subscription. Tool requests, client tool history and image input on a model without vision also stay on the API path.
 
 #### Priority (migration 023)
@@ -465,7 +523,8 @@ The canonical payload is the stored request: `model`, capability, `messages`, `m
 headers and timestamps are excluded, so re-sending with another trace id is still a replay (the stored job
 keeps its original trace). Two simultaneous submits with one key race on the unique index; the loser gets
 the winner's job (`200` replay) or the `409`. For subscription pins (`claude-sub/…`, `codex-sub/…`) the
-payload compared is the client's request, so the account the broker picks never causes a `409`.
+payload compared is the client's request, so the account the broker picks never causes a `409` (the keyless
+in-flight dedup compares it the same way, see the in-flight dedup paragraph above).
 Equivalent requests hash equally: omitted fields and their explicit defaults (`max_tokens`, `temperature`, `model: null`)
 and `null`-valued message keys (`tool_calls: null`) are the same payload. A known key is answered right after the
 scope and project checks, **before** pin validation and the subscription availability/verification checks, so a
@@ -526,13 +585,33 @@ lacks `llm:agent`. No new scope or key is needed — the ordinary `X-Project-Key
 | `subscription_disabled` | the provider account's organisation disabled subscription access (owner action needed) |
 | `auth_refresh_failed` | the CLI could not refresh its login token (transient; retry) |
 | `quota_exhausted` | usage limit hit and the reset is past the job's deadline |
+| `project_disabled` | the project is inactive or missing; a pending subscription-first run ends here instead of going back to the API walk |
 | `tool_call_expired` | no tool result arrived within `AGENT_TOOL_WAIT_S` |
 | `tool_not_called` | `tool_choice` required a tool, the model answered without one (after the reminders) |
 | `worker_restarted` | the worker died mid-run (found stale after wall timeout + grace) |
 | `capacity_busy` | the run could not start (session / auth-gate lease) after its requeue cap |
+| `project_disabled` | the project was deactivated or deleted after the submit, before any provider call was sent (see below) |
+| `sent_call_not_retried` | the project was disabled after a provider call went out and that call failed (or the worker died mid-run): it may be billed; not retried, request unit kept (`SENT_CALL_NOT_RETRIED`) |
 | `cancelled` | cancelled by the client |
 | `internal_error` | an unclassified failure |
 | any other | the run's own error class as is, e.g. `cli_error`, `route_disabled`, `model_unavailable`, `invalid_json`, `client_tool_protocol` |
+
+**Queued jobs of a disabled project (2026-12-14).** A queued job of a project with `is_active` false, or of a deleted project, no longer executes. Request auth
+checks the flag only at submit; the job dispatcher checks it at claim (chat and the other lanes, transcription,
+image, video, speech, Vivix, requeued jobs and the subscription-first handoff), before every provider attempt
+of a queued job, and the agent executor checks it before the CLI starts. Synchronous routes are unchanged.
+
+A job stopped before any provider call ends `status: "error"` with `error: "project_disabled"` and
+`error_code: "project_disabled"`. An agent run ends with `project_disabled: ...` from a `run.failed` event. A
+failed subscription-first run is reverted to the API walk as before, and the dispatcher then ends it
+`project_disabled`; a run refused with `project_disabled` is not reverted.
+
+A call already in flight at a provider is **not** interrupted: its answer is delivered and booked. A sent call
+that fails afterwards is not retried and ends `sent_call_not_retried`. Sent video and speech jobs keep their
+reconciliation states, and a sent Vivix job ends with the error text `Vivix submission requires reconciliation`
+(`VIVIX_UNRESOLVED`; its `error_code` is `internal_error`) and its hold kept. Holds and the request-cap unit are described in
+[budget-reservations.md](budget-reservations.md#holds-of-a-disabled-projects-queued-job) and under the lifetime
+request cap above.
 
 `poll_after_s` is the broker's suggested wait before the next poll: 2 only in
 the submit response, then 5 s for a job under 30 s old, 10 s under 2 min, 20 s
@@ -541,13 +620,66 @@ after that (`next_poll_after_s`). A job belongs to exactly one project — polli
 a job whose worker died mid-run sits in `running` past the stale window and is
 re-queued by the next tick (so a deploy delays answers, never drops them), and
 a job with no capacity is re-queued with backoff until it succeeds or gives up
-after the retry cap. The job's **final retry escalates to paid-tier keys only**
+after the retry cap. A dead-worker reclaim, or a graceful shutdown that interrupts a paid call, uses a per-capability
+cap (`worker_deaths`): 2 for video, image and transcription, 8 for the rest (see architecture.md, Resilience).
+The job's **final retry escalates to paid-tier keys only**
 (`paid_only`, 2026-07-16) — the last attempt may be billed even when free
 capacity would eventually recover, so a job never dies while a paid key has
 budget. `chat:deep` is **async-only** (nemotron runs minutes);
 `POST /v1/chat` returns `410 Gone` for every capability. `POST /v1/deep` +
 `GET /v1/deep/{job_id}` remain as backward-compatible aliases of the generic
 endpoints.
+
+**Route queues: `queue=<name>` and `route` (2026-12-18).** `POST /v1/jobs?queue=<name>` runs a
+chat job on a named route queue instead of `capability=`. The queue fixes the lane and the models:
+
+- `capability`, if also given, must equal the queue's capability, else `400`.
+- A body `model` with `queue` is `400` (the queue chooses the models).
+- An unknown queue is `404`. `owner_project_id` is stored for the console (B2) and is not enforced in B1: any project with the lane's scope may submit to any queue. With `ROUTE_QUEUES_ENABLED=false` (the default until the owner turns it on), `queue=` answers `503`, and capability calls keep their built-in route.
+- A queue has 1..6 steps (`steps` JSONB; see [routing.md](routing.md#route-queues-2026-12-18)). A step may be a subscription step (`codex-sub` or `claude-sub` with its own `model`), placed anywhere among API steps. The dispatcher respects the saved order. A failed subscription resumes at the following step under the same deadline. Different models or tiers of one provider may occupy consecutive positions.
+- Both refusals happen **before any job exists**: no job id is created. The body keeps FastAPI's `detail` and adds `error`:
+
+  ```
+  404 {"detail": "unknown route queue 'x'", "error": {"type": "queue_absent", "stage": "before_job"}}
+  503 {"detail": "route queues are switched off", "error": {"type": "queues_off", "stage": "before_job"}}
+  ```
+
+  Only `queue_absent` and `queues_off` mean "no route queue here": a client may retry once on its old `capability=` route. Every other refusal (`400` model with `queue`, capability mismatch, `403`, `429`) is final and must not fall back. The body is built by `QueueRefused` (`routes/queue_refusal.py`), an `HTTPException` that keeps `detail` and adds `error`.
+
+Before switching on a dispatcher, call `GET /v1/queues/{name}/readiness?require_subscription=true`
+with its `X-Project-Key`. The response includes `ready`, `reason`, `queue`, and `version`.
+A positive result requires an active queue, the lane scope and a valid subscription configuration
+for that project. Disabled routing, an inactive queue, a missing required subscription step,
+or absent project and model configuration return `ready: false` with a reason.
+This check reads configuration only. It creates no job, calls no provider, and measures neither
+account quota nor queue load.
+The `queue_readiness` handler returns `QueueReadiness` and uses
+`subscription_chain.route_configured` to check whether at least one subscription step is
+available to the project. A queue with a configured primary can report ready while a reserve
+is disabled or unverified. The dispatcher applies each account's billing gate and skips
+unavailable steps before continuing the queue.
+
+- The queue name is stored in the job request (`request.queue`) and is part of the payload hash
+  for queue jobs only, so capability jobs keep their hashes.
+- The worker reads the queue fresh before the walk and runs the version active now. A retired or unknown queue fails the job (`unknown route queue`). The queue wait counts against `deadline_ms`; with no
+  free slot before the deadline the `route` trace records `queue_busy`.
+
+Poll responses of chat jobs carry a `route` object:
+
+```
+"route": {"queue": "chat-smart", "version": 0,
+          "steps": [{"provider": "…", "model": "…", "ms": 812, "outcome": "ok"}],
+          "chosen": {"provider": "…", "model": "…", "key_label": "…", "usage_id": 123}}
+```
+
+`chosen.usage_id` is the `usage_log` row of the answer (absent when nothing answered). The console
+sums queue spend by it. `route` is filled when the job is `done`, and on `error` when a queue deadline failed. `outcome` is
+one of `ok`, `timeout`, `no_key`, `deadline`, `queue_busy`, `skipped:tools|media|json|size|tier|subscription`,
+`EmptyBody`, `InvalidJSON`, or the provider error kind. For capability jobs other than `chat:fast`
+and `chat:smart`, `queue` and `version` are `null`. `chat:fast` and `chat:smart` run on the system
+queues `chat-fast` and `chat-smart` (see [routing.md](routing.md#route-queues-2026-12-18)), so a
+plain `capability=chat:fast` job reports them too. Queues are managed under `/management/queues`
+(see "Owner console route queues" below).
 
 ### Long-poll job results — `GET /v1/jobs/{id}?wait` and `POST /v1/jobs/wait`
 
@@ -561,7 +693,7 @@ its jobs) finishes. Both forms return the same job payloads as the plain poll. W
 - If the job is already terminal (`done` | `error` | `cancelled`) the response returns at once.
 - Otherwise it returns as soon as the job becomes terminal, or with the current pending state
   after `wait` seconds.
-- The body is exactly the plain poll body (`JobResponse`, including `poll_after_s` while pending).
+- The body is exactly the plain poll body (`DeepJobResponse`, including `poll_after_s` while pending).
 - `404` unknown or another project's job; `422` negative `wait`; `429` too many open long polls
   (see caps below).
 
@@ -575,15 +707,24 @@ Body: `{"ids": [123, "124"], "wait": 25}`
 Response `200`:
 
 ```
-{"done":    [ <job payload, exactly as GET /v1/jobs/{id} returns it>, ... ],
- "pending": [ 125, ... ],
- "unknown": [ "999", "abc" ]}
+{"done":     [ <job payload, exactly as GET /v1/jobs/{id} returns it>, ... ],
+ "pending":  [ 125, 126, ... ],
+ "unknown":  [ "999", "abc" ],
+ "deferred": [ 126, ... ]}
 ```
 
-- The call returns as soon as ANY listed job is terminal. All terminal jobs are returned in
-  `done`, in request order. If some are already terminal it returns immediately.
+- The call returns as soon as ANY listed job is terminal. Terminal jobs are returned in `done`,
+  in request order, up to a size budget. If some are already terminal it returns immediately.
 - After `wait` seconds with nothing finished: `done: []` and all of the caller's jobs in `pending`.
-- `pending` is a list of integer ids of the caller's jobs that are not terminal yet.
+- `deferred` (integer ids, always present, usually empty): finished jobs whose results did not fit
+  this response. They are also listed in `pending`.
+- Size budget: one response carries at most 16 MiB of stored results (result text/base64, stored
+  result metadata, produced files as base64; approximate). The constant is `MAX_RESPONSE_BYTES`
+  and is not configurable. Finished jobs that do not fit are put in `deferred`, not in `done`.
+  The budget goes to the longest-finished job first. That job is always delivered even if it alone
+  exceeds 16 MiB, so every call makes progress.
+- `pending` is a list of integer ids of the caller's jobs not delivered in `done`: jobs that are not
+  terminal yet, plus `deferred` jobs.
 - `unknown` lists ids that are not this project's pollable jobs: another project's, pruned,
   malformed, typed speech jobs and keyed transcription jobs (they have their own poll routes), and
   agent jobs the project may no longer read. They never fail the whole batch, and the broker
@@ -598,6 +739,11 @@ both forms answer `429` with `Retry-After: 2`. Plain polls are never limited by 
 **Client guidance.** Run one waiter per process that calls `POST /v1/jobs/wait` with all of its
 outstanding ids and `wait=25` in a loop. This replaces per-job 1–2 s polling. The `poll_after_s`
 of submit responses still applies to plain `GET /v1/jobs/{id}` polling.
+
+Remove ids delivered in `done` from the outstanding list before the next call. A `deferred` job
+then arrives on a following call, which returns immediately. Alternatively, fetch it with
+`GET /v1/jobs/{id}`, which is not limited by the budget. A client that keeps re-sending already
+delivered ids may never receive the deferred ones.
 
 How the wake-up works (in-process waiters, Redis channel, sweep) is described in
 [architecture.md](architecture.md#long-poll-waiters-servicesjob_waitpy).
@@ -765,11 +911,42 @@ cost_usd, latency_ms, key_label, request_id}`. `mime_type` is `audio/wav` (24 kH
 live 2026-11-11); `audio_s` is the duration in seconds.
 
 - **`key_tier`** (optional): `auto` or `paid`; `free` is `422` because speech runs on paid keys only. See [Key tier](#key-tier-2026-11-21). `/v1/speech/jobs` takes the same field.
-- **Paid keys only.** The lane rotates gemini keys with `tier='paid'` and scope `llm:speech` (`run_speech`). A free key is never picked.
+- **Paid keys only.** The default lane rotates Gemini keys with `tier='paid'` and scope `llm:speech` (`run_speech`). A free key is never picked.
 - **Caps apply.** The reservation goes through `run_attempt` like the other lanes. A spent project or global daily cap returns `502` with the cap message (not `503`).
 - **Price.** `gemini-3.8-flash-tts`: $0.50 per million text tokens in, $9.00 per million audio tokens out (25 audio tokens per second, about $0.0135 per minute of speech). Google list price through 2026-12-31; it doubles from 2027-01-01. The lite model is $0.50 / $6.00 per million (about $0.009 per minute). See [pricing.md](pricing.md).
+- **No audio.** A `200` reply with no audio (blocked or empty) is a failed attempt. If Google reported `usageMetadata`, that attempt books the reported tokens and their cost (the same price as a successful call); without it, `$0`.
 - **Timeout.** `GEMINI_TTS_TIMEOUT_S` (default 60 s).
+- **Bad key.** Only a 400 whose JSON body has `error.details[].reason` `API_KEY_INVALID` marks the key as bad (expired keys too); the walk then tries the next paid key. Other HTTP 400 responses are not read as a bad key.
 - **Errors.** `403` without `llm:speech`; `422` invalid body or unknown voice; `400` pinned model that does not serve speech; `503` no paid key carries `llm:speech`; `502` every key failed, or a spent cap.
+
+#### ElevenLabs explicit speech
+
+To use ElevenLabs, pin `elevenlabs/eleven_multilingual_v2` on synchronous `POST /v1/speech`
+and supply a voice ID from your ElevenLabs workspace in `voice`. Leave `style` blank for this
+provider. `is_elevenlabs_pin` and `valid_elevenlabs_voice` enforce the provider-specific
+inputs. `speech_pin_providers` allows the explicit model while the default still uses Gemini.
+Streaming and queued speech continue to use Gemini.
+
+```json
+{"text":"Привет", "model":"elevenlabs/eleven_multilingual_v2", "voice":"YOUR_ELEVENLABS_VOICE_ID"}
+```
+
+In Providers, choose `elevenlabs` and enter an ElevenLabs API key. The catalogue supplies
+`default_scope: "llm:speech"` and `default_tier: "paid"`. The selected project also needs
+`llm:speech`. The key test uses the broker's read-only catalog probe and checks access to
+Multilingual v2. An active synthesis request requires the key's text-to-speech permission.
+Account ID is optional in the common form and ElevenLabs does not use it.
+[Authentication and key permissions](https://elevenlabs.io/docs/api-reference/authentication).
+[Models endpoint](https://elevenlabs.io/docs/api-reference/models/list).
+
+`ElevenLabsTtsTransport` uses the vendor's [Create speech API](https://elevenlabs.io/docs/api-reference/text-to-speech/convert)
+and returns 24 kHz mono PCM in the existing WAV response. `character_cost` prices the
+vendor's reported `character-cost` at the [public Multilingual v2 rate](https://elevenlabs.io/pricing/api)
+of $0.08 per thousand characters. The standard paid ledger reserves against a conservative
+UTF-8 byte count. Speech usage records its dollar cost with zero language-model tokens.
+An ambiguous response retains its reservation without sending another synthesis request.
+Known usage is recorded even when the returned audio could not be used.
+[Generation cost headers](https://elevenlabs.io/docs/api-reference/introduction/).
 
 ### `/v1/speech/stream` — streamed text to speech (2026-12-13)
 
@@ -804,7 +981,8 @@ POST /v1/speech/stream
   after it the streaming response's disconnect closes the reader. Either way the synthesis stops: the next part raises
   `StopStream` (`providers/gemini_tts_stream.py`) out of the caller's sink, which closes Google's stream, and
   the one attempt is booked ONCE with what Google already produced (usage from `usageMetadata`, or by the
-  produced audio at 25 audio tokens per second). The parts wait for the caller in a bounded `Relay`
+  produced audio at 25 audio tokens per second). A stream that ends with no audio at all books the usage
+  Google reported, if any, like `/v1/speech`; a stream cut after audio is unchanged. The parts wait for the caller in a bounded `Relay`
   (`routes/speech_stream.py`, `QUEUE_PARTS` = 256, ~18 s of audio): a slow reader slows the synthesis down,
   memory never grows without limit. The end of the synthesis is a flag of its own (`Relay.finish`), not a
   queue item, so a full buffer never swallows it: a slow reader gets every part and then the end.
@@ -819,6 +997,48 @@ POST /v1/speech/stream
   stop the live calls and the other models the key carries. The free tier's per-minute quota still cools the
   whole key. Error texts carry only Google's status, reason, quota id, limit and retry delay
   (`gemini_tts_stream.error_text`), never its message.
+
+### `/v1/voice/reply` — the text of a spoken reply in a live call (2026-12-13)
+
+**Off by default: `VOICE_REPLY_ENABLED=false` answers `404 voice reply is not enabled` before anything is
+admitted, reserved or asked.** It is turned on only when SIM's cloned voice in calls is released.
+
+The narrow sync exception to the async chat lane (`services/voice_reply.py`, `routes/voice_reply.py`,
+`providers/gemini_voice_reply.py`). A phone call needs the text of her reply in about half a second:
+through `/v1/jobs` (litellm) `gemini-3.5-flash-lite` took 1.0-1.65 s on a 30k-char call system, the raw
+`generateContent` with the least thinking the model accepts (`thinking_level`: `minimal` up to 3.6, `low`
+from 3.7) 0.45-0.73 s (measured 2026-12-13).
+
+```json
+POST /v1/voice/reply
+{"system": "<persona + call rules>", "turns": [{"role": "user", "text": "Привет! Как дела?"}],
+ "model": "gemini-3.5-flash-lite", "max_tokens": 200, "workflow": "sim-call-reply"}
+```
+
+- **Body (`VoiceReplyRequest`):** `system` 1-60 000 chars; `turns` 1-60 of `{role: user|model, text}`
+  (`text` ≤ 2 000 chars); `model` a gemini chat model (`gemini-3.5-flash-lite` by default; another provider's
+  model is `400`); `max_tokens` 16-400 (default 200); `workflow`.
+- **Answer (`VoiceReplyResponse`):** `{text, model, tokens_in, tokens_out, cost_usd, latency_ms, request_id}`;
+  `text` without thought parts.
+- **Keys and money:** PAID gemini keys with scope `llm:chat` only, one attempt per key through
+  `services/attempt.py` (reservation, caps, usage row, key penalties as on every lane), no other provider,
+  `VOICE_REPLY_TIMEOUT_S` = 4 s per attempt and `VOICE_REPLY_TOTAL_S` = 5 s for the whole walk (every
+  attempt gets the time left of it, none starts with less than `MIN_ATTEMPT_S` = 0.5 s). Cost:
+  `estimate_llm_cost` on Google's usage (thoughts counted as output).
+- **Hang-up.** The walk runs in its own task, awaited shielded: a request cancelled because the caller hung
+  up (or a shutdown) does not cancel the attempt mid-call — it ends on its own deadline and books what Google
+  answered once, through `services/attempt.py`. The caller leaving is seen two ways: the request is cancelled, or —
+  under a real server, which does not cancel a non-streaming handler — the route's watcher gets the ASGI
+  `http.disconnect` after the body; both set the walk's `gone` event. Each attempt's call checks `gone` and
+  the time left RIGHT BEFORE it asks the provider (after the key pick and the reservation, which may both
+  take time): a caller gone or less than `MIN_ATTEMPT_S` left raises `Abandoned` (a BaseException), so
+  `run_attempt` releases the reservation, books nothing and penalizes no key; the walk ends with the
+  category `client_gone` (`GONE`) or `timeout` (`TIMED_OUT`). A failure of the attempt already in flight
+  is booked once and no other key is tried.
+- **Errors** carry a fixed text only, never Google's: `403` without `llm:chat`; `422` invalid body; `400` a
+  pin gemini does not serve; `503` no paid key for the model now; `502` `voice reply failed: <category>`
+  (`rate_limited`, `budget`, `provider_error`, `timeout`, `client_gone`; `VoiceReplyFailed.reason`). The caller (SIM) answers with
+  the live model's own voice on any failure, so failures are meant to be fast.
 
 ### `/v1/speech/jobs` — queued text to speech
 
@@ -860,7 +1080,8 @@ raw upstream response body to 12 MiB. After the send fence, timeout/uncertain
 outcomes become `unknown`:
 never rotate, auto-resend, or fall back to synchronous speech. No upstream
 receipt is available to fetch a possibly billed reply; conservatively retain
-its hold for accounting. Cancellation after dispatch may still be billed.
+its hold for accounting, unless Google refused it with an HTTP 4xx (see the refusal
+paragraph below). Cancellation after dispatch may still be billed.
 Settlement requires both usage counters and positive audio output tokens,
 even when the returned WAV passes structural checks. Missing or zero output
 usage leaves the outcome unknown and retains the hold.
@@ -870,6 +1091,16 @@ actual cost as an unsuccessful attempt and returns terminal
 Successful bytes and accounting commit together; input is stripped on
 terminalization. Existing synchronous, video and live routes are unchanged.
 
+A Google HTTP refusal of the generate call with status 400, 401, 402, 403, 404, 413, 422
+or 429 is not billed: Google's billing FAQ documents an HTTP 4xx answer as not billed for
+tokens (https://aistudio.google.com/docs/billing), and the TTS models are token-billed. Such an attempt books $0 with that
+`http_status`, settles the hold and gets the ordinary key penalty: 429 cools the key;
+401, 403 and a bad-key 400 mark it dead; a plain 400 or 404 is not penalised. The job
+ends `error` with `speech_request_refused`. There is no retry and no other key. Any
+other status (5xx, 408, 409, 499), redirect, timeout or broken connection keeps the
+hold and ends `unknown`. Jobs already stuck `unknown` are not released by this change;
+the admin resolve endpoint still accepts video only.
+
 Speech admission is disabled by default (`ASYNC_SPEECH_ADMISSION_ENABLED`).
 Enable only after all production queue workers on the same release have the
 speech fence and isolated worker/HTTP/retention checks pass. Turning off
@@ -878,10 +1109,12 @@ binary, disable admission and drain or inspect outstanding speech jobs.
 
 ### `/v1/video/jobs` — prompt → video clip (2026-11-14)
 
-Asynchronous only: `202` with a `job_id` at once, then poll `GET /v1/jobs/{id}`. Gemini Omni Flash
-(`gemini/gemini-omni-1.2-flash`) through the raw Interactions endpoint. Submit is `video_submit`
-(`routes/proxy.py`); the job runs `run_video` (`services/video_service.py`). Chain: `gemini` only
-(`chains.CAPABILITY_CHAINS["video"]`). Scope `llm:video`. Veo is no longer served on the Gemini API;
+Asynchronous only: `202` with a `job_id` at once, then poll `GET /v1/jobs/{id}`. Submit is `video_submit`
+(`routes/proxy.py`); the job runs `run_video` (`services/video_service.py`). Chain: `gemini`, `heygen`
+(`chains.CAPABILITY_CHAINS["video"]`). The request's `provider` picks one of them; there is no fallback
+between them. The default is `gemini`: Gemini Omni Flash (`gemini/gemini-omni-1.2-flash`) through the raw
+Interactions endpoint. `heygen` also needs the `llm:video:heygen` project scope and an `Idempotency-Key`,
+see [heygen-video.md](heygen-video.md). Scope `llm:video`. Veo is no longer served on the Gemini API;
 see [history/provider-choices.md](history/provider-choices.md).
 
 ```json
@@ -891,12 +1124,13 @@ POST /v1/video/jobs
 ```
 
 Body (`VideoJobRequest`):
+- `provider`: `gemini` (default) or `heygen`.
 - `prompt` (required): 1–4000 characters, not blank.
 - `duration_s`: whole seconds, 3–15; default `5`.
-- `aspect_ratio`: `9:16` (default) or `16:9`.
-- `resolution`: `720p` (default) or `360p`. 360p costs about a third of 720p.
+- `aspect_ratio`: `9:16` (default) or `16:9`; HeyGen also takes `1:1`.
+- `resolution`: gemini `720p` (default) or `360p` (360p costs about a third of 720p); HeyGen `768p` (default) or `480p`, with a duration of at least 5 s.
 - `image_base64` (optional): a reference image (first frame / subject), at most 4 MB decoded. `reference_image()` decodes and validates it; invalid base64, empty or oversize is `400`. `image_mime`: `image/jpeg` (default), `image/png` or `image/webp`.
-- `model` (optional): a pin, as for the other lanes. Only `gemini/gemini-omni-1.2-flash` serves video; a pin to a model that does not is `400`.
+- `model` (optional): a pin, as for the other lanes. It must be a video model of the chosen provider (`gemini/gemini-omni-1.2-flash` or `heygen/heygen-video-1`); any other pin is `400`.
 - `workflow` (optional): the usual tag.
 
 - `key_tier` (optional): `auto` (default) or `paid`; `free` is `422` because video runs on paid keys only. See [Key tier](#key-tier-2026-11-21).
@@ -914,15 +1148,80 @@ the separate durable Vivix branch returns a settled `video_url` and
 `billing_status`, not `video_base64`; unknown billing stays null while pending.
 See [Vivix integration and remaining gates](vivix.md).
 
-- **Paid keys only.** `run_video` rotates gemini keys with `tier='paid'` and scope `llm:video`; a free key is never picked. With no such key the job is requeued like any job with no capacity.
+- **Paid keys only.** `run_video` rotates the chosen provider's keys with `tier='paid'` and scope `llm:video`; a free key is never picked. With no such key the job is requeued like any job with no capacity.
 - **Caps apply.** The reservation is `estimate_video_cost`, through `run_attempt`. A spent project or global cap ends the job with the normal budget message.
-- **Retries.** `VideoRejected` (HTTP 400, a blocked prompt, or an answer with no clip) ends the job in `error` at once: no other key, no retry. `VideoFailed` (every key failed) is retried at most `VIDEO_MAX_RETRIES` (2) times instead of the usual eight, because every finished generation is billed.
+- **Retries.** `VideoFailed` (every key failed) is retried at most `VIDEO_MAX_RETRIES` (2) times instead of the usual eight, because every finished generation is billed. A worker that dies mid-render is reclaimed at most 2 times (`worker_deaths`). A create with an unknown outcome, and any error after an accepted create, is never resubmitted automatically; see Rejected video below.
+- **Rejected video.** A create that Google answers directly with HTTP 400, 401, 402, 403, 404, 413, 422 or 429 is documented as unbilled, so the job books $0 and releases its hold. The ordinary key penalty applies (429 cools the key, 401/403 marks it dead, 400 is not penalised unless it is a bad-key error), and the dispatch fence is lifted so the job may POST again. A 400 ends the job in `error` at once (`gemini-video HTTP 400`): no other key, no retry. The other statuses try the next paid key; if all fail, the job is retried at most `VIDEO_MAX_RETRIES` (2) times.
+  - A create answered with 5xx, 408, 409, 499, any other status, a redirected refusal, a timeout or a broken connection has an unknown outcome. The hold stays, the key is not penalised, and no other key or new POST is tried. The job ends in `error` with `media outcome unknown; automatic resubmit prohibited` until reconciliation.
+  - Any HTTP error on a poll or download after an accepted create (any status, including 4xx), and a 200 answer with no clip (for example a blocked prompt) when a receipt id was stored, keep the hold and apply no key penalty. The job is re-checked with GET only, at most 2 times, then parked as `reconciliation_required`.
 - **Timeout.** One ceiling, `GEMINI_VIDEO_TIMEOUT_S` (default 420 s), covers the create call, polling of a still-running interaction, the wait for the hosted file to become `ACTIVE`, and the MP4 download. Poll interval: `GEMINI_VIDEO_POLL_S` (default 5 s). Running out of time raises a plain `RuntimeError`, not `TimeoutError`, so the paid key (shared with speech and live) is not cooled.
 - **Output.** Clips always carry a native audio track (the API has no switch for it) and Google's invisible SynthID watermark.
 - **Price.** About $0.12 for a 5 s 360p clip, about $0.35 for a 5 s 720p clip. See [pricing.md](pricing.md).
 - **Errors.** `403` without `llm:video`; `422` invalid body; `400` bad image or a pinned model that does not serve video. Generation failures show on the job, not at submit.
 
 Optional headers: `Idempotency-Key` (1–128 characters of `[A-Za-z0-9._:-]`, else `400`). Same key with the same payload returns the same job with `202` and `Idempotent-Replay: true`, with no new render and no request-cap unit spent. Same key with another payload is `409 idempotency_key_conflict` with `existing_job_id`. A failed job stays under its key: retry with a new key to render again.
+
+#### Named video queues
+
+A caller with `llm:video` can send a clip to an active named queue at
+`POST /v1/video/jobs?queue=video.generate`. Send `confirm_paid_generation: true`
+for that individual clip, with an `Idempotency-Key` unique to the confirmation.
+Omit `model`. Standard prompt requests select the first Gemini step. A
+`NamedVivixRequest` uses `provider=vivix` with typed `inputs` and selects the first
+compatible World or Avatar step in saved order. Input schemas cannot be converted
+implicitly. A mismatched queue returns 422. Model selection finishes before
+authorization and billing. No other step is tried after a send or uncertain outcome.
+Vivix remains disabled (503) until account, quote, media and receipt checks are active.
+The endpoint keeps the same `202` response and `GET /v1/jobs/{id}` polling.
+Its poll response adds `route.queue` and `route.version` from admission, and
+`route.chosen` with the executed model and usage ID after a finished clip
+(`video_route_meta`).
+
+The step and version are fixed when the job is admitted. If the caller loses
+the response, resend the same request and key, even if the queue has since
+changed. The broker compares the request through `keyed_payload_hash`. A replay
+cannot create another job or spend another request-cap unit. A different clip
+under the same key returns `409`. An unknown or inactive queue
+returns `404` for new work. If named queues are disabled, new work returns
+`503`. The existing project/key/global spend caps, billable dispatch fence,
+and individual provider reconciliation apply to every named clip.
+
+A named queue is managed with the ordinary queue endpoints. For example,
+send this draft to `POST /management/queues/video.generate/versions`:
+
+```json
+{
+  "kind": "request_type",
+  "capability": "video",
+  "steps": [{
+    "provider": "gemini",
+    "model": "gemini/gemini-omni-1.2-flash",
+    "tier": "paid",
+    "timeout_ms": 420000
+  }],
+  "deadline_ms": 420000
+}
+```
+
+Call `POST /management/queues/video.generate/versions/{version}/check` for a
+cost-free static check (`ok: true, live: false`). The ordinary
+`POST /management/queues/video.generate/versions/{version}/activate` makes
+that version available, and `GET /v1/queues/video.generate/readiness` checks
+the active configuration with the video project key. These calls enqueue no
+clips and contact no video provider.
+
+A video queue accepts up to six distinct models with paid tier, explicit pins
+and the sum of their timeouts within the queue deadline. The model catalogue
+marks configurable models with `video_queue_eligible` and runtime support with
+`video_queue_active`. An inactive Vivix entry in `VIVIX_VIDEO_IDS` can be configured
+but does not authorize spending or enable ordinary model pins. The Vivix timeout
+bounds the initial submission window. The paid Gemini step
+timeout, bounded by the configured Gemini video ceiling and queue deadline,
+covers the initial provider walk. Recovery of a known billable receipt uses the
+existing GET-only reconciliation and its own timeout. Queue-specific budget,
+concurrency, JSON, and data-policy overrides are unsupported and fail validation.
+The video endpoint accepts the typed clip request. Chat requests to `/v1/jobs`
+continue to use the chat queues.
 
 ### `/v1/images/jobs` — prompt → image (2026-11-21)
 
@@ -952,9 +1251,10 @@ Poll `GET /v1/jobs/{id}`. A finished image job has `text: null` and carries `ima
 
 - **Paid keys only.** `run_image` rotates gemini keys with `tier='paid'` that hold scope `llm:image`. The key and the project both need the scope. A free key is never picked. With no such key the job is requeued like any job with no capacity.
 - **Caps apply.** The spend goes through the usual reservation (`estimate_image_cost`) and is booked with `image_cost` after the call. A spent project or global cap ends the job with the normal budget message. On Nano Banana 3, the broker reserves estimated spend including headroom for extra output; the Google endpoint does not accept a caller-set `maxOutputTokens` for this model. If candidate usage is missing but an image was returned, the broker counts the preset's output tokens (1,120 at 1K; 1,680 at 2K) plus any reported thinking tokens.
-- **Refusals and retries.** `ImageRejected` (HTTP 400, a prompt blocked through `promptFeedback.blockReason`, or a reply with no image) ends the job in `error` at once, with no other key and no retry. Other failures are retried at most `IMAGE_MAX_RETRIES` (2) times (`job_queue._max_retries_for`, the same cap as video), because every finished image is billed. `ImageFailed` is the outcome when every key failed.
-- **No media fence.** The generation is one synchronous Google call with no remote job id to resume. A worker that dies after Google has answered runs the call again and pays for one more image; the retry cap bounds that.
-- **Timeout.** `GEMINI_IMAGE_TIMEOUT_S` (default 180 s). Running out of time raises a plain `RuntimeError`, not `TimeoutError`, so the paid key is not cooled.
+- **Refusals and retries.** `ImageRejected` (HTTP 400, a prompt blocked through `promptFeedback.blockReason`, or a reply with no image) ends the job in `error` at once, with no other key and no retry. A `200` reply with no image that reports `usageMetadata` books the tokens Google counted (same prices as a returned image); the size-table fallback is not used for it, and without reported tokens it books `$0`. A bad or expired key is also HTTP 400 at Google. It is an auth failure only when the JSON body's `error.details[].reason` is `API_KEY_INVALID` (Google sends it for expired keys too); then a plain error is raised, the key is marked dead (`auth`) and the job tries the next paid key. Any other 400, including a non-JSON body or free text such as "API key expired", stays `ImageRejected`. Other failures are retried at most `IMAGE_MAX_RETRIES` (2) times (`job_queue._max_retries_for`, the same cap as video), because every finished image is billed. `ImageFailed` is the outcome when every key failed. A paid call that times out (`ImagePaidTimeout`, a plain `Exception`, not an `ImageFailed`) is never re-run and no other key is tried: the render may still be billed, so the job ends in `error` with `IMAGE_UNKNOWN` (see Unknown outcome below). Other errors, a 429, an auth failure or a timeout on a key that cannot be billed rotate to the next key and retry as before.
+- **No media fence.** The generation is one synchronous Google call with no remote job id to resume. A worker that dies after Google has answered runs the call again and pays for one more image; the worker-death cap (2) bounds that. A read or write timeout is different: that job is not re-run at all.
+- **Timeout.** `GEMINI_IMAGE_TIMEOUT_S` (default 180 s). A read or write timeout raises `ImageTimedOut` (a `RuntimeError`, not `TimeoutError`), so the paid key is not cooled. Its `may_still_bill` flag is set: Google may still render and charge. The usage row books $0, but the budget hold is not settled: it stays `held` until an operator resolves it (see Unknown outcome below). The key is not penalised. A connect or pool timeout means the request never left: it is an ordinary `gemini-image unreachable` error and rotates keys as before.
+- **Unknown outcome.** A read or write timeout of a billable image call ends the job in `error` with `IMAGE_UNKNOWN` (`image outcome unknown: the paid call timed out and may be billed; it is not re-run and its budget hold is kept`), written by `end_unknown_image` (`services/image_unknown.py`). There is no re-run: one POST, no other key, no key penalty. The job's `image` payload (prompt, references) is removed. The in-app purge skips the job, but the nightly retention script (`infra/aibroker-retention.sh`, see deploy-ops.md) deletes finished job rows past `RETENTION_DAYS`, unknown ones included; the receipt and the hold survive, because `media_dispatch` has no foreign key to the job. Both resolutions then work from the receipt and the hold alone (`job_allows_resolution`: the receipt's model says what kind of job it was). Kept provider responses are lost with the row, so for video the accepted-submission refusal cannot be applied. The operator needs the job id and project id (from the server log warning, the audit log or the `media_dispatch` table). The usage row books $0 but does not settle the hold: the reservation stays `held`, tied to the job by a `media_dispatch` row in phase `unknown`. A held hold never expires and counts against the key, the project (daily and monthly) and the global caps until an operator resolves it. Two admin routes (`X-Admin-Key`; body `{project_id, evidence}`, `evidence` 3 to 200 characters; `409` if refused): `POST /admin/media/jobs/{job_id}/resolve-no-submission` (`resolve_unknown_without_submission`, shared with video) when Google did not bill, which releases the hold; `POST /admin/media/jobs/{job_id}/resolve-billed` (`resolve_media_billed`, `MediaBilledRequest`, `resolve_unknown_billed`) when Google billed, which settles the held estimate as spend (usage row booked on the day of resolution) and sets the job's `error_message` to `image outcome resolved: billed (evidence)` (`RESOLVED_BILLED`). Gemini gives no per-call receipt, so the operator decides from the Google invoice or usage; the job id is in the server log warning with the hold id. Free-key timeouts, connect or pool timeouts, 429, auth and other errors behave as before.
 - **Errors.** `403` without `llm:image`; `422` invalid body (blank prompt, unknown `aspect_ratio` or `image_size`, more than 8 references); `400` bad reference or a pinned model that does not serve `image`. Generation failures show on the job, not at submit.
 
 ### `/v1/live` — real-time voice call (2026-11-13)
@@ -991,7 +1291,7 @@ Errors: `{"type": "error", "code": ..., "detail": "..."}` then close with `4000 
 - `4408` (408) — no `start` message within `LIVE_START_TIMEOUT_S`
 - `4422` (422) — invalid start message body
 - `4429` (429) — project cap exhausted
-- `4502` (502) — every paid key failed to open a session (inner detail: key auth, model error, timeout)
+- `4502` (502) — every paid key failed to open a session (the error frame's `detail` is the public provider summary, see "Provider error text in client responses" above, e.g. `provider gemini: timeout, retryable`)
 - `4503` (503) — no paid key carries `llm:live` on this project
 
 **Message fields:**
@@ -1011,10 +1311,11 @@ Errors: `{"type": "error", "code": ..., "detail": "..."}` then close with `4000 
 
 **Constraints:**
 
-- **Paid keys only.** The lane rotates gemini keys with `tier='paid'` and scope `llm:live` (`run_live`). A free key is never picked.
+- **Paid keys only.** The default lane rotates Gemini keys with `tier='paid'` and scope `llm:live` (`run_live`). A free key is never picked.
 - **Session ceiling.** `LIVE_MAX_SESSION_S` (default 540 s / 9 min). Google's Live socket closes with `goAway` after ~10 min; we enforce a hard wall-clock timeout at the session ceiling. Reservation covers the full ceiling.
-- **Key rotation only while connecting.** Once the session is set up (`ready` sent), the caller's audio has committed to that key. An upstream failure later ends the call (booked with usage so far) instead of silently rotating to another key.
+- **Key rotation only while connecting.** Once the session is set up (`ready` sent), the caller's audio has committed to that key. An upstream failure later ends the call (booked with usage so far) instead of silently rotating to another key. If sending the greeting upstream fails, the upstream session is closed and the next paid key is tried. If sending `ready` to the caller fails (the caller hung up first), the call ends with `end_reason` `caller_hung_up`: the key is not penalised, no other key is tried, the greeting is not sent, the upstream session is closed, and the usage row is booked as an ok call with whatever usage the session reports (zero, as nothing was sent). If closing the upstream session itself fails on either of these two early exits, the close failure is only logged and does not change the outcome.
 - **Costs split by modality.** Text tokens in/out are billed at the text rate; audio tokens in/out at the audio rate. See [pricing.md](pricing.md).
+- **Billing covers what was sent and received.** Audio is counted from PCM bytes as well as Google's usage frames, so `tokens_in`, `tokens_out` and `cost_usd` in `done` and in usage_log can exceed what Google reported (e.g. a turn cut off by hang-up or the time limit, or trailing silence after the last frame). Per direction, booked audio is the larger of Google-reported audio tokens plus uncovered local estimate and the local estimate for the whole session; the exact rule is in [pricing.md](pricing.md). The counting is deliberately conservative; the WebSocket protocol is unchanged.
 - **Connect timeout.** `LIVE_CONNECT_TIMEOUT_S` (default 15 s) per key attempt (socket open + setup).
 - **Errors.** `403` without `llm:live`; `422` invalid start body or unknown voice; `400` pinned model that does not serve live; `408` start message did not arrive in time; `429` project/global cap exhausted; `503` no paid key carries `llm:live`; `502` all paid keys failed to open.
 
@@ -1119,7 +1420,7 @@ different thing: the `usage_log.id` of the winning attempt's row (unchanged).
 
 ### `request_id` (body) — correlating a call across both sides
 
-A completed chat `JobResponse` and `EmbedResponse`/`TranscribeResponse`
+A completed chat `DeepJobResponse` and `EmbedResponse`/`TranscribeResponse`
 all carry `request_id` — the `usage_log.id` for that exact call. Log it on
 your side; if a call misbehaves, quote it back to us and we can
 look the row up directly (`/dashboard/projects/{id}` — the "Recent 50 calls"
@@ -1155,6 +1456,12 @@ instead of grepping timestamps against provider/model/workflow.
 | `GET` | `/admin/keys?provider=…` | List keys, optional provider filter |
 | `POST` | `/admin/keys/{id}/disable` | Soft-disable |
 | `DELETE` | `/admin/keys/{id}` | Hard delete |
+| `GET` | `/admin/media/jobs/{job_id}/reconcile?project_id=<id>` | State of a video job: `{job_id, project_id, status, reason, expected_claim}`; `404` if the project has no such video job |
+| `POST` | `/admin/media/jobs/{job_id}/reconcile` | Body `{project_id, expected_claim}`: one manual, GET-only run of a job waiting in `reconciliation_required`; `409` otherwise. See [media-receipts-plan.md](media-receipts-plan.md) |
+| `POST` | `/admin/media/jobs/{job_id}/resolve-no-submission` | Body `{project_id, evidence}` (3-200 characters): close an image or video job with an unknown outcome and no provider receipt, releasing its budget hold. Returns `409` on refusal |
+| `POST` | `/admin/media/jobs/{job_id}/resolve-billed` | Body `{project_id, evidence}` (3-200 characters). Settle the held estimate for an unknown image job confirmed billed. Returns `409` on refusal |
+
+`POST /admin/projects` and `POST /admin/keys` answer 422 and store nothing when a scope is not in the known list (`dashboard_scopes._PROJECT_SCOPES` for projects, `_KNOWN_SCOPES` for keys), or when `daily_cost_cap_usd` / `monthly_cost_cap_usd` is NaN, infinite or negative. `0`, omitted and `null` stay valid. An empty scope list is still accepted. Existing projects and keys are not changed. The check is `_reject_bad_grant` in `routes/admin.py`.
 
 ## `model` vs `model_served` (2026-09-13)
 
@@ -1173,6 +1480,10 @@ alias is not always the model that ran. The dashboard's "Recent 50 calls"
 shows `model_served` when present, with the routing name in the cell tooltip.
 
 ## `GET /v1/usage` — what this project spent (2026-11-13)
+
+For all projects, retained jobs and separate subscription counts see
+[owner usage](dashboard.md#owner-usage). The owner endpoint requires dashboard
+authorization. This project endpoint never grants cross-project access.
 
 Returns the broker's own spend numbers for the calling project, so a client can show them
 instead of re-counting. It reads the same `usage_log` rows the cost guard sums for the
@@ -1246,7 +1557,7 @@ canonical name (`"gpt-oss-120b"`, which several providers serve).
 
 Pin-only models are never in the default walk and are served only when pinned. They are listed in [providers.md](providers.md) (Gemini pinned text models, and "Catalog refresh 2026-11-21") and priced in [pricing.md](pricing.md). Examples: `gemini/gemini-4-neon`, `gemini/gemini-3.8-flash`, `anthropic/claude-sonnet-5-5`, `openai/gpt-6.2-sol`, `openrouter/moonshotai/kimi-k3.1-pro`, `cohere/command-a-plus-05-2026`, `cloudflare/@cf/zai-org/glm-5.3`.
 
-**Pin chain for chat-family lanes (2026-11-21).** For a chat-family lane (`chat:fast`, `chat:smart`, `chat:sales`, `chat:code`, `chat:edit`, `chat:deep`, `structured`, `prefilter`, `translate`) a pinned `model` may be served by **any** provider that registers a chat-family model, not only by the lane's own chain. The order is the lane's own chain first, then the providers of the other chat lanes, then providers that sit in no chat walk (mistral, cohere). Unpinned fallback walks are unchanged. So `POST /v1/jobs?capability=structured` with `"model": "openrouter/moonshotai/kimi-k3.1-pro"` works although openrouter is not in the structured walk. A JSON request still filters out JSON-incapable providers (zai). The chain is `pin_chain_for(capability)` in `routing/chains.py`; `chain_for` is the unpinned walk.
+**Pin chain for chat-family lanes (2026-11-21).** For a chat-family lane (`chat:fast`, `chat:smart`, `chat:sales`, `chat:code`, `chat:edit`, `chat:deep`, `chat:batch`, `structured`, `prefilter`, `translate`) a pinned `model` may be served by **any** provider that registers a chat-family model, not only by the lane's own chain. The order is the lane's own chain first, then the providers of the other chat lanes, then providers that sit in no chat walk (mistral, cohere). Unpinned fallback walks are unchanged. So `POST /v1/jobs?capability=structured` with `"model": "openrouter/moonshotai/kimi-k3.1-pro"` works although openrouter is not in the structured walk. A JSON request still filters out JSON-incapable providers (zai). The chain is `pin_chain_for(capability)` in `routing/chains.py`; `chain_for` is the unpinned walk.
 
 Chat lanes are interchangeable for pinning (a model wired for `prefilter` may be pinned
 on `chat:fast`); an embedding model cannot be pinned on chat. The project still needs the
@@ -1339,7 +1650,12 @@ model that is not a subscription route, and (`... no_shell with tools`) together
 enters the Idempotency-Key payload hash only when `true`, so the hashes of requests without it do
 not change. It relies on the `NO_SHELL_FEATURES` list of `codex-cli` 0.162.1 (all eight names re-checked in 0.167.1) (the `--disable`
 feature names); recheck that list after every Codex CLI upgrade. Use it for image jobs: a model that skips the built-in image generation and draws
-with a script otherwise leaves a file it wrote itself.
+with a script otherwise leaves a file it wrote itself. A `no_shell` subscription job is never moved by quota failover to Claude.
+
+`POST /v1/jobs` request field `strict_provider` (boolean, default `false`): for a subscription model
+only. `true` pins the job to its provider: it is never moved by [quota failover](agent-runs.md#quota-failover).
+`400 unsupported_for_api_model: strict_provider` with an API model. Runs created through `/v1/agent/runs`
+are never moved either, so the field has no effect there.
 
 **Known limitation (Codex CLI 0.167.1, since 2026-11-12): `no_shell` also disables image
 generation.** 0.167.1 runs the image tool through code mode, which `no_shell` turns off: the model
@@ -1352,7 +1668,7 @@ workspace only: an absolute path inside the workspace is listed relative, one ou
 listed at all), the PNGs Codex generated, and every PNG/JPEG/WebP the run wrote under `out/`
 itself (`collect_out_images`: sha256, width, height and content like a generated image, never twice
 for the same bytes or path). A rejected file is listed with `skipped` and no content:
-`unsafe_path` (a symlink, a hardlinked or non-regular file), `empty`, `too_large`, `not_an_image`,
+`unsafe_path` (a symlink, a hardlinked or non-regular file; for a generated PNG also a link in the workspace or `out/`, or a platform without the pinned-directory open, e.g. Windows), `empty`, `too_large`, `not_an_image`,
 `total_budget` (all images of one job together are capped by `AGENT_IMAGES_TOTAL_BYTES`, 24 MiB).
 The catalog builds the fields with `input_modalities()`, `output_modalities()` and `supports_tools()`. The image flag comes from `subscription_image_output_verified()`, which fails closed (`False`) on an invalid setting without touching the catalog or routing; it lists only verified `codex-sub` models.
 `job_request` describes the Broker's validation of `POST /v1/jobs` for each
@@ -1412,6 +1728,13 @@ The broker never prepends anything to the prompt, so the cache is decided by how
    - Breaks it (caller side): anything that changes per request inside the system prompt or the early history (timestamps, random ids, re-ordered memory blocks); changing the model; sending `tools` in a different order or with different definitions (tools are part of the cached prefix on Anthropic and OpenAI); on Gemini, prompts shorter than the implicit-cache minimum (about 1024 tokens for Flash, 4096 for Pro; check Google's current minimum).
 
 ## Key tier (2026-11-21)
+
+Successful `POST /v1/embed` responses and completed `GET /v1/jobs/{id}` results
+expose `key_tier` for the provider key that actually answered. Values are
+`free`, `trial` or `paid`. Subscription runs, missing historical evidence and
+non-successful jobs return null. The tier can differ from a request preference
+after retries. It identifies the key class only. A paid key does not prove a debit,
+and `cost_usd` may be a price estimate. Keep unknown tiers separate in usage reports.
 
 `key_tier` lets the caller choose which tier of provider keys serves a request. It is an optional
 field, default `"auto"`.
@@ -1489,11 +1812,30 @@ Vision results are also served from the in-process response cache for 24h:
 an identical payload (same bytes, same prompt, same params) returns the
 earlier description with `provider: "cache"` and no provider call.
 
-## Dashboard (cookie OR X-Admin-Key)
+## Video MCP (`Authorization: Bearer <project key>`)
 
 | Method | Path | Description |
 |---|---|---|
-| `GET` | `/dashboard?from=&to=` | Inventory + range-driven KPIs (spend/calls/tokens for the chosen date range), sortable tables with TOTAL footers, inline edit. `from`/`to` default to today. |
+| `POST` | `/mcp/video` | Stateless Streamable HTTP MCP for a private video-only project, see [video-mcp.md](video-mcp.md) |
+| `GET` | `/mcp/video/jobs/{job_id}/result` | The MP4 of a finished job submitted by this project over MCP |
+
+## Dashboard (cookie OR X-Admin-Key)
+
+Pages and their filters are described in [dashboard.md](dashboard.md) and
+[subscription-logins.md](subscription-logins.md).
+
+| Method | Path | Description |
+|---|---|---|
+| `GET` | `/dashboard?range=today\|7d\|30d\|all` (or `from=&to=`) | Overview page; the default range is `7d` |
+| `GET` | `/dashboard/requests`, `/dashboard/requests.csv`, `/dashboard/requests/queue`, `/dashboard/requests/{ref}` | Request list, its CSV export, the live queue strip and the request drawer |
+| `GET` | `/dashboard/projects`, `/dashboard/projects/new` | Project cards and the new-project form |
+| `GET` | `/dashboard/providers`, `/dashboard/keys/new`, `/dashboard/keys/{id}/edit` | Providers page and the add / edit key drawers |
+| `GET` | `/dashboard/audit`, `/dashboard/settings` | Audit log and settings |
+| `GET` | `/dashboard/keys`, `/dashboard/models`, `/dashboard/jobs` | Old addresses, `301` to the pages that replaced them |
+| `POST` | `/dashboard/projects/{id}/agent` | Save the project's agent access (models and accounts) |
+| `GET` | `/dashboard/subscriptions`, `/dashboard/subscriptions/{provider}/{account_id}/login` | Subscription logins page and the sign-in panel of one slot |
+| `POST` | `/dashboard/subscriptions/{provider}/{account_id}/login` | Start a sign-in in that slot's worker |
+| `POST` | `/dashboard/subscriptions/login/{session_id}/code`, `/dashboard/subscriptions/login/{session_id}/cancel` | Hand over the sign-in code, or cancel the sign-in |
 | `POST` | `/dashboard/keys/create` | HTML form: add or upsert key |
 | `POST` | `/dashboard/keys/{id}/edit` | HTML form: rename, change tier/scope/cap, rotate token |
 | `POST` | `/dashboard/keys/{id}/test` | probe one key, returns a status chip |
@@ -1504,5 +1846,250 @@ earlier description with `provider: "cache"` and no provider call.
 | `POST` | `/dashboard/projects/{id}/edit` | HTML form: rename, change scopes/cap/email |
 | `POST` | `/dashboard/projects/{id}/delete` | Hard delete a client project (confirm prompt; `dash_delete_project`, 2026-09-12). The key stops authenticating at once; usage history keeps its project_id. |
 | — | project page breakdown cards | Long workflow and model names are truncated with an ellipsis; hover shows the full name (2026-09-26 — `sinhrm.candidate_screening` pushed the workflow sparklines past the tile edge). Fixed table layout in `.brk-card-split` / `.brk-card-models`. |
-| `GET` | `/dashboard/projects/{id}?range=1h\|4h\|12h\|24h\|7d\|30d` | Drill-down — per-project KPI cards, breakdown by provider/capability/model/status, last 50 calls. Range pill swaps the window. |
+| `GET` | `/dashboard/projects/{id}` | Drill-down: one project's usage, models, keys and settings tabs |
 
+## Owner console project management
+
+The server-only routes in `routes/management.py` are independent of dashboard cookies,
+project keys and admin access. `console_projects` serves `GET /management/projects` with
+`projects:read`. `management_projects` returns the project ID, name, active flag, daily
+and monthly USD caps, total request cap, used request count and a version. Responses
+are not cached. The counter can change while the user edits the limits.
+
+`console_limits` serves `PATCH /management/projects/{project_id}/limits` with
+`limits:write`. Send a `LimitsPatch` containing the last version and one or more
+of `daily_cost_cap_usd`, `monthly_cost_cap_usd` and `total_request_cap`.
+Only non-negative finite amounts and integer counts up to 2147483647 are accepted.
+Zero is a limit. Null removes a limit and requires `confirm_clear` set to true.
+Omitted fields and the used counter are preserved. `update_project_limits` locks
+the row, checks the version and commits each effective change with a single
+`project.edit` audit event. The response is the updated project.
+
+`console_usage` serves `GET /management/usage?from=YYYY-MM-DD&to=YYYY-MM-DD` with
+`usage:read`. It returns the same report as the owner page `/dashboard/usage`
+(`owner_usage`: spend and request counts per project, model and provider, plus coverage)
+for the period; without parameters it uses the current month (`default_range`). An invalid
+period gives 422. The response is not cached.
+
+A missing configuration or failed transaction gives 503. Bad credentials give 401,
+missing scope 403, absent project 404, stale version 409 and invalid changes 422.
+After a conflict or uncertain response, reload before explicitly retrying.
+See the server-only setup in [deploy-ops](deploy-ops.md).
+
+A separate key serves Vera's MCP hub connector `aib/broker`.
+Set `HUB_MANAGEMENT_KEY_SHA256` and `HUB_MANAGEMENT_SCOPES`. The connector sends
+its key in `X-Console-Key` and reads usage, queue details and health with
+`usage:read,queues:read`. The credential is bound to active project 2 (`vera`).
+A missing, renamed or disabled project returns 503. Only GET is available to this reader,
+even if a legacy grant lists `queues:write`. The owner console keeps its own grants.
+
+- `/management/queues` lists only explicitly owned queues. An unowned, built-in or
+  foreign queue is absent. Its details and statistics return 404. No operator notes
+  or authors are exposed. Statistics count only project jobs and matching project charges.
+- `/management/usage` limits totals, breakdowns, subscriptions and coverage to Vera.
+- `/management/health` reports only Vera traffic, hourly errors and daily spend.
+  It omits shared provider key counters. An idle project can have an empty provider map.
+- Project selectors are refused. Use the usual `from` and `to` dates or `hours` for stats.
+  A management credential cannot launch jobs.
+An empty grant or unsupported scope disables the hub credential.
+If both credentials have the same digest, requests with that credential are
+refused for both roles. `management_clients` lists both grants independently.
+
+## Owner console project management
+
+The `projects:manage` scope gives the owner console access to project settings
+and credential lifecycle. It is separate from the existing `projects:read`
+and `limits:write` scopes. All successful responses use `Cache-Control: no-store`.
+
+| Method and path | Handler | Result |
+|---|---|---|
+| `GET /management/project-options` | `console_project_options` | Known project scopes, subscription models and account choices. |
+| `GET /management/projects/{id}` | `console_project_detail` | `ConsoleProjectDetail`, including configuration, usage counters and the key prefix. |
+| `POST /management/projects` | `console_project_create` | `ConsoleProjectCreate` requires name and a nonnegative daily cap, including zero for free-only. Returns a `ConsoleProjectReceipt` with the new key. |
+| `PATCH /management/projects/{id}` | `console_project_edit` | `ConsoleProjectEdit` changes name, contact, notes, scope grants or status. Limits remain writable through their own endpoint. |
+| `PUT /management/projects/{id}/agent` | `console_project_agent` | `ConsoleAgentAccess` selects exact legacy models or switches explicitly to provider-qualified accounts. An empty account-only selection denies access. |
+| `POST /management/projects/{id}/rotate-token` | `console_project_rotate` | Immediately invalidates the old key and returns a `ConsoleProjectReceipt`. |
+| `DELETE /management/projects/{id}` | `console_project_delete` | Removes the project and its queued jobs, using the same lifecycle as the owner dashboard. Usage history remains auditable. |
+
+Creation and rotation reuse `new_project` and `rotate_project_key`. The key is
+returned only in the mutation response. The server stores its hash and prefix,
+and the audit event records the operation without logging the plaintext.
+
+## Owner console observability
+
+The `observability:read` scope grants the following server-to-server GET routes, all with
+`X-Console-Key` and `Cache-Control: no-store`. Responses use UTC timestamps.
+
+| Route | Response |
+| --- | --- |
+| `/management/overview?period=24h` | Also requires `usage:read`. Rolling 24h (hourly), 7d or 30d (daily) in UTC. Each series entry reports logical requests, errors (final failed state) and succeeded, plus provider attempts, failed attempts, spend, latency and cache metrics. The two edge buckets can be partial. `activity.chains` and `activity.models` each list all active groups as `{name,calls,errors}` with integer arrays aligned to `series` (zero for empty buckets). Chains count logical requests and final failures, including jobs without attempts. Group by requested queue (including the keyed video snapshot), else system capability mapping (chat-fast/chat-smart), else capability or Без цепочки. This is request attribution, not proof of which version ran. Models count attempts and non-ok attempts by model (fallback provider), including failed retries. Legacy `models` still groups the tail as other. |
+| `/management/requests` | `items` and `next_page` for grouped requests. Rows include `ref`, outcome, project, provider, model, tokens, spend, wait and latency. Subscription agent runs use `kind: "agent"` and `billing: "subscription"`. |
+| `/management/requests/{ref}` | `summary`, `job` (if queued) and the ordered `attempts`. Use the `ref` returned by the list. |
+| `/management/requests.csv` | Up to 20,000 matching rows with the same summary columns and spreadsheet formula protection. |
+| `/management/requests/queue` | Counts by job state, oldest pending/running timestamps, stuck flags and failures in the last 24 hours. |
+| `/management/audit` | `items` with event ID, actor, action, target and timestamp, plus `next_before`. Accepts `before`, exact `actor` and `action` prefix. |
+| `/management/holds` | `items`, `next_page`, `total_amount` for matching rows and `age_hours`. Accepts `project`, `kind` and boolean `aged`. USD amounts are decimal strings. |
+| `/management/settings` | Version, global daily cap, usage retention, public host, effective `tz` and supported provider capability scopes. |
+
+Request details use the list row's `ref` to read the corresponding request and its
+attempts, including when the client's `X-Request-Id` consists only of digits.
+
+The request list and CSV accept `range=today|7d|30d|all` (default `7d`) or custom
+`from` and `to` calendar days (YYYY-MM-DD, inclusive). `tz` is an IANA time zone,
+defaulting to UTC. Filters are `project` ID, `workflow`, `capability`, `provider`,
+`model`, `status`, `type=job|direct|agent`, job `label` and exact request search `q`.
+The `provider` and `model` filters match any attempt. Use `request_id`,
+`project_name`, `provider_name` and `model_name` for case-insensitive literal
+substring filters on the displayed ID, project, provider and model.
+`request_kind=job|direct|agent` matches the displayed kind exactly, while
+`type=job` covers all queued jobs including subscription agents. The model uses the served value
+when available and the requested model otherwise. Numeric filters accept
+inclusive `latency_min` / `latency_max` (milliseconds), `tokens_min` / `tokens_max`
+(input plus output) and `cost_min` / `cost_max` (USD). Latency and tokens use
+nonnegative integers. Cost accepts nonnegative finite numbers. Reversed ranges
+and invalid bounds return 422.
+
+Sort by `time`, `id` (request ID), `project`, `type`, `status`, `provider`,
+`model`, `latency`, `tokens` or `cost`, with `dir=asc|desc`. The default is
+newest first. Other columns place missing values last and break ties by newest
+request, then by request ID. Filters and sort apply before pagination and export.
+The request and hold lists use zero-based pages of 50 results. The audit list
+uses a cursor and the same page size. Null `next_page` or `next_before` means the
+end of the list.
+
+Projections omit request and result bodies, raw provider error messages, credentials,
+audit metadata and IP addresses, and provider hold references. This scope can only read
+the routes listed here. Managing queues or project limits requires its own scope.
+Deploy a build that recognizes the scope to every serving API instance before adding it
+to `CONSOLE_MANAGEMENT_SCOPES`. Older builds reject management requests with 503 if
+the scope list contains an unknown entry. This scope needs no schema migration.
+
+## Owner console route queues
+
+Served by `services/queue_admin.py` under `/management`, with the same `X-Console-Key` auth
+and `Cache-Control: no-store` as above. Viewing and validating (the reads and `check`) need `queues:read`; changes need `queues:write`. A `queues:*` key reaches no project, limit or usage route, and the project and usage scopes reach no queue route.
+
+- `GET /management/queues` lists every queue. `chat-fast` and `chat-smart` always appear, with
+  their built-in version 0 when no row is active. The queue view includes `editable: true`
+  for clients that can edit versioned queues.
+- `GET /management/queues/{name}` returns one queue with its versions, status and `problems`.
+  Unknown non-system names give 404.
+- `GET /management/queues/{name}/stats?hours=` (1 to 168, default 24) gives jobs, `spend_usd`
+  (summed by `chosen.usage_id`), each step's answer share and the attempt outcomes per step.
+- `POST /management/queues/{name}/save` (`console_queue_save`) validates and applies the full
+  configuration in one audited transaction. The `SaveIn` body takes the normal version fields
+  plus `expected_current` (the observed `active_version`, including `null` for inactive or new
+  queues and `0` for a built-in chain) and `op` (a new 32-character lowercase hex ID per save).
+  The `save` service returns the same queue view as GET. Invalid configuration gives 422 and
+  stale configuration gives 409, with no changes to the active configuration or existing drafts.
+  Repeating an applied operation ID returns the current view without writing another snapshot.
+- `POST /management/queues/{name}/versions` saves a new draft (the queue is created on the first
+  save). The body is the version shape of `routing/queues.py`. A draft that breaks a rule gives
+  422 with `{"detail": {"problems": [...]}}` and nothing is saved.
+- `POST /management/queues/{name}/versions/{v}/check` is a static check. It applies the rules of
+  `routing/queues.py` and lists the steps. It makes no provider call, costs nothing, bills no project
+  and writes nothing (not even the journal), so `queues:read` is enough. The response has `ok`,
+  `problems`, `steps` and `live: false`. A live test against a provider is not part of this release;
+  it will need its own right, an explicitly chosen test project and a cost limit.
+- `POST /management/queues/{name}/versions/{v}/activate` makes the version active. Rules are
+  checked again (422 on failure) and the previous active version is retired.
+- `POST /management/queues/{name}/rollback` takes the body `{"expected_current": <version>, "to": <version>, "op": <operation id>}` (`0` means a system queue's built-in chain, or, for any other queue, back to inactive: its versions are kept and it can be activated again). The console reads the target from `rollback_to` in the queue view, which is the version that was active just before the current one (from the journal), or `0` when there is none. If `to` is already active the call is a retry: 200 with the same view, nothing written. If `expected_current` is not the active version, 409. `to` must be a version that was active before (a never-active draft gives 409). `op` is an id the console makes once per click (8–64 of `A-Za-z0-9_-`), stored in the journal row; a request whose `op` was already applied to the queue writes nothing and returns the current view, even if the versions match again later. `activate` accepts the same optional body `{"op": ...}`. Undoing a rollback is a new request with the other version as `to`.
+- The system queues `chat-fast` and `chat-smart` carry async chat jobs that use the default
+  routing for their capability. The same management routes create drafts, check, activate and
+  roll back versions of these queues. A draft must keep the queue's capability, and can contain
+  up to 20 steps. The built-in version 0 is immutable and remains in use until a saved version
+  is activated. Rollback to 0 restores the built-in capability walk. Explicit model pins keep
+  their capability walk and project permissions apply to every version.
+  `kind: "system"` for any other name gives 422.
+- `GET /management/health` reports per provider: keys `usable`, `cooldown` and `dead`, `spend_today_usd`,
+  and `calls_1h` and `errors_1h`.
+
+Every draft, activate and rollback writes one `audit_log` row (`queue.draft`,
+`queue.activate`, `queue.rollback`, actor `console:owner`); the static check writes none. No schema migration is
+needed. A missing configuration or failed transaction gives 503. The worker reads the active
+version fresh before each walk. Submit reads are cached for 10 s per process, so a new active
+version can take up to that long to apply to new `queue=` submits.
+
+The operator may grant one project Codex subscription tool handoff on `agent.sniffer` via
+`SNIFFER_SUBSCRIPTION_PROJECT_ID` (default `0`, disabled). The `chat:sales` job must supply exactly
+the no-argument `catalog_search` and `catalog_coverage` function schemas, with `tool_choice=auto`
+or omitted and `key_tier=free`. Only permitted and tools-enabled Codex subscription models are
+eligible. The two read tools use a dedicated direct-only namespace and the code-mode host and
+command tools remain disabled. Broker requires at least one catalogue callback before
+accepting a subscription answer. Poll the same job and submit each pending callback through
+`POST /v1/jobs/{job_id}/tool-results`. Free API fallback is available until a callback has been
+published. A failure after publication ends the job without replaying the turn elsewhere.
+The Broker's `sniffer_catalog_tools` validator checks the exact two schemas both at dispatch
+and before the App Server starts.
+
+
+## Owner console provider and subscription management
+
+These server-to-server routes extend the existing `X-Console-Key` boundary. Enable
+`providers:manage` and `subscriptions:manage` on the Broker's management credential only
+when their owner pages are wired through the console server. Responses use `Cache-Control: no-store`.
+The owner session authenticates at that server. The console server keeps the management key.
+
+After enabling the approved scopes, verify them from the Vera dashboard environment with
+the configured `BROKER_MANAGEMENT_KEY`. Request `GET /management/providers` and
+`GET /management/subscriptions` using the same Broker origin as the console client. Check
+for 200, `Cache-Control: no-store`, and the response envelopes below. A 403 means the key
+lacks the scope. Report status and field shape only. Provider tests and subscription
+sign-ins are separate owner actions.
+
+### Providers and API keys
+
+- `console_providers` serves `GET /management/providers`. `Providers` contains provider cards
+  (`Provider`), registered models (`ProviderModel`), configured `ProviderKey` records, known
+  scopes, and the applicable choices in each `CatalogueEntry`. Provider status, quotas
+  (`QuotaAxis`), and model cooldowns (`CoolingModel`) are calculated by the same
+  `provider_inventory` as the standalone Providers page. Daily token usage uses UTC.
+- `console_provider_key_create` serves `POST /management/providers/keys`. The `ProviderKeyCreate`
+  body takes `provider`, `label`, `token`, `tier` (`free`, `paid`, or `trial`), plus
+  `scopes`, `is_reserve`, nullable `daily_cost_cap_usd`, nullable `account_id` and nullable
+  manual quotas `manual_req_limit`, `manual_tok_limit`, `manual_tok_in_limit`, `manual_tok_out_limit`.
+  Select scopes from the provider catalogue. A duplicate provider and label returns 409.
+- `console_provider_key_patch` serves `PATCH /management/providers/keys/{id}`. Send changed
+  fields only (`ProviderKeyPatch`). Set `is_active` to enable or disable. Send a replacement
+  `token` to rotate the credential. Use null to clear a cap, quota or account ID.
+- `console_provider_key_test` serves `POST /management/providers/keys/{id}/test`. It runs the
+  same provider probe as the legacy page and returns a `ProbeResult` with `verdict` and
+  `http_status`. Paid keys use the provider's usual billing probe if available. Vivix uses
+  its read-only model entitlement check.
+- `console_provider_key_delete` serves `DELETE /management/providers/keys/{id}` and returns 204.
+
+The API encrypts new provider credentials before saving. Key data and probe results omit
+credential fields and upstream error text. Background quota discovery applies to the
+credential that was tested. Writes and explicit probes are recorded in the audit log.
+`SecretManagementRoute` returns a generic 422 for invalid credential-bearing HTTP bodies.
+
+Vivix uses the `vivix` provider ID. Its catalogue entry has `routing_status: "credential_only"`,
+`default_tier: "paid"`, the `llm:video` scope, and an empty routing model map. A successful key
+test returns `entitled_models`, the model IDs and exact tags enabled for that key. An empty
+`entitled_models` list has verdict `no_models`. The test uses Vivix's authenticated `GET /v1/models`.
+Video generation remains gated on the provider quote and receipt integration.
+[Vivix model entitlement documentation](https://docs.vivix.ai/overview/models).
+
+### Subscription accounts
+
+- `console_subscriptions` serves `GET /management/subscriptions`. The `Subscriptions` response
+  contains each `SubscriptionAccount` with its model provider, worker account ID, login
+  health, last check, and the most recent visible sign-in. The existing login status
+  evaluator computes the verdict.
+  The nullable `model_evidence` field uses `ModelEvidence` for a fresh proof from that
+  account. It has the exact `model_id`, evidence `kind` (`configured_and_completed`
+  for Codex or `response` for Claude), and UTC `verified_at`. Unverified candidates
+  and expired evidence are omitted. The endpoint retains its existing scope.
+- `console_subscription_login` serves `GET /management/subscriptions/{provider}/{account_id}/login`
+  for polling one account. The `LoginPanel` is null if no sign-in is visible. It provides
+  the state, activity flags and, while awaiting owner input, the vendor `auth_url` and
+  code expiry. `visible_session` keeps finished states visible for one hour.
+- `console_subscription_login_start` serves `POST /management/subscriptions/{provider}/{account_id}/login`.
+  A repeat start returns the account's active flow. Cancel it first to request a fresh one.
+  The PostgreSQL start transaction serializes requests while login status remains readable.
+- `console_subscription_login_code` serves `POST /management/subscriptions/login/{session_id}/code`.
+  The `LoginCode` body is `{"code":"..."}`. Paste the Claude sign-in code or the Codex loopback
+  callback address, as required by the worker. Broker seals the input for its worker,
+  which consumes it using the flow in [subscription-logins.md](subscription-logins.md).
+- `console_subscription_login_cancel` serves `POST /management/subscriptions/login/{session_id}/cancel`.
+  A sign-in which has already finished returns 409. The UI can then refresh the account panel.

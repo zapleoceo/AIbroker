@@ -4,15 +4,17 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
+import httpx
 import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import insert, select
 
-from aibroker.agent import accounts, worker
+from aibroker.agent import accounts, runs, worker
 from aibroker.agent import events as ev
 from aibroker.agent import policy as pol
 from aibroker.agent.accounts import QUOTA_LOOKBACK, _reset_of, pick_account, quota_resets
@@ -34,10 +36,12 @@ from aibroker.main import app
 from aibroker.providers.catalog import listing
 from aibroker.providers.subscriptions import subscription_model_verified
 from aibroker.routes import proxy
+from aibroker.services.deep_jobs import payload_hash
 
 CAP = "agent:claude"
 MODEL = "claude-sonnet-5-5"
 _PID = [9500]
+ON_POSTGRES = "postgres" in os.environ.get("DATABASE_URL", "")
 
 
 def _now() -> datetime:
@@ -450,10 +454,13 @@ def test_policy_keeps_the_listed_account_order(monkeypatch):
 # --- /v1/jobs -----------------------------------------------------------------------------------
 
 
-def _submit(plain: str):
+def _body(content: str = "hi") -> dict:
+    return {"model": f"claude-sub/{MODEL}", "messages": [{"role": "user", "content": content}]}
+
+
+def _submit(plain: str, content: str = "hi"):
     return TestClient(app).post(
-        "/v1/jobs?capability=chat:fast", headers={"X-Project-Key": plain},
-        json={"model": f"claude-sub/{MODEL}", "messages": [{"role": "user", "content": "hi"}]})
+        "/v1/jobs?capability=chat:fast", headers={"X-Project-Key": plain}, json=_body(content))
 
 
 async def _account_of(job_id: int) -> str:
@@ -484,10 +491,125 @@ async def test_jobs_submit_follows_policy_order_then_skips_a_paused_account(monk
     first_id = first.json()["job_id"]
     assert await _account_of(first_id) == "owner"
     await park_for_quota(first_id, _now() + timedelta(hours=2))
-    second = _submit(plain)
+    assert _submit(plain).json()["job_id"] == first_id   # the same request is already queued
+    second = _submit(plain, "another request")
     assert second.status_code == 202, second.text
     assert await _account_of(second.json()["job_id"]) == "claude-2"
     assert await _account_of(first_id) == "owner"     # the parked run never moves
+
+
+async def test_jobs_resubmit_is_one_run_whichever_account_the_broker_picks(monkeypatch, _jobs_env):
+    pid, plain = await _project()
+    _policy(monkeypatch, ["owner", "claude-2"])
+    monkeypatch.setattr(proxy, "pick_account", AsyncMock(side_effect=["owner", "claude-2", "claude-2"]))
+    first_id = _submit(plain).json()["job_id"]
+    again = _submit(plain)
+    assert again.status_code == 202, again.text
+    assert again.json()["job_id"] == first_id
+    assert await _account_of(first_id) == "owner"
+    assert _submit(plain, "another request").json()["job_id"] != first_id
+    async with get_session() as s:
+        stored = (await s.execute(select(DeepJobRow.id).where(DeepJobRow.project_id == pid))).all()
+    assert len(stored) == 2
+
+
+async def _store_as_before(job_id: int) -> None:
+    """The dedup hash as it was stored before this change: over the whole stored run request,
+    the broker-picked account included."""
+    async with get_session() as s:
+        row = await s.get(DeepJobRow, job_id)
+        row.payload_hash = payload_hash(row.project_id, row.capability, row.request)
+
+
+@pytest.mark.parametrize("old_account", ["owner", "claude-2"])
+@pytest.mark.parametrize("picked_now", ["owner", "claude-2"])
+async def test_a_run_accepted_before_the_hash_change_is_not_run_again(
+        monkeypatch, _jobs_env, old_account, picked_now):
+    _, plain = await _project()
+    _policy(monkeypatch, ["owner", "claude-2"])
+    monkeypatch.setattr(proxy, "pick_account", AsyncMock(return_value=old_account))
+    old_id = _submit(plain).json()["job_id"]
+    await _store_as_before(old_id)
+    monkeypatch.setattr(proxy, "pick_account", AsyncMock(return_value=picked_now))
+    again = _submit(plain)
+    assert again.status_code == 202, again.text
+    assert again.json()["job_id"] == old_id
+    assert _submit(plain, "another request").json()["job_id"] != old_id
+
+
+async def test_an_old_run_is_matched_after_its_account_left_the_policy(monkeypatch, _jobs_env):
+    _, plain = await _project()
+    _policy(monkeypatch, ["retired"])       # a label no list of known accounts contains
+    monkeypatch.setattr(proxy, "pick_account", AsyncMock(return_value="retired"))
+    old_id = _submit(plain).json()["job_id"]
+    await _store_as_before(old_id)
+    _policy(monkeypatch, ["owner"])
+    monkeypatch.setattr(proxy, "pick_account", AsyncMock(return_value="owner"))
+    assert _submit(plain).json()["job_id"] == old_id
+
+
+async def _runs_of(pid: int) -> list[int]:
+    async with get_session() as s:
+        return list((await s.execute(
+            select(DeepJobRow.id).where(DeepJobRow.project_id == pid))).scalars())
+
+
+def _race_the_lookups(monkeypatch) -> None:
+    """Both submits look for a duplicate before either writes, and a miss stays open long enough
+    for the other one to miss too, unless the lookup-then-insert makes them take turns."""
+    real, both_in, calls = runs._find_duplicate, asyncio.Barrier(2), []
+
+    async def raced(*args):
+        calls.append(1)
+        if len(calls) <= 2:
+            await both_in.wait()
+        found = await real(*args)
+        if found is None:
+            await asyncio.sleep(0.2)
+        return found
+
+    monkeypatch.setattr(runs, "_find_duplicate", raced)
+
+
+async def _submit_twice_at_once(plain: str) -> list[int]:
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as c:
+        replies = await asyncio.wait_for(asyncio.gather(*(c.post(
+            "/v1/jobs?capability=chat:fast", headers={"X-Project-Key": plain}, json=_body())
+            for _ in range(2))), timeout=30)
+    assert [r.status_code for r in replies] == [202, 202], [r.text for r in replies]
+    return [r.json()["job_id"] for r in replies]
+
+
+@pytest.mark.skipif(not ON_POSTGRES, reason="needs a Postgres row lock")
+async def test_concurrent_resubmits_create_one_run(monkeypatch, _jobs_env):
+    pid, plain = await _project()
+    _policy(monkeypatch, ["owner", "claude-2"])
+    monkeypatch.setattr(proxy, "pick_account", AsyncMock(side_effect=["owner", "claude-2"]))
+    _race_the_lookups(monkeypatch)
+    first, second = await _submit_twice_at_once(plain)
+    assert first == second
+    assert await _runs_of(pid) == [first]
+
+
+@pytest.mark.skipif(not ON_POSTGRES, reason="needs real concurrent Postgres sessions")
+async def test_concurrent_resubmits_of_a_run_stored_before_the_change_join_it(
+        monkeypatch, _jobs_env):
+    pid, plain = await _project()
+    _policy(monkeypatch, ["owner", "claude-2"])
+    monkeypatch.setattr(proxy, "pick_account", AsyncMock(return_value="owner"))
+    old_id = _submit(plain).json()["job_id"]
+    await _store_as_before(old_id)
+    monkeypatch.setattr(proxy, "pick_account", AsyncMock(side_effect=["claude-2", "owner"]))
+    _race_the_lookups(monkeypatch)
+    assert await _submit_twice_at_once(plain) == [old_id, old_id]
+    assert await _runs_of(pid) == [old_id]
+
+
+async def test_an_account_the_client_names_stays_part_of_the_dedup():
+    pid, _ = await _project()
+    first = await _run(pid, "owner")
+    assert await _run(pid, "owner") == first
+    assert await _run(pid, "claude-2") != first
 
 
 async def test_jobs_submit_refuses_when_every_candidate_is_excluded(monkeypatch, _jobs_env):
@@ -561,3 +683,22 @@ def test_catalog_lists_opus_and_haiku_but_keeps_them_unverified(monkeypatch):
     assert rows["claude-sub/claude-sonnet-5-5"]["available"] is True
     # Fable is an API model (anthropic/, openrouter/) but not a claude-sub candidate.
     assert not any("fable" in r_id for r_id in rows if r_id.startswith("claude-sub/"))
+
+
+async def test_quota_scan_preserves_pool_and_latest_reset_across_batches():
+    pid, _ = await _project()
+    rid = await _run(pid, "owner")
+    now = _now()
+    latest = now + timedelta(days=3)
+    signals = [{"not_before": (now + timedelta(hours=1)).isoformat()} for _ in range(700)]
+    signals[0] = {"not_before": latest.isoformat()}
+    signals[301] = {"not_before": (now + timedelta(days=6)).isoformat(),
+                    "pool_account_id": "claude-2", "pool_capability": CAP}
+    signals[540] = {"not_before": 20991231}
+    signals[-1] = {"not_before": (now + timedelta(days=2)).isoformat()}
+    async with get_session() as db:
+        await db.execute(insert(AgentRunEventRow), [
+            {"run_id": rid, "seq": i, "ts": now, "type": "run.waiting_quota", "payload": payload}
+            for i, payload in enumerate(signals, 100)])
+    assert await quota_resets(["owner", "claude-2"], CAP, now) == {
+        "owner": latest, "claude-2": now + timedelta(days=6)}

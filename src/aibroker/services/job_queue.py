@@ -30,35 +30,46 @@ import contextlib
 import logging
 import os
 import time
+from collections.abc import Awaitable, Callable
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import asyncpg
 from sqlalchemy import func, select, text, update
 
+from aibroker.agent.failover import failover_waiting_runs
+from aibroker.agent.runs import fail_disabled_project_runs
 from aibroker.config import get_settings
 from aibroker.db import get_session
 from aibroker.db.media_models import MediaDispatchRow
 from aibroker.db.models import DeepJobRow, ProjectRow
 from aibroker.db.resilience import retry_stale_statement
 from aibroker.providers.catalog import UnknownModel
+from aibroker.providers.subscriptions import VIDEO_MODEL, VIDEO_QUEUE
 from aibroker.routing.chains import has_paid_tail
 from aibroker.routing.key_tier import normalize as normalize_key_tier
-from aibroker.services import speech_jobs, subscription_primary
-from aibroker.services.deep_jobs import AUDIO_FIELD, JOBS_CHANNEL, _finish
+from aibroker.routing.queues import NIGHTLY, SUBSCRIPTION_PROVIDERS
+from aibroker.services import route_queues, speech_jobs, subscription_chain, subscription_primary
+from aibroker.services.attempt import PaidCall, paid_call
+from aibroker.services.deep_jobs import AUDIO_FIELD, JOBS_CHANNEL, VIDEO_ROUTE_FIELD, _finish
 from aibroker.services.image_service import (
     IMAGE_FIELD,
     IMAGE_MAX_RETRIES,
+    ImagePaidTimeout,
     image_request_from_job,
     run_image,
 )
+from aibroker.services.image_unknown import end_unknown_image
 from aibroker.services.job_control import cancel_flag
 from aibroker.services.job_meta import log_tag
 from aibroker.services.llm_service import (
     CANCELLED,
     CONTENT_FAILED,
     RequestRejected,
+    TranscribeBudgetExhausted,
     _BudgetExhausted,
+    _exhausted_for,
     cap_message,
     run_chat,
     run_transcribe,
@@ -69,13 +80,24 @@ from aibroker.services.media_dispatch import (
     media_quarantine,
     media_wait,
 )
+from aibroker.services.project_gate import (
+    PROJECT_DISABLED,
+    SENT_CALL_NOT_RETRIED,
+    ProjectDisabled,
+    QueuedJob,
+    is_disabled,
+    project_enabled,
+    queued_job,
+)
+from aibroker.services.request_cap import return_request
 from aibroker.services.video_service import (
     VIDEO_FIELD,
     VIDEO_MAX_RETRIES,
     run_video,
     video_request_from_job,
+    video_route_meta,
 )
-from aibroker.services.vivix_jobs import VIVIX_FIELD
+from aibroker.services.vivix_jobs import VIVIX_FIELD, VIVIX_UNRESOLVED, release_unsent
 from aibroker.services.vivix_jobs import execute as execute_vivix
 from aibroker.telemetry.notifier import alert
 from aibroker.telemetry.request_context import job_request_id, request_scope
@@ -103,6 +125,9 @@ _MAX_RETRIES = int(os.environ.get("JOB_MAX_RETRIES", "8"))
 # the same input (2026-10-04: ~36 attempts / 13 min for one job). One retry covers
 # the odd coin-flip empty; then the job fails with an honest message.
 _MAX_CONTENT_RETRIES = int(os.environ.get("JOB_MAX_CONTENT_RETRIES", "1"))
+# Worker deaths a transcription job survives: a re-run may be billed again. Only the
+# stale reclaim uses it; a failed attempt keeps the general budget.
+_TRANSCRIPTION_MAX_WORKER_DEATHS = 2
 # A `running` row whose worker died mid-call is re-queued after this long. Must
 # sit safely ABOVE the longest a live worker can hold a job: run_chat's own hard
 # backstop is _DEEP_CALL_TIMEOUT_S (19 min via asyncio.wait_for), so a live
@@ -128,6 +153,8 @@ _SHUTDOWN_GRACE_S = min(float(os.environ.get("JOB_SHUTDOWN_GRACE_S", "5")), 8.0)
 # claimed with. Only _execute_guarded writes it; an entry survives only when the
 # task was cancelled (shutdown), which is exactly the set to hand back.
 _CLAIMED: dict[int, datetime | None] = {}
+# Same lifetime: did the job send a paid call whose answer may be lost with the task.
+_PAID_CALLS: dict[int, PaidCall] = {}
 
 # How long a FINISHED job (done/error/cancelled) is kept before it is deleted. Nothing
 # reads them: the dashboard and monitor never touch deep_jobs, and a caller
@@ -203,42 +230,79 @@ def _backoff_s(retry_count: int) -> int:
 
 async def _requeue_stale_running() -> None:  # pragma: no cover
     """A `running` row past the stale window means its worker died mid-call
-    (a deploy/crash). Re-queue it (or error it if it's out of retries) so the
-    request isn't stuck forever. Idempotent; safe to run every tick.
+    (a deploy/crash). Re-queue it (or error it after too many dead workers) so
+    the request isn't stuck forever. Idempotent; safe to run every tick. The
+    limit is per capability (_max_worker_deaths) and compares `worker_deaths`
+    only; `retry_count` is still bumped, as for any run that must be repeated.
 
     Postgres-only (make_interval) — covered for real by the SKIP-LOCKED
     Postgres run: test_job_queue.py::test_requeue_stale_running_reclaims_dead_
     worker_job (skipif ON_SQLITE), invisible to the SQLite diff-cover run."""
     await _reconcile_stale_media()
     await _reconcile_stale_speech()
+    # CAST: Postgres would type a CASE made of bare parameters as text.
+    cap = ("CASE capability "
+           "  WHEN 'video' THEN CAST(:video AS INTEGER) "
+           "  WHEN 'image' THEN CAST(:image AS INTEGER) "
+           "  WHEN 'transcription' THEN CAST(:transcription AS INTEGER) "
+           "  ELSE CAST(:max AS INTEGER) END")
     async with get_session() as s:
         await s.execute(
             text(
                 "UPDATE deep_jobs SET "
-                "  status = CASE WHEN retry_count + 1 > :max THEN 'error' ELSE 'pending' END, "
-                "  error_message = CASE WHEN retry_count + 1 > :max "
+                f"  status = CASE WHEN worker_deaths + 1 > {cap} THEN 'error' ELSE 'pending' END, "
+                f"  error_message = CASE WHEN worker_deaths + 1 > {cap} "
                 "    THEN 'gave up after repeated worker deaths mid-run' ELSE error_message END, "
-                "  completed_at = CASE WHEN retry_count + 1 > :max THEN now() ELSE completed_at END, "
+                f"  completed_at = CASE WHEN worker_deaths + 1 > {cap} THEN now() ELSE completed_at END, "
                 "  started_at = NULL, "
-                "  retry_count = retry_count + 1 "
+                "  retry_count = retry_count + 1, "
+                "  worker_deaths = worker_deaths + 1 "
                 "WHERE status = 'running' AND capability NOT LIKE 'agent:%' "
                 "  AND capability <> 'speech' "
                 "  AND NOT EXISTS (SELECT 1 FROM media_dispatch m WHERE m.job_id=deep_jobs.id "
                 "    AND m.provider_id IS NOT NULL AND m.phase IN ('submitted','settled') "
-                "    AND (retry_count + 1 > :max OR error_message='reconciliation_manual_running')) "
+                f"    AND (worker_deaths + 1 > {cap} OR error_message='reconciliation_manual_running')) "
                 "  AND started_at < now() - make_interval(secs => :stale)"
             ),
-            {"max": _MAX_RETRIES, "stale": _STALE_RUNNING_S},
+            {**{c: _max_worker_deaths(c) for c in ("video", "image", "transcription")},
+             "max": _MAX_RETRIES, "stale": _STALE_RUNNING_S},
         )
 
 
 async def _sweep_subscription_first() -> None:
     """Hand subscription-first runs that got no codex slot in time back to the API walk.
-    A no-op without SUBSCRIPTION_PRIMARY; never breaks the dispatcher loop."""
+    Runs even with SUBSCRIPTION_PRIMARY empty (leftover handoffs); never breaks the loop."""
     try:
         await subscription_primary.expire_overdue()
     except Exception as e:  # noqa: BLE001
         log.warning("subscription-first queue sweep failed: %s", e)
+
+
+_QUOTA_FAILOVER_EVERY_S = 10.0
+_last_quota_failover = float("-inf")
+
+
+async def _sweep_quota_failover() -> None:
+    """Move queued subscription runs off a provider that is out of quota to the other one
+    (agent/failover.py), at most every _QUOTA_FAILOVER_EVERY_S. Off while AGENT_QUOTA_FAILOVER
+    is empty; never breaks the loop."""
+    global _last_quota_failover
+    if time.monotonic() - _last_quota_failover < _QUOTA_FAILOVER_EVERY_S:
+        return
+    _last_quota_failover = time.monotonic()
+    try:
+        await failover_waiting_runs()
+    except Exception as e:  # noqa: BLE001
+        log.warning("quota failover sweep failed: %s", e)
+
+
+async def _sweep_disabled_agent_runs() -> None:
+    """End queued agent runs of disabled projects: the agent workers' DB role cannot see the
+    flag (services/project_gate.py). Never breaks the dispatcher loop."""
+    try:
+        await fail_disabled_project_runs()
+    except Exception as e:  # noqa: BLE001
+        log.warning("disabled-project agent sweep failed: %s", e)
 
 
 async def _reconcile_stale_speech() -> None:
@@ -261,8 +325,10 @@ async def _reconcile_stale_media() -> None:
             - timedelta(seconds=_STALE_RUNNING_S)))).all()
     for job in stale:
         if VIVIX_FIELD not in job.request:
-            await media_quarantine(job.id, job.started_at)
-            await media_wait(job.id, job.started_at, force=job.retry_count + 1 > _MAX_RETRIES)
+            await media_quarantine(job.id, job.started_at, worker_died=True)
+            # Same cap as the reclaim UPDATE, which skips a known receipt past it.
+            await media_wait(job.id, job.started_at, worker_died=True,
+                             force=job.worker_deaths + 1 > _max_worker_deaths("video"))
 
 
 @retry_stale_statement
@@ -346,13 +412,16 @@ async def _requeue_or_fail(job_id: int, retry_count: int, reason: str,
         )
 
 
-async def _release_claim(job_id: int, started_at: datetime | None) -> bool:
+async def _release_claim(job_id: int, started_at: datetime | None,
+                         paid_sent: bool = False) -> bool:
     """Hand a job this process claimed back to the queue, eligible immediately.
     Guarded on status='running' AND the exact started_at we claimed with (the
     same claim guard as _requeue_or_fail/_finish): a job that finished, or was
     stale-reclaimed and re-claimed by another process, is left alone. retry_count
     is deliberately NOT bumped — an operator restart is not a failed attempt and
-    must not eat the retry budget. Returns True when the row was released."""
+    must not eat the retry budget. `paid_sent` (a paid call was interrupted or its
+    answer not stored) counts in worker_deaths, under the stale reclaim's cap: a
+    re-run may be billed again. Returns True when the claim was resolved."""
     if started_at is None:
         return False
     async with get_session() as s:
@@ -363,13 +432,28 @@ async def _release_claim(job_id: int, started_at: datetime | None) -> bool:
         return True
     if await media_wait(job_id, started_at):
         return True
+    claim = (DeepJobRow.id == job_id, DeepJobRow.status == "running",
+             DeepJobRow.started_at == started_at)
+    counted = {"worker_deaths": DeepJobRow.worker_deaths + 1} if paid_sent else {}
+    if paid_sent:
+        async with get_session() as s:
+            spent = await s.execute(
+                update(DeepJobRow)
+                .where(*claim, DeepJobRow.worker_deaths >= _max_worker_deaths(capability),
+                       DeepJobRow.cancel_requested.is_(False))
+                .values(**counted))
+        if spent.rowcount:
+            await _finish(job_id, status="error",
+                          error_message="gave up after repeated interruptions of a paid call",
+                          expect_started_at=started_at)
+            return True
     async with get_session() as s:
         res = await s.execute(
             update(DeepJobRow)
-            .where(DeepJobRow.id == job_id, DeepJobRow.status == "running",
-                   DeepJobRow.started_at == started_at)
+            .where(*claim)
             .values(status="pending", started_at=None,
-                    run_after=func.now())   # DB clock, like the claim's now()
+                    run_after=func.now(),   # DB clock, like the claim's now()
+                    **counted)
         )
         return bool(res.rowcount)
 
@@ -380,8 +464,9 @@ async def release_claimed_jobs() -> int:
     released = 0
     for job_id, started_at in list(_CLAIMED.items()):
         _CLAIMED.pop(job_id, None)
+        mark = _PAID_CALLS.pop(job_id, None)
         try:
-            if await _release_claim(job_id, started_at):
+            if await _release_claim(job_id, started_at, bool(mark and mark.sent)):
                 released += 1
                 log.info("shutdown: job %d claim resolved", job_id)
         except Exception:  # noqa: BLE001 — stale reclaim still covers it
@@ -389,7 +474,7 @@ async def release_claimed_jobs() -> int:
     return released
 
 
-async def _run_transcription_job(project: ProjectRow, req: dict[str, Any]):  # pragma: no cover — exercised via the Postgres drain_once tests
+async def _run_transcription_job(project: ProjectRow, req: dict[str, Any], *, last_attempt: bool):
     """Async transcription: decode the queued audio and walk the normal
     transcription chain.
 
@@ -400,14 +485,21 @@ async def _run_transcription_job(project: ProjectRow, req: dict[str, Any]):  # p
     path (groq, ~750ms) is unaffected and still available synchronously.
 
     TranscribeFailed propagates to _execute's handler → requeue/fail like any
-    other job error, so a voice is retried rather than dropped."""
+    other job error, so a voice is retried rather than dropped. A spent budget
+    ends the job like the other lanes, unless a free key may still serve it on a
+    later attempt."""
     audio = base64.b64decode(req[AUDIO_FIELD])
-    return await run_transcribe(
-        project=project, audio=audio,
-        filename=req.get("filename") or "audio.ogg",
-        workflow=req.get("workflow"),
-        key_tier=normalize_key_tier(req.get("key_tier")),
-    )
+    try:
+        return await run_transcribe(
+            project=project, audio=audio,
+            filename=req.get("filename") or "audio.ogg",
+            workflow=req.get("workflow"),
+            key_tier=normalize_key_tier(req.get("key_tier")),
+        )
+    except TranscribeBudgetExhausted as e:
+        if e.retryable and not last_attempt:
+            raise
+        return _exhausted_for(e)
 
 
 async def _run_video_job(project: ProjectRow, req: dict[str, Any], dispatch: MediaDispatch):  # pragma: no cover - exercised via the Postgres drain_once tests
@@ -417,14 +509,15 @@ async def _run_video_job(project: ProjectRow, req: dict[str, Any], dispatch: Med
     return await run_video(
         project=project, request=video_request_from_job(req[VIDEO_FIELD]),
         model=req.get("model"), workflow=req.get("workflow"),
-        dispatch=dispatch,
+        dispatch=dispatch, route_timeout_ms=(req.get(VIDEO_ROUTE_FIELD) or {}).get("timeout_ms"),
     )
 
 
 async def _run_image_job(project: ProjectRow, req: dict[str, Any]):
     """Async image: rebuild the queued request and walk the paid image keys. An
     ImageRejected (ValueError) ends the job at once; ImageFailed is retried at most
-    IMAGE_MAX_RETRIES times, because every finished image is billed."""
+    IMAGE_MAX_RETRIES times, because every finished image is billed; after
+    ImagePaidTimeout the job is never run again."""
     return await run_image(
         project=project, request=image_request_from_job(req[IMAGE_FIELD]),
         model=req.get("model"), workflow=req.get("workflow"),
@@ -436,29 +529,198 @@ def _max_retries_for(capability: str) -> int | None:
     return {"video": VIDEO_MAX_RETRIES, "image": IMAGE_MAX_RETRIES}.get(capability)
 
 
+def _max_worker_deaths(capability: str) -> int:
+    """How many dead workers a job survives before the stale reclaim gives up."""
+    if capability == "transcription":
+        return _TRANSCRIPTION_MAX_WORKER_DEATHS
+    cap = _max_retries_for(capability)
+    return _MAX_RETRIES if cap is None else cap
+
+
+async def _end_disabled(row: DeepJobRow, *, call_sent: bool = False) -> None:
+    """End a claimed job of a deactivated project; no provider call is made here.
+
+    Nothing sent: `project_disabled`, the unsent hold released, and the request-cap unit back
+    for a job no provider was ever tried for. A call that went out keeps what it booked or
+    holds, and the job never reads as `project_disabled` for it: a fenced one (speech, video,
+    Vivix) keeps its reconciliation state, any other ends `sent_call_not_retried`."""
+    log.info("job %d (%s): project %s is disabled", row.id, row.capability, row.project_id)
+    untouched = not (call_sent or row.retry_count or row.worker_deaths
+                     or "subscription_tried" in row.request)
+    error, meta = PROJECT_DISABLED, {"error_class": PROJECT_DISABLED}
+    if row.capability == "speech":   # releases a prepared hold, keeps a sent one
+        if await speech_jobs._stop_claim(row.id, row.started_at, PROJECT_DISABLED) and untouched:
+            async with get_session() as s:
+                receipt = await s.get(MediaDispatchRow, row.id)
+            if receipt is None or receipt.phase == "prepared":
+                await return_request(row.project_id)
+        return
+    if row.capability == "video" and VIVIX_FIELD in row.request:
+        if not await release_unsent(row.id, row.project_id):
+            error, meta, untouched = VIVIX_UNRESOLVED, None, False
+    elif row.capability == "video":   # the dispatch receipt says what was sent
+        if (await media_quarantine(row.id, row.started_at)
+                or await media_wait(row.id, row.started_at, force=True)):
+            return
+    elif call_sent or row.worker_deaths:   # a worker that died mid-run had likely sent it
+        error = (f"{SENT_CALL_NOT_RETRIED}: a provider call was already sent and may be "
+                 "billed; no retry, the project is disabled")
+        meta, untouched = {"error_class": SENT_CALL_NOT_RETRIED}, False
+    ended = await _finish(row.id, status="error", error_message=error, result_meta=meta,
+                          expect_started_at=row.started_at)
+    if ended and untouched:
+        await return_request(row.project_id)
+
+
+async def _ended_after_send(row: DeepJobRow, walk: QueuedJob) -> bool:
+    """Before a requeue: a call went out, failed, and the project is off by now. End the job
+    here, since the next claim could no longer tell it from one that never sent anything."""
+    if not walk.call_sent or await project_enabled(row.project_id):
+        return False
+    await _end_disabled(row, call_sent=True)
+    return True
+
+
+def routing_meta(req: dict[str, Any], skipped: list[str]) -> dict[str, Any] | None:
+    """The subscription legs a job went through before the API walk answered it: each tried
+    model with its outcome / error (`subscription_tried`) and why no further one took it.
+    None when the job never was a subscription-first candidate."""
+    last = req.get("subscription_tried")
+    tried = req.get("subscription_tried_models")
+    if not (last or tried or skipped):
+        return None
+    return {"subscription_tried": tried if isinstance(tried, list) else (
+                [last.get("model")] if isinstance(last, dict) else []),
+            "last_failure": last if isinstance(last, dict) else None,
+            "skipped": "; ".join(skipped)[:600] or None}
+
+
+# A queue job whose deadline is at most this short fails at once when no step answered in
+# time: its caller (the server dispatcher) has a seconds-long SLA and its own fallback, so a
+# retry minutes later is worse than an honest error. Longer queues retry like any job.
+_QUEUE_NO_RETRY_DEADLINE_MS = 60_000
+
+
+async def _job_queue_version(row: DeepJobRow, req: dict[str, Any]):
+    """(queue version, error): the route queue the job runs on — `request.queue` for a
+    `?queue=` job reads its queue FRESH here (no cache), so it runs the version active now.
+    A queue that cannot be read now raises route_queues.QueueUnavailable (the caller requeues
+    the job)."""
+    name = req.get("queue")
+    if not name:
+        return await route_queues.for_capability(row.capability, pinned=bool(req.get("model"))), None
+    if not get_settings().ROUTE_QUEUES_ENABLED:
+        return None, "route queues are switched off (ROUTE_QUEUES_ENABLED)"
+    queue = await route_queues.resolve(name, fresh=True)
+    if queue is None:
+        return None, f"unknown route queue {name!r}"
+    return queue, None
+
+
+async def _walk_on_queue(queue, trace: list[dict[str, Any]], *,
+                         deadline_at: float | None = None, **chat: Any):
+    """run_chat under the queue's concurrency cap and ONE deadline: the clock starts before the
+    slot wait, and the walk gets only what is left of it. No queue (or no cap) = plain run_chat."""
+    if queue is None or queue.legacy:
+        return await run_chat(queue=queue, trace=trace, **chat)
+    if deadline_at is None:
+        deadline_at = time.monotonic() + queue.deadline_ms / 1000
+    async with route_queues.queue_slot(queue, deadline_at) as slot:
+        if slot:
+            if time.monotonic() < deadline_at:
+                return await run_chat(queue=queue, trace=trace, deadline_at=deadline_at, **chat)
+            trace.append({"provider": None, "model": None, "ms": 0, "outcome": "deadline"})
+            return None
+    trace.append({"provider": None, "model": None, "ms": 0, "outcome": "queue_busy"})
+    return None
+
+
+def _route_meta(queue, trace: list[dict[str, Any]], outcome: Any = None) -> dict[str, Any]:
+    chosen = ({"provider": outcome.provider, "model": outcome.model,
+               "key_label": outcome.key_label} if outcome is not None else None)
+    uid = getattr(outcome, "request_id", None)
+    if chosen is not None and uid:
+        chosen["usage_id"] = uid   # the usage_log row of the answer: the console sums queue spend by it
+    return route_queues.route_payload(queue, trace, chosen)
+
+
+_HANDED_OFF = object()
+
+
+def _interleaved(queue) -> bool:
+    api_seen = False
+    for step in queue.steps:
+        if step.provider not in SUBSCRIPTION_PROVIDERS:
+            api_seen = True
+        elif api_seen:
+            return True
+    return False
+
+
+async def _walk_ordered(row, queue, req, trace, skipped, deadline_at, **chat):
+    """Walk each API block in place. A subscription persists the next index in its fallback."""
+    project = chat["project"]
+    pos = req.get("_queue_next", 0)
+    failure = None
+    while pos < len(queue.steps):
+        if time.monotonic() >= deadline_at:
+            break
+        if await chat["should_stop"]():
+            return CANCELLED
+        step = queue.steps[pos]
+        pos += 1
+        if step.provider not in SUBSCRIPTION_PROVIDERS:
+            start = pos - 1
+            while pos < len(queue.steps) and queue.steps[pos].provider not in SUBSCRIPTION_PROVIDERS:
+                pos += 1
+            block = replace(queue, steps=queue.steps[start:pos])
+            outcome = await _walk_on_queue(block, trace, deadline_at=deadline_at, **chat)
+            if outcome is CONTENT_FAILED or isinstance(outcome, RequestRejected):
+                failure = outcome
+            elif outcome is not None or (trace and trace[-1].get("outcome") == "queue_busy"):
+                return outcome
+            continue
+        proofs = await subscription_chain.queue_model_proofs(project, [step])
+        models, budgets = subscription_chain.queue_subscription_routes(
+            project, [step], subscription_chain.tried_models(req) or frozenset(), proofs)
+        if (models and subscription_primary.wants_subscription(row.project_id, row.capability, req, models)
+                and await subscription_primary.hand_off(
+                    row, project, {**req, "_queue_next": pos, "_queue_version": queue.version},
+                    skipped, models=models, budgets=budgets, proofs=proofs,
+                    queue_deadline_s=queue.deadline_ms / 1000, route=_route_meta(queue, trace))):
+            return _HANDED_OFF
+        trace.append({"provider": step.provider, "model": step.model, "ms": 0, "outcome": "skipped:subscription"})
+    return failure
+
+
 async def _execute(row: DeepJobRow) -> None:  # pragma: no cover
     """Run one claimed job to a terminal state (done) or re-queue/fail it.
     Reached only from a real claimed row → Postgres-only via drain_once tests
     (skipif ON_SQLITE); the paid-only escalation branch is also driven directly
     on SQLite (test_execute_final_attempt_escalates_to_paid_only)."""
+    async with get_session() as s:
+        project = await s.get(ProjectRow, row.project_id)
+    if is_disabled(project):
+        await _end_disabled(row)
+        return
     if row.capability == "speech":
         with request_scope(job_request_id(row.id)):
             try:
                 await speech_jobs._execute_queued_speech(row)
             except Exception:  # never expose the provider's text or retry this paid lane
                 log.warning("speech job %d did not return a durable result", row.id)
-                await speech_jobs._stop_claim(row.id, row.started_at)
+                if await project_enabled(row.project_id):
+                    await speech_jobs._stop_claim(row.id, row.started_at)
+                else:          # switched off before the send fence, or after it
+                    await _end_disabled(row)
         return
     req = row.request
     tag = log_tag(row.trace_id, row.labels)
-    async with get_session() as s:
-        project = await s.get(ProjectRow, row.project_id)
-    if project is None:
-        await _finish(row.id, status="error", error_message="project no longer exists",
-                       expect_started_at=row.started_at)
-        return
     if row.capability == "video" and VIVIX_FIELD in req:
-        await execute_vivix(row, project)
+        try:
+            await execute_vivix(row, project)
+        except ProjectDisabled:
+            await _end_disabled(row)
         return
     dispatch = None
     recovering_media = False
@@ -466,7 +728,13 @@ async def _execute(row: DeepJobRow) -> None:  # pragma: no cover
         dispatch = MediaDispatch(row.id, row.project_id, row.started_at)
         if await media_quarantine(row.id, row.started_at):
             return
-        media = await dispatch.load()
+        try:
+            media = await dispatch.load()
+        except MediaUnknown:
+            if await project_enabled(row.project_id):
+                raise
+            await _end_disabled(row)
+            return
         recovering_media = media["phase"] != "prepared"
     if row.cancel_requested and not recovering_media:   # no provider call before dispatch
         log.info("job %d (%s) cancelled before running%s", row.id, row.capability, tag)
@@ -483,42 +751,145 @@ async def _execute(row: DeepJobRow) -> None:  # pragma: no cover
     # no-op, so the final retry stays a normal walk instead.
     # Subscription-first projects (services/subscription_primary.py): the job goes to the
     # subscription before any API key; it comes back here only if the subscription failed.
-    if (row.capability not in ("transcription", "video", "image")
-            and subscription_primary.wants_subscription(row.project_id, row.capability, req)
-            and await subscription_primary.hand_off(row, project, req)):
+    skipped: list[str] = []
+    queue, queue_error = None, None
+    if row.capability not in ("transcription", "video", "image"):
+        try:
+            queue, queue_error = await _job_queue_version(row, req)
+        except route_queues.QueueUnavailable as e:
+            await _requeue_or_fail(row.id, row.retry_count, str(e),
+                                   expect_started_at=row.started_at)
+            return
+    nightly = req.get("queue") == NIGHTLY.name
+    if nightly and (queue != NIGHTLY or row.project_id != NIGHTLY.owner_project_id
+                    or row.capability != NIGHTLY.capability or req.get("model") or req.get("key_tier")
+                    or req.get("tools") or req.get("workflow") != "office.nightly"):
+        queue_error = "agent.office.nightly: invalid route"
+    video = req.get("queue") == VIDEO_QUEUE
+    if video and not queue_error and (
+            row.capability != "vision" or queue is None or queue.owner_project_id != row.project_id
+            or req.get("key_tier") == "paid" or req.get("model") or req.get("tools")
+            or subscription_chain.video_problem(project)):
+        queue_error = "video.recognize: access denied"
+    ordered = bool(queue and not queue.legacy and _interleaved(queue))
+    if "_queue_next" in req and (not ordered or req.get("_queue_version") != queue.version):
+        queue_error = "route queue changed during subscription"
+    if queue_error:
+        log.warning("job %d: %s%s", row.id, queue_error, tag)
+        await _finish(row.id, status="error", error_message=queue_error,
+                      expect_started_at=row.started_at)
         return
-    key_tier = normalize_key_tier(req.get("key_tier"))
+    custom_queue = queue is not None and not queue.legacy
+    trace: list[dict[str, Any]] = []
+    previous = (row.result_meta or {}).get("route")
+    if (custom_queue and previous and previous.get("queue") == queue.name
+            and previous.get("version") == queue.version and req.get("subscription_tried")):
+        trace.extend(previous.get("steps") or [])
+    deadline_at = None
+    subscription_deadline_s = None
+    # Capability jobs use the project's subscription-first list; a route queue its own leading
+    # subscription steps (codex-sub, claude-sub), each with the step's time budget. A failed or
+    # exhausted subscription returns the job here and the queue's API steps answer.
+    if row.capability not in ("transcription", "video", "image"):
+        sub_steps = [st for st in queue.steps if st.provider in SUBSCRIPTION_PROVIDERS] if custom_queue else None
+        if ordered:
+            sub_steps = []  # Resolve only the subscription step we reach, after its preceding API block.
+        proofs = await subscription_chain.queue_model_proofs(project, sub_steps) if sub_steps else {}
+        models, budgets = (None, None) if sub_steps is None else subscription_chain.queue_subscription_routes(
+            project, sub_steps, subscription_chain.tried_models(req) or frozenset(), proofs)
+        if models or ordered:
+            # A subscription hand-off can give the same job back to this worker.
+            # Count from creation so waiting and earlier legs cannot reset the clock.
+            subscription_deadline_s = queue.deadline_ms / 1000
+            age = (datetime.now(UTC).replace(tzinfo=None) - row.created_at).total_seconds()
+            deadline_at = time.monotonic() + subscription_deadline_s - max(age, 0)
+            if time.monotonic() >= deadline_at:
+                await _finish(row.id, status="error", error_message=f"route queue {queue.name}: deadline elapsed",
+                              result_meta={"route": _route_meta(queue, trace)},
+                              expect_started_at=row.started_at)
+                return
+        if ((not custom_queue or models)
+                and subscription_primary.wants_subscription(row.project_id, row.capability, req, models)
+                and await subscription_primary.hand_off(row, project, req, skipped, models=models,
+                                                        budgets=budgets, proofs=proofs,
+                                                        queue_deadline_s=subscription_deadline_s,
+                                                        route=_route_meta(queue, trace) if custom_queue else None)):
+            return
+    if nightly:
+        # Terminal on every refusal, even on the final retry and after both CLIs fail.
+        await _finish(row.id, status="error", error_message="agent.office.nightly: subscriptions unavailable",
+                      result_meta={"route": _route_meta(queue, trace)}, expect_started_at=row.started_at)
+        return
+    if video:
+        # A skipped handoff normally falls through to the API. Here the default
+        # is terminal, including a stale claim, unknown failures and policy changes.
+        tried = req.get("subscription_tried") or {}
+        permitted = (tried.get("model") == VIDEO_MODEL and subscription_primary.video_fallback(
+            tried.get("outcome"), tried.get("error")))
+        if not permitted and skipped not in (["quota_exhausted"], [f"{VIDEO_MODEL}: lane share full"]):
+            await _finish(row.id, status="error", error_message="video.recognize: subscription refused",
+                          result_meta={"route": _route_meta(queue, trace)},
+                          expect_started_at=row.started_at)
+            return
+        if not permitted:
+            trace.append({"provider": "codex-sub", "model": VIDEO_MODEL, "ms": 0,
+                          "outcome": "quota" if skipped == ["quota_exhausted"] else "unavailable"})
+    key_tier = "free" if video else normalize_key_tier(req.get("key_tier"))
     # key_tier "paid" is paid-only from the first attempt (run_chat), "free" never escalates.
-    paid_only = (key_tier == "auto" and row.retry_count >= _MAX_RETRIES - 1
+    paid_only = (not custom_queue and key_tier == "auto" and row.retry_count >= _MAX_RETRIES - 1
                  and has_paid_tail(row.capability))
     if paid_only:
         log.info("final retry — paid tail only, job %d%s", row.id, tag)
     try:
         # One request id for every dispatcher retry of this job (job-<id>), so the
         # whole fallback + retry trail groups under the id the client was given.
-        with request_scope(job_request_id(row.id)):
+        with request_scope(job_request_id(row.id)), queued_job() as walk:
             if row.capability == "transcription":
-                outcome = await _run_transcription_job(project, req)
+                outcome = await _run_transcription_job(
+                    project, req, last_attempt=row.retry_count >= _MAX_RETRIES)
             elif row.capability == "video":
                 outcome = await _run_video_job(project, req, dispatch)
             elif row.capability == "image":
                 outcome = await _run_image_job(project, req)
             else:
-                outcome = await run_chat(
-                    project=project, capability=row.capability,
-                    messages=req["messages"], model=req.get("model"),
-                    max_tokens=req["max_tokens"], temperature=req["temperature"],
-                    response_format=req.get("response_format"),
-                    workflow=req.get("workflow"),
-                    paid_only=paid_only,
-                    tools=req.get("tools"), tool_choice=req.get("tool_choice"),
-                    should_stop=lambda: cancel_flag(row.id),
-                    key_tier=key_tier,
-                )
+                chat = {
+                    "project": project, "capability": row.capability,
+                    "messages": req["messages"], "model": req.get("model"),
+                    "max_tokens": req["max_tokens"], "temperature": req["temperature"],
+                    "response_format": req.get("response_format"),
+                    "workflow": req.get("workflow"),
+                    "paid_only": paid_only,
+                    "tools": req.get("tools"), "tool_choice": req.get("tool_choice"),
+                    "should_stop": lambda: cancel_flag(row.id),
+                    "key_tier": key_tier,
+                }
+                if ordered:
+                    outcome = await _walk_ordered(row, queue, req, trace, skipped, deadline_at, **chat)
+                    if outcome is _HANDED_OFF:
+                        return
+                else:
+                    outcome = await _walk_on_queue(queue, trace, deadline_at=deadline_at, **chat)
+    except ProjectDisabled:
+        await _end_disabled(row, call_sent=walk.call_sent)
+        return
     except MediaUnknown as e:
+        if not await project_enabled(row.project_id):
+            await _end_disabled(row)     # the receipt decides: unsent ends, sent waits
+            return
         if not await media_quarantine(row.id, row.started_at):
             await _requeue_or_fail(row.id, row.retry_count, str(e),
                                    expect_started_at=row.started_at, max_retries=VIDEO_MAX_RETRIES)
+        return
+    except ImagePaidTimeout as e:
+        log.warning("job %d (%s) paid call timed out, outcome unknown, hold %s kept: %s%s",
+                    row.id, row.capability, e.reservation_id, e, tag)
+        # A shutdown waits for this write: the released claim must not be run again.
+        write = asyncio.ensure_future(end_unknown_image(row.id, row.started_at, e))
+        try:
+            await asyncio.shield(write)
+        except asyncio.CancelledError:
+            await write
+            raise
         return
     except UnknownModel as e:
         # The pin is not in the catalog (queued before a registry change): no retry
@@ -534,6 +905,8 @@ async def _execute(row: DeepJobRow) -> None:  # pragma: no cover
                            error_message=f"invalid job ({type(e).__name__}): {e}",
                            expect_started_at=row.started_at)
             return
+        if await _ended_after_send(row, walk):
+            return
         await _requeue_or_fail(
             row.id, row.retry_count, f"run failed: {e}", expect_started_at=row.started_at,
             max_retries=_max_retries_for(row.capability))
@@ -548,6 +921,8 @@ async def _execute(row: DeepJobRow) -> None:  # pragma: no cover
         # is visible, not just invisibly stalled until 00:00 UTC.
         await _finish(row.id, status="error",
                        error_message=cap_message(outcome.window),
+                       result_meta={"error_class": "budget_exhausted",
+                                    **({"route": _route_meta(queue, trace)} if custom_queue else {})},
                        expect_started_at=row.started_at)
         await alert(f"budget:{row.project_id}",
                     f"project <b>{project.name}</b> hit its {outcome.window} budget cap — "
@@ -563,13 +938,25 @@ async def _execute(row: DeepJobRow) -> None:  # pragma: no cover
         await _finish(row.id, status="error",
                       error_message=f"provider {outcome.provider} rejected the request "
                                     f"(HTTP 400): {outcome.message}",
+                      result_meta={"route": _route_meta(queue, trace)} if custom_queue else None,
                       expect_started_at=row.started_at)
+        return
+    if (outcome is None or outcome is CONTENT_FAILED) and await _ended_after_send(row, walk):
         return
     if outcome is CONTENT_FAILED:
         await _requeue_or_fail(
             row.id, row.retry_count,
             "all providers returned empty/invalid JSON for this prompt",
             expect_started_at=row.started_at, max_retries=_MAX_CONTENT_RETRIES)
+        return
+    if outcome is None and custom_queue and (
+            ordered or video or queue.deadline_ms <= _QUEUE_NO_RETRY_DEADLINE_MS
+            or (deadline_at is not None and time.monotonic() >= deadline_at)):
+        await _finish(row.id, status="error",
+                      error_message=f"route queue {queue.name}: no step answered within "
+                                    f"{queue.deadline_ms} ms",
+                      result_meta={"route": _route_meta(queue, trace)},
+                      expect_started_at=row.started_at)
         return
     if outcome is None:
         # No provider available right now — retry as capacity frees up.
@@ -607,6 +994,13 @@ async def _execute(row: DeepJobRow) -> None:  # pragma: no cover
             # Video only: what `result_text` (base64) decodes to, and its length.
             "mime_type": getattr(outcome, "mime_type", None),
             "video_s": getattr(outcome, "video_s", None),
+            "key_tier": getattr(outcome, "key_tier", None),
+            # Why the API answered a subscription-first job (None for every other job).
+            "routing": routing_meta(req, skipped),
+            "route": (video_route_meta(req.get(VIDEO_ROUTE_FIELD), outcome)
+                      if row.capability == "video"
+                      else _route_meta(queue, trace, outcome)
+                      if row.capability not in ("transcription", "image") else None),
         },
         expect_started_at=row.started_at,
     )
@@ -618,17 +1012,20 @@ async def _execute_guarded(row: DeepJobRow) -> None:  # pragma: no cover
     exception. The row stays `running` and _requeue_stale_running reclaims it -
     the same recovery as a dead worker, so nothing is lost."""
     _CLAIMED[row.id] = row.started_at
+    _PAID_CALLS[row.id] = mark = PaidCall()
+    paid_call.set(mark)    # this task's context only: one task per claimed job
     try:
         await _execute(row)
     except asyncio.CancelledError:
-        # Keep the _CLAIMED entry: shutdown returns this job to the queue.
-        # Residual risk: a paid call that already succeeded but whose _finish did
-        # not commit is re-run (the outcome lives only in this cancelled task).
+        # Keep the _CLAIMED entry: shutdown returns this job to the queue. A paid
+        # call that succeeded but whose _finish did not commit is re-run (the outcome
+        # lives only in this cancelled task); _PAID_CALLS bounds how often.
         raise
     except Exception:  # noqa: BLE001
         log.exception("job %d: could not record its outcome - left for stale-running "
                       "reclaim", row.id)
     _CLAIMED.pop(row.id, None)
+    _PAID_CALLS.pop(row.id, None)
 
 
 async def purge_finished_jobs() -> int:  # pragma: no cover — Postgres-only DELETE, covered by test_job_queue.py's Postgres test
@@ -702,6 +1099,8 @@ async def drain_once(limit: int = _MAX_CONCURRENCY) -> int:  # pragma: no cover
     async submit→drain→poll integration tests (all skipif ON_SQLITE)."""
     await _requeue_stale_running()
     await _sweep_subscription_first()
+    await _sweep_quota_failover()
+    await _sweep_disabled_agent_runs()
     claimed = await _claim_batch(limit)
     if claimed:
         await asyncio.gather(*(_execute(r) for r in claimed), return_exceptions=True)
@@ -806,6 +1205,23 @@ async def _shutdown_inflight(inflight: set[asyncio.Task[Any]],
     await release_claimed_jobs()
 
 
+async def _run_sweep(name: str, sweep: Callable[[], Awaitable[object]],
+                     failures: _TickFailures) -> float:
+    """Run one maintenance sweep on its own: a failure never stops claiming or
+    another sweep. Returns 0.0, or the backoff before this sweep is worth retrying."""
+    try:
+        await sweep()
+    except Exception as e:  # noqa: BLE001 - a bad sweep must not kill the loop
+        wait, full = failures.failed()
+        if full:
+            log.exception("%s sweep failed (%d in a row): %s", name, failures.consecutive, e)
+        else:
+            log.warning("%s sweep failed (%d in a row): %s", name, failures.consecutive, e)
+        return wait
+    failures.ok()
+    return 0.0
+
+
 async def _dispatch(stop: asyncio.Event,
                     inflight: set[asyncio.Task[Any]]) -> None:  # pragma: no cover — loop harness
     """Forever: keep up to `_MAX_CONCURRENCY` jobs in flight, filling free slots
@@ -831,26 +1247,32 @@ async def _dispatch(stop: asyncio.Event,
     log.info("job dispatcher started (concurrency=%d, idle poll=%.1fs, notify=%s)",
              _MAX_CONCURRENCY, idle_timeout, listener is not None)
     failures = _TickFailures()
+    requeue_failures, purge_failures = _TickFailures(), _TickFailures()
     while not stop.is_set():
         # Clear BEFORE claiming: a NOTIFY landing mid-pass re-sets it, so the
         # wait below returns immediately instead of losing that wake-up.
         wake.clear()
         claimed = 0
         extra_wait = 0.0
+        # Maintenance runs outside the claim's try: see _run_sweep.
+        if time.monotonic() - last_requeue >= _REQUEUE_STALE_EVERY_S:
+            wait = await _run_sweep("stale requeue", _requeue_stale_running, requeue_failures)
+            # After a failure the next run is due in `wait`, not a full period.
+            last_requeue = time.monotonic() - (_REQUEUE_STALE_EVERY_S - wait if wait else 0.0)
+        if time.monotonic() - last_sub_sweep >= _SUBSCRIPTION_SWEEP_EVERY_S:
+            await _sweep_subscription_first()   # never raises
+            await _sweep_quota_failover()       # never raises
+            await _sweep_disabled_agent_runs()  # never raises
+            last_sub_sweep = time.monotonic()
+        if listener is not None:          # Postgres-only (make_interval)
+            ticks_until_purge -= 1
+            if ticks_until_purge <= 0:
+                ticks_until_purge = _PURGE_EVERY_TICKS
+                for name, purge in (("job retention", purge_finished_jobs),
+                                    ("speech audio", speech_jobs._purge_speech_audio),
+                                    ("log retention", purge_old_logs)):
+                    await _run_sweep(name, purge, purge_failures)
         try:
-            if time.monotonic() - last_requeue >= _REQUEUE_STALE_EVERY_S:
-                await _requeue_stale_running()
-                last_requeue = time.monotonic()
-            if time.monotonic() - last_sub_sweep >= _SUBSCRIPTION_SWEEP_EVERY_S:
-                await _sweep_subscription_first()
-                last_sub_sweep = time.monotonic()
-            if listener is not None:          # Postgres-only (make_interval)
-                ticks_until_purge -= 1
-                if ticks_until_purge <= 0:
-                    ticks_until_purge = _PURGE_EVERY_TICKS
-                    await purge_finished_jobs()
-                    await speech_jobs._purge_speech_audio()
-                    await purge_old_logs()
             free = _MAX_CONCURRENCY - len(inflight)
             if free > 0:
                 for row in await _claim_batch(free):

@@ -12,17 +12,26 @@ from typing import Annotated
 from urllib.parse import quote_plus
 
 from fastapi import APIRouter, Depends, Form, HTTPException, Request
-from fastapi.responses import FileResponse, HTMLResponse, RedirectResponse, Response
+from fastapi.responses import (
+    FileResponse,
+    HTMLResponse,
+    PlainTextResponse,
+    RedirectResponse,
+    Response,
+)
 from sqlalchemy import select
 
+from aibroker import session_store
 from aibroker.agent.account_choices import ACCOUNT_ONLY, NO_ACCOUNTS, clean_account_choices
 from aibroker.agent.project_access import refresh_access
-from aibroker.auth import client_ip, generate_project_key, hash_project_key
+from aibroker.auth import client_ip
 from aibroker.auth_session import (
     COOKIE_NAME,
     OwnerSession,
+    StoreUnavailable,
     issue_session_cookie,
     require_owner_session,
+    require_same_origin,
     verify_telegram_widget,
 )
 from aibroker.config import get_settings
@@ -31,7 +40,13 @@ from aibroker.db import get_session
 from aibroker.db.models import ApiKeyRow, ProjectRow
 from aibroker.providers.auto_discover import discover_and_store
 from aibroker.providers.health_probes import probe
-from aibroker.routes import dashboard_pages, dashboard_subscriptions
+from aibroker.providers.registry import spec_or_default
+from aibroker.routes import (
+    dashboard_holds,
+    dashboard_pages,
+    dashboard_subscriptions,
+    dashboard_usage,
+)
 from aibroker.routes.dashboard_agent_access import agent_form_values
 from aibroker.routes.dashboard_assets import _LONG_CACHE
 from aibroker.routes.dashboard_scopes import (
@@ -39,6 +54,7 @@ from aibroker.routes.dashboard_scopes import (
     _validate_scope_list,
 )
 from aibroker.routing.chains import usable_scopes_for_provider
+from aibroker.services.project_credentials import new_project, rotate_project_key
 from aibroker.telemetry import audit
 from aibroker.web.render import STATIC_DIR, render, render_html
 
@@ -48,36 +64,54 @@ from aibroker.web.render import STATIC_DIR, render, render_html
 router = APIRouter(tags=["dashboard"], include_in_schema=False)
 router.include_router(dashboard_pages.router)
 router.include_router(dashboard_subscriptions.router)
+router.include_router(dashboard_holds.router)
+router.include_router(dashboard_usage.router)
 
 
 # ─── Login ──────────────────────────────────────────────────────────────────
 
+_LOGIN_STORE_DOWN = (
+    "The session store (database) is unavailable, so no session was issued: the login "
+    "link cannot be checked for reuse. Try again later.")
+_LOGOUT_STORE_DOWN = (
+    "Signed out in this browser only. Other sessions were NOT revoked: the session store "
+    "(database) is unavailable. When it is back, sign in and log out again.")
+
 
 @router.get("/login", response_class=HTMLResponse)
-async def login_page(error: str | None = None) -> HTMLResponse:
+async def login_page(request: Request, error: str | None = None) -> HTMLResponse:
     s = get_settings()
     return render("login.html", bot=s.TELEGRAM_BOT_USERNAME or "telegram",
-                  host=s.PUBLIC_HOST, error=error)
+                  host=s.PUBLIC_HOST, error=error,
+                  can_sign_out=s.CONSOLE_ONLY_HTML and bool(request.cookies.get(COOKIE_NAME)))
 
 
 @router.get("/api/tg_login")
-async def tg_login_callback(request: Request) -> RedirectResponse:
+async def tg_login_callback(request: Request) -> Response:
     s = get_settings()
     qp = dict(request.query_params)
     user_id = verify_telegram_widget(qp)
     if user_id is None:
-        return RedirectResponse("/login?error=Invalid+Telegram+signature", status_code=303)
+        return RedirectResponse("/login?error=Invalid+or+expired+Telegram+login",
+                                status_code=303)
     if user_id != s.OWNER_TELEGRAM_ID:
         return RedirectResponse(
             f"/login?error=Access+denied+for+user+{user_id}", status_code=303
         )
-    cookie, ttl = issue_session_cookie(user_id)
+    cutoff = await session_store.revoked_before()
+    claimed = None if cutoff is None else await session_store.claim_login(
+        qp["hash"], actor=f"tg:{user_id}", ip=client_ip(request))
+    if claimed is None:
+        return PlainTextResponse(_LOGIN_STORE_DOWN, status_code=503)
+    if not claimed:
+        return RedirectResponse("/login?error=Login+link+already+used%2C+sign+in+again",
+                                status_code=303)
+    cookie, ttl = issue_session_cookie(user_id, after=cutoff)
     resp = RedirectResponse("/dashboard", status_code=303)
     resp.set_cookie(
         COOKIE_NAME, cookie,
         max_age=ttl, httponly=True, secure=True, samesite="lax", path="/",
     )
-    await audit(actor=f"tg:{user_id}", action="login.success", ip=client_ip(request))
     return resp
 
 
@@ -89,9 +123,23 @@ async def logout_get() -> RedirectResponse:
     return RedirectResponse("/dashboard", status_code=303)
 
 
-@router.post("/logout")
-async def logout() -> RedirectResponse:
-    resp = RedirectResponse("/login", status_code=303)
+@router.post("/logout", dependencies=[Depends(require_same_origin)])
+async def logout(request: Request) -> Response:
+    """Ends every session issued so far, but only for a caller who holds a live one
+    (or the admin key): anyone else just gets the cookie cleared. 503 when the store
+    is down: this browser is still signed out, the other sessions are not."""
+    failed = False
+    try:
+        owner = await require_owner_session(request)
+    except StoreUnavailable:
+        failed = True
+    except (HTTPException, RuntimeError):
+        pass  # no live session: nothing to revoke
+    else:
+        failed = not await session_store.revoke_sessions(
+            actor=f"tg:{owner.user_id}" if owner.user_id else "admin", ip=client_ip(request))
+    resp: Response = (PlainTextResponse(_LOGOUT_STORE_DOWN, status_code=503) if failed
+                      else RedirectResponse("/login", status_code=303))
     resp.delete_cookie(COOKIE_NAME, path="/")
     return resp
 
@@ -219,6 +267,9 @@ async def dash_create_key(
     scope_list = _validate_scope_list(scopes or [])
     if scope_list is None:
         return _back(next, "!Bad or empty scope")
+    required_tier = spec_or_default(provider).required_key_tier
+    if required_tier and (tier != required_tier or set(scope_list) - usable_scopes_for_provider(provider)):
+        return _back(next, f"!{provider} requires its own scopes and {required_tier} tier")
     try:
         cap = _parse_cost_cap(daily_cost_cap_usd)
     except ValueError:
@@ -357,6 +408,9 @@ async def dash_edit_key(
             scope_list = list(row.scopes or [])   # nothing editable: keep as stored
         elif scope_list is None:
             return _back(next, "!Bad or empty scope")
+        required_tier = spec_or_default(row.provider).required_key_tier
+        if required_tier and (tier != required_tier or set(scope_list) - usable_scopes_for_provider(row.provider)):
+            return _back(next, f"!{row.provider} requires its own scopes and {required_tier} tier")
         row.label = label
         row.tier = tier
         row.scopes = scope_list
@@ -489,7 +543,7 @@ async def dash_delete_project(
     auditable; the per-project drill-down 404s). deep_jobs rows go WITH the
     project (FK ondelete=CASCADE, db/models.py): a pending job vanishes and
     its poller gets 404; a job already mid-flight finishes into the void
-    (_execute's "project no longer exists" branch then updates 0 rows)."""
+    (its terminal write then updates 0 rows)."""
     async with get_session() as s:
         row = await s.get(ProjectRow, project_id)
         if not row:
@@ -529,12 +583,9 @@ async def dash_create_project(
         req_cap = _parse_request_cap(total_request_cap)
     except ValueError:
         return _back(next, "!Bad request cap (whole number >= 0, blank = unlimited)")
-    plain = generate_project_key()
-    h = hash_project_key(plain)
     async with get_session() as s:
-        row = ProjectRow(
+        row, plain = new_project(
             name=name, owner_email=owner_email or None,
-            project_key_hash=h, project_key_prefix=plain[:12],
             allowed_scopes=scopes, daily_cost_cap_usd=cap, total_request_cap=req_cap,
         )
         s.add(row)
@@ -560,13 +611,11 @@ async def dash_rotate_project_token(
     """Issue a fresh project key (2026-10-03, owner request): the stored hash is
     replaced, so the old key stops authenticating at once. The new key is shown
     ONCE on the response (only its hash is kept), exactly like project create."""
-    plain = generate_project_key()
     async with get_session() as s:
         row = await s.get(ProjectRow, project_id)
         if not row:
             return _back(next, "!Project not found")
-        row.project_key_hash = hash_project_key(plain)
-        row.project_key_prefix = plain[:12]
+        plain = rotate_project_key(row)
         name = row.name
     await audit(actor="dashboard", action="project.rotate_token", target=name,
                 ip=client_ip(request))

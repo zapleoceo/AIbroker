@@ -40,6 +40,7 @@ from aibroker.providers.gemini_tts import is_replicated_voice
 from aibroker.routes.proxy import SPEECH_VOICES
 from aibroker.routing import chain_for, scope_for
 from aibroker.routing.key_tier import KeyTier, paid_lane
+from aibroker.services.agent_attribution import observe_live
 from aibroker.services.live_service import LiveFailed, LiveRequest, run_live
 from aibroker.services.request_cap import RequestCapExhausted, admit_request
 
@@ -161,6 +162,7 @@ async def live_endpoint(ws: WebSocket) -> None:
         if scope_for("live") not in (project.allowed_scopes or []):
             raise _Refused(403, "project lacks scope: llm:live")
         start = await _read_start(client)
+        observe_live(project, ws.headers, start.workflow)
         try:
             await admit_request(project)
         except RequestCapExhausted as e:

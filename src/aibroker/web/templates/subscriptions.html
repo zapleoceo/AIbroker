@@ -21,6 +21,7 @@
       {% if acc.plan %}<dt>{{ t("Plan", "План") }}</dt><dd>{{ acc.plan }}</dd>{% endif %}
       <dt>{{ t("Worker slot", "Слот воркера") }}</dt><dd class="mono">{{ acc.key }}</dd>
       <dt>{{ t("Checked", "Проверено") }}</dt><dd>{{ acc.checked_at|ago if acc.checked_at else t("never", "никогда") }}</dd>
+      {% if acc.model_evidence %}<dt>{{ t("Model verified by probe", "Модель прошла проверку") }}</dt><dd class="mono">{{ acc.model_evidence.model_id }}</dd>{% endif %}
       {% if acc.reason %}<dt>{{ t("Why", "Причина") }}</dt><dd>{{ acc.reason }}</dd>{% endif %}
     </dl>
     {% with p = a.panel %}{% include "_login_panel.html" %}{% endwith %}

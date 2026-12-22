@@ -378,9 +378,8 @@
 > (same cap resolution: manual > discovered > `PROVIDER_QUOTAS` seed); the
 > pick SQL loses the `toks_today`/`defaults` CTEs entirely and just pushes the
 > cached ids to the back of the ORDER BY — still a soft skip with the same
-> all-saturated fallback. In-process per uvicorn worker (the
-> `cost_guard._global_cache` pattern); `invalidate_saturation_cache()` for
-> tests/ops.
+> all-saturated fallback. In-process per uvicorn worker;
+> `invalidate_saturation_cache()` for tests/ops.
 > **2. Cache-affinity key selection.** Provider prompt caches (deepseek's
 > automatic prefix cache, gemini's implicit cache) are per ACCOUNT/key —
 > pure `random()` rotation fragmented a project's stable prompt prefix across
@@ -702,6 +701,12 @@
 > (`_max_keys("deepseek")` is 5) so a genuine provider outage fails over instead
 > of spending every key. After the cap it's a normal miss → next provider. Root
 > trigger is still the caller's oversized system prompt, not the broker.
+> **Unpriced paid models are refused (2026-12-13).** A paid-key call on a model with no
+> known price raises `UnpricedModelError` before the provider request
+> (`REFUSE_UNPRICED_PAID_CALLS`, default on). Chat, embedding and transcription walks
+> then try only the free keys of the same provider, like a cap block; a chat walk whose
+> only failures are such refusals returns `RequestRejected` at once. See
+> [pricing.md](pricing.md).
 > **A cap-blocked paid key no longer disqualifies its provider's free keys
 > (2026-08-26).** On `CostGuardError` the walk downgrades to `require_tier=
 > "free"` and now RETRIES THE SAME PROVIDER before moving on, instead of
@@ -967,6 +972,7 @@ provider in a chain has a `DEFAULT_MODEL` entry.
 | `chat:code` | cerebras → groq → openrouter → gemini → sambanova → cloudflare → anthropic → deepseek → openai | `llm:chat` | Strict free-first. mistral removed 2026-09-12 (its free tier answers every call with a zero rate limit); github removed 2026-07-10; anthropic RE-ADDED the same day (balance topped up) — the earlier "anthropic removed" here was stale. |
 | `chat:edit` | **gemini → deepseek → anthropic** | `llm:edit` | Coach editor (Stepan). JSON-reliable only: gemini (free, thinking disabled) → deepseek-flash (V4.1 since 2026-09-12; thinking disabled) → anthropic (re-added 2026-07-10 after the top-up; `docs/providers.md` had it right, this row did not). mistral/cohere/cerebras/groq/openrouter excluded — malformed JSON breaks Coach. |
 | `chat:deep` | **nvidia** (nemotron-3-ultra-550b-a55b) | `llm:deep` | Long-context/reasoning lane, 1M-token context. No latency guarantee — single-provider, no fallback. **Async-only** — `POST /v1/chat` returns **410 Gone** (all capabilities); use `POST /v1/jobs?capability=chat:deep` (or `/v1/deep`) + `GET /v1/jobs/{id}`. |
+| `chat:batch` | **gemini** (`gemini-2.5-flash`), subscription first (Codex or Claude, `CHAT_BATCH_SUBSCRIPTION_MODELS` or the project's `SUBSCRIPTION_PRIMARY` list) | `llm:chat` | **New 2026-12-18 (owner: mass text analytics, SIM).** Text only, no tools, priority batch, `POST /v1/jobs?capability=chat:batch`. Free-tier gemini keys first, then the paid gemini key under the `$` cap (`FREE_THEN_PAID_CAPABILITIES`). See the chat:batch bullet in [Subscription-first chat lanes](#subscription-first-chat-lanes-2026-11-26). |
 | `prefilter` | groq → gemini → openrouter → sambanova → cloudflare | `llm:chat` | No paid; cheap pre-filter. cerebras removed 2026-10-02 (Cerebras deleted gemma-4-31b on 2026-09-03); cohere no longer chained; github removed. |
 | `translate` | gemini → groq | `llm:chat` | Trivial task: SMALL FAST non-reasoning models first. Now **gemini → groq** — cerebras (gemma-4-31b deleted by Cerebras 2026-09-03), mistral (2026-09-12) and cohere (2026-10-02) were all removed. Reuses `llm:chat` keys but hits models the chat chains reach last. |
 | `structured` | groq → gemini → anthropic → openai | `llm:chat` | cerebras dropped 2026-07-01: HTTP-200 malformed JSON (~4.6k/wk); cohere and openrouter dropped 2026-10-02. Only gemini and openai grammar-constrain JSON; groq is `json_reliability=unreliable` (since 2026-09-07), so on JSON requests it is walked after gemini. |
@@ -975,7 +981,7 @@ provider in a chain has a `DEFAULT_MODEL` entry.
 | `embedding` | voyage → cohere | `llm:embed` | voyage primary; cohere fallback (embed-english-v3) |
 | `speech` | gemini (`gemini-3.8-flash-tts`; `gemini-3.8-flash-lite-tts` via a `model` pin) | `llm:speech` | **New 2026-11-11 (owner: persona voice on the newest Google TTS).** Text → speech, `POST /v1/speech` (sync, not a `/v1/jobs` capability); `POST /v1/speech/stream` (2026-12-13) runs the same walk and streams the PCM while it is generated (`services/speech_stream.py`). **Paid gemini keys only** (`run_speech`, `require_tier="paid"`); a free key is never picked. Single-provider chain, no fallback. `providers/gemini_tts.py`. See `docs/api.md`. |
 | `live` | gemini (`gemini-3.8-live`; `gemini-4-live` via a `model` pin) | `llm:live` | **New 2026-11-13 (owner: Gemini Live real-time speech-to-speech).** WebSocket call between caller and model (16 kHz in, 24 kHz out PCM), `WebSocket /v1/live`. **Paid gemini keys only** (`run_live`, `require_tier="paid"`); a free key is never picked. Single-provider chain, no fallback. `providers/gemini_live.py`. See `docs/api.md`. |
-| `video` | gemini (`gemini-omni-1.2-flash`) | `llm:video` | **New 2026-11-14 (owner: short video clips; Veo is gone from the Gemini API).** Prompt (+ optional reference image) → MP4, `POST /v1/video/jobs` (async only, not a sync route). **Paid gemini keys only** (`run_video`, `require_tier="paid"`); a free key is never picked. Single-provider chain, no fallback. `providers/gemini_video.py`. See `docs/api.md`. |
+| `video` | gemini (`gemini-omni-1.2-flash`), heygen (`heygen-video-1`; chosen by the request's `provider`, needs `llm:video:heygen`) | `llm:video` | **New 2026-11-14 (owner: short video clips; Veo is gone from the Gemini API).** Prompt (+ optional reference image) → MP4, `POST /v1/video/jobs` (async only, not a sync route). **Paid keys of the selected provider only** (`run_video`, `require_tier="paid"`); a free key is never picked. No fallback between providers; `gemini` is the default. `providers/gemini_video.py`, `providers/heygen_video.py`. See `docs/api.md`. |
 | `image` | gemini (`gemini-3.1-flash-image` default; `gemini-3-pro-image` and `gemini-3.1-flash-lite-image` via a `model` pin) | `llm:image` | **New 2026-11-21 (owner: image generation for SIM).** Prompt (+ up to 8 reference images) → image, `POST /v1/images/jobs` (async only, not a sync route). **Paid gemini keys only** (`run_image`); a free key is never picked. Single-provider chain, no fallback. `providers/gemini_image.py`. See `docs/api.md`. |
 | `decision` | openrouter | `llm:decision` | Typed decision model (TypeSafe Jev) — **paid openrouter keys only**, `POST /v1/decisions` (not a `/v1/jobs` capability; see `docs/api.md`). `run_decision` reserves against the project and global caps. Jev is primary; on a Jev failure or a cap block (caller did not pin `model`), Inception Mercury Decide (`mercury-decide:free`, $0) answers on the same key, unreserved — owner decision 2026-10-03, because in a 2026-10-03 series on real Vera events (mean of 4 runs, 126 + 42 calls) it matched Jev on project (69% vs 66%) but was clearly weaker on importance (exact 30% vs 53%) and slightly on needs_action (76% vs 80%), so it is never the primary. |
 
@@ -1102,6 +1108,11 @@ returns the scope the **project** must hold and the **key** must carry.
 > migration 010, the dedup SELECT fails once, logs a warning, disables itself
 > for the process, and submits fall back to plain (duplicate-tolerant)
 > inserts — no 500s.
+>
+> **Atomic on PostgreSQL (same release).** The lock-free look above is only a fast path. The
+> insert transaction then takes `pg_advisory_xact_lock(0x5B5D, hashtext(payload_hash))`, looks
+> again, and inserts only if no identical in-flight job appeared. Simultaneous identical submits
+> therefore yield one job. SQLite (tests) has no such lock.
 >
 > **cloudflare tried in `vision`, then pulled the SAME DAY (2026-07-04).**
 > Confirmed live (real token + account ID, 200 OK) against a garbage-bytes
@@ -1324,7 +1335,8 @@ not a general LiteLLM classification failure.
 The 429 cooldown is not a flat 5 min: it is provider-signal first (retry-after
 hint, then UTC midnight/hour/month for quota messages — see "Cooldown
 resolution" above) and falls back to the per-provider adaptive backoff below.
-`routing/cooldown.py` (`COOLDOWN_BASE_S`) exposes:
+The base values are `ProviderSpec.cooldown_base_s` (`providers/provider_specs/`), read by
+`routing/cooldown.py`:
 
 | Provider | Base cooldown | Why |
 |---|---|---|
@@ -1473,7 +1485,10 @@ A project can read the spend these caps are checked against, split by capability
 daily). `llm_service.cap_message(window)` turns it into the client text: daily is
 `daily budget cap reached — retry after 00:00 UTC`, monthly is `monthly budget cap
 reached — retry after the 1st of next month, 00:00 UTC`. `run_chat` returns
-`BUDGET_EXHAUSTED` or `BUDGET_EXHAUSTED_MONTHLY` accordingly.
+`BUDGET_EXHAUSTED` or `BUDGET_EXHAUSTED_MONTHLY` accordingly. `run_transcribe`
+raises `TranscribeBudgetExhausted` (a `TranscribeFailed` subclass) with the same
+text and a `retryable` flag, set when `selector.has_free_key` finds a free key
+with `llm:audio` that may serve a later attempt.
 
 **Durable reservation pattern (2026-11-16, local implementation).**
 `reserve_cost` returns a UUID and admits under the shared budget lock before
@@ -1494,7 +1509,7 @@ apply on these lanes exactly as on chat — until then `reserve_cost` had a
 single caller in the chat path and a paid embed or whisper key was gated only
 by its own per-key cap. Whisper is priced per audio minute
 (`estimate_transcription_cost` before the call, `whisper_cost` after). Free
-keys still cost $0 and are exempt inside `reserve_cost`. **Speech (2026-11-11):** `run_speech` reserves the same way through `run_attempt`, with `estimate_speech_cost` before the call and the billed `tts_cost` after. **Live (2026-11-13):** `run_live` reserves `estimate_live_cost` for the whole session ceiling (the longest allowed call) and books `live_cost` after the session ends; key rotation happens only while connecting. **Video (2026-11-14):** `run_video` reserves `estimate_video_cost` through `run_attempt` before the call and books `video_cost` after it. **Image (2026-11-21):** `run_image` reserves `estimate_image_cost` through `run_attempt` before the call and books `image_cost` after it.
+keys still cost $0 and are exempt inside `reserve_cost`. **Speech (2026-11-11):** `run_speech` reserves the same way through `run_attempt`, with `estimate_speech_cost` before the call and the billed `tts_cost` after. **Live (2026-11-13):** `run_live` reserves `estimate_live_cost` for the whole session ceiling (the longest allowed call) and books `live_cost` after the session ends, using `GeminiLiveSession.billed_usage()` (larger of Google-reported and local PCM-byte estimate, so hang-up or time-limit calls are booked too); key rotation happens only while connecting. **Video (2026-11-14):** `run_video` reserves `estimate_video_cost` through `run_attempt` before the call and books `video_cost` after it. **Image (2026-11-21):** `run_image` reserves `estimate_image_cost` through `run_attempt` before the call and books `image_cost` after it.
 
 **Daily counters that never reset (2026-07-03, found while fixing the above).**
 `api_keys.daily_used`/`daily_cost_used_usd` were never actually reset day to
@@ -1510,7 +1525,7 @@ shared (not duplicated) as `routing.selector.FRESH_DAILY_USED_SQL` /
 `FRESH_DAILY_COST_SQL` so the read-side check, the atomic reservation, and the
 final-cost write can never disagree on what "today" means.
 
-**Cost source** (`providers/litellm_adapter.py:estimate_llm_cost`): LiteLLM's
+**Cost source** (`providers/cost.py:estimate_llm_cost`): LiteLLM's
 `cost_per_token(model, prompt_tokens, completion_tokens)` pricing map, summed.
 Unpriced models return 0 and are logged **once per model** — the guard must
 never silently zero costs. (It did: `completion_cost(prompt_tokens=…)` lost that
@@ -1607,8 +1622,8 @@ observations override.
 | Signal | manual (operator) | learned (observed) | seed (code) |
 |---|---|---|---|
 | daily req/tok/in/out quota | `manual_*_limit` | `discovered_*` (response headers) | `PROVIDER_QUOTAS` |
-| single-request size ceiling | — | `provider_observations` (from 413s) | `SEED_MAX_REQUEST_TOKENS` |
-| cooldown duration | — | adaptive exponential backoff | `COOLDOWN_BASE_S` |
+| single-request size ceiling | — | `provider_observations` (from 413s) | `ProviderSpec.max_request_tokens` |
+| cooldown duration | — | adaptive exponential backoff | `ProviderSpec.cooldown_base_s` |
 
 A seed that's overridden by reality is a legitimate bootstrap, not a
 crutch: it's used only until the provider teaches us the real value.
@@ -1639,8 +1654,8 @@ Existing bogus rows (4 groq keys, `discovered_tok_limit=8000` /
 `PROVIDER_QUOTAS['groq']` (14,400 req / 500,000 tok) now applies until a
 genuinely daily-scoped header is observed.
 
-Don't confuse this with `SEED_MAX_REQUEST_TOKENS['groq'] = 8_000`
-(`context_limits.py`) — same 8k figure, entirely different axis: that one is
+Don't confuse this with groq's `max_request_tokens=8_000` seed
+(`providers/provider_specs/groq.py`) — same 8k figure, entirely different axis: that one is
 correctly a **single-request** size ceiling (a lone request bigger than
 groq's TPM burst always 413s), not a daily cumulative cap. The bug was
 specifically applying the header's rolling-bucket number to the *daily* axis.
@@ -1963,17 +1978,21 @@ Speech, image and video lanes already run on paid keys only, so `key_tier` is va
 
 ## Subscription-first chat lanes (2026-11-26)
 
-`SUBSCRIPTION_PRIMARY` (JSON, default `{}` = off) names, per project, a `codex-sub/&` model and the chat lanes it serves first: `{"<project id>": {"model": "codex-sub/<verified model>", "capabilities": ["chat:smart"]}}`. Allowed lanes: `chat:fast`, `chat:smart`, `chat:sales`, `chat:code`, `chat:edit`, `structured`, `prefilter`, `translate`. `chat:deep` is never listed. Optional per-project keys: `max_concurrent` (the project's share of the codex lane, default 2) and `queue_timeout_s` (how long a handed-off run may wait for a codex slot before the API fallback, default 20). Code: `services/subscription_primary.py`.
+`SUBSCRIPTION_PRIMARY` (JSON, default `{}` = off) names, per project, the subscription models and the chat lanes they serve first: `{"<project id>": {"model": "codex-sub/<verified model>", "capabilities": ["chat:smart"]}}`. An entry may give an ordered `"models"` list (codex-sub and/or claude-sub) instead of `"model"`; the first model that can serve now takes the job, and a failed one is not tried again. Allowed lanes: `chat:fast`, `chat:smart`, `chat:sales`, `chat:code`, `chat:edit`, `structured`, `prefilter`, `translate`, and `chat:batch` (2026-12-18, see below). `chat:deep` is never listed. Optional per-project keys: `max_concurrent` (the project's share of the codex lane, default 2), `queue_timeout_s` (how long a handed-off run may wait for a codex slot before the API fallback, default 20) and, for chat:batch only, `slot_wait_s`. Code: `services/subscription_primary.py`, `services/subscription_chain.py`.
 
-- `primary_model(project_id, capability)` returns the model for a listed lane, else None. Invalid JSON logs one error per raw value (the parse is cached per value, not repeated on every sweep) and turns the feature off.
-- `wants_subscription(project_id, capability, req)` is true when a model applies, the request has no `subscription_tried` mark, no explicit `key_tier` and no pinned API `model`. A job that pins an API `model` keeps its own API path and is never sent to the subscription.
-- `hand_off(row, project, req)` runs in `services/job_queue.py::_execute` for the claimed chat job, before any API key is picked. It refuses (warning, then the API walk) unless all of these hold: codex route enabled, model verified, project allowed for agent runs with scope `llm:agent`, policy allows the model, no client tools or tool history, expressible request, image input only with vision. When it hands off, the same row becomes an `agent:codex` run (`pending`, `retry_count` 0) with the same prompt and `response_format`, `no_shell: true`, wall 180 s, idle 120 s and deadline 300 s from job creation (so a worker backlog also falls back). The original chat request is kept in `client_job.fallback_request`. An `AgentRunRow` is written, the worker is woken, and an audit row `subscription_first` is recorded. A job whose cancel was requested is never handed off.
-- Lane share and slot wait (2026-11-27): `max_concurrent(project_id)` (key `max_concurrent`, default `DEFAULT_MAX_CONCURRENT` = 2) caps how many of the project's subscription-first runs may be queued or running in the codex lane. `_in_flight(s, project_id)` counts its `agent:codex` rows in `pending` or `running` whose `subscription_first` is set. On Postgres, `hand_off` first takes a per-project transaction lock (`pg_advisory_xact_lock(namespace, project_id)`, a two-int key with namespace `0x5B5C`, so it cannot collide with other advisory-lock users), so the count and the handoff cannot overshoot the cap across concurrent dispatcher tasks. At the cap it logs `lane share full` and returns False, and the job goes straight to the API walk without queueing. `queue_timeout_s(project_id)` (key `queue_timeout_s`, default `DEFAULT_QUEUE_TIMEOUT_S` = 20) is the slot-wait limit that `expire_overdue` enforces.
+- `primary_models(project_id, capability)` returns the ordered subscription models for a listed lane: the entry's `model` or `models`, else (chat:batch only) the lane default `CHAT_BATCH_SUBSCRIPTION_MODELS`. `primary_model` is the first of them, or None. Invalid JSON logs one error per raw value (the parse is cached per value, not repeated on every sweep) and turns the feature off.
+- `wants_subscription(project_id, capability, req, models=None)` is true while an untried listed model remains (`models`, when given by a route queue, is its current subscription steps instead of the project's list) (`subscription_tried_models` on the request; a legacy `subscription_tried` mark without that list counts every model as tried), with no explicit `key_tier` and no pinned API `model`. A job that pins an API `model` keeps its own API path and is never sent to the subscription.
+- `hand_off(row, project, req, notes=None, *, models=None, budgets=None)` runs in `services/job_queue.py::_execute` for the claimed chat job, before any API key is picked. `subscription_chain.request_problem` refuses first: client tools, client tool history, or a request that cannot be expressed as a subscription call (image input only with vision). Then `subscription_chain.choose` takes the first listed model that can serve now (see the next bullets). With none, it logs a warning and the job takes the API walk. Each skipped model adds its reason to `notes`. When it hands off, the same row becomes an `agent:codex` or `agent:claude` run (`pending`, `retry_count` 0) with the same prompt and `response_format`, `no_shell: true`, and the lane's limits (wall 180 s, idle 120 s, `deadline_s` = the job's age at handoff + 300 s, so a rotation to the next subscription gets its full time; chat:batch differs, see below). The original chat request is kept in `client_job.fallback_request`. An `AgentRunRow` is written (a re-handoff reuses the job's row: reset, event sequence continues), the worker is woken, and an audit row `subscription_first` is recorded. A job whose cancel was requested is never handed off.
+- `subscription_chain.choose(project, models, tried, has_room)` walks the listed models in order and returns a `Choice` (the `Candidate` to take, the `skipped` reasons, and `lane_full`). A model is skipped, with its reason, when it is in `tried_models` (`already tried`), its route is off or not verified, the project may not use agent runs, no account of its provider is in the project policy, the agent policy forbids the model, `account_block` refuses, or its lane share is full (`lane share full`, which also sets `lane_full`). The account is `owner` for codex-sub (`CODEX_ACCOUNT`); for claude-sub, `agent.accounts.pick_account` picks one of the policy accounts.
+- `subscription_chain.account_block(provider, account)` is a read-only preflight run per candidate, after the route checks and before the request is built. It returns a reason, so that model is skipped and the job stays on the API walk when: the billing gate is off (`paid_continuation_refusal("autonomous", ...)` with `AGENT_CODEX_PAID_CONTINUATION_VERIFIED_OFF` for codex-sub or `AGENT_PAID_CONTINUATION_VERIFIED_OFF` for claude-sub; reason `billing gate: ...`); the latest `agent_login_status` report for that provider and account is a current `logged_out` (a stale or missing report does not block; a broken login is covered by the account-down pause, after which one job probes it again); or `quota_resets` shows an active quota or account-down pause for that account on that capability (reason `subscription account paused until <time>Z`). If the login or pause state cannot be read (reason `account state unavailable: <error class>`), the model is skipped too: job submission never fails. Known limit: a quota error for which the CLI gave no reset time records no pause, so later jobs are still handed off and fall back as before. Cost, on jobs that would otherwise be handed off: one primary-key read of `agent_login_status` and one query of recent run events.
+- Helpers in `services/subscription_chain.py`: `entry_models(entry)` reads `models` (ordered) or `model`; `lane_default_models(capability)` parses `CHAT_BATCH_SUBSCRIPTION_MODELS` (a JSON list, default `"[]"` = no subscription, API walk only; chat:batch only); `tried_models(req)` returns the set of models already tried (None for the legacy mark); `request_problem(req)` is the expressibility check of `hand_off`.
+- Lane share and slot wait (2026-11-27): `max_concurrent(project_id)` (key `max_concurrent`, default `DEFAULT_MAX_CONCURRENT` = 2) caps how many of the project's subscription-first runs may be queued or running in the codex lane. `_in_flight(s, project_id)` counts its `agent:codex` rows in `pending` or `running` whose `subscription_first` is set. On Postgres, `hand_off` first takes a per-project transaction lock (`pg_advisory_xact_lock(namespace, project_id)`, a two-int key with namespace `0x5B5C`, so it cannot collide with other advisory-lock users), so the count and the handoff cannot overshoot the cap across concurrent dispatcher tasks. At the cap it logs `lane share full` and returns False, and the job goes straight to the API walk without queueing; a chat:batch job is first deferred (`_defer`, as when `choose` already saw the share full), because `choose` reads the share without the lock and concurrent handoffs can fill it meanwhile. `queue_timeout_s(project_id)` (key `queue_timeout_s`, default `DEFAULT_QUEUE_TIMEOUT_S` = 20) is the slot-wait limit that `expire_overdue` enforces.
 - A subscription answer finishes the job as a normal subscription job: flat rate, no `usage_log` row, the project's `$` cap untouched.
-- `revert_to_api(job, client_job, outcome, error, now)` runs inside the terminal-event transaction in `agent/runs.py::append_event` for `run.failed` and `run.timed_out`. It restores the original chat request, marks it `subscription_tried` (model, outcome, error cut to 300 chars) and re-queues it on the same lane. The dispatcher then runs the project's normal API walk for that lane, unchanged (free keys first, then the paid tail). The `$` cap still applies to that traffic. A run whose cancel was requested (`agent_runs.cancel_requested` or `deep_jobs.cancel_requested`) is never reverted: `revert_to_api` returns False and the run ends as usual.
-- `expire_overdue(now=None)` is the slot-wait and deadline sweep. It runs from `_sweep_subscription_first` in `services/job_queue.py` every 5 s (`_SUBSCRIPTION_SWEEP_EVERY_S`) in the LLM dispatcher loop, and at the start of `drain_once`. It returns at once when `SUBSCRIPTION_PRIMARY` is empty (`enabled()`, no query), so it works even with no agent worker alive. A subscription-first `agent:codex` run still `pending` (no codex worker slot yet) longer than its project's `queue_timeout_s` since the handoff (`run_after`), or past the 300 s deadline from job creation (the codex lane is full or its worker is down, so nothing claimed it), gets a `run.timed_out` with `limit="deadline"` through the normal terminal path, and the job goes back to the API walk. It only reads pending `agent:codex` rows of the projects configured in `SUBSCRIPTION_PRIMARY` (`_configured_projects()`), never other projects' agent runs. Worst-case delay before the Gemini fallback starts: about `queue_timeout_s` + up to ~10 s (the sweep runs at most every 5 s and the dispatcher loop idles up to ~5 s), i.e. about 20-30 s with the default 20 s.
+- `revert_to_api(job, client_job, outcome, error, now)` runs inside the terminal-event transaction in `agent/runs.py::append_event` for `run.failed` and `run.timed_out`. It restores the original chat request, appends the failed model to `subscription_tried_models` (and sets `subscription_tried`: model, outcome, error cut to 300 chars) and re-queues it on the same lane. The dispatcher then hands the job to the next listed model that can serve (a failed Codex run goes to Claude first when both are listed), and only when none is left runs the project's normal API walk for that lane, unchanged. The `$` cap still applies to that traffic. A run whose cancel was requested (`agent_runs.cancel_requested` or `deep_jobs.cancel_requested`) is never reverted: `revert_to_api` returns False and the run ends as usual. It also returns False for a `project_disabled` failure (see `expire_overdue`).
+- `expire_overdue(now=None)` is the slot-wait and deadline sweep. It runs from `_sweep_subscription_first` in `services/job_queue.py` every 5 s (`_SUBSCRIPTION_SWEEP_EVERY_S`) in the LLM dispatcher loop, and at the start of `drain_once`. It does not depend on `SUBSCRIPTION_PRIMARY`: it runs its query even when the setting is empty, so it works even with no agent worker alive and also catches handoffs left over from before the setting was emptied. A subscription-first `agent:codex` or `agent:claude` run still `pending` (no codex worker slot yet) longer than its `queue_timeout_s` since the handoff (`run_after`), or past its `deadline_s` (counted from job creation: the age at handoff + 300 s; chat:batch + 900 s) (the codex lane is full or its worker is down, so nothing claimed it), gets a `run.timed_out` with `limit="deadline"` through the normal terminal path, and the job goes back to the API walk. It reads pending `agent:codex` and `agent:claude` rows of all projects but acts only on those with `client_job.subscription_first` set, never other agent runs. The limits are the ones stored on the job at handoff (`client_job.queue_timeout_s`, `deadline_s`), so removing the project from `SUBSCRIPTION_PRIMARY` does not change a handed-off job. Worst-case delay before the Gemini fallback starts: about `queue_timeout_s` + up to ~10 s (the sweep runs at most every 5 s and the dispatcher loop idles up to ~5 s), i.e. about 20-30 s with the default 20 s. A pending run of a project that is inactive or missing is not sent back: the sweep ends it as `error` with `error_code` `project_disabled` (no key picked, no `usage_log` row), whether or not `SUBSCRIPTION_PRIMARY` still lists the project.
 - `without_fallback_request()` runs in `agent/runs.py::append_event`, in the same terminal transaction, once a subscription-first run ends for good: completed, cancelled, or failed without a revert. It drops `client_job.fallback_request` from the row, because the kept copy of the original request would otherwise double the row for the whole retention.
 - `agent/executor.py::_wait_for_quota`: a subscription-first run never waits for a quota reset. It fails at once as `quota_exhausted`, which sends the job to the API walk.
+- **chat:batch (2026-12-18, mass text analytics; first client SIM, project 21).** The chain is `gemini` (default model `gemini-2.5-flash`, normal chat rotation). It is in `FREE_THEN_PAID_CAPABILITIES` (`routing/chains.py`): every free-tier key of the chain is tried first (`_every_free_key`: the free pass gets one attempt per live free key of the provider, at least its usual allowance; an empty or invalid answer moves to the next free key; a provider that refuses the request itself is not retried on its paid keys), then the paid keys; the paid pass stays under the project's `$` cap, and a cap block ends the job as budget exhausted. It is in `TEXT_ONLY_CAPABILITIES`: the submit refuses client tools, tool history, non-text parts and a `model` pin ([api.md](api.md#capabilities-for-v1jobs)), and forces priority `batch`. Its subscription list is the project's entry or, when none lists it, `CHAT_BATCH_SUBSCRIPTION_MODELS` (the lane default, `"[]"` = API walk only). Limits: `max_concurrent` (chat:batch default `CHAT_BATCH_MAX_CONCURRENT` = 2) and `queue_timeout_s` (120 s). `slot_wait_s(project_id, capability)` (`CHAT_BATCH_SLOT_WAIT_S`, default 600): while every usable subscription's lane share is full, the job is deferred (`pending`, `run_after` +15 s, `result_meta.pending_reason` = `subscription_lane_full`, no retry spent) until it is that old (counted from `result_meta.lane_since` when the operator reroute set it, else from creation), then it takes the API walk. A batch subscription run gets wall 600 s, idle 300 s and deadline 900 s from the handoff (`BATCH_*` constants in `services/subscription_primary.py`). The job's `result_meta` keeps `key_tier` (tier of the key that answered: free, trial or paid) and `routing` (`routing_meta` in `services/job_queue.py`: `subscription_tried`, `last_failure`, `skipped`; `null` when nothing happened); they are not fields of the poll response, the dashboard request drawer shows them. Operator reroute of jobs already queued: [deploy-ops.md](deploy-ops.md#chatbatch-settings-and-reroute-2026-12-18).
 
 Owner decision 2026-11-26 for project vera: "Sol primary, Gemini fallback", after the $0.20 daily cap was spent by free-Gemini 429s falling through to the paid Gemini key. Activation and rollback: [deploy-ops.md](deploy-ops.md#subscription-first-chat-lanes-2026-11-26).
 
@@ -2011,13 +2030,23 @@ reached` beside a healthy free pool. The honest hard-fail (`BUDGET_EXHAUSTED` �
 final retry, which by definition has no free fallback. `job_queue._execute`
 still finalizes that path unchanged.
 
+**Transcription follows the same rule (2026-12-13).** `run_transcribe` moves the
+rest of its walk to free keys on a cap-block, as chat does. If no free key then
+serves, it raises `TranscribeBudgetExhausted`. The sync `POST /v1/transcribe`
+still answers `502` with the cap text. `key_tier=paid` never falls back to free.
+An async transcription job ends at once with `error` and the cap message, plus
+the throttled `budget:{project_id}` alert, unless a live free key with `llm:audio`
+exists. If it exists but is only cooling or out of daily quota, the job is
+retried as usual; on its last retry it ends with the same message and alert.
+
 **A timeout is not billed to the admission cap.** A paid TIMEOUT used to book
 the reserved estimate so the per-key cost cap saw the upstream spend (the
 2026-07-12 `$122` gemini gap — real spend UNDERcounted). But under a `$0.50`
 cap, a few ANSWERLESS timeouts booked at the estimate exhausted the whole day's
 ADMISSION budget on zero answers. Every failed attempt now books `cost_usd=0`:
 zero-cost booking atomically unwinds the reservation, so an answerless timeout leaves
-`daily_cost_used_usd` untouched. Real timeout spend is reconciled off the
+`daily_cost_used_usd` untouched. The one exception is a Gemini image or speech call answered
+with `usageMetadata` but no usable result: that row books the tokens Google counted. Real timeout spend is reconciled off the
 provider invoice, out-of-band — not via the counter that gates whether the NEXT
 answer runs. (Provider timeouts are NEVER shortened — an aborted call = wasted
 tokens.)
@@ -2172,7 +2201,7 @@ Fixes from the project review; each is pinned by a regression test.
   400) when the model's provider prefix differs from `?provider=`, as chat does.
 - **Hard timeouts**: `EMBED_TIMEOUT_S`, `TRANSCRIBE_TIMEOUT_S`,
   `GEMINI_ASR_TIMEOUT_S` (`asyncio.wait_for` on embed, whisper, chat
-  transcription and gemini ASR), and `GEMINI_TTS_TIMEOUT_S` (60 s default) for the gemini TTS call. `GEMINI_VIDEO_TIMEOUT_S` (420 s default) is one ceiling over a whole gemini video generation (create, polling, hosted file, download), and `GEMINI_VIDEO_POLL_S` (5 s) is its poll interval. `GEMINI_IMAGE_TIMEOUT_S` (180 s default) is the one ceiling over a gemini image call (`GeminiImageTransport`); a timeout is a `RuntimeError` and does not cool the key.
+  transcription and gemini ASR), and `GEMINI_TTS_TIMEOUT_S` (60 s default) for the gemini TTS call. `GEMINI_VIDEO_TIMEOUT_S` (420 s default) is one ceiling over a whole gemini video generation (create, polling, hosted file, download), and `GEMINI_VIDEO_POLL_S` (5 s) is its poll interval. `GEMINI_IMAGE_TIMEOUT_S` (180 s default) is the one ceiling over a gemini image call (`GeminiImageTransport`); a read or write timeout raises `ImageTimedOut` (a `RuntimeError`) and does not cool the key; a timed-out paid call is never re-run and its hold stays until an operator resolves it (`ImagePaidTimeout`, see api.md, image section).
 - **Response cache key** includes `response_format`, `tools`, `tool_choice`.
 - **Reservations** settle atomically with usage, including zero-cost errors.
   Cancellation uses the shielded `_release_reservation`; failures retain a
@@ -2251,8 +2280,20 @@ Classification (`providers/provider_errors.py`):
 - `is_request_rejected(exc, provider)` is true when the provider refused the **request itself**:
   HTTP 400 or 422, or no status code and an `INVALID_ARGUMENT` body. It is false for anything
   `classify_provider_error` files as `rate_limit` or `auth` (a bad key, such as Gemini's 400
-  "API key not valid", stays an auth failure), for billing states, for a gone model
+  "API key not valid", or a 400 whose body carries the JSON pair `"reason": "API_KEY_INVALID"`,
+  stays an auth failure), for billing states, for a gone model
   (`is_model_unavailable`) and for an over-size prompt (`is_too_large_error`).
+- Only a structured credential refusal marks a key. Free error text never does: the phrase
+  "API key expired" is not a bad-key sign, and `api_key_invalid` inside a message
+  string (quotes escaped) is not matched. The older phrases "API key not valid", "invalid api key"
+  and "incorrect api key" behave as before.
+- `is_bad_key(body)` runs a stricter test on a raw Google error body, for transports that raise no
+  provider exception. It parses the body as JSON and is true only when `error.details[].reason` is
+  `API_KEY_INVALID`; a non-JSON body is false. The raw Gemini image and unary TTS transports
+  (`gemini_image.py`, `gemini_tts.py`) use it on the HTTP 400 body. A 400 that is not a bad key stays
+  a refused request (`ImageRejected` on the image lane).
+- An exception with a truthy `request_refused` attribute (`ImageRejected`) classifies as `error`
+  before the phrase tables are read. Model reply text therefore never penalises a key.
 - `rejection_message(exc)` returns the provider's own text: the JSON `message` when the body
   carries one, whitespace collapsed, at most 600 characters.
 
@@ -2270,3 +2311,96 @@ a later provider can still answer.
 Job (`services/job_queue.py`, `_execute`): a `RequestRejected` outcome ends the job at once with
 status `error`, no retry and no requeue. The error text is `provider <name> rejected the request
 (HTTP 400): <provider message>`; `GET /v1/jobs/{id}` shows it in `error` (see [api.md](api.md)).
+
+## Route queues (2026-12-18)
+
+A route queue is a named, versioned list of model steps chosen by the owner. It replaces
+"capability → chain from code" with "queue name → steps" for `POST /v1/jobs?queue=<name>`
+(see "Route queues: `queue=` and `route`" in [api.md](api.md), after the async jobs section). Part B1 of the Office redesign:
+the core (B1) plus the owner console API under `/management/queues` (B2, `services/queue_admin.py`;
+see "Owner console route queues" in [api.md](api.md)).
+
+**Code map.** `routing/queues.py` is policy only: `QueueVersion` (one version: steps, deadline,
+concurrency cap, `legacy` flag), `QueueStep` (provider, optional exact model, tier, `timeout_ms`),
+`QueueInvalid` (carries every broken rule in `problems`), `parse_steps` (stored JSON to steps),
+`problems` (every rule the version breaks) and `validated` (raises `QueueInvalid` or returns the
+version). `is_system` and `builtin_system_version` describe the system queues. `db/queue_models.py`
+holds `RouteQueueRow` (name, kind, `active_version`) and `RouteQueueVersionRow` (one row per
+version). `services/route_queues.py` reads and runs them: `resolve(name, fresh=)` (the version a job runs now:
+cached at submit, read fresh by the worker; `QueueUnavailable` when a non-system queue cannot be read
+at that moment), `for_capability` (the system queue of `chat:fast` / `chat:smart`), `clear_cache`,
+`queue_slot(queue, deadline_at)` (the concurrency lease) and `route_payload` (the `route` object of a job).
+`services/job_queue.py` `_walk_on_queue` runs
+the walk under the lease and under the one deadline.
+`services/llm_service.py` `run_chat(queue=, trace=, deadline_at=)` walks a queue; `routes/proxy.py` and
+`services/job_queue.py` take `queue=` on submit and set `route` on the job.
+
+For subscription steps, `services/subscription_primary.py` records the handoff time.
+At the terminal event, `subscription_route` appends the selected provider, routing model,
+elapsed milliseconds including worker wait (null for older handoffs without a timestamp)
+and outcome to `route.steps`. A successful step sets `route.chosen`. Only separate evidence
+from the worker can establish `model_served`. After a failed step the dispatcher preserves
+attempts across subscription and API fallback within the same queue version. A new version
+starts its own trace.
+
+**System queues.** `chat-fast` and `chat-smart` mirror `chat:fast` and `chat:smart`. With no active
+version in `route_queues`, the broker runs the built-in version 0 (`builtin_system_version`, flag
+`legacy`): exactly the old capability walk (free-first, JSON and deepseek reshaping, affinity), so
+`capability=chat:fast` callers see no change. `legacy` versions skip `validated`; they are the
+capability chain itself (6 steps for `chat:fast`, 60 s per call). Any other queue has no built-in
+version: no active row means unknown (404).
+
+**Steps.** A non-system version has 1..6 steps (`MAX_STEPS`, so queues can copy the 6-step vision and `chat:fast` chains), walked in the owner's order with no reshaping and no
+affinity. Each step has its own `timeout_ms` (at least 200): a call gets what is left of the step
+budget, and a timed-out step moves to the next step at once. The first three steps (`DISTINCT_HEAD`) must use
+distinct provider/model/tier/follow-latest combinations. A provider may serve multiple models. A step may pin a
+`model`, which must serve the capability (or the provider must have a model for it); `tier` is
+`free`, `paid` or any key. When `json_required` is set, every provider must return JSON.
+
+**Deadline.** `deadline_ms` bounds the whole walk, and the sum of the step timeouts may not exceed
+it. A queue job with a deadline of 60 s or less fails at once with no retry, with the error `route queue <name>: no step answered within <N> ms`. Longer queues may requeue unless they interleave API and subscription steps. The queue's clock starts before the slot wait: `_walk_on_queue`
+sets one `deadline_at` (monotonic, now + `deadline_ms`); `queue_slot(queue, deadline_at)` waits only
+until it, and `run_chat(..., deadline_at=)` gets only what is left. Waiting for a slot eats into
+`deadline_ms`, it does not add to it. If no slot frees before the deadline, the trace records
+`queue_busy` and there is no walk.
+
+**Concurrency.** `max_concurrency` is the number of leases a queue hands out at once, shared across
+workers in Redis: one sorted set per queue (`aib:qslot:<name>`), member = holder id, score = that
+holder's own expiry in Redis server time. `lease_acquire` (`routing/shared_state.py`) is one Lua script
+(drop expired leases, check the limit, add the holder), so two workers cannot both take the last slot.
+`lease_release` removes only the caller's own lease, so a late release after expiry never frees a slot
+another holder took. A worker that dies holding a lease frees it when its own lease expires (remaining
+deadline + 30 s). With Redis off or failing, leases are kept per process.
+
+**Owner.** `owner_project_id` is stored for the console (B2) and is not enforced in B1: any project with the lane's scope may submit to any queue, and the worker does not check it either. NULL = shared.
+
+**Rules checked on read.** A version is refused when any rule fails: name pattern (lowercase, digits,
+`.`, `_`, `-`, at most 64), capability in the job lanes except `chat:deep`, steps 1..6, steps 2-3
+distinct providers, models that serve the capability, JSON-capable providers when `json_required`,
+`timeout_ms` at least 200, and sum(`timeout_ms`) at most `deadline_ms`. `hedge_after_ms` is refused
+(not executed yet). `data_policy` and `budget_usd_day` are stored but not enforced by the B1 walk. Subscription steps (`codex-sub`, `claude-sub`) are checked by `_subscription_step_problems` (see "Subscription steps" below). A refused active row makes a non-system queue unknown; a system
+queue falls back to its built-in version (logged as an error).
+
+**Subscription steps.** A step with provider `codex-sub` or `claude-sub` must carry a `model` of its own subscription (for example `codex-sub/gpt-6.2-astra` or `claude-sub/claude-sonnet-5-5`). `_subscription_step_problems` (`routing/queues.py`) enforces these rules: the queue's capability must have a subscription route (`subscription_primary.PRIMARY_CAPABILITIES`); and a queue whose first step is a subscription step needs `deadline_ms` of at least 30000.
+
+**Owner order.** The dispatcher runs steps in saved order. If `_interleaved` sees a subscription after an API,
+`_walk_ordered` walks each contiguous API block under the shared deadline, then evaluates the next subscription
+with its original account, scope, quota and timeout checks. An unavailable subscription (including a busy lane)
+falls through to the following step. A successful handoff stores the next step index and queue version in the
+private fallback request. If the subscription fails, the worker resumes there, retaining the route trace.
+A changed queue version stops the job. Exhaustion ends the job without replaying earlier API blocks.
+Leading-only subscription chains still use the original subscription rotation and step budgets. A queue without subscription steps never uses the hand-off, the project's `SUBSCRIPTION_PRIMARY` list is not used for queue jobs, and capability jobs without a queue are unchanged. For queues with subscription steps, the configured `deadline_ms` starts when the job is created and covers worker wait, subscription steps, and the API walk. The dispatcher forwards the remaining time to each phase. When the deadline is spent, the job ends without starting another provider. This also applies if the queue acquires a concurrency slot after the deadline.
+
+**Tables and rollout.** Migration 039 creates `route_queues`, migration 040 `route_queue_versions`
+(036-038 are reserved by open PRs). Apply both before deploying the code; see
+[deploy-ops.md](deploy-ops.md#route-queues-migrations-039-040-2026-12-18). Submit reads are cached for 10 s per process. The worker reads the queue fresh before each walk and runs the version active now; a retired or unknown queue fails the job (`unknown route queue`). A read error serves the built-in version of a system queue; for any other queue,
+submit answers 404 and the worker requeues the job (`QueueUnavailable`), never running it on a guess. `ROUTE_QUEUES_ENABLED` (default `false`: off until the owner turns it on) makes `queue=` answer `503`, and
+capability calls never read the tables, so every existing call keeps its built-in route. A read error on a system queue also runs built-in version 0
+(the route before this feature).
+
+## Queue admin code map (B2)
+
+`services/queue_admin.py`: `StepIn` and `VersionIn` (request models), `list_queues`, `get_queue`, `create_version`, `activate`, `rollback`, `check`, `stats`, `health`.
+`routes/management.py` handlers: `console_queues`, `console_queue`, `console_queue_stats`, `console_queue_draft`, `console_queue_check`, `console_queue_activate`, `console_queue_rollback`, `console_health`.
+
+`GET /management/queues/{name}/stats` returns `last_served_model` from the latest successful job in the requested window with a confirmed served model for that exact queue. It returns `null` when that evidence is absent. The `answered` entries continue to group jobs by their chosen routing step.

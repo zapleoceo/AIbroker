@@ -116,3 +116,14 @@ def test_widget_rejects_stale_auth_date(monkeypatch):
     stale = int(_t.time()) - TG_AUTH_FRESHNESS_S - 60
     data = _signed_widget_data("111:test-token", auth_date=stale)
     assert verify_telegram_widget(data) is None
+
+
+def test_session_cookie_non_ascii_signature_rejected():
+    exp = int(time.time()) + 1000
+    assert verify_session_cookie(f"169510539.{exp}.sïg") is None
+
+
+def test_widget_rejects_non_ascii_hash(monkeypatch):
+    monkeypatch.setattr(get_settings(), "TELEGRAM_BOT_TOKEN", "111:test-token")
+    data = {"id": "42", "auth_date": str(int(time.time())), "hash": "hâsh"}
+    assert verify_telegram_widget(data) is None

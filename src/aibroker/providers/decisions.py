@@ -112,7 +112,7 @@ async def decide(
             json={"model": model_id, "state": state, "questions": questions},
         )
     latency_ms = int((time.monotonic() - started) * 1000)
-    if resp.status_code >= 400:
+    if not 200 <= resp.status_code < 300:
         # 402 is "out of money" by HTTP definition, whatever wording the body
         # uses — and OpenRouter's wording for an empty prepaid balance is not
         # something we have observed (a $0 free-tier key was NOT refused, so

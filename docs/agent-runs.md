@@ -55,7 +55,8 @@ counts remain `null`. `codex exec --json` uses its final turn usage, while the
 App Server callback path uses `thread/tokenUsage/updated.tokenUsage.total` from
 the pinned 0.162.1 protocol. A structured worker log line correlates these
 non-secret counts with `job_id` and `run_id`, without prompt or credentials.
-`cost_usd` remains `null` when no price is confirmed.
+`cost_usd` remains `null` when no price is confirmed. On the App Server path this
+usage is emitted once also when the run fails or is cancelled, not only on success.
 
 Codex App Server stdout is newline-delimited JSON. Its Python subprocess
 reader has a **20 MiB per-frame hard limit**. A real `asyncio.StreamReader`
@@ -90,7 +91,15 @@ load, every project is refused, including env-listed projects. After loading:
 A refused `/v1/agent/runs` request (create, get, events, cancel) gets 403
 `{"error": "agent_project_not_allowed"}` (`AgentProjectNotAllowed`) after the scope check.
 The worker re-checks before starting a queued run; refusal is `run.failed project_not_allowed`,
-with no CLI start or `billing.attested`. Compose passes the legacy env settings to API and workers.
+with no CLI start or `billing.attested`. The worker also checks the project's `is_active` flag before the CLI
+starts, and again after an auth-gate wait: a deactivated or deleted project gets `run.failed project_disabled`
+(error code `project_disabled`), with no CLI start or `billing.attested`. A run that never started gives its
+request-cap unit back; a run refused this way is not reverted to the API walk (see [api.md](api.md)).
+Workers on the restricted `aibroker_agent` role see `projects.is_active` as NULL (`infra/agent-db-role/role.sql`).
+NULL means unknown, so such a worker refuses nothing. The LLM dispatcher instead ends PENDING runs of disabled
+projects every few seconds (`fail_disabled_project_runs` in `agent/runs.py`, through `end_disabled_run`). A
+restricted-role worker can still claim a run in the window between the switch-off and the next sweep (about
+5 s). Workers on the owner URL check the flag directly at claim and before the CLI starts. Compose passes the legacy env settings to API and workers.
 
 **Dashboard account selection (migration 026).** The Settings tab's "Agent runs" card
 (`agent_view` in `routes/dashboard_agent_access.py`) now offers subscription accounts, not model
@@ -196,7 +205,7 @@ configured candidate ids and the text-only jobs contract;
 `GET /internal/v1/health` reports queue readiness; and
 `POST /internal/v1/wake` accepts only a numeric job id and returns `202` even
 when the job is unknown or belongs elsewhere. The worker checks the database
-and project policy when claiming it. No prompt or credential crosses RPC.
+and project policy when claiming it. No prompt or credential crosses RPC. A caller that closes the connection before the reply is sent (the API gives a wake 0.25 s) is not logged as an error.
 The ordinary `/v1/jobs` and `/v1/agent/runs` clients are unchanged. If RPC is
 unavailable, the worker still polls the database. The RPC volumes contain no
 CLI auth files, have no host port, and do not change worker networks or the
@@ -212,8 +221,11 @@ path in `aibroker.agent.rpc`.
   Codex run. Each additional model or modality still needs its own verification.
 - On **quota exhaustion** the run WAITS (see below), visible as `waiting_quota`.
   **No fallback to API billing/OpenRouter, no "extra usage", no rotation to another account.**
+  One exception: a queued `/v1/jobs` subscription run may move to the other subscription provider
+  by quota failover, when enabled (see [Quota failover](#quota-failover)).
   On `/v1/agent/runs` the caller chooses the account (`account_id`). On `/v1/jobs` (`claude-sub`) the
-  broker chooses it once at submit; it is never swapped afterwards (see below).
+  broker chooses it once at submit; it is not swapped afterwards except by quota failover while the
+  run is still `pending` (see [Quota failover](#quota-failover)).
 
 ## Architecture
 
@@ -261,9 +273,14 @@ Status: `pending|running|completed|failed|cancelled|timed_out`. Events items are
 
 Rules enforced at submit:
 - **Dedupe**: same `idempotency_key` -> same run (`deduplicated: true`); the same key with a
-  different payload -> 409. An identical payload still pending/running -> same run.
+  different payload -> 409. An identical payload still pending/running -> same run. Concurrent
+  identical submits also yield one run (PostgreSQL: a row lock on the project row,
+  `SELECT ... FOR NO KEY UPDATE`, held for the insert transaction; works under transaction
+  pooling).
 - **Request cap**: the submit charges the project's `total_request_cap` in the same transaction that creates
-  the run; over the cap -> 429 `request_cap_exhausted` and no run is created. Deduplicated repeats are free.
+  the run; over the cap -> 429 `request_cap_exhausted` and no run is created. Deduplicated repeats and
+  `Idempotency-Key` replays are free and return the existing run even when the cap is spent. A refused
+  submit (400, 403, 409, 429) creates nothing and returns its error.
 - **Resume** only with an **exact** `session_id` produced by a previous run of the same
   project, capability and `account_id`; otherwise 400. A session still used by an unfinished
   run -> 409. There is no "last" / "continue" anywhere.
@@ -293,6 +310,7 @@ reported - never dollars. Text is clipped to `MAX_TEXT_CHARS` on store.
 | `run.cancelled` | `RunCancelled` | - |
 | `run.timed_out` | `RunTimedOut` | limit (wall/idle) |
 | `billing.attested` | `BillingAttested` | auth_method, api_provider, paid_continuation_verified_off, fallback (`none`), project_daily_cap_usd |
+| `run.failover` | `RunFailover` | from_capability, from_account_id, from_model, to_capability, to_account_id, to_model, reason, paused_until (non-terminal; see [Quota failover](#quota-failover)) |
 
 Exactly one terminal event ends a run (`TERMINAL_TYPES`).
 
@@ -348,6 +366,10 @@ writes files into the workspace.
 - `fail_stale_agent_runs`: a `running` run past `started_at + wall_timeout + 300 s` becomes `run.failed worker_lost`, but only when no executor holds a live ownership lease on that attempt: the sweep takes the lease first (atomically) and writes the terminal event while holding it. A live lease leaves the run untouched; a run with no lease row is ended by the deadline as before.
   It is **never re-run** (a CLI run has side effects).
   The scan selects only `id`, `started_at` and `request->wall_timeout_s`, never whole rows.
+- **Re-login hold.** While a dashboard re-login of this worker's login is waiting to swap its credentials in or is swapping them (both apps; the sign-in itself holds nothing back) (lease `__login__` / `<capability>:<AGENT_ACCOUNT_ID>` in `agent_session_leases`, see
+  [subscription-logins](subscription-logins.md)), `claim_agent_runs` returns `[]` for that capability (`login_pending()`,
+  `lock.lease_live()`). Queued runs stay `pending` with no events and no retry count. A claim that
+  committed just before the lease appeared is undone (`_unclaim`).
 - **Shutdown drain (agent-worker containers).** On SIGTERM (every deploy that rebuilds code) the worker stops claiming and lets runs in flight finish for up to `AGENT_DRAIN_S` (default 180 s; `_drain`). Every execution of a claimed run holds an ownership lease in `agent_session_leases` (`run_ownership`, key from `owner_key`: run id + attempt start), renewed by heartbeat; a clean end deletes it (`delete_lease`). If the lease cannot be assumed ours, the CLI is stopped and nothing is written.
   When the drain time runs out, the run tasks are cancelled and NOTHING terminal is written. The lease (TTL 120 s) expires only after the old container is gone, so the run is failed about 5 minutes after SIGTERM (the last heartbeat plus the TTL, then the next sweep). A run is never put back into the queue for the CLI. Keep `AGENT_DRAIN_S` below the `stop_grace_period` of 200 s that compose gives the three worker services.
 - **Abandoned runs.** `fail_abandoned_runs` (part of the stale-run sweep, every housekeeping tick, any worker) fails as `run.failed worker_lost` only `running` runs whose ownership lease has expired (`expired_owner_leases`); it takes that lease over atomically and writes the terminal event while holding it, and account strings play no part. A run with no lease row is left to the old deadline reaper (`fail_stale_agent_runs`).
@@ -505,17 +527,37 @@ wording: `hit your (weekly|session|5-hour|daily|opus|fable|sonnet) limit`, `week
 reached`, plus the older usage/quota/rate-limit words; `context limit`, "session limit of 10 MB" etc.
 stay `cli_error`; only the first 2000 chars are scanned; quota wording is checked first), `_wait_for_quota` does not fail the run: `park_for_quota` stores the non-terminal
 `run.waiting_quota` event (`RunWaitingQuota`: `not_before`, `attempt`, `reset_reported`, `reason` =
-the CLI's wording, max 300 chars), puts
+the CLI's wording, max 300 chars, `reset_estimate`, `pool_account_id`, `pool_capability`), puts
 the job back to `pending` with `run_after = not_before`, and the API shows status
-`waiting_quota` with `not_before` and `quota_waits`. `not_before` is the reported reset time
+`waiting_quota` with `not_before` and `quota_waits`. `not_before` is the confirmed reset time
 (+5 s) or, without one, exponential backoff 60 s x 2^n capped at 30 min
-(`quota_backoff_cap_s`). `parse_reset_at` reads `|<epoch>`, "in N minutes/hours" (wording
-UNVERIFIED) and `resets [Mon D,|Mon] H[:MM]am|pm [(TZ)]` (seen in prod 2026-10-12: "resets Oct 15, 8pm
-(UTC)"). The zone is UTC/GMT or an IANA name. With no date the reset is today if still ahead, else
-tomorrow; `Mon 12:00am` (weekday, no date) is the next such weekday; no zone means UTC; a past date means next year. An unknown zone or invalid date gives no reset time, so the
-exponential backoff applies. The retry runs on the SAME account and subscription route (the
+(`quota_backoff_cap_s`).
+
+Reset parsing (`parsers.parse_reset(message, now, local_tz) -> (iso, confirmed)`): `parse_reset_at` returns
+only a CONFIRMED reset, `parse_reset_estimate` the read but unconfirmed one. Confirmed: `|<epoch>`; an ISO-8601
+stamp WITH offset after `resets`/`try again`/`retry` (`at`/`after` optional); "in N days/hours/minutes" incl.
+compound "in 4 days 3 hours 12 minutes" / "in 1h 30m" (wording UNVERIFIED); `resets [Mon D,|Mon] H[:MM]am|pm (TZ)`
+with an explicit zone (seen in prod 2026-10-12: "resets Oct 15, 8pm (UTC)"; UTC/GMT or IANA name), or a clock
+time with no zone when `AGENT_CLI_TZ` is set (`parsers.cli_tz()`). A confirmed time must lie ahead without rolling
+a past time-only phrase to tomorrow, and at most 8 days ahead (`_MAX_CONFIRMED_AHEAD`; a stale date rolled a year
+forward lands far ahead and stays unconfirmed; Dec 30 -> "Jan 2nd" is fine). With no date the reset is today if
+still ahead, else tomorrow; `Mon 12:00am` is the next such weekday; a past date means next year.
+
+Estimate (read, not confirmed): no zone (Codex "try again at Dec 23rd, 2026 10:40 AM" while `AGENT_CLI_TZ` is
+empty; "resets Mon 12:00am" without zone), a time-only phrase (Codex "try again at 10:40 AM"; Claude "resets 8pm
+(UTC)" when already past), ISO without offset, or a rolled-forward far date. An estimate NEVER pauses: the run uses
+the normal exponential backoff and the estimate stays visible as `reset_estimate` on `run.waiting_quota` and
+`run.failed`. Prod check 2026-12-18 (read-only): all 1,948 stored quota events (1,144 `run.waiting_quota`, 804
+`run.failed`, all `agent:codex`) carry the form "try again at Mon DDth, YYYY HH:MM AM" with no zone, so with
+`AGENT_CLI_TZ` empty they are all estimates; no Claude quota wording is stored. An unknown zone or invalid date
+gives no reset time, so the exponential backoff applies.
+
+Pool binding: quota events carry `pool_account_id` and `pool_capability`, frozen when the event is written
+(`park_for_quota` stamps them from the run row; `append_event` stamps `run.failed` quota_exhausted; the worker's
+deadline expiry copies them from the last waiting event). The retry runs on the SAME account and subscription route (the
 billing guard re-checks every attempt) and resumes this run's own session; usage adds up
-across attempts. Never an API/OpenRouter fallback, never another account.
+across attempts. Never an API/OpenRouter fallback, never another account (the only move of a
+queued run to another account or provider is [Quota failover](#quota-failover), when enabled).
 
 The wait is bounded by the request's overall `deadline_s` (default 6 h, counted from creation):
 a `not_before` past it, an `execute_run` after it, or `expire_overdue_waiting` (worker tick)
@@ -524,6 +566,89 @@ wording and the reset time, e.g. `You've hit your weekly limit ... (reset 2026-1
 the job deadline)`; `/v1/jobs` shows it as `error_message: quota_exhausted: ...`. Never retried on another
 account. Cancel works while waiting. So a reset later than the deadline (e.g. a weekly cap) ends the job
 failed with that reason, not after days.
+
+The Codex App Server client-tool path (`codex_app_server.py`) reports a spent subscription limit the
+same way: `run.failed quota_exhausted` with `reset_at` parsed from the message. A limit is
+`codexErrorInfo` `usageLimitExceeded` or the usual limit wording, looked for in: a `turn/completed` with
+status `failed` (its `turn.error`, else the last `error` notification without `willRetry`); a JSON-RPC
+error reply to `turn/start`; or, when the App Server closes before `turn/completed`, its last such
+notification, else its stderr tail. Other turn failures stay `client_tool_protocol`. The frame shapes come
+from the public app-server protocol and are UNVERIFIED against a real run. Limitation (as for `codex exec`): when no reset
+confirmed time is parsed (`parse_reset_at`; an estimate only shows as `reset_estimate`), the wait
+uses the backoff, and a subscription-first job fails at once without a time pause on the account
+(`accounts._reset_of` returns no pause).
+
+## Quota failover
+
+Setting `AGENT_QUOTA_FAILOVER` (JSON, default `"{}"` = off; see [deploy-ops.md](deploy-ops.md#quota-failover-agent_quota_failover)).
+A queued `/v1/jobs` subscription run whose account is out of quota moves to the other subscription
+provider (`codex-sub` <-> `claude-sub`) when an account there has quota now. Owner rule: whoever has
+quota takes the job. Implemented in `aibroker.agent.failover`.
+
+**Pinned runs never move** (`strict_reason` returns the first matching reason):
+- every `/v1/agent/runs` run (the caller names capability, account and model);
+- `subscription_first` jobs (they already fall back to the API walk);
+- `/v1/jobs` with `strict_provider: true` (see [api.md](api.md));
+- a run where the client asked to resume a session (`session_id`);
+- a run with a cancel requested;
+- a run that already moved 2 times (`MAX_HOPS`);
+- a run where an earlier attempt did work: any event other than lifecycle events (`run.started`,
+  `billing.attested`, `session.assigned`, `run.waiting_quota`, `model.observed`, `model.rerouted`,
+  `usage`, `run.failover`), a client tool call, or a text/file change.
+
+A moved run can move once more: `run.failover` is a lifecycle event, so a run that moved once still
+qualifies, up to `MAX_HOPS` = 2 hops.
+
+Only `pending` runs move. A `running` run keeps its route.
+
+**Conditions (all must hold, checked by `failover_waiting_runs` on every sweep):**
+- the run's account is paused (quota wait or account-down) for at least 60 s more (`FAILOVER_MIN_PAUSE_S`);
+- the target is the setting's model for that project (a project's own entry replaces `"*"`); `target_model`
+  returns it, and `compatibility_problem` is empty: the target is a verified subscription model, its
+  route is enabled, the codex billing gate passes, client tools and image input are accepted there,
+  and a `no_shell` job only moves to Codex (the only adapter that runs without command tools);
+- the project's agent policy allows the target model with the picked account (`project_allowed`, `policy_for`);
+- an account of the target provider is free now: listed by the policy, not excluded, no quota or
+  account-down pause, and PROVEN able to serve: its worker reports the login OK; with login probes
+  off (`AGENT_LOGIN_ENABLED=false`), a run of that capability must have completed on that account
+  within `POOL_PROOF_WINDOW` (6 h). Otherwise it is not a target (logged). The least-loaded one is picked.
+
+**Exactly one executor.** The move is one transaction. It locks the queue row (`FOR UPDATE SKIP LOCKED`)
+and the run row (`FOR UPDATE`), then re-checks on the locked data: the run version the sweep read
+(`agent_runs.last_seq` + `deep_jobs.retry_count`), status still `pending` with no start, capability and
+account unchanged, cancel flags, the pin rules (`strict_reason`) and "did no work". Any change aborts
+the move (logged `quota failover aborted (...)`); the next sweep decides on a fresh read. A worker
+claim and the move cannot both win. After the re-check, both rows are written with compare-and-set UPDATEs on the version just checked (`deep_jobs`: still pending, not started, same capability and `retry_count`, no cancel; `agent_runs`: same `last_seq`, capability, account, no outcome or cancel), so the move is also safe on a database without row locks. A concurrent mover that already wrote the same `run.failover` seq makes this move return False (lost race), never an error. Postgres tests in `tests/test_agent_quota_failover.py` cover a worker holding the claimed row (the move backs off) and claim vs sweep on many runs (exactly one winner per run).
+- a worker claimed the run, wrote text and parked it again on the same capability: never moved
+  (`last_seq` changed);
+- a claim requeued before the CLI started: not moved by the stale sweep; moved later only if the
+  fresh read still qualifies.
+
+**What is recorded:**
+- `request.failover` on the job: from/to capability, provider, account and model, `reason`
+  (`quota_wait` when the run already had a quota wait, else `primary_paused`), `paused_until`, `at`,
+  `original_model` (the client's pin) and `hops`.
+- a `run.failover` event (`RunFailover`: from_capability, from_account_id, from_model, to_capability,
+  to_account_id, to_model, reason, paused_until), non-terminal, written before the new route starts.
+- the run's earlier `run.waiting_quota` / `run.failed` events are stamped with the pool they happened on
+  (`accounts.stamp_pool`, in the same transaction), so the old pool stays paused and the new one is not
+  (`quota_resets` reads the stamp, review #12835).
+- audit action `agent_quota_failover` (actor `system:quota_failover`).
+- the job poll shows `evidence.failover` and the new route; see [api.md](api.md).
+  The dashboard shows a `↩ <from provider>` pill on the moved agent row ([dashboard.md](dashboard.md)).
+
+**Where it runs.** The sweep `_sweep_quota_failover` in the LLM dispatcher calls `failover_waiting_runs`
+at most every 10 s. It runs with the owner DB role: the agent workers' role cannot rewrite a run's
+capability, account or model.
+
+**Setting:**
+
+```
+AGENT_QUOTA_FAILOVER={"21":{"codex-sub":"claude-sub/claude-haiku-5-5"},"*":{"claude-sub":"codex-sub/gpt-6.1-sol"}}
+```
+
+Each value is the exact subscription model a run moves to when the key provider is out of quota.
+Malformed JSON logs one error and turns the feature off.
 
 ## Input attachments
 
@@ -574,6 +699,12 @@ and marked **needs owner OK**. Smoke (no login): `claude --version` -> `2.1.322 
    The login is written to the named volume `agent_claude_auth`, so it persists across
    `run --rm` containers and restarts; to log out, remove that volume.
 4. Only after step 2, set `AGENT_PAID_CONTINUATION_VERIFIED_OFF=true` in the compose `.env`.
+   The API and primary worker share this confirmation. Claude 2 keeps its separate gate.
+   For Claude subscription handoff in Compose, set `CLAUDE_HANDOFF_PROJECT_ID` to the
+   authorized project ID. The default 0 disables these handoffs. The named project
+   must still pass its scope, model, account, and billing checks. Standalone deployments
+   without that variable retain their existing project policies. This setting affects
+   both readiness and model selection and leaves Codex and direct agent runs unchanged.
    Until then `autonomous` / `exam` runs are refused (`billing_mode_refused`); a single manual
    run needs `run_mode: "manual"` plus `accept_paid_continuation_risk: true` in the request.
 5. For legacy env-managed access, set `AGENT_ALLOWED_PROJECT_IDS` (e.g. `11`) and the matching
@@ -589,6 +720,7 @@ and marked **needs owner OK**. Smoke (no login): `claude --version` -> `2.1.322 
    `docker network connect --alias pgbouncer aibroker_agent_db aibroker-pgbouncer`
    (undo: `docker network disconnect aibroker_agent_db aibroker-pgbouncer`. The attachment does
    not survive a recreate of that container; repeat it then.) Postgres itself is never attached.
+   The worker's URL is `AGENT_DATABASE_URL` once the server step of [runbooks/db-roles.md](runbooks/db-roles.md#agent-worker-role-aibroker_agent) ran (the restricted `aibroker_agent` role). After a pgbouncer recreate, reattach it and run `bash infra/agent-db-role/apply.sh sync`: the role's entry lives in the container.
 
 ### First supervised run (required evidence)
 
@@ -702,6 +834,33 @@ email, no token): `ClaudeCLI` reads only `authMethod` / `apiProvider` from the p
   (every such signal counts; lookback 8 days, so a weekly limit that resets days ahead still pauses the
   account; a deadline-expired wait keeps its reset in `reset_at`). If every
   candidate is paused, the one whose reset comes first is picked, and the job waits honestly there.
+  `quota_resets` counts a signal stamped with its pool (`pool_account_id`/`pool_capability`) for exactly that
+  pool, whatever the run row says now (a run that failed over keeps its old pool's pause on the old pool);
+  unstamped (legacy) events are judged by the run row (SQL: OR of the two cases).
+  The eight-day scan streams only the pause fields in batches of 256. It checks every
+  matching signal, including weekly resets and account-down failures, without decoding
+  entire JSON events in the API worker.
+  `reported_reset(account, capability)` (`accounts`) is a thin wrapper over `reported_pause(account, capability)`,
+  which returns `(reset, CLI wording)` (wording = the event's `reason` or `message`): the latest still-future
+  reset the CLI actually reported (`run.waiting_quota` with `reset_reported`, or `run.failed` quota_exhausted with
+  `reset_at`); a backoff guess never counts. For `run.waiting_quota` the reset is `not_before` minus
+  `QUOTA_RESET_MARGIN_S` (5 s, constant in `accounts`), i.e. the CLI's own reset instant, because `not_before`
+  already includes the margin. It reads ONLY events stamped with exactly that pool (SQL on the payload fields,
+  no run-row join), so a run that later fails over to another pool (#259 Codex->Claude) never carries its old
+  pause; unstamped legacy events never count for it. Before the CLI starts, `execute_run` (`_known_account_pause`,
+  inside run ownership) checks it for the run's own account: if a reset is known, the run goes through
+  `_wait_for_quota` without starting the CLI, parked until that reset + `QUOTA_RESET_MARGIN_S` (once, not twice),
+  so runs of one pool that adopt each other's pause all wake at the same instant and do not push each other's
+  pause forward until the deadline (PR #263 review). Its message is "account <id> usage limit until <iso>",
+  followed by " (CLI: <original CLI wording>)" for diagnostics (an already-adopted wording is not nested).
+  Or it ends `quota_exhausted` with `reset_at` when it is past the job deadline; a subscription-first job is
+  handed back to the API walk at once. So a queue of runs on a limited account burns no limit error per run.
+  Since #267 (2026-12-19) every `run.failed` is stamped (`append_event`), not only `quota_exhausted`, so an
+  account-down pause and a Codex 401 stay with their pool when a subscription-first rotation
+  (`services/subscription_primary._fresh_run`, Codex -> Claude) rewrites the run row and keeps its event log.
+  `_fresh_run` and the quota failover (`agent/failover._move`, #259) both call `accounts.stamp_pool`, which stamps
+  the run's unstamped (pre-stamp) `run.waiting_quota` / `run.failed` events with the old pool before the row moves. `auth_health.codex_auth_available` also reads Codex 401 failures stamped
+  `agent:codex`/`owner` on runs whose row moved on.
 - **Account-down pause** (`ACCOUNT_DOWN_CODES`, `_reset_of`; 2026-10-21, `auth_refresh_failed` added 2026-10-28): a
   `run.failed` whose `error_code` is `subscription_disabled` ("organization has disabled Claude subscription access") or
   `auth_refresh_failed` ("Failed to refresh OAuth token") means the login cannot serve at all, which is not a usage
@@ -717,7 +876,8 @@ email, no token): `ClaudeCLI` reads only `authMethod` / `apiProvider` from the p
   project no candidate, the submit is refused with 503 (it never falls back to `owner`). Runs already created keep
   their account; `/v1/agent/runs`, where the caller names the account, is not affected. Filling it is an owner decision.
 - A started run never changes account; a quota wait stays on the same account; there is no fallback to
-  paid API. `codex-sub` stays on `owner`.
+  paid API. `codex-sub` stays on `owner`. Except: a queued `/v1/jobs` run may move to the other
+  subscription provider by quota failover, when `AGENT_QUOTA_FAILOVER` is set ([Quota failover](#quota-failover)).
 - **Catalog:** `claude-sub/claude-opus-5-5` and `claude-sub/claude-haiku-5-5` are listed but
   `available: false` until a live check. Fable is not listed.
 
@@ -818,6 +978,7 @@ What is guaranteed, and what is not.
   it is NOT recreated by a deploy, and postgres, api, redis, vision and monitor are never on it.
   The worker uses only the pgbouncer `DATABASE_URL` (transaction pooling): polling claims, no
   `LISTEN`, no direct Postgres connection (`DIRECT_DATABASE_URL` is not set for it).
+  Its database URL is `AGENT_DATABASE_URL` (role `aibroker_agent`, see [runbooks/db-roles.md](runbooks/db-roles.md#agent-worker-role-aibroker_agent)); it falls back to the owner URL while unset.
   Internet egress stays open because the CLI must reach Anthropic (**accepted risk**).
 - **Filesystem.** `read_only: true` with tmpfs `/tmp` and the workspace tmpfs; `HOME` is the auth
   volume.
@@ -882,7 +1043,7 @@ the device-code flow, then check with
 (expect a ChatGPT login; `Not logged in` before the login). Whether paid "extra usage" can continue a
 ChatGPT-plan run requires a separate owner check. Codex uses
 `AGENT_CODEX_PAID_CONTINUATION_VERIFIED_OFF` (default false), never Claude's
-`AGENT_PAID_CONTINUATION_VERIFIED_OFF`.
+`AGENT_PAID_CONTINUATION_VERIFIED_OFF`. The `api` service reads the Codex variable too, for the subscription-first handoff (see [routing.md](routing.md#subscription-first-chat-lanes-2026-11-26)).
 
 **Codex catalog health (`agent/auth_health.py`).** `GET /v1/models` marks every `codex-sub/*` row
 `available: false` while the owner's Codex login is known to be broken. `codex_auth_available()`
@@ -1102,6 +1263,15 @@ de-duplicated by content. Each is returned by the API as a normal run file under
 `width`, `height` and the content, subject to the usual TTL. `run.completed` events contain only file
 metadata; PNG bytes remain in `deep_jobs.result_meta` until the normal 7-day job purge, even though
 the API hides them after the 1-hour file TTL. A failing export never fails the run.
+The copy into `out/` goes through `_write_out_file`, which never writes through a link the run left in its
+workspace. The workspace is opened once without following links; `out/` is created and opened relative to that
+descriptor, and the file relative to the `out/` descriptor, so swapping either directory for a link after the
+check cannot redirect the write. If the workspace, `out/` or the target is a symlink, `out/` is not a directory,
+or the target is not a regular file, nothing is written: the image is listed with `skipped: "unsafe_path"` and
+no content (path `out/<call id>.png`). An existing regular file at the target is unlinked and recreated, so a
+hardlink to an outside file is replaced, not written into. New files are created with `O_EXCL` and `O_NOFOLLOW`.
+A platform without `dir_fd`, `O_NOFOLLOW` or `O_DIRECTORY` (for example Windows) refuses: every generated image
+is skipped as `unsafe_path`, with no path-based fallback. Other OS errors behave as before.
 **Readiness criterion:** a real decodable PNG (dimensions + sha256 in the run result) that the critic
 receives as an actual image - not a description. Direct worker run `551063`
 met the PNG generation and export criterion. Delivery through the universal

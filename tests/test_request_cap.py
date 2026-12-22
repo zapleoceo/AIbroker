@@ -13,16 +13,21 @@ import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import select, text
 
+from aibroker.agent.constants import AGENT_SCOPE
 from aibroker.auth import generate_project_key, hash_project_key
 from aibroker.auth_session import COOKIE_NAME, issue_session_cookie
 from aibroker.config import get_settings
 from aibroker.db import get_session
-from aibroker.db.models import ApiKeyRow, ProjectRow
+from aibroker.db.models import ApiKeyRow, DeepJobRow, ProjectRow
 from aibroker.main import app
+from aibroker.routes import proxy
 from aibroker.routing import CostGuardError, reserve_cost
+from aibroker.services import deep_jobs
+from aibroker.services.deep_jobs import submit_job_ex
 from aibroker.services.request_cap import RequestCapExhausted, admit_request
+from tests import dash_seed as ds
 
-client = TestClient(app)
+client = TestClient(app, headers=ds.same_origin())
 _DB = os.environ.get("DATABASE_URL", "")
 ON_POSTGRES = "postgres" in _DB or "asyncpg" in _DB
 
@@ -170,6 +175,155 @@ async def test_concurrent_admissions_never_overshoot_the_cap():
     results = await asyncio.gather(*(one() for _ in range(40)))
     assert sum(results) == 7
     assert (await _row(pid)).total_requests_used == 7
+
+
+# ─── queued submits: only accepted new work is charged ──────────────────────
+
+
+_CHAT = {"messages": [{"role": "user", "content": "hi"}]}
+_AUDIO = {"file": ("a.ogg", b"OggS" + b"\0" * 64, "audio/ogg")}
+_QUEUED = [
+    ("/v1/jobs?capability=chat:fast", "llm:chat", {"json": _CHAT}),
+    ("/v1/deep", "llm:deep", {"json": _CHAT}),
+    ("/v1/transcribe/jobs", "llm:audio", {"files": _AUDIO}),
+    ("/v1/video/jobs", "llm:video", {"json": {"prompt": "a kite"}}),
+    ("/v1/images/jobs", "llm:image", {"json": {"prompt": "a kite"}}),
+]
+
+
+async def _used(pid: int) -> int:
+    return (await _row(pid)).total_requests_used
+
+
+async def _jobs(pid: int) -> int:
+    async with get_session() as s:
+        return len((await s.execute(select(DeepJobRow.id).where(DeepJobRow.project_id == pid))).all())
+
+
+@pytest.mark.parametrize("path,scope,kw", _QUEUED)
+async def test_deduplicated_resubmit_is_free_even_on_a_spent_cap(path, scope, kw):
+    plain, pid = await _project("dup", total_request_cap=1, scopes=[scope])
+    h = {"X-Project-Key": plain}
+    first = client.post(path, headers=h, **kw)
+    assert first.status_code == 202, first.text
+    again = client.post(path, headers=h, **kw)
+    assert again.status_code == 202, again.text
+    assert again.json()["job_id"] == first.json()["job_id"]
+    assert await _used(pid) == 1 and await _jobs(pid) == 1
+
+
+@pytest.mark.parametrize("path,scope,kw", _QUEUED)
+async def test_new_work_over_the_cap_is_429_and_leaves_no_job(path, scope, kw):
+    plain, pid = await _project("over", total_request_cap=1, total_requests_used=1, scopes=[scope])
+    r = client.post(path, headers={"X-Project-Key": plain}, **kw)
+    assert r.status_code == 429 and r.json()["error"] == "request_cap_exhausted", r.text
+    assert await _used(pid) == 1 and await _jobs(pid) == 0
+
+
+async def test_image_key_replay_and_conflict_are_free():
+    plain, pid = await _project("img", total_request_cap=2, scopes=["llm:image"])
+    h = {"X-Project-Key": plain, "Idempotency-Key": "img-1"}
+    first = client.post("/v1/images/jobs", headers=h, json={"prompt": "a kite"})
+    assert first.status_code == 202, first.text
+    replay = client.post("/v1/images/jobs", headers=h, json={"prompt": "a kite"})
+    assert replay.status_code == 200 and replay.headers["Idempotent-Replay"] == "true"
+    conflict = client.post("/v1/images/jobs", headers=h, json={"prompt": "another"})
+    assert conflict.status_code == 409, conflict.text
+    assert await _used(pid) == 1 and await _jobs(pid) == 1
+
+
+async def test_lost_idempotency_race_is_not_charged():
+    _, pid = await _project("keyrace", total_request_cap=1, scopes=["llm:chat"])
+    kwargs = {"project": await _row(pid), "capability": "chat:fast", "messages": _CHAT["messages"],
+              "model": None, "max_tokens": 8, "temperature": 0.0, "response_format": None,
+              "workflow": None, "idempotency_key": "k", "charge_request": True}
+    winner = await submit_job_ex(**kwargs)
+    real, calls = deep_jobs.replayed_job_id, []
+
+    async def blind_first(*a):
+        calls.append(1)
+        return None if len(calls) == 1 else await real(*a)
+
+    with patch.object(deep_jobs, "replayed_job_id", blind_first):
+        lost = await submit_job_ex(**kwargs)     # INSERT collides before the charge
+    assert lost == (winner.job_id, True)
+    assert await _used(pid) == 1 and await _jobs(pid) == 1
+
+
+def _subscription(monkeypatch) -> dict:
+    settings = get_settings()
+    monkeypatch.setattr(settings, "AGENT_SUBSCRIPTION_MODELS", "default")
+    monkeypatch.setattr(settings, "AGENT_SUBSCRIPTION_VERIFIED_MODELS",
+                        '{"claude-sub":["claude-sonnet-5-5"]}')
+    monkeypatch.setattr(proxy, "project_allowed", lambda _id: True)
+    monkeypatch.setattr(proxy, "policy_violation", lambda *_: None)
+    monkeypatch.setattr(proxy, "wake_worker", AsyncMock())
+    return {"model": "claude-sub/claude-sonnet-5-5", **_CHAT}
+
+
+async def test_subscription_submit_charges_only_the_run_it_creates(monkeypatch):
+    body = _subscription(monkeypatch)
+    plain, pid = await _project("sub", total_request_cap=1, scopes=["llm:chat", AGENT_SCOPE])
+    path, h = "/v1/jobs?capability=chat:fast", {"X-Project-Key": plain}
+    first = client.post(path, headers=h, json=body)
+    assert first.status_code == 202, first.text
+    again = client.post(path, headers=h, json=body)          # identical run still in flight
+    assert again.json()["job_id"] == first.json()["job_id"], again.text
+    over = client.post(path, headers=h, json={**body, "messages": [{"role": "user", "content": "b"}]})
+    assert over.status_code == 429, over.text
+    assert await _used(pid) == 1 and await _jobs(pid) == 1
+
+
+async def test_refused_subscription_run_is_not_charged(monkeypatch):
+    body = _subscription(monkeypatch)
+    plain, pid = await _project("subno", total_request_cap=5, scopes=["llm:chat", AGENT_SCOPE])
+    monkeypatch.setattr(proxy, "create_run", AsyncMock(side_effect=proxy.RunRejected("no")))
+    r = client.post("/v1/jobs?capability=chat:fast", headers={"X-Project-Key": plain}, json=body)
+    assert r.status_code == 400, r.text
+    assert await _used(pid) == 0
+
+
+async def test_subscription_key_race_loser_on_the_last_unit_gets_the_replay(monkeypatch):
+    body = _subscription(monkeypatch)
+    plain, pid = await _project("sublast", total_request_cap=1, scopes=["llm:chat", AGENT_SCOPE])
+    path = "/v1/jobs?capability=chat:fast"
+    h = {"X-Project-Key": plain, "Idempotency-Key": "s-1"}
+    first = client.post(path, headers=h, json=body)
+    assert first.status_code == 202, first.text
+    # the loser's lookups ran before the winner committed: it only meets the spent cap
+    from aibroker.agent import runs
+    from aibroker.routes import jobs_control
+
+    real, calls = jobs_control.replayed_job_id, []
+
+    async def blind_first(*a):
+        calls.append(1)
+        return None if len(calls) == 1 else await real(*a)
+
+    with patch.object(jobs_control, "replayed_job_id", blind_first), \
+            patch.object(runs, "replayed_job_id", AsyncMock(return_value=None)):
+        lost = client.post(path, headers=h, json=body)
+    assert lost.status_code == 200 and lost.json()["job_id"] == first.json()["job_id"], lost.text
+    assert await _used(pid) == 1 and await _jobs(pid) == 1
+
+
+@pytest.mark.skipif(not ON_POSTGRES, reason="needs Postgres row locking")
+async def test_concurrent_job_submits_never_overshoot_the_cap():
+    _, pid = await _project("jobrace", total_request_cap=3, scopes=["llm:chat"])
+    proj = await _row(pid)
+
+    async def one(n: int) -> bool:
+        try:
+            await submit_job_ex(project=proj, capability="chat:fast",
+                                messages=[{"role": "user", "content": str(n)}], model=None,
+                                max_tokens=8, temperature=0.0, response_format=None,
+                                workflow=None, charge_request=True)
+            return True
+        except RequestCapExhausted:
+            return False
+
+    results = await asyncio.gather(*(one(n) for n in range(12)))
+    assert sum(results) == 3 and await _used(pid) == 3 and await _jobs(pid) == 3
 
 
 # ─── admin UI ───────────────────────────────────────────────────────────────

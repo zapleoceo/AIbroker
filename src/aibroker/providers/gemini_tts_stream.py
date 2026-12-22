@@ -14,7 +14,7 @@ Google stops generating, and what it already produced is still returned for book
 Cost is the same per-token list price (`tts_cost`) from the last event's
 `usageMetadata`; a stream that never reports audio tokens (or was stopped before its
 last event) is billed by the audio it produced (25 audio tokens per second), never as
-free. Errors carry only Google's status, reason, quota id, limit and retry delay —
+free. A stream that ends without any audio books the usage Google reported, if any. Errors carry only Google's status, reason, quota id, limit and retry delay —
 never the provider's own message text (`error_text`).
 """
 from __future__ import annotations
@@ -31,6 +31,7 @@ from aibroker.config import get_settings
 from aibroker.providers.gemini_tts import GEMINI_AUDIO_OUT_TOKENS_PER_S, tts_body, tts_cost
 from aibroker.providers.litellm_client import _bounded
 from aibroker.providers.model_identity import served_model
+from aibroker.providers.provider_errors import with_billed_usage
 
 STREAM_URL = ("https://generativelanguage.googleapis.com/v1beta/models/"
               "{name}:streamGenerateContent?alt=sse")
@@ -50,13 +51,13 @@ def _field(value: Any) -> str:
     return "".join(ch for ch in str(value) if ch.isalnum() or ch in "-_.")[:FIELD_CHARS]
 
 
-def error_text(status: int, body: str) -> str:
-    """`gemini-tts error code <status>: STATUS reason=… quotaId=… limit=… retryDelay=…`.
+def error_text(status: int, body: str, what: str = "gemini-tts") -> str:
+    """`<what> error code <status>: STATUS reason=… quotaId=… limit=… retryDelay=…`.
 
     Identifiers only, never Google's message: the text reaches logs and usage rows. The
     reason of a bad credential (`API_KEY_INVALID`…) adds `invalid api key`, so the shared
     classifier sees an auth failure and the key is taken out as on every other lane."""
-    head = f"gemini-tts error code {int(status)}"
+    head = f"{what} error code {int(status)}"
     try:
         error = json.loads(body).get("error") or {}
     except (ValueError, AttributeError):
@@ -121,7 +122,7 @@ async def _read_stream(url: str, api_key: str, body: dict[str, Any], timeout: fl
         httpx.AsyncClient(timeout=timeout) as client,
         client.stream("POST", url, json=body, headers={"x-goog-api-key": api_key}) as response,
     ):
-        if response.status_code >= 400:
+        if not 200 <= response.status_code < 300:
             text = (await response.aread()).decode(errors="replace")
             raise RuntimeError(error_text(response.status_code, text))
         async for line in response.aiter_lines():
@@ -155,8 +156,10 @@ async def stream_via_gemini(*, model: str, text: str, voice: str, style: str | N
         raise TimeoutError(f"gemini-tts timeout ({type(e).__name__})") from e
     except httpx.HTTPError as e:
         raise RuntimeError(f"gemini-tts unreachable ({type(e).__name__})") from e
-    if progress.total == 0:
-        raise RuntimeError("gemini-tts stream returned no audio")
     latency_ms = int((time.monotonic() - progress.t0) * 1000)
-    return None, stream_meta(model, progress.usage, progress.served, progress.total,
-                             latency_ms, progress.first_ms)
+    meta = stream_meta(model, progress.usage, progress.served, progress.total,
+                       latency_ms, progress.first_ms)
+    if progress.total == 0:
+        # With no audio the meta holds only what Google counted.
+        raise with_billed_usage(RuntimeError("gemini-tts stream returned no audio"), meta)
+    return None, meta

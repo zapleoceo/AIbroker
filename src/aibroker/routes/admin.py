@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import contextlib
+import math
 from datetime import datetime
 
 from fastapi import APIRouter, Depends, HTTPException, Request
@@ -19,12 +20,26 @@ from aibroker.crypto import encrypt
 from aibroker.db import get_session
 from aibroker.db.models import ApiKeyRow, ProjectRow
 from aibroker.providers.registry import get_spec, provider_names
+from aibroker.routes.dashboard_scopes import _KNOWN_SCOPES, _PROJECT_SCOPES
+from aibroker.routing.chains import usable_scopes_for_provider
 from aibroker.telemetry import audit
 
 # include_in_schema=False (2026-10-02): keeps the public /openapi.json to the
 # client API; the admin endpoints are documented on the landing page / docs/api.md.
 router = APIRouter(tags=["admin"], dependencies=[Depends(require_admin)],
                    include_in_schema=False)
+
+
+def _reject_bad_grant(scopes: list[str], known: tuple[str, ...],
+                      **caps: float | None) -> None:
+    """422 for what the dashboard forms refuse: a scope outside `known`, or a cost cap that is
+    not a finite number >= 0 (a NaN cap never trips `>=`, i.e. no cap at all). Checked here, not
+    on the pydantic models: their 422 echoes the input, and NaN / inf cannot be serialised."""
+    if any(scope not in known for scope in scopes):
+        raise HTTPException(422, f"unknown scope; known: {', '.join(known)}")
+    for field, cap in caps.items():
+        if cap is not None and not (math.isfinite(cap) and cap >= 0):
+            raise HTTPException(422, f"{field} must be a finite number >= 0")
 
 
 class MediaResumeRequest(BaseModel):
@@ -94,6 +109,34 @@ async def resolve_media_no_submission(job_id: int, body: MediaNoSubmissionReques
     return result
 
 
+class MediaBilledRequest(BaseModel):
+    project_id: int
+    evidence: str = Field(min_length=3, max_length=200,
+                          description="Where the provider's charge for this call was seen")
+
+
+@router.post("/media/jobs/{job_id}/resolve-billed")
+async def resolve_media_billed(job_id: int, body: MediaBilledRequest, request: Request,
+                               _: AdminCtx = Depends(require_admin)) -> dict:
+    """Close an `unknown` image job the provider did bill: the held estimate becomes spend."""
+    from aibroker.services.image_unknown import resolve_unknown_billed
+    from aibroker.services.media_dispatch import MediaUnknown
+
+    try:
+        result = await resolve_unknown_billed(job_id, body.project_id, body.evidence)
+    except MediaUnknown as exc:
+        await audit(actor="admin", action="media.resolve_billed_refused", target=str(job_id),
+                    metadata={"project_id": body.project_id, "reason": str(exc)},
+                    ip=client_ip(request))
+        raise HTTPException(409, str(exc)) from exc
+    await audit(actor="admin", action="media.resolve_billed", target=str(job_id),
+                metadata={"project_id": body.project_id, "evidence": body.evidence,
+                          "reservation_id": result["reservation_id"],
+                          "cost_usd": result["cost_usd"]},
+                ip=client_ip(request))
+    return result
+
+
 # ─── Projects ───────────────────────────────────────────────────────────────
 
 
@@ -125,6 +168,9 @@ class ProjectCreated(ProjectOut):
 @router.post("/projects", response_model=ProjectCreated)
 async def create_project(body: ProjectCreate, request: Request,
                           _: AdminCtx = Depends(require_admin)) -> ProjectCreated:
+    _reject_bad_grant(body.allowed_scopes, _PROJECT_SCOPES,
+                      daily_cost_cap_usd=body.daily_cost_cap_usd,
+                      monthly_cost_cap_usd=body.monthly_cost_cap_usd)
     plain = generate_project_key()
     h = hash_project_key(plain)
     async with get_session() as s:
@@ -218,8 +264,18 @@ class ApiKeyOut(BaseModel):
 async def create_key(body: ApiKeyCreate, request: Request) -> ApiKeyOut:
     # Only min/max length was checked, so any string became a provider name and
     # was later rendered into the dashboard (2026-10-02 review).
-    if get_spec(body.provider) is None:
+    spec = get_spec(body.provider)
+    if spec is None:
         raise HTTPException(400, f"unknown provider; known: {', '.join(sorted(provider_names()))}")
+    if spec.required_key_tier:
+        tier = body.tier if "tier" in body.model_fields_set else spec.required_key_tier
+        if (tier != spec.required_key_tier or not body.scopes
+                or set(body.scopes) - usable_scopes_for_provider(body.provider)):
+            raise HTTPException(422, f"Provider requires its own scopes and {spec.required_key_tier} tier")
+        body = body.model_copy(update={"tier": tier})
+    _reject_bad_grant(body.scopes, _KNOWN_SCOPES,
+                      daily_cost_cap_usd=body.daily_cost_cap_usd,
+                      monthly_cost_cap_usd=body.monthly_cost_cap_usd)
     async with get_session() as s:
         existing = (
             await s.execute(

@@ -23,6 +23,28 @@ log = logging.getLogger(__name__)
 MAX_CALLS = 16
 MAX_ARGUMENT_BYTES = 64 * 1024
 MAX_RESULT_BYTES = 64 * 1024
+SNIFFER_CATALOG_NAMESPACE = "sniffer_catalog"
+_SNIFFER_CATALOG_TOOLS = frozenset({"catalog_search", "catalog_coverage"})
+_NO_ARGUMENTS = {"type": "object", "properties": {}, "required": [],
+                 "additionalProperties": False}
+
+
+def sniffer_catalog_tools(tools: Any) -> bool:
+    """Match the two exact, no-argument catalogue schemas at both trust boundaries."""
+    if not isinstance(tools, list) or len(tools) != len(_SNIFFER_CATALOG_TOOLS):
+        return False
+    names = set()
+    for tool in tools:
+        if not isinstance(tool, dict) or tool.get("type") != "function":
+            return False
+        function = tool.get("function")
+        if not isinstance(function, dict) or function.get("parameters") != _NO_ARGUMENTS:
+            return False
+        name = function.get("name")
+        if not isinstance(name, str) or name not in _SNIFFER_CATALOG_TOOLS:
+            return False
+        names.add(name)
+    return names == _SNIFFER_CATALOG_TOOLS
 
 
 class ClientToolConflict(Exception):
@@ -110,6 +132,29 @@ def schema_violation(tools: list[dict[str, Any]], name: str, arguments: Any) -> 
     return "; ".join(parts)
 
 
+async def next_call_id(run_id: int, fences: tuple[Lease, ...] = ()) -> str:
+    """The next Broker call id `call_claude_<run>_<n>`, unique over ALL attempts of the run: n is
+    kept on the job, because the CLI turn starts again after a quota wait. A call rejected for its
+    arguments uses up its id too."""
+    prefix = f"call_claude_{run_id}_"
+    async with get_session() as s:
+        for lease in fences:
+            await check_fence(s, lease)
+        job = (await s.execute(select(DeepJobRow).where(DeepJobRow.id == run_id)
+                               .with_for_update())).scalar_one_or_none()
+        if job is None or job.status != "running":
+            raise ClientToolConflict("job is not running")
+        meta = dict(job.result_meta or {})
+        # the history also covers a run that was parked before the counter existed
+        used = [int(item["call_id"].removeprefix(prefix))
+                for item in meta.get("client_tool_history") or []
+                if item["call_id"].startswith(prefix)]
+        number = max([meta.get("client_tool_seq", 0), *used]) + 1
+        meta["client_tool_seq"] = number
+        job.result_meta = meta
+    return f"{prefix}{number}"
+
+
 async def publish_call(run_id: int, call_id: str, name: str, arguments: Any,
                        fences: tuple[Lease, ...] = ()) -> None:
     """Expose a validated App Server callback only on this running subscription job."""
@@ -153,6 +198,8 @@ async def publish_call(run_id: int, call_id: str, name: str, arguments: Any,
         meta["client_tool"] = {"call_id": call_id, "name": name, "arguments": raw,
                                "deadline": (_now() + timedelta(seconds=get_settings().AGENT_TOOL_WAIT_S)).isoformat(),
                                "state": "waiting"}
+        if client.get("subscription_first"):
+            meta["client_tool_published"] = True
         job.result_meta = meta
 
 

@@ -40,9 +40,10 @@ class AgentRunSpec:
     client_tools: list[dict[str, Any]] = field(default_factory=list)
     tool_choice: str | dict[str, Any] | None = None
     fence_leases: tuple[Lease, ...] = ()
-    # Plain answer only: the CLI runs with every command/browser/app tool disabled
-    # (the job's `no_shell` flag).
+    # The CLI runs with every command/browser/app tool disabled.
     no_shell: bool = False
+    sniffer_direct_tools: bool = False
+    confirm_video_model: bool = False
 
 
 @dataclass(frozen=True)

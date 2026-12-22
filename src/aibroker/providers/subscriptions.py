@@ -11,7 +11,8 @@ from aibroker.providers.registry import ModelSpec
 log = logging.getLogger(__name__)
 PROVIDERS = {"claude-sub": "agent:claude", "codex-sub": "agent:codex"}
 CHAT_CAPABILITIES = frozenset({"chat:fast", "chat:smart", "chat:sales", "chat:code",
-                               "chat:edit", "chat:deep", "structured", "prefilter", "translate"})
+                               "chat:edit", "chat:deep", "chat:batch", "structured", "prefilter",
+                               "translate"})
 _MODEL_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
 
 
@@ -110,6 +111,11 @@ def subscription_model_verified(model: str) -> bool:
     return model in _catalog()[1]
 
 
+def verified_subscription_ids() -> frozenset[str]:
+    """All model pins admitted by the existing exact subscription verification."""
+    return _catalog()[1]
+
+
 _TOOL_SETTINGS = {"codex-sub": "CODEX", "claude-sub": "CLAUDE"}
 
 
@@ -188,7 +194,23 @@ def subscription_tools_advertised(model: str, project_id: int | None) -> bool:
         subscription_tool_model_verified(model) or subscription_tool_model_attested(model))
 
 
-def subscription_model(model: str | None) -> ModelSpec | None:
+# Queue-specific pins. They must never widen the ordinary project model policy.
+NIGHTLY_QUEUE = "agent.office.nightly"
+NIGHTLY_PROJECT = 2
+NIGHTLY_MODELS = ("codex-sub/gpt-6.2-astra", "claude-sub/claude-opus-5-5")
+
+# Scoped verification: this model was proven with native PNG input. It must not enter
+# the general candidate list (wildcard projects and follow_latest consume that list).
+VIDEO_QUEUE = "video.recognize"
+VIDEO_PROJECT = 2
+VIDEO_MODEL = "codex-sub/gpt-6.3-astra"
+VIDEO_RESERVE = "gemini/gemini-3.5-flash-lite"
+
+
+def subscription_model(model: str | None, *, queue: str | None = None) -> ModelSpec | None:
+    if queue == VIDEO_QUEUE and model == VIDEO_MODEL:
+        return ModelSpec(id=VIDEO_MODEL, provider="codex-sub", capabilities=frozenset({"vision"}),
+                         transport="agent", pricing="subscription", register=False)
     if model is None:
         return None
     return next((m for m in subscription_models() if m.id == model), None)

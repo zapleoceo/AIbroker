@@ -71,6 +71,8 @@ vend operations, not requests.
 
 Indexed on `(project_id, leased_at)` (migration 007).
 
+The ORM (`src/aibroker/db/models.py`) has no model for this table. The table and the `usage_log.lease_id` foreign key exist only in the SQL schema (`infra/sql/init.sql`), so the test database built from the ORM does not contain it.
+
 ### `usage_log`
 
 Billing + analytics; rows are never updated, only deleted by retention (120 days).
@@ -110,8 +112,8 @@ Admin trail; rows are never updated, only deleted by retention (14 days for `cap
 | Column | Notes |
 |---|---|
 | `actor` | `admin` / `project:<name>` / `tg:<user_id>` / `dashboard` |
-| `action` | `project.create`, `key.create`, `cap_block`, `login.success`, ... (`vend` rows are historical — vending removed 2026-07-12) |
-| `target` | Free-form identifier |
+| `action` | `project.create`, `key.create`, `cap_block`, `login.success`, `session.revoke`, ... (`vend` rows are historical — vending removed 2026-07-12) |
+| `target` | Free-form identifier. For `login.success`: SHA-256 digest of the Telegram widget payload hash (marks the payload as used). For `session.revoke`: the logout cutoff as a Unix second; sessions issued at or before it are rejected |
 | `metadata` | JSONB |
 | `ip` | best-effort, from `X-Forwarded-For` or `client.host` |
 
@@ -132,10 +134,11 @@ continuity). Submit only enqueues (`pending`); a per-worker dispatcher
 | `capability` | Which async-job capability this runs (default `chat:deep`) |
 | `status` | `pending` / `running` / `done` / `error` / `cancelled` (client cancel, migration 020; terminal) |
 | `request` | Full request payload, JSONB |
-| `payload_hash` | md5 of `project:capability:canonical request JSON` (migration 010). Lets submit return an EXISTING in-flight job for an identical resubmit inside a 30-min window instead of enqueueing a duplicate — only `pending`/`running` jobs dedup; `done`/`error` never do (the client may legitimately retry after a failure). Nullable — rows predating the migration have none |
+| `payload_hash` | md5 of `project:capability:canonical request JSON` (migration 010). Lets submit return an EXISTING in-flight job for an identical resubmit inside a 30-min window instead of enqueueing a duplicate — only `pending`/`running` jobs dedup; `done`/`error` never do (the client may legitimately retry after a failure). Keyless submits take `pg_advisory_xact_lock(0x5B5D, hashtext(payload_hash))` on PostgreSQL, so simultaneous identical submits create one row. Nullable — rows predating the migration have none |
 | `result_text` / `result_meta` | Set on `done` |
 | `error_message` | Set on `error` |
-| `retry_count` | Queue state (migration 009): bumped each requeue, errors past `JOB_MAX_RETRIES` |
+| `retry_count` | Queue state (migration 009): bumped each requeue (including a stale reclaim), errors past `JOB_MAX_RETRIES` |
+| `worker_deaths` | Migration 035: dead-worker losses (stale reclaims and media parkings by the reclaim; a graceful shutdown that interrupts a paid call). Errors past the per-capability cap (video, image, transcription 2; others `JOB_MAX_RETRIES`, see architecture.md). Capacity waits and failed attempts do not count; a graceful shutdown counts only for an interrupted paid call; a timed-out paid image call is never re-run and ends `unknown` instead (`ImagePaidTimeout`, `IMAGE_UNKNOWN`) |
 | `run_after` | Earliest eligible time (exponential backoff); NULL = eligible now |
 | `started_at` | When a dispatcher claimed the row (→ `running`); a row stuck past the stale window is re-queued by the next tick |
 | `created_at` / `completed_at` | Lifecycle timestamps |
@@ -150,6 +153,16 @@ Indexes: `(project_id, created_at)` for polling,
 lookup (migration 010), a partial UNIQUE `(project_id, idempotency_key) WHERE idempotency_key IS NOT NULL`
 (`ux_deep_jobs_idempotency`) and a partial `(project_id, trace_id) WHERE trace_id IS NOT NULL`
 (`ix_deep_jobs_trace`), both migration 020.
+
+### `route_queues` and `route_queue_versions` (migrations 039-040)
+
+Route queues (2026-12-18): `RouteQueueRow` (`route_queues`: `name` PK, `kind` `request_type` / `agent` /
+`system`, `active_version`, `owner_project_id`: NULL = shared; stored for the console (B2), not enforced in B1) and `RouteQueueVersionRow` (`route_queue_versions`: PK
+`(name, version)`, `status` draft / active / retired, `capability`, `steps` JSONB of 1..6 steps,
+`deadline_ms`, `max_concurrency`, `json_required`, `data_policy`, `budget_usd_day`). A queue is read through its
+`active_version`; the rules are checked again on every read (`routing/queues.py`, see
+[routing.md](routing.md#route-queues-2026-12-18)). `data_policy` and `budget_usd_day` are stored but not enforced by the B1 walk. The system queues `chat-fast` and `chat-smart` need no
+row. See also [deploy-ops.md](deploy-ops.md#route-queues-migrations-039-040-2026-12-18).
 
 ### `provider_observations`
 

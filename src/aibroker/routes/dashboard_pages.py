@@ -15,13 +15,13 @@ from typing import Any
 from urllib.parse import urlencode
 
 from fastapi import APIRouter, HTTPException, Request
-from fastapi.responses import RedirectResponse, Response
+from fastapi.responses import PlainTextResponse, RedirectResponse, Response
 
 from aibroker import __version__
-from aibroker.auth_session import require_owner_session
+from aibroker.auth_session import StoreUnavailable, require_owner_session
 from aibroker.config import get_settings
 from aibroker.crypto import decrypt, encrypt
-from aibroker.providers.registry import default_models, provider_names
+from aibroker.providers.registry import provider_names
 from aibroker.routes import dashboard_queries as q
 from aibroker.routes import dashboard_requests as rq
 from aibroker.routes import dashboard_views as views
@@ -36,12 +36,14 @@ from aibroker.routes.dashboard_data import (
     _range_where,
 )
 from aibroker.routes.dashboard_labels import _friendly_call_error, reason_labels
+from aibroker.routes.dashboard_providers import provider_catalogue, provider_inventory
 from aibroker.routes.dashboard_range import PRESETS, DateRange, resolve_range
 from aibroker.routes.dashboard_scopes import _KNOWN_SCOPES, _scope_checkboxes
 from aibroker.routes.dashboard_time import client_tz, today_in
-from aibroker.routing.chains import CAPABILITY_CHAINS, usable_scopes_for_provider
+from aibroker.routing.chains import CAPABILITY_CHAINS
 from aibroker.services.job_queue import _USAGE_RETENTION_DAYS
-from aibroker.web.render import render
+from aibroker.services.unknown_holds import list_holds
+from aibroker.web.render import CONSOLE_ORIGIN, render
 
 router = APIRouter(include_in_schema=False)
 
@@ -58,6 +60,8 @@ NAV: list[dict[str, Any]] = [
      "en": "Providers", "ru": "Провайдеры"},
     {"key": "subscriptions", "href": "/dashboard/subscriptions", "icon": "power",
      "primary": True, "en": "Subscriptions", "ru": "Подписки"},
+    {"key": "holds", "href": "/dashboard/holds", "icon": "alert", "primary": False,
+     "en": "Unknown holds", "ru": "Неясные холды"},
     {"key": "audit", "href": "/dashboard/audit", "icon": "shield", "primary": False,
      "en": "Audit log", "ru": "Аудит"},
     {"key": "settings", "href": "/dashboard/settings", "icon": "sliders", "primary": False,
@@ -72,16 +76,50 @@ def _utc_now() -> datetime:
     return datetime.now(UTC).replace(tzinfo=None)
 
 
-def _guard(request: Request) -> Response | None:
+def _console(section: str) -> RedirectResponse:
+    return RedirectResponse(f"{CONSOLE_ORIGIN}/#{section}", status_code=303, headers={
+        "Cache-Control": "private, no-store", "Referrer-Policy": "no-referrer",
+    })
+
+
+async def _guard(request: Request, *, console: str | None = None,
+                 allow_receipt: bool = False) -> Response | None:
     """Owner session (or admin key) or a redirect to /login. An HTMX fragment
     request gets HX-Redirect instead, so the login page is not swapped into a
     drawer."""
+    # Only explicitly opted-in HTML views move. CSV, owner JSON and login keep
+    # their original auth. Never forward filters, flash strings or identifiers.
+    receipt = False
+    if console and get_settings().CONSOLE_ONLY_HTML:
+        receipt = allow_receipt and bool(request.cookies.get(ONCE_COOKIE))
+        if not receipt:
+            return _console(console)
     try:
-        require_owner_session(request)
+        owner = await require_owner_session(request)
+    except StoreUnavailable:
+        raise                   # 503 in plain text: a redirect to /login would hide why
     except HTTPException:
         if request.headers.get("hx-request"):
             return Response(status_code=204, headers={"HX-Redirect": "/login"})
         return RedirectResponse("/login", status_code=303)
+    if receipt:
+        # A create/rotate POST may already have issued a one-time credential.
+        # Show it only on this origin, after auth, without the retired dashboard.
+        once = take_once(request)
+        project_id = request.path_params.get("project_id")
+        if once and (project_id is None or str(once[2]) == project_id):
+            return _forget_once(PlainTextResponse(
+                f"Save this project key now. It will not be shown again.\n\n{once[0]}\n",
+                headers={"Cache-Control": "private, no-store", "Referrer-Policy": "no-referrer"},
+            ))
+        return _forget_once(_console("broker-admin"))
+    # Fetch metadata selects presentation only. CSP verifies the entire ancestor chain.
+    # The admin-key fallback (actor 0) never opts in, even with browser-like headers.
+    request.state.console_frame = (
+        bool(owner.user_id)
+        and request.headers.get("sec-fetch-dest") == "iframe"
+        and request.headers.get("sec-fetch-site") in {"same-site", "same-origin"}
+    )
     return None
 
 
@@ -99,6 +137,7 @@ def _ctx(request: Request, active: str, title: tuple[str, str], *,
          **extra: Any) -> dict[str, Any]:
     flash = request.query_params.get("flash", "")
     ctx: dict[str, Any] = {
+        "console_frame": getattr(request.state, "console_frame", False),
         "active": active, "nav": NAV, "title": title, "version": __version__,
         "assets_version": ASSETS_VERSION,
         "flash": flash[1:] if flash.startswith("!") else flash,
@@ -151,7 +190,7 @@ def _tz(request: Request) -> Any:
 
 @router.get("/dashboard")
 async def overview(request: Request) -> Response:
-    if (r := _guard(request)):
+    if (r := await _guard(request, console="usage")):
         return r
     tz = _tz(request)
     rng = resolve_range(request.query_params, tz)
@@ -160,14 +199,14 @@ async def overview(request: Request) -> Response:
     prev = rng.previous()
     today_where = _range_where(today_in(tz), today_in(tz), tz)
     (keys, projects, tokens_today, key_act, cur, series, by_model, p95, act_1h,
-     today_spend, proj_stats, jobs) = await q.gather(
+     today_spend, proj_stats, jobs, holds) = await q.gather(
         _fetch_keys(), _fetch_projects(), _fetch_tokens_today(tz),
         q.key_activity(now - timedelta(days=7)),
         q.range_totals(rng.start, rng.end), q.time_series(cs, ce, bucket),
         q.usage_by_model_series(cs, ce, bucket), q.latency_percentile(rng.start, rng.end),
         q.provider_activity(now - timedelta(hours=1)),
         _fetch_range_and_proj_spend(*today_where),
-        q.project_range_stats(rng.start, rng.end, bucket), q.job_overview(),
+        q.project_range_stats(rng.start, rng.end, bucket), q.job_overview(), list_holds(),
     )
     prev_tot = p95_prev = None
     if prev:
@@ -180,7 +219,7 @@ async def overview(request: Request) -> Response:
         "overview.html",
         **_ctx(request, "overview", ("Overview", "Обзор"), rng=rng),
         kpis=views.build_kpis(cur, prev_tot, p95, p95_prev, series, groups),
-        attention=views.build_attention(key_rows, groups, cards, jobs),
+        attention=views.build_attention(key_rows, groups, cards, jobs, holds),
         groups=groups, by_model=by_model, bucket=bucket,
         top_projects=sorted(cards, key=lambda c: (-c["spend"], -c["calls"]))[:5],
         jobs=jobs, empty=cur["calls"] == 0,
@@ -218,7 +257,7 @@ def _csv_row(r: dict[str, Any]) -> list[Any]:
 
 @router.get("/dashboard/requests.csv")
 async def requests_csv(request: Request) -> Response:
-    if (r := _guard(request)):
+    if (r := await _guard(request)):
         return r
     _, f = _req_filter(request)
     rows, _ = await rq.query_requests(f, limit=rq.CSV_EXPORT_LIMIT)
@@ -286,14 +325,14 @@ def _queue_ctx(jobs: dict[str, Any], request: Request) -> dict[str, Any]:
 
 @router.get("/dashboard/requests/queue")
 async def requests_queue_strip(request: Request) -> Response:
-    if (r := _guard(request)):
+    if (r := await _guard(request, console="jobs")):
         return r
     return render("_queue_strip.html", **_queue_ctx(await q.job_overview(), request))
 
 
 @router.get("/dashboard/requests")
 async def requests_page(request: Request) -> Response:
-    if (r := _guard(request)):
+    if (r := await _guard(request, console="jobs")):
         return r
     rng, f = _req_filter(request)
     now = _utc_now()
@@ -340,7 +379,7 @@ async def _request_drawer_ctx(ref: str) -> dict[str, Any] | None:
 
 @router.get("/dashboard/requests/{ref}")
 async def request_drawer(ref: str, request: Request) -> Response:
-    if (r := _guard(request)):
+    if (r := await _guard(request, console="jobs")):
         return r
     if not request.headers.get("hx-request"):
         return RedirectResponse(
@@ -374,7 +413,7 @@ async def render_projects(request: Request, *, new_key: str | None = None,
 
 @router.get("/dashboard/projects")
 async def projects_page(request: Request) -> Response:
-    if (r := _guard(request)):
+    if (r := await _guard(request, console="broker-admin", allow_receipt=True)):
         return r
     once = take_once(request)
     resp = await render_projects(request, new_key=once[0] if once else None,
@@ -384,7 +423,7 @@ async def projects_page(request: Request) -> Response:
 
 @router.get("/dashboard/projects/new")
 async def project_new_form(request: Request) -> Response:
-    if (r := _guard(request)):
+    if (r := await _guard(request, console="broker-admin")):
         return r
     return render("_project_form.html", project=None,
                   scope_boxes=_scope_checkboxes(["llm:chat", "llm:embed"], "allowed_scopes", project=True))
@@ -424,7 +463,7 @@ async def render_project_detail(request: Request, project_id: int, *,
 
 @router.get("/dashboard/projects/{project_id}")
 async def project_detail(project_id: int, request: Request) -> Response:
-    if (r := _guard(request)):
+    if (r := await _guard(request, console="broker-admin", allow_receipt=True)):
         return r
     once = take_once(request)
     key = once[0] if once and once[2] == project_id else None
@@ -433,27 +472,6 @@ async def project_detail(project_id: int, request: Request) -> Response:
 
 
 # ─── keys ───────────────────────────────────────────────────────────────────
-
-
-def provider_catalogue() -> list[dict[str, Any]]:
-    """One entry per routable provider — drives the add-key drawer's provider
-    picker, its scope boxes and its 'models the broker will use' hint."""
-    out = []
-    for p, models in default_models().items():
-        usable = sorted(usable_scopes_for_provider(p))
-        if not usable:
-            continue          # in no chain (mistral since 2026-09-12): a key could never be picked
-        caps = list(models)
-        scope = ("llm:embed" if "embedding" in caps else
-                 "llm:vision" if caps == ["vision"] else
-                 "llm:deep" if caps == ["chat:deep"] else "llm:chat")
-        out.append({"provider": p, "capabilities": caps,
-                    "default_scope": scope if scope in usable else usable[0],
-                    "scopes": usable, "models": models})
-    order = ["cerebras", "groq", "gemini", "cohere", "openrouter", "deepseek", "openai",
-             "anthropic", "voyage", "sambanova", "nvidia", "cloudflare", "zai", "local"]
-    out.sort(key=lambda e: order.index(e["provider"]) if e["provider"] in order else 99)
-    return out
 
 
 def _forward(path: str, request: Request) -> Response:
@@ -465,6 +483,8 @@ def _forward(path: str, request: Request) -> Response:
 @router.get("/dashboard/keys")
 async def keys_page_moved(request: Request) -> Response:
     """Keys and Models were merged into Providers."""
+    if get_settings().CONSOLE_ONLY_HTML:
+        return _console("pool")
     return _forward("/dashboard/providers", request)
 
 
@@ -472,6 +492,8 @@ async def keys_page_moved(request: Request) -> Response:
 async def models_page_moved(request: Request) -> Response:
     """Keys and Models were merged into Providers. The old page's `provider`
     filter becomes the search box."""
+    if get_settings().CONSOLE_ONLY_HTML:
+        return _console("models")
     params = dict(request.query_params)
     if "provider" in params and "q" not in params:
         params["q"] = params.pop("provider")
@@ -481,16 +503,10 @@ async def models_page_moved(request: Request) -> Response:
 
 @router.get("/dashboard/providers")
 async def providers_page(request: Request) -> Response:
-    if (r := _guard(request)):
+    if (r := await _guard(request, console="pool")):
         return r
     tz = _tz(request)
-    now = _utc_now()
-    keys, tokens_today, act, act_1h, observed, cooldowns = await q.gather(
-        _fetch_keys(), _fetch_tokens_today(tz), q.key_activity(now - timedelta(days=1)),
-        q.provider_activity(now - timedelta(hours=1)),
-        q.observed_model_stats(now - timedelta(days=7)), q.model_cooldowns(now))
-    rows = views.build_key_rows(keys, tokens_today, act, now, cooldowns)
-    cards = views.build_providers(views.group_by_provider(rows, act_1h), observed)
+    rows, cards = await provider_inventory(tz, _utc_now())
     p = request.query_params
     filters = views.capability_filters()
     cap = p.get("cap", "")
@@ -505,7 +521,7 @@ async def providers_page(request: Request) -> Response:
 
 @router.get("/dashboard/keys/new")
 async def key_new_form(request: Request) -> Response:
-    if (r := _guard(request)):
+    if (r := await _guard(request, console="pool")):
         return r
     catalogue = provider_catalogue()
     return render("_key_form.html", key=None, catalogue=catalogue,
@@ -515,7 +531,7 @@ async def key_new_form(request: Request) -> Response:
 
 @router.get("/dashboard/keys/{key_id}/edit")
 async def key_edit_form(key_id: int, request: Request) -> Response:
-    if (r := _guard(request)):
+    if (r := await _guard(request, console="pool")):
         return r
     key = next((k for k in await _fetch_keys() if k.id == key_id), None)
     if key is None:
@@ -528,12 +544,14 @@ async def key_edit_form(key_id: int, request: Request) -> Response:
 @router.get("/dashboard/jobs")
 async def jobs_page_moved(request: Request) -> Response:
     """The Jobs page was merged into Requests (queued jobs are rows there)."""
+    if get_settings().CONSOLE_ONLY_HTML:
+        return _console("jobs")
     return RedirectResponse("/dashboard/requests?type=job", status_code=301)
 
 
 @router.get("/dashboard/audit")
 async def audit_page(request: Request) -> Response:
-    if (r := _guard(request)):
+    if (r := await _guard(request, console="usage")):
         return r
     p = request.query_params
     before = q._opt_int(p.get("before"))
@@ -550,7 +568,7 @@ async def audit_page(request: Request) -> Response:
 
 @router.get("/dashboard/settings")
 async def settings_page(request: Request) -> Response:
-    if (r := _guard(request)):
+    if (r := await _guard(request, console="broker-admin")):
         return r
     s = get_settings()
     return render("settings.html", **_ctx(request, "settings", ("Settings", "Настройки")),

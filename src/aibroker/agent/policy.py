@@ -20,7 +20,18 @@ from functools import lru_cache
 from aibroker.agent.account_choices import account_ids
 from aibroker.agent.project_access import access_for, snapshot_loaded
 from aibroker.config import get_settings
-from aibroker.providers.subscriptions import PROVIDERS, subscription_models
+from aibroker.providers.subscription_families import subscription_family
+from aibroker.providers.subscriptions import (
+    NIGHTLY_MODELS,
+    NIGHTLY_PROJECT,
+    NIGHTLY_QUEUE,
+    PROVIDERS,
+    VIDEO_MODEL,
+    VIDEO_PROJECT,
+    VIDEO_QUEUE,
+    subscription_model,
+    subscription_model_verified,
+)
 
 log = logging.getLogger(__name__)
 
@@ -50,14 +61,21 @@ class ProjectPolicy:
         """An exact model id allowed by this project."""
         return not self.account_only and model is not None and model in self.models
 
+    def allows_family(self, full_id: str) -> bool:
+        family = subscription_family(full_id)
+        return bool(not self.account_only and family and family[0] in self.models)
+
     def allows_candidate(self, model: str | None, capability: str | None) -> bool:
-        """A known candidate of the requested provider under an explicit wildcard."""
-        if model is None:
+        """A candidate under an explicit provider family grant or the existing wildcard."""
+        if model is None or not self.models:
             return False
-        if "*" not in self.models or capability not in PROVIDERS.values():
+        provider = next((name for name, cap in PROVIDERS.items() if cap == capability), None)
+        if provider is None:
             return False
-        return any(PROVIDERS[spec.provider] == capability
-                   and spec.id.split("/", 1)[1] == model for spec in subscription_models())
+        full_id = f"{provider}/{model}"
+        if "*" in self.models:
+            return subscription_model(full_id) is not None
+        return self.allows_family(full_id) and subscription_model_verified(full_id)
 
     def allows_account(self, account_id: str) -> bool:
         return account_id in self.accounts
@@ -113,11 +131,27 @@ def policy_for(project_id: int) -> ProjectPolicy | None:
 
 
 def policy_violation(project_id: int, model: str | None, account_id: str,
-                     capability: str | None = None) -> str | None:
+                     capability: str | None = None, *, queue: str | None = None) -> str | None:
     """The `error` code of the first rule broken, or None when the request fits the policy."""
     policy = policy_for(project_id)
     if policy is None:
         return "agent_policy_missing"
+    if queue == NIGHTLY_QUEUE:
+        if project_id != NIGHTLY_PROJECT or not any(
+                m.split("/")[1] == model and PROVIDERS[m.split("/")[0]] == capability for m in NIGHTLY_MODELS):
+            return "model_not_allowed"
+        if account_id != "owner" or account_id not in policy.ordered_accounts(capability):
+            return "account_not_allowed"
+        return None
+    if queue == VIDEO_QUEUE:
+        # The only extra model grant is for the verified video leg. Keep the project
+        # gate, snapshot, account grants and billing checks in force.
+        if (project_id != VIDEO_PROJECT or capability != "agent:codex"
+                or f"codex-sub/{model}" != VIDEO_MODEL):
+            return "model_not_allowed"
+        if account_id != "owner" or account_id not in policy.ordered_accounts(capability):
+            return "account_not_allowed"
+        return None
     allowed = policy.allows_model(model)
     if not allowed and isinstance(policy, ProjectPolicy):
         allowed = policy.allows_candidate(model, capability)
@@ -129,3 +163,10 @@ def policy_violation(project_id: int, model: str | None, account_id: str,
     if not account_allowed:
         return "account_not_allowed"
     return None
+
+
+def worker_model_allowed(project_id: int, model_id: str, account_id: str) -> bool:
+    """A worker proof is usable only with an explicit family and account grant."""
+    policy = policy_for(project_id)
+    return bool(isinstance(policy, ProjectPolicy) and policy.allows_family(model_id)
+                and policy.allows_account(account_id))

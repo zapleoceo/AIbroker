@@ -10,6 +10,7 @@ from typing import Any
 
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
+from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import defer
 
 from aibroker.agent.attachments import strip_attachment_data
@@ -19,6 +20,7 @@ from aibroker.agent.events import (
     TERMINAL_TYPES,
     AnyEvent,
     RunCancelled,
+    RunFailed,
     RunWaitingQuota,
 )
 from aibroker.agent.job_files import store_files
@@ -35,8 +37,13 @@ from aibroker.services.deep_jobs import (
     payload_hash,
     replayed_job_id,
 )
-from aibroker.services.request_cap import admit_keyed_request
-from aibroker.services.subscription_primary import revert_to_api, without_fallback_request
+from aibroker.services.project_gate import PROJECT_DISABLED
+from aibroker.services.request_cap import admit_keyed_request, return_request
+from aibroker.services.subscription_primary import (
+    revert_to_api,
+    subscription_route,
+    without_fallback_request,
+)
 
 IN_FLIGHT = ("pending", "running")
 
@@ -71,16 +78,54 @@ async def _find_by_idempotency(project_id: int, key: str) -> tuple[AgentRunRow, 
     return (row[0], row[1]) if row else None
 
 
-async def _find_inflight(project_id: int, capability: str, phash: str) -> int | None:
+def _inflight_where(project_id: int, capability: str) -> tuple[Any, ...]:
     cutoff = _now() - timedelta(seconds=_DEDUP_WINDOW_S)
-    async with get_session() as s:
-        return (await s.execute(
-            select(DeepJobRow.id).where(
-                DeepJobRow.project_id == project_id, DeepJobRow.capability == capability,
-                DeepJobRow.payload_hash == phash, DeepJobRow.status.in_(IN_FLIGHT),
-                DeepJobRow.created_at > cutoff,
-            ).order_by(DeepJobRow.created_at.desc()).limit(1)
-        )).scalars().first()
+    return (DeepJobRow.project_id == project_id, DeepJobRow.capability == capability,
+            DeepJobRow.status.in_(IN_FLIGHT), DeepJobRow.created_at > cutoff)
+
+
+async def _find_inflight(s: AsyncSession, project_id: int, capability: str, phash: str) -> int | None:
+    return (await s.execute(
+        select(DeepJobRow.id)
+        .where(*_inflight_where(project_id, capability), DeepJobRow.payload_hash == phash)
+        .order_by(DeepJobRow.created_at.desc()).limit(1)
+    )).scalars().first()
+
+
+async def _find_inflight_by_account_hash(s: AsyncSession, project_id: int, capability: str,
+                                         request: dict[str, Any]) -> int | None:
+    """A keyless /v1/jobs run stored while its dedup hash still held the broker-picked account.
+    That hash is rebuilt with each in-flight run's OWN account, so neither today's pick nor a
+    changed account list can miss it."""
+    rows = (await s.execute(
+        select(DeepJobRow.id, DeepJobRow.payload_hash, AgentRunRow.account_id)
+        .join(AgentRunRow, AgentRunRow.run_id == DeepJobRow.id)
+        .where(*_inflight_where(project_id, capability))
+        .order_by(DeepJobRow.created_at.desc())
+    )).all()
+    hashes: dict[str, str] = {}
+    for run_id, stored, account in rows:
+        if account not in hashes:
+            hashes[account] = payload_hash(project_id, capability, {**request, "account_id": account})
+        if stored == hashes[account]:
+            return run_id
+    return None
+
+
+async def _lock_dedup(s: AsyncSession, project_id: int) -> None:
+    """Make the project's keyless "look, then insert" atomic: FOR NO KEY UPDATE on the project
+    row until this transaction ends (safe under transaction pooling; a no-op on SQLite)."""
+    await s.execute(select(ProjectRow.id).where(ProjectRow.id == project_id)
+                    .with_for_update(key_share=True))
+
+
+async def _find_duplicate(s: AsyncSession, project_id: int, capability: str, phash: str,
+                          request: dict[str, Any], broker_picked: bool) -> int | None:
+    """The in-flight run an identical submit joins; `broker_picked` = a /v1/jobs account."""
+    existing = await _find_inflight(s, project_id, capability, phash)
+    if existing is None and broker_picked:
+        existing = await _find_inflight_by_account_hash(s, project_id, capability, request)
+    return existing
 
 
 async def _check_resume(project_id: int, capability: str, account_id: str, session_id: str) -> None:
@@ -143,13 +188,21 @@ async def create_run(
         if existing is not None:
             return existing, False
     else:
-        existing = await _find_inflight(project.id, capability, phash)
+        async with get_session() as s:
+            existing = await _find_duplicate(s, project.id, capability, phash, request,
+                                             bool(job_payload_hash))
         if existing is not None:
             return existing, False
     if session_id:
         await _check_resume(project.id, capability, account_id, session_id)
     try:
         async with get_session() as s:
+            if not job_idempotency_key:   # two submits can both have missed above: look again
+                await _lock_dedup(s, project.id)
+                existing = await _find_duplicate(s, project.id, capability, phash, request,
+                                                 bool(job_payload_hash))
+                if existing is not None:
+                    return existing, False
             # in the insert's own transaction: a refused request must leave no run behind
             if charge_request and project.total_request_cap is not None:
                 await admit_keyed_request(s, project.id)
@@ -174,6 +227,8 @@ async def create_run(
             return winner, False
         hit = await _find_by_idempotency(project.id, idempotency_key) if idempotency_key else None
         if hit is not None:
+            if hit[1].payload_hash != phash:
+                raise RunConflict("idempotency_key already used with a different payload") from None
             return hit[0].run_id, False
         if executor_project_key is not None:   # ux_agent_runs_executor_project (migration 036)
             raise ExecutorProjectBusy(executor_project_key) from None
@@ -309,11 +364,16 @@ async def append_event(run_id: int, event: AnyEvent, lease: Lease | None = None,
             problem = (output_problem(event.final_text, response_format)
                        or output_problem(final_text, response_format))
             if problem:
-                from aibroker.agent.events import RunFailed
                 event = RunFailed(error_class="invalid_json", message=problem)
         run.last_seq += 1
         run.last_event_at = now
         payload = event.model_dump(mode="json")
+        if event.type == "run.failed":
+            # the pool the failure belongs to, frozen now: the run row may move pools later
+            # (subscription rotation), so a quota or account-down pause and a Codex 401
+            # (auth_health) stay with this pool
+            payload["pool_account_id"] = payload.get("pool_account_id") or run.account_id
+            payload["pool_capability"] = payload.get("pool_capability") or run.capability
         if event.type == "run.completed":
             # Keep the event stream metadata-only. Full PNG bytes are returned
             # through the job result, whose retention follows the job purge.
@@ -355,6 +415,8 @@ async def append_event(run_id: int, event: AnyEvent, lease: Lease | None = None,
             # run hands the SAME job back to the API walk instead of ending it.
             if (job is not None and client_job and event.type in ("run.failed", "run.timed_out")
                     and not run.cancel_requested
+                    # a disabled project's job ends here: the API walk may not run it either
+                    and getattr(event, "error_class", "") != PROJECT_DISABLED
                     and revert_to_api(job, client_job, OUTCOME_BY_TYPE[event.type],
                                       redact(getattr(event, "error_class", "")
                                              + ": " + getattr(event, "message", ""))
@@ -375,9 +437,11 @@ async def append_event(run_id: int, event: AnyEvent, lease: Lease | None = None,
                         "account_id": run.account_id, "provider": client_job["provider"],
                         "model": client_job["model"], "billing_type": run.billing_mode,
                         "run_outcome": OUTCOME_BY_TYPE[event.type],
-                        "app_server_path": bool(client_job.get("tools"))
+                        "app_server_path": bool(client_job.get("tools") or client_job.get("confirm_video_model"))
                         and run.capability == "agent:codex",
                     }
+                    if client_job.get("route"):
+                        evidence_meta["route"] = subscription_route(client_job, run.outcome, now)
                 job.status = ("done" if event.type == "run.completed"
                               else "cancelled" if event.type == "run.cancelled" else "error")
                 job.completed_at = now
@@ -420,6 +484,39 @@ async def append_event(run_id: int, event: AnyEvent, lease: Lease | None = None,
                 job.request = {**job.request,
                                "attachments": strip_attachment_data(job.request["attachments"])}
         return run.last_seq
+
+
+async def end_disabled_run(run_id: int, project_id: int, *, never_started: bool,
+                           lease: Lease | None = None, only_if_pending: bool = False) -> bool:
+    """End a run of a deactivated project before its CLI starts -> whether this call ended it.
+    A run that was never started gets its request-cap unit back."""
+    try:
+        await append_event(run_id, RunFailed(error_class=PROJECT_DISABLED,
+                                             message="the project is disabled"),
+                           lease, only_if_pending=only_if_pending)
+    except RunConflict:      # claimed or closed meanwhile: the first terminal event wins
+        return False
+    if never_started:
+        await return_request(project_id)
+    return True
+
+
+async def fail_disabled_project_runs() -> int:
+    """End the PENDING agent runs of deactivated projects. Run by the LLM dispatcher, whose DB
+    role can read `projects.is_active`; the agent workers' restricted role cannot."""
+    async with get_session() as s:
+        rows = (await s.execute(
+            select(DeepJobRow.id, DeepJobRow.project_id, DeepJobRow.retry_count,
+                   AgentRunRow.last_seq, AgentRunRow.quota_waits)
+            .join(AgentRunRow, AgentRunRow.run_id == DeepJobRow.id)
+            .join(ProjectRow, ProjectRow.id == DeepJobRow.project_id)
+            .where(DeepJobRow.status == "pending", DeepJobRow.capability.like("agent:%"),
+                   AgentRunRow.outcome.is_(None), ProjectRow.is_active.is_(False)))).all()
+    ended = 0
+    for run_id, project_id, retries, last_seq, quota_waits in rows:
+        ended += await end_disabled_run(run_id, project_id, only_if_pending=True,
+                                        never_started=not (retries or last_seq or quota_waits))
+    return ended
 
 
 async def cancel_run(run_id: int, project_id: int) -> tuple[AgentRunRow, DeepJobRow] | None:
@@ -476,7 +573,8 @@ async def requeue_run(run_id: int, delay_s: float) -> int:
 
 
 async def park_for_quota(run_id: int, not_before: datetime, reset_reported: bool = False,
-                         lease: Lease | None = None, reason: str = "") -> int:
+                         lease: Lease | None = None, reason: str = "",
+                         reset_estimate: str | None = None) -> int:
     """The CLI hit its usage limit: record `run.waiting_quota`, put the run back to pending
     until `not_before`, and resume THIS run's own session on the retry. Same account, same
     billing route -> number of quota waits so far. Fenced like append_event."""
@@ -492,7 +590,8 @@ async def park_for_quota(run_id: int, not_before: datetime, reset_reported: bool
         run.last_event_at = now
         s.add(AgentRunEventRow(
             run_id=run_id, seq=run.last_seq, ts=now, type="run.waiting_quota",
-            payload=_waiting_payload(not_before, run.quota_waits, reset_reported, reason)))
+            payload=_waiting_payload(not_before, run.quota_waits, reset_reported, reason,
+                                     reset_estimate, run.account_id, run.capability)))
         if run.session_id:
             run.resume_session_id = run.session_id
         job.status = "pending"
@@ -505,10 +604,14 @@ async def park_for_quota(run_id: int, not_before: datetime, reset_reported: bool
 
 
 def _waiting_payload(not_before: datetime, attempt: int, reset_reported: bool,
-                     reason: str = "") -> dict[str, Any]:
+                     reason: str = "", reset_estimate: str | None = None,
+                     account_id: str | None = None,
+                     capability: str | None = None) -> dict[str, Any]:
     return RunWaitingQuota(not_before=not_before.replace(tzinfo=UTC).isoformat(),
                            attempt=attempt, reset_reported=reset_reported,
-                           reason=reason[:300]).model_dump(mode="json")
+                           reason=reason[:300], reset_estimate=reset_estimate,
+                           pool_account_id=account_id,
+                           pool_capability=capability).model_dump(mode="json")
 
 
 async def get_attestation(run_id: int) -> dict[str, Any] | None:

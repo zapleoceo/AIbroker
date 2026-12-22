@@ -52,6 +52,10 @@ class Settings(BaseSettings):
     # Auth
     ADMIN_KEY: str = Field(..., min_length=20)
     INTERNAL_SECRET: str = Field(..., min_length=20)
+    CONSOLE_MANAGEMENT_KEY_SHA256: str = ""
+    CONSOLE_MANAGEMENT_SCOPES: str = ""
+    HUB_MANAGEMENT_KEY_SHA256: str = ""
+    HUB_MANAGEMENT_SCOPES: str = ""
 
     # Alerts + TG login widget for dashboard
     TELEGRAM_BOT_TOKEN: str = ""
@@ -63,6 +67,9 @@ class Settings(BaseSettings):
 
     # Limits
     GLOBAL_DAILY_CAP_USD: float = 20.0
+    # A paid-tier call on a model with no price would reserve and book $0, so no cost cap
+    # would apply: it is refused before the provider request (docs/pricing.md).
+    REFUSE_UNPRICED_PAID_CALLS: bool = True
 
     # Hard wall-clock ceilings (asyncio.wait_for) on the non-chat provider
     # calls, like call_llm's timeout (2026-10-03 review): litellm's own
@@ -77,7 +84,14 @@ class Settings(BaseSettings):
     GEMINI_ASR_TIMEOUT_S: float = 60.0
     # Gemini TTS (/v1/speech): a voice note of a few sentences renders in ~3-10 s.
     GEMINI_TTS_TIMEOUT_S: float = 60.0
+    # POST /v1/voice/reply (SIM's cloned voice in calls): off until it is released on purpose,
+    # so the route answers 404 and nothing is spent (Dot #9631).
+    VOICE_REPLY_ENABLED: bool = False
     ASYNC_SPEECH_ADMISSION_ENABLED: bool = False  # turn on only once all job workers understand speech
+    # Route queues (T1 §5, routing/queues.py): POST /v1/jobs?queue=<name> and the table-driven
+    # chat-fast / chat-smart. Off (the default until the owner switches it on): `queue=` answers
+    # 503 and capability calls never read the tables, so every existing call keeps its route.
+    ROUTE_QUEUES_ENABLED: bool = False
     # Gemini Omni video (/v1/video/jobs): ONE ceiling for the whole generation: the
     # create call, waiting for the hosted file to become ACTIVE, and the download.
     GEMINI_VIDEO_TIMEOUT_S: float = 420.0
@@ -93,6 +107,9 @@ class Settings(BaseSettings):
     LIVE_MAX_SESSION_S: float = 540.0
     # The caller must send its `start` message this soon after the socket opens.
     LIVE_START_TIMEOUT_S: float = 10.0
+    # Upper-leaning pre-call holds (dense scripts, low-bitrate audio, live instructions and
+    # tools). Booked cost, prices and caps do not depend on it (docs/budget-reservations.md).
+    CONSERVATIVE_RESERVATIONS: bool = True
 
     # How long a request family stays pinned to the (provider, model, key) whose
     # provider-side prompt cache is warm (routing/affinity.py). Default 2h.
@@ -145,6 +162,11 @@ class Settings(BaseSettings):
     # refused; a manual run needs its own explicit per-run acknowledgement. We never change
     # account settings.
     AGENT_PAID_CONTINUATION_VERIFIED_OFF: bool = False
+    # Compose sets zero by default (closed). A standalone installation without the
+    # setting keeps its existing project policy and account billing gates.
+    CLAUDE_HANDOFF_PROJECT_ID: int | None = Field(None, ge=0)
+    # Dispatcher only. The second worker maps this login's flag to its local primary flag.
+    AGENT_CLAUDE2_PAID_CONTINUATION_VERIFIED_OFF: bool = False
     # Separate owner confirmation for the Codex account. Claude's confirmation never
     # authorizes an autonomous Codex run.
     AGENT_CODEX_PAID_CONTINUATION_VERIFIED_OFF: bool = False
@@ -196,6 +218,27 @@ class Settings(BaseSettings):
     # A matching job runs on the subscription first and falls back to the project's normal API
     # walk only when the subscription fails. "{}" = off.
     SUBSCRIPTION_PRIMARY: str = "{}"
+    # Exact project allowed read-only client tools on agent.sniffer (0 = disabled).
+    SNIFFER_SUBSCRIPTION_PROJECT_ID: int = Field(0, ge=0)
+    # Quota failover between subscription providers (agent/failover.py, docs/agent-runs.md):
+    # JSON {"<project id>"|"*": {"codex-sub": "claude-sub/<model>", "claude-sub": "codex-sub/<model>"}}.
+    # A queued /v1/jobs subscription run whose account is out of quota moves to the other
+    # provider's model when an account there has quota. "{}" = off.
+    AGENT_QUOTA_FAILOVER: str = "{}"
+    # chat:batch (mass text analytics) lane default: ordered subscription models tried before the
+    # gemini free -> gemini paid walk, for every project allowed agent runs (a project's own
+    # SUBSCRIPTION_PRIMARY entry listing chat:batch overrides it). JSON list of catalog ids, e.g.
+    # ["codex-sub/gpt-6.1-sol", "claude-sub/claude-sonnet-5-5"]. "[]" = API walk only.
+    CHAT_BATCH_SUBSCRIPTION_MODELS: str = "[]"
+    # Per project and agent lane: chat:batch subscription runs queued or running at once.
+    CHAT_BATCH_MAX_CONCURRENT: int = Field(2, ge=1, le=64)
+    # How long (since submit) a chat:batch job may wait for a free subscription lane share
+    # before it takes the gemini walk; 0 = never wait.
+    CHAT_BATCH_SLOT_WAIT_S: int = Field(600, ge=0, le=21600)
+    # IANA zone the subscription CLIs print local times in (the worker containers' TZ, prod
+    # "UTC"). Codex says "try again at Dec 23rd, 2026 10:40 AM" without a zone: only with this
+    # set is such a dated reset a confirmed pause; empty = an estimate, the short backoff applies.
+    AGENT_CLI_TZ: str = ""
     AGENT_SUBSCRIPTION_CODEX_ENABLED: bool = False
     AGENT_SUBSCRIPTION_CODEX_TOOLS_ENABLED: bool = False
     AGENT_SUBSCRIPTION_CODEX_TOOLS_VERIFIED_MODELS: str = "[]"
@@ -220,6 +263,7 @@ class Settings(BaseSettings):
     AGENT_LOGIN_ENABLED: bool = True
     AGENT_LOGIN_PROBE_S: float = 300.0
     AGENT_LOGIN_CODE_WAIT_S: float = 600.0
+    AGENT_SUBSCRIPTION_DISCOVERY_ENABLED: bool = False
     # Claude accounts never picked for NEW /v1/jobs runs (comma-separated account ids, empty = none),
     # e.g. a login that is known broken until the owner signs in again (agent/accounts.py).
     AGENT_CLAUDE_EXCLUDED_ACCOUNTS: str = ""
@@ -258,6 +302,9 @@ class Settings(BaseSettings):
     AGENT_EXECUTOR_GIT_TIMEOUT_S: float = Field(300.0, ge=10, le=1800)
     # file:// remotes are for tests only (Dot #9027); production stays False
     AGENT_EXECUTOR_ALLOW_FILE_REMOTES: bool = False
+
+    # Production Compose enables the cutover. Local tools can exercise the rollback.
+    CONSOLE_ONLY_HTML: bool = False
 
     # Host
     PUBLIC_HOST: str = "aib.zapleo.com"

@@ -67,9 +67,10 @@ docker exec -it aibroker-api python -m aibroker.scripts.bootstrap \
 
 `git push origin master` → GitHub Actions (`docs`, `test`, `integration`,
 `quality` gates) → SSH forced-command `aibroker-deploy`
-(`infra/aibroker-deploy.sh`): `git fetch` + `reset --hard`, `docker compose
-build` / `up -d`, a drift gate (exit 12) and an all-services health gate of up
-to 180 s (exit 11). No rsync. Details in [docs/deploy-ops.md](docs/deploy-ops.md).
+(`infra/aibroker-deploy.sh`), which puts the server on exactly the commit whose
+gates passed (`GITHUB_SHA`), refuses commits not on `origin/master` or older than
+the server's checkout, then runs `docker compose build` / `up -d`, a drift gate
+(exit 12) and an all-services health gate of up to 180 s (exit 11). No rsync. Details in [docs/deploy-ops.md](docs/deploy-ops.md).
 
 Client endpoints: `/v1/jobs` (+ `GET /v1/jobs/{id}`), `/v1/deep`, `/v1/embed`,
 `/v1/transcribe`, `/v1/transcribe/jobs`, `/v1/decisions`, `/v1/usage`. Sync `/v1/chat`
@@ -109,18 +110,20 @@ AIbroker/
 │   │   ├── admin.py            # /admin/projects, /admin/keys
 │   │   ├── health.py           # /healthz, /v1/health
 │   │   ├── dashboard.py        # /dashboard (routes)
-│   │   ├── dashboard_assets.py # dashboard CSS/JS assets
+│   │   ├── dashboard_pages.py  # dashboard pages (GET)
+│   │   ├── dashboard_assets.py # static asset versioning
 │   │   ├── dashboard_data.py   # dashboard data queries
-│   │   ├── dashboard_render.py # dashboard HTML render
 │   │   └── dashboard_scopes.py # dashboard scope helpers
 │   ├── providers/
 │   │   ├── adapters.py         # ProviderAdapter registry (adapter_for)
-│   │   ├── litellm_adapter.py  # LLM chat/embed via litellm SDK
+│   │   ├── litellm_client.py   # LLM chat/embed via litellm SDK
+│   │   ├── transport.py        # transport protocols and dispatch
 │   │   └── health_probes.py    # cheapest call per provider
 │   ├── telemetry/
 │   │   ├── notifier.py         # Telegram alerts
 │   │   └── audit.py            # audit_log writer
 │   ├── services/               # llm_service, job_queue, deep_jobs, …
+│   ├── web/                    # dashboard templates and static files
 │   └── scripts/
 │       └── bootstrap.py        # create admin project
 ├── migrations/README.md        # how schema changes are applied

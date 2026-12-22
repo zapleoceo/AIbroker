@@ -1,5 +1,23 @@
 # Admin dashboard (UI)
 
+## Production entry point
+
+Compose enables `CONSOLE_ONLY_HTML=1`. The owner UI lives at [the console](https://my.zapleo.com/#broker-admin).
+Old HTML bookmarks return a non-cacheable 303 to a fixed section, without forwarding filters,
+form data or identifiers. The descriptions of the standalone admin pages below apply to rollback.
+No new powers are granted to the console.
+
+* Project bookmarks open project limits. Models, pool, jobs and usage have their own targets.
+* The landing page, CSS, login, Telegram callback, logout, subscription authentication, write
+  endpoints, CSV export, management API and JSON usage report keep their original gates.
+* A pending one-time project credential is shown locally as a no-store text receipt after owner
+  authentication. It never goes to the console.
+
+For rollback, set `CONSOLE_ONLY_HTML=0` on the API service and recreate that service through the
+standard release process. Verify the old login redirect, JSON report authentication and public
+landing page. No migration, permission change or session reset is required.
+
+
 Server-rendered: Jinja2 templates (`src/aibroker/web/templates`), HTMX + Alpine.js and
 uPlot **vendored** under `src/aibroker/web/static/vendor` (htmx 2.0.4, alpinejs 3.14.9,
 uplot 1.6.32 — no third-party CDN at runtime; only the Telegram login widget loads from
@@ -14,15 +32,22 @@ templates; `build_env` builds the Jinja environment; formatters live in web/form
 
 ## Pages (left rail on desktop, bottom tab bar + "More" sheet on phones)
 
+The standalone project list opens the native limits editor at
+`https://my.zapleo.com/#broker-admin` through an explicit link. It sends no
+referrer or project details. The link stays hidden in an embedded page and
+while a newly generated key is visible. The existing forms and landing page
+remain available during migration.
+
 | Page | Route | Notes |
 |---|---|---|
 | Overview | `/dashboard` (`overview`) | KPI strip with sparklines and delta vs previous period, stacked usage-by-model chart (spend/calls), "needs attention" list, provider health grid, top projects, job queue summary whose tiles link to the filtered Requests page |
 | Requests | `/dashboard/requests` (`requests_page`) | **one row per client request**, queued jobs included (the former Jobs page). Slim sticky live queue strip (`requests_queue_strip`, HTMX poll every 10 s: one line of chips for pending, running, failed 24 h, oldest pending; each chip is a filter link). The filter panel stays collapsed on phones; active filters show as removable chips under it. Columns: time, project · workflow, capability, final status, "N tries → provider/model", queue wait + response time (jobs wait; direct calls only respond), cost and tokens summed over the attempts. Filters: range picker, project, workflow, capability, provider and model (any attempt), status (`ok`/`failed`/`pending`/`running`/`cancelled`), type (`job`/`direct`), request-id search (`q`), "Only failed". Server-side sort and "load more"; CSV `/dashboard/requests.csv` (`requests_csv`, one row per request, capped, formula-injection safe) |
-| Request drawer | `/dashboard/requests/{ref}` (`request_drawer`) | `ref` is a usage_log id or `job-<id>`. Status, copyable request id, job block (queued at, waited, retries, final error), the attempt trail (provider, key, model served, latency, cost, tokens, cache) and totals; `?open=<ref>` deep-links |
+| Request drawer | `/dashboard/requests/{ref}` (`request_drawer`) | `ref` is a usage_log id or `job-<id>`. Status, copyable request id, job block (queued at, waited, retries, final error), the attempt trail (provider, key, model served, latency, cost, tokens, cache) and totals; `?open=<ref>` deep-links. The job block also shows Waiting for (`pending_reason`, a chat:batch deferral), Key tier, Subscriptions tried, Subscription failure and Fallback reason, from the job's `key_tier` and `routing` ([routing.md](routing.md#subscription-first-chat-lanes-2026-11-26)) |
 | Projects | `/dashboard/projects` (`projects_page`) | cards: today's spend vs daily cap, lifetime-request meter (`request_cap_view`, only when a cap is set), cache-hit badge, sparkline, a **self-signup** badge and a `?signup=1` filter chip for projects from the former public registration; "New project" drawer (`project_new_form`) |
 | Project detail | `/dashboard/projects/{id}?tab=usage\|models\|keys\|settings` (`project_detail`, `render_project_detail`; `render_projects` re-renders the list after create) | settings: edit (incl. **lifetime request cap**, blank = unlimited, with a used/limit progress bar), rotate token, delete |
 | Providers | `/dashboard/providers` (`providers_page`) | **Keys and Models merged into one page.** Toolbar: search (model id or provider), capability filter chips (`capability_filters`, derived from the registry: Chat, Structured, Vision, Voice (transcription and speech), Embeddings, Decisions), "Only with live keys", "Add key". Then one card per provider (`build_providers`; live keys first, then registry rank): free/paid badge, status dot, "N of M keys alive", paused / dead / disabled counts, aggregate quota-burn bar (`_quota_burn`), errors in the last hour. Two Alpine tabs per card, last tab (and collapsed state) remembered per provider in localStorage: **Models** (capability chips, copy-able pin id, price per token / per minute / free from `catalog.price_info`, 7-day p50 and success, `rotation` / `unrouted` hints, "N keys cooling") and **Keys** (status chip, cooldown countdown, a `model cooling` line per running `api_key_model_cooldowns` row, quota meters, last success/error; Test / Edit / Enable-Disable / Delete). Search or a capability filter shows only matching models and opens the Models tab; filters seed from `?q=&cap=&live=1`. Providers with no keys and no routed model fold under "Inactive providers". `/dashboard/keys` (`keys_page_moved`) and `/dashboard/models` (`models_page_moved`) answer 301 to it (query string kept, the old `provider` filter becomes `q`) |
 | Add/edit key drawer | `/dashboard/keys/new` (`key_new_form`), `/dashboard/keys/{id}/edit` (`key_edit_form`) | advanced quota overrides collapsed |
+| Unknown holds | `/dashboard/holds` (`holds_page`) | Read-only list of unresolved reservations, with reconciliation guidance |
 | Audit log | `/dashboard/audit` | `audit_log`, actor/action filters, keyset paging |
 | Settings | `/dashboard/settings` (`settings_page`) | version, caps, links to `/docs` and `/v1/health`, language, logout |
 
@@ -31,6 +56,70 @@ The header range picker (today / 7d / 30d / all / custom from-to) is one `DateRa
 Bounds are the viewer's calendar days (aib_tz cookie).
 
 Language is applied client-side: `data-i18n` elements (`t()`, `tn()`) carry `data-en`/`data-ru`, and the JS re-translates the whole document after every HTMX swap (drawers, load-more, the polled queue strip). A `<select>` option must use the `option` macro in `_macros.html` (i18n attributes on the option itself), since a span inside an option is dropped by the HTML parser.
+
+## Owner usage
+
+The **Управление** view uses the owner's console session for project limits.
+The console server reads projects and sends confirmed limit changes through
+the scoped management API described in api.md. It never embeds the dashboard.
+Other operations still open the standalone owner pages, which retain their
+Broker session, CSRF checks and audit. The older frame protocol remains
+available for compatible clients under the restrictions in security.md.
+
+`GET /dashboard/usage` returns an aggregate for the signed-in owner. It
+uses the same live session and revocation checks as the dashboard.
+`owner_usage_report` delegates to `owner_usage` in `services/owner_usage.py`.
+Only the console at `https://my.zapleo.com` can read a credentialed
+cross-origin response. The browser sends the Broker cookie only to Broker.
+The response is private and uncached. Project keys do not authorize this
+endpoint. `GET /v1/usage` still reports a single project.
+
+Use `from` and `to` as UTC dates. The end is exclusive, the default is
+month-to-date and the maximum is 366 days. The response contains `total`,
+`by_project`, `by_day` and `by_capability`. The fields have the following meanings.
+
+- `cost_usd`, `tokens_in`, `tokens_out`, `cache_read_tokens` and
+  `cache_hit_ratio` from API attempts on their actual days. `calls`
+  includes retries and failed attempts. Unattributed usage stays in
+  the total as `(unattributed)`.
+- `requests` counts each project and request id once across the window.
+  A job and its `job-<id>` attempts count once on the job creation day
+  and capability, or on the first visible attempt if the job is absent.
+  Direct calls use their first visible attempt. Each missing id counts
+  separately. Client reuse of an id within a project groups those attempts.
+- `jobs` and `jobs_done` count retained queue records and their successes,
+  including jobs without attempts. `subscription_runs` counts subscription
+  jobs and handoffs recorded in `agent_runs`. `subscription_done` counts
+  subscription successes only. A failed handoff followed by API success
+  is one successful job and one unsuccessful subscription run.
+  These measures overlap and must never be added together.
+
+`subscription_cost_usd` is null because the flat fee is unknown.
+`coverage` gives the first and last observed UTC timestamps in the retained
+API, job and subscription sources, independent of the filter. Empty sources
+have null bounds. Observations do not guarantee uninterrupted history.
+Retention can remove jobs before their attempts. No workflow, prompts,
+account details, tokens used for access, or per-request identifiers are returned.
+
+## Unknown holds
+
+The overview links to `GET /dashboard/holds` when a paid media, speech or Vivix
+request has an unresolved reservation. The page uses the usual dashboard access
+check. It shows the project, job, provider reference when available, reserved
+amount and next step. It excludes running and pending jobs. After 72 hours
+the label changes to “estimate / not reconciled”. A missing Vivix job date
+also gets this label. The reservation continues to count toward limits.
+
+The overview and the detail page both call `list_holds` in
+`services/unknown_holds.py`. For each `Hold` with a provider receipt,
+`reference_state` checks the saved job, project and key. It returns
+`reconcile_next` guidance when reconciliation is available or an
+`undetermined` explanation with the remaining options.
+
+This page only reads local data. It cannot submit a call, start reconciliation,
+charge or release funds. For a provider receipt it shows whether the existing
+reconciliation route is available. Otherwise it explains what prevents the
+check. The existing admin API and retention rules are unchanged.
 
 ## Actions (POST, owner session or X-Admin-Key; unchanged semantics)
 
@@ -81,6 +170,7 @@ and "subscription" as cost. New filters: `type=agent` (agent runs only) and `lab
 / `run_id` of the job; `label=exam_run_id:ex-1` pins the key, a bare value matches either);
 `provider` and `model` now also match agent jobs; labels are shown as pills linking to the label
 filter and exported to the CSV (`billing`, `labels` columns). `parse_label` parses the filter value.
+An agent row whose run was moved by [quota failover](agent-runs.md#quota-failover) shows a `↩ <from provider>` pill.
 
 ### One row per client request
 
@@ -93,8 +183,10 @@ jobs are LEFT JOINed on `'job-' || deep_jobs.id`, and a job with no attempt yet 
 straight from `deep_jobs`, so `pending` / `running` work is visible. The final state is the
 job's own state while it is live or once it ended, otherwise `ok` iff some attempt succeeded.
 
-Cost control: only the requested page is joined to its served attempt, project and key, and
-the newest-first page is cut from a recent slice (1 d, 7 d, 30 d, then the whole range) that
+Cost control: a default page joins its served attempt, project and key after
+pagination. Sorting or filtering by displayed project, provider or model adds
+the corresponding lookup before pagination so it applies to the full result set.
+The newest-first page is cut from a recent slice (1 d, 7 d, 30 d, then the whole range) that
 reaches one day further back than it keeps, so a request started just before the cut is still
 aggregated whole. On 1M `usage_log` rows the default view answers in about 0.2 s (EXPLAIN
 shows `ix_usage_created_at`, and `ix_usage_request_id` for the id search and job lookups);
@@ -116,7 +208,7 @@ providers hold active keys (the public pages must not reveal per-provider key st
 turns a blank form value into "absent", so a blank value alone cannot mean "unlimited" - this also
 keeps an older client from silently lifting a cap). `_parse_request_cap` accepts a whole
 number >= 0 (0 blocks every request). The daily cost cap stays required on create (`0` = free-only).
-Raising the cap takes effect on the next request (`admit_request` re-reads the live row).
+Raising the cap takes effect on the next request (`admit_request` and `admit_keyed_request` re-read the live row).
 
 ## Review fixes (2026-10-03)
 

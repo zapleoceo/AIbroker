@@ -24,6 +24,7 @@ import httpx
 from aibroker.config import get_settings
 from aibroker.providers.litellm_client import _bounded
 from aibroker.providers.model_identity import served_model
+from aibroker.providers.provider_errors import is_bad_key, with_billed_usage
 from aibroker.providers.registry import model_spec
 
 log = logging.getLogger(__name__)
@@ -37,6 +38,19 @@ _CHARS_PER_TOKEN = 4
 _RESERVE_CHARS_PER_AUDIO_S = 10
 # A replicated (cloned) voice id from `POST /v1beta/voices`.
 REPLICATED_VOICE = re.compile(r"voice_[a-z0-9]{4,64}")
+# Google bills no tokens for an HTTP 4xx answer (https://aistudio.google.com/docs/billing,
+# "Am I charged for failed, blocked, or canceled requests?"). Listed one by one: 408, 409
+# and 499 do not say the request was refused, so they count as possibly billed, like a 5xx.
+_UNBILLED_STATUSES = frozenset({400, 401, 402, 403, 404, 413, 422, 429})
+
+
+def _http_error(message: str, status: int) -> RuntimeError:
+    error = RuntimeError(message)
+    error.status_code = status
+    # Read by the queued speech job. The client follows no redirects, so this is
+    # the generate POST's own answer.
+    error.unbilled_rejection = status in _UNBILLED_STATUSES
+    return error
 
 
 def tts_cost(model: str, tokens_in: int, tokens_out: int) -> float:
@@ -135,11 +149,16 @@ async def synthesize_via_gemini(
     except httpx.HTTPError as e:
         raise RuntimeError(f"gemini-tts unreachable: {e}") from e
     latency_ms = int((time.time() - t0) * 1000)
-    if resp.status_code >= 400:
-        raise RuntimeError(f"gemini-tts {resp.status_code}: {resp.text[:200]}")
+    if resp.status_code == 400 and is_bad_key(resp.text):
+        # The reason sits past the cut below: say it up front for the classifier.
+        raise _http_error(f"gemini-tts 400 invalid api key: {resp.text[:200]}", 400)
+    # Only a 2xx is an answer to read: a redirect may carry usage it never served.
+    if not 200 <= resp.status_code < 300:
+        raise _http_error(f"gemini-tts {resp.status_code}: {resp.text[:200]}", resp.status_code)
     data = resp.json()
     parts = ((data.get("candidates") or [{}])[0].get("content") or {}).get("parts") or []
     inline = next((p.get("inlineData") for p in parts if p.get("inlineData")), None) or {}
+    usage = data.get("usageMetadata") or {}
     if retain_unusable_audio:
         # Typed queue can book a known billed response even if the bytes are unusable.
         try:
@@ -149,8 +168,12 @@ async def synthesize_via_gemini(
     else:
         audio = base64.b64decode(inline.get("data") or "")
         if not audio:
-            raise RuntimeError("gemini-tts returned no audio")
-    usage = data.get("usageMetadata") or {}
+            # Answered and billed with no audio: the error carries what Google counted.
+            tokens_in = int(usage.get("promptTokenCount") or 0)
+            tokens_out = int(usage.get("candidatesTokenCount") or 0)
+            raise with_billed_usage(RuntimeError("gemini-tts returned no audio"), {
+                "model": model, "tokens_in": tokens_in, "tokens_out": tokens_out,
+                "cost_usd": tts_cost(model, tokens_in, tokens_out)})
     if retain_unusable_audio:
         tokens_in = usage.get("promptTokenCount")
         tokens_out = usage.get("candidatesTokenCount")

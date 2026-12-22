@@ -10,9 +10,11 @@ only enqueues a job and the dispatcher (services/job_queue.py) runs `run_video`.
 from __future__ import annotations
 
 import base64
-from dataclasses import dataclass
+import time
+from dataclasses import dataclass, replace
 from typing import Any
 
+from aibroker.config import get_settings
 from aibroker.db.models import ProjectRow
 from aibroker.providers.catalog import resolve_pin
 from aibroker.providers.gemini_video import (
@@ -22,6 +24,7 @@ from aibroker.providers.gemini_video import (
 )
 from aibroker.providers.heygen_video import estimate_heygen_cost
 from aibroker.providers.provider_specs.heygen import HEYGEN_SCOPE
+from aibroker.providers.public_errors import public_rejection
 from aibroker.providers.registry import model_for
 from aibroker.providers.transport import generate_video
 from aibroker.routing import chain_for, pick_and_reserve, scope_for
@@ -60,13 +63,34 @@ class VideoOutcome:
     model_served: str | None = None
 
 
+def video_route_meta(
+    snapshot: dict[str, Any] | None, outcome: VideoOutcome | None = None,
+) -> dict[str, Any] | None:
+    """Report the route admitted with a clip. A chosen step requires a finished clip."""
+    if snapshot is None:
+        return None
+    chosen = None
+    steps = []
+    if outcome is not None:
+        chosen = {"provider": outcome.provider, "model": outcome.model,
+                  "key_label": outcome.key_label, "usage_id": outcome.request_id}
+        steps = [{"provider": outcome.provider, "model": outcome.model,
+                  "ms": outcome.latency_ms, "outcome": "ok"}]
+    return {"queue": snapshot["queue"], "version": snapshot["version"],
+            "steps": steps, "chosen": chosen}
+
+
 class VideoFailed(Exception):
     """Every paid key failed (the job is retried, then ends in error)."""
 
 
-def _generate_call(model: str, request: VideoRequest, dispatch: MediaDispatch):
+def _generate_call(
+    model: str, request: VideoRequest, dispatch: MediaDispatch, deadline_at: float | None,
+):
     async def call(plain: str):
-        return await generate_video(model=model, request=request, api_key=plain, dispatch=dispatch)
+        attempt = (replace(request, timeout_s=max(0.0, deadline_at - time.monotonic()))
+                   if deadline_at is not None else request)
+        return await generate_video(model=model, request=attempt, api_key=plain, dispatch=dispatch)
     return call
 
 
@@ -100,6 +124,7 @@ async def run_video(
     model: str | None,
     workflow: str | None,
     dispatch: MediaDispatch | None = None,
+    route_timeout_ms: int | None = None,
 ) -> VideoOutcome | _BudgetExhausted | None:
     """Prompt → clip, rotating the provider's PAID keys that carry llm:video.
 
@@ -113,6 +138,12 @@ async def run_video(
     recovering = state["phase"] != "prepared"
     if recovering and (not state["provider_id"] or state["phase"] not in ("submitted", "settled")):
         raise MediaUnknown("unknown prior submission; no paid resubmit")
+    # The initial provider walk shares a deadline. A previously submitted clip
+    # still has to be reconciled through its existing durable receipt.
+    deadline_at = None
+    if route_timeout_ms is not None and not recovering:
+        timeout_s = min(route_timeout_ms / 1000, get_settings().GEMINI_VIDEO_TIMEOUT_S)
+        deadline_at = time.monotonic() + timeout_s
     provider = request.provider
     if provider not in chain_for(CAPABILITY):
         raise VideoRejected("unknown video provider")
@@ -127,6 +158,8 @@ async def run_video(
     any_key_seen = False
     last_error: str | None = None
     for _ in range(_max_keys(provider)):
+        if deadline_at is not None and time.monotonic() >= deadline_at:
+            raise VideoFailed("video route provider timeout")
         key = await media_resume_key(state, project.id) if recovering else await pick_and_reserve(provider, scope=scope_for(CAPABILITY),
                                      require_tier="paid", project_id=project.id,
                                      models=[use_model])
@@ -138,7 +171,7 @@ async def run_video(
             capability=CAPABILITY, workflow=workflow,
             estimated_cost=(estimate_heygen_cost(request) if provider == "heygen"
                             else estimate_video_cost(use_model, request)),
-            call=_generate_call(use_model, request, dispatch),
+            call=_generate_call(use_model, request, dispatch, deadline_at),
             cap_flow=Flow.NEXT_KEY, pinned_model=model, note_affinity=False,
             media_dispatch=dispatch, reserve=not recovering,
             recovered_reservation=state["reservation_id"] if recovering else None,
@@ -155,7 +188,9 @@ async def run_video(
                 key_label=key.label, request_id=res.usage_id or 0,
                 model_served=meta.get("model_served"),
             )
-        if isinstance(res.error, VideoRejected | MediaUnknown):
+        if isinstance(res.error, VideoRejected):
+            raise VideoRejected(public_rejection(res.error)) from res.error
+        if isinstance(res.error, MediaUnknown):
             raise res.error
         if recovering:
             raise MediaUnknown("original media binding failed; no rotation")

@@ -16,7 +16,7 @@ GEMINI_VISION_ROTATION = ("gemini/gemini-3.5-flash-lite",
 # inline video and PDF too (services/llm_service keeps such requests on them).
 _VISION_MODELS = ("gemini/gemini-2.5-flash", *GEMINI_VISION_ROTATION)
 GEMINI_CHAT_LANES = ("chat:fast", "chat:smart", "chat:sales", "chat:code",
-                     "chat:edit", "structured", "prefilter", "translate")
+                     "chat:edit", "chat:batch", "structured", "prefilter", "translate")
 
 
 def _pin_only(inp: float, out: float, cache: float, note: str) -> dict:
@@ -69,6 +69,7 @@ SPEC = build_provider(
     defaults={"chat:fast": "gemini/gemini-2.5-flash", "chat:smart": "gemini/gemini-2.5-flash",
               "chat:sales": "gemini/gemini-2.5-flash", "chat:code": "gemini/gemini-2.5-flash",
               "chat:edit": "gemini/gemini-2.5-flash", "structured": "gemini/gemini-2.5-flash",
+              "chat:batch": "gemini/gemini-2.5-flash",
               "vision": "gemini/gemini-2.5-flash",
               "prefilter": "gemini/gemini-2.5-flash-lite",
               "translate": "gemini/gemini-2.5-flash-lite",

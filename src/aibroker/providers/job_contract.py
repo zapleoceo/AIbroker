@@ -23,7 +23,7 @@ SUBSCRIPTION_ROLES = ("system", "user", "assistant")
 SUBSCRIPTION_RESPONSE_FORMATS = ("json_object", "json_schema")
 JOB_CAPABILITIES = frozenset({
     "chat:fast", "chat:smart", "chat:sales", "chat:code", "chat:edit",
-    "chat:deep", "structured", "prefilter", "translate", "vision",
+    "chat:deep", "chat:batch", "structured", "prefilter", "translate", "vision",
 })
 
 
@@ -90,11 +90,28 @@ def job_request_contract(spec: ModelSpec, tools_supported: bool | None) -> dict[
 VISION_PROVIDERS = ("codex-sub", "claude-sub")
 
 
+def text_only_problem(body: _JobBody, subscription_pin: bool) -> str | None:
+    """Why a job may not use a text-only lane (chat:batch): no client tools or tool history, no
+    image / media parts (text parts only) and no subscription pin (the lane picks the
+    subscription itself). None = acceptable."""
+    if body.tools or body.tool_choice is not None:
+        return "text_only_lane: tools are not accepted on this capability"
+    if subscription_pin:
+        return "text_only_lane: omit `model`; this capability chooses the subscription itself"
+    for m in body.messages:
+        if m.role == "tool" or m.tool_calls or m.tool_call_id:
+            return "text_only_lane: tool history is not accepted on this capability"
+        if isinstance(m.content, list) and any(
+                not isinstance(part, dict) or part.get("type") != "text" for part in m.content):
+            return "text_only_lane: image or media input is not accepted on this capability"
+    return None
+
+
 def subscription_request_problem(body: _JobBody, capability: str, provider: str) -> str | None:
     """Reject controls that the Claude/Codex CLI route cannot apply."""
     if body.no_shell and provider != "codex-sub":
         return "unsupported_for_subscription_model: no_shell"
-    if body.no_shell and body.tools:        # the app-server tool path ignores no_shell
+    if body.no_shell and body.tools:        # reserved for the configured named-queue handoff
         return "unsupported_for_subscription_model: no_shell with tools"
     if body.tools and capability == "vision":
         return "unsupported_for_subscription_model: tools on vision"

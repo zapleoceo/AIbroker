@@ -38,6 +38,11 @@
               data-auth-url="https://{{ host }}/api/tg_login"
               data-request-access="write"></script>
     </div>
+    {% if can_sign_out %}
+    <form method="post" action="/logout">
+      <button class="btn" type="submit">{{ t("Sign out of AIbroker", "Выйти из AIbroker") }}</button>
+    </form>
+    {% endif %}
     {% if error %}<div class="flash err" role="alert" style="width:100%">{{ error }}</div>{% endif %}
   </div>
 </main>

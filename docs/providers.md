@@ -22,8 +22,8 @@ through; cohere's real value is `chat`, which now works.
 ## Anthropic on Sonnet 5 (2026-07-02)
 
 `chat:smart`, `chat:code`, `vision`, and **`chat:edit`** on anthropic moved
-sonnet-4-6 → `claude-sonnet-5` (`DEFAULT_MODEL["anthropic"]`). Same $3/$15
-sticker ($2/$10 intro through 2026-08-31); near-Opus coding/agentic quality.
+sonnet-4-6 → `claude-sonnet-5` (anthropic's `ProviderSpec.defaults`). The broker uses the permanent
+$2/$10 rate per million input/output tokens (see [pricing](pricing.md)).
 Verified live: the key reaches `claude-sonnet-5`, and `litellm.drop_params`
 (above) strips the broker's `temperature=0.7` that Sonnet 5 otherwise rejects.
 `chat:fast`/`structured` stay on `claude-haiku-4-5` (fast tier, untouched).
@@ -75,7 +75,7 @@ computed and discarded:
 - `usage_log.cache_read_tokens` / `cache_write_tokens` (migration 006)
   persist every call's cache activity.
 - `run_chat` → `ChatOutcome.cache_read_tokens/cache_write_tokens` → the chat
-  `JobResponse` — `/v1/jobs` callers can see their own cache hit rate.
+  `DeepJobResponse` — `/v1/jobs` callers can see their own cache hit rate.
 - `/dashboard/projects/{id}` shows a **Prompt cache** KPI card (read/write
   token totals + reuse ratio) for the selected range — hidden entirely when a
   project never touches caching (most calls don't route through anthropic).
@@ -97,6 +97,8 @@ computed and discarded:
 | **nvidia** | — (chat:deep only: nemotron-3-ultra-550b-a55b) | — | — | — | — | — |
 | **zai** | glm-5.3-flash (2026-11-21: glm-4.7-flash left the free key's list) | — | — | — | — | — |
 | **voyage** | — | — | — | — | — | voyage-4 |
+| **heygen** (`video` lane only: heygen-video-1, paid, per-project opt-in; see [heygen-video.md](heygen-video.md)) | — | — | — | — | — | — |
+| **vivix** (disabled: no routable model, see [vivix.md](vivix.md)) | — | — | — | — | — | — |
 
 2026-09-12 — model refresh from a live `/models` inventory on our own keys
 (details and every measurement in `docs/routing.md`, "2026-09-12"):
@@ -208,9 +210,24 @@ routing name in the tooltip.
 
 ## Gemini text-to-speech (speech, 2026-11-11)
 
-`gemini` is the only provider in the `speech` chain. Default model `gemini/gemini-3.8-flash-tts`, the newest non-preview TTS model in the `ListModels` of our keys on 2026-11-11; `gemini/gemini-3.8-flash-lite-tts` is pinnable with `model` as the cheaper option. Transport `gemini_tts` (`providers/gemini_tts.py`, raw HTTP, not LiteLLM): `generateContent` with `responseModalities: ["AUDIO"]` and `speechConfig.voiceConfig.prebuiltVoiceConfig.voiceName` for a prebuilt voice, or `speechConfig.voiceConfig.voice` for a replicated (cloned) voice id `voice_…` (`voice_config` / `is_replicated_voice` in the transport); the output is WAV, 24 kHz mono 16-bit PCM (verified live 2026-11-11). Paid keys only; the decision is recorded in [history/provider-choices.md](history/provider-choices.md).
+`gemini` is the only provider in the `speech` chain. Default model `gemini/gemini-3.8-flash-tts`, the newest non-preview TTS model in the `ListModels` of our keys on 2026-11-11; `gemini/gemini-3.8-flash-lite-tts` is pinnable with `model` as the cheaper option. Transport `gemini_tts` (`providers/gemini_tts.py`, raw HTTP, not LiteLLM): `generateContent` with `responseModalities: ["AUDIO"]` and `speechConfig.voiceConfig.prebuiltVoiceConfig.voiceName` for a prebuilt voice, or `speechConfig.voiceConfig.voice` for a replicated (cloned) voice id `voice_…` (`voice_config` / `is_replicated_voice` in the transport); the output is WAV, 24 kHz mono 16-bit PCM (verified live 2026-11-11). Paid keys only; the decision is recorded in [history/provider-choices.md](history/provider-choices.md). An answered reply with no audio books the usage Google reported, else `$0`.
+
+Queued speech (`/v1/speech/jobs`) treats a direct Google HTTP refusal (400, 401, 402, 403, 404,
+413, 422, 429) as unbilled: the attempt books $0, applies the ordinary key penalty and the job
+ends with `speech_request_refused`, with no retry on another key. Other failures keep the
+hold; see [api.md](api.md). Synchronous `/v1/speech` and the stream are unchanged.
 
 **Not live until the owner approves** (not part of the code change): add scope `llm:speech` to the paid gemini key labelled `demoniwwwe` and to the consuming project (SIM), optionally with a daily cost cap on that key. Until then `/v1/speech` returns `503`.
+
+## ElevenLabs text-to-speech
+
+`elevenlabs` offers Multilingual v2 as an explicit synchronous speech pin. Add its paid
+`llm:speech` key in Providers, then call with a voice ID from the associated workspace.
+The dashboard model card shows the price per thousand characters. The public landing
+provider count describes default routing. The key catalogue also covers explicit pins. The read-only probe
+lists models through `xi-api-key` without generating audio.
+[ElevenLabs authentication](https://elevenlabs.io/docs/api-reference/authentication).
+[Broker speech contract](api.md#elevenlabs-explicit-speech).
 
 ## Gemini Live (live, 2026-11-13)
 
@@ -222,11 +239,11 @@ routing name in the tooltip.
 
 ## Gemini Omni video (video, 2026-11-14)
 
-`gemini` is the only provider in the `video` chain. Model `gemini/gemini-omni-1.2-flash` (`transport: gemini_video`, `pricing: override`, not registered with LiteLLM). Veo is no longer served on the Gemini API; Omni Flash is Google's named replacement. Transport `GeminiVideoTransport` (`providers/gemini_video.py`, raw HTTP, not LiteLLM): `generate_via_gemini` POSTs the body built by `interaction_body` to `https://generativelanguage.googleapis.com/v1beta/interactions` (`response_format` `type: "video"`, `delivery: "uri"`). A still-running interaction is polled by id; a hosted clip is polled until its file is `ACTIVE`, then downloaded. Inline base64 `data` is accepted too. The whole generation runs under one ceiling, `GEMINI_VIDEO_TIMEOUT_S` (420 s), polled every `GEMINI_VIDEO_POLL_S` (5 s). Input modalities `["text", "image"]`, output `["video"]`; the dashboard lists it under the "Video" capability chip group. Paid keys only; the decision is recorded in [history/provider-choices.md](history/provider-choices.md).
+The `video` chain holds `gemini` (the default) and `heygen` (opt-in per project, chosen by the request's `provider`, see [heygen-video.md](heygen-video.md)). Gemini model `gemini/gemini-omni-1.2-flash` (`transport: gemini_video`, `pricing: override`, not registered with LiteLLM). Veo is no longer served on the Gemini API; Omni Flash is Google's named replacement. Transport `GeminiVideoTransport` (`providers/gemini_video.py`, raw HTTP, not LiteLLM): `generate_via_gemini` POSTs the body built by `interaction_body` to `https://generativelanguage.googleapis.com/v1beta/interactions` (`response_format` `type: "video"`, `delivery: "uri"`). A still-running interaction is polled by id; a hosted clip is polled until its file is `ACTIVE`, then downloaded. Inline base64 `data` is accepted too. The whole generation runs under one ceiling, `GEMINI_VIDEO_TIMEOUT_S` (420 s), polled every `GEMINI_VIDEO_POLL_S` (5 s). Input modalities `["text", "image"]`, output `["video"]`; the dashboard lists it under the "Video" capability chip group. Paid keys only; the decision is recorded in [history/provider-choices.md](history/provider-choices.md).
 
 **Live-verified 2026-11-21** with a paid gemini key (job 627633: a 5 s 9:16 720p clip, 38 s, $0.349). Scope `llm:video` must be on the paid gemini key and on the consuming project; without it video jobs cannot find a key.
 
-Errors: every upstream HTTP error is raised as `gemini-video HTTP <status> (...)`, the form `classify_provider_error` reads (a status that follows a keyword such as `HTTP`): a 429 cools the key (rate_limit), a 401/403 marks it dead (auth), and a 400 becomes `VideoRejected` (`gemini-video HTTP 400: ...`).
+Errors: every upstream HTTP error is raised as `gemini-video HTTP <status> (...)`, the form `classify_provider_error` reads (a status that follows a keyword such as `HTTP`): a 429 cools the key (rate_limit), a 401/403 marks it dead (auth), and a 400 becomes `VideoRejected` (`gemini-video HTTP 400: ...`). A create (POST `/v1beta/interactions`) answered directly with 400, 401, 402, 403, 404, 413, 422 or 429 is documented by Google as not billed ([billing docs](https://aistudio.google.com/docs/billing), "Am I charged for failed, blocked, or canceled requests?"); the job then books $0. Every other create failure, including 5xx, 408, 409, 499, a redirect, a timeout or a broken connection, has an unknown outcome and keeps its hold. Errors on a poll or download after an accepted create keep the hold as well. See the `/v1/video/jobs` section of [api.md](api.md) for the retry rules.
 
 ## Gemini pinned text models (chat:*, structured, 2026-11-21)
 
@@ -244,9 +261,9 @@ A pinned walk tries free-tier keys first. On the three paid-only models a free k
 
 `gemini` is the only provider in the `image` chain. Models, all Standard-tier prices per 1M tokens from Google's 2026-11 pricing page: `gemini/gemini-3.1-flash-image` (default, "Nano Banana 2", $0.50 in / $60 out), `gemini/gemini-3-pro-image` ("Nano Banana Pro", $2.00 in / $120 out) and `gemini/gemini-3.1-flash-lite-image` ("Nano Banana 2 Lite", $0.25 in / $30 out, not tuned for several references). They are registered in `provider_specs/gemini.py` (pricing override, transport `gemini_image`). `GET /v1/models` shows them with `capabilities: ["image"]`, `modalities: ["text", "image"]` and `output_modalities: ["image"]`; the dashboard lists them under the "Images / Картинки" chip.
 
-Transport `GeminiImageTransport` (`providers/gemini_image.py`, raw HTTP, not LiteLLM): `generate_via_gemini` POSTs the body built by `image_body` to `https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent`. References go first as `inline_data` parts, then the prompt text. `generationConfig` is `{responseModalities: ["IMAGE"], imageConfig: {imageSize, aspectRatio?}}`. The call takes an `ImageRequest`, and `generate_image` (`providers/transport.py`, Protocol `ImageTransport`) dispatches to it. Upstream accepts up to 14 references (4 character and 10 object); the broker caps a request at 8. A refused prompt is raised as `ImageRejected`.
+Transport `GeminiImageTransport` (`providers/gemini_image.py`, raw HTTP, not LiteLLM): `generate_via_gemini` POSTs the body built by `image_body` to `https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent`. References go first as `inline_data` parts, then the prompt text. `generationConfig` is `{responseModalities: ["IMAGE"], imageConfig: {imageSize, aspectRatio?}}`. The call takes an `ImageRequest`, and `generate_image` (`providers/transport.py`, Protocol `ImageTransport`) dispatches to it. Upstream accepts up to 14 references (4 character and 10 object); the broker caps a request at 8. A refused prompt is raised as `ImageRejected`. A bad or expired key is also HTTP 400 at Google; `generate_via_gemini` raises a plain `RuntimeError` only when the JSON body's `error.details[].reason` is `API_KEY_INVALID` (`is_bad_key`), so the job tries the next paid key. Any other 400 is `ImageRejected`.
 
-Cost (`image_cost`, pre-call estimate `estimate_image_cost`): prompt tokens x input price + (candidate + thought tokens) x image output price, an upper bound from the reported usage. Image output tokens: 1120 at 1K, 1680 at 2K and 2520 at 4K for `gemini-3.1-flash-image` (about $0.067 at 1K); 1120 at 1K and 2K and 2000 at 4K for `gemini-3-pro-image` (about $0.134 at 1K). Timeout `GEMINI_IMAGE_TIMEOUT_S` (180 s, `config.py`); a timeout is a `RuntimeError`, so it does not cool the key. Paid keys only with scope `llm:image`; the service is `run_image` (`services/image_service.py`, see [api.md](api.md#v1imagesjobs--prompt--image-2026-11-21)).
+Cost (`image_cost`, pre-call estimate `estimate_image_cost`): prompt tokens x input price + (candidate + thought tokens) x image output price, an upper bound from the reported usage. An answered call with no image still books the usage Google reported (no size-table fallback); without usage it books `$0`. Image output tokens: 1120 at 1K, 1680 at 2K and 2520 at 4K for `gemini-3.1-flash-image` (about $0.067 at 1K); 1120 at 1K and 2K and 2000 at 4K for `gemini-3-pro-image` (about $0.134 at 1K). Timeout `GEMINI_IMAGE_TIMEOUT_S` (180 s, `config.py`); a timeout is a `RuntimeError`, so it does not cool the key. Paid keys only with scope `llm:image`; the service is `run_image` (`services/image_service.py`, see [api.md](api.md#v1imagesjobs--prompt--image-2026-11-21)).
 
 Live-verified 2026-11-21: two PNG references and a prompt gave a 768x1376 JPEG (9:16, 1K) in 8.4 s, with 544 prompt and 1429 candidate tokens (about $0.086).
 
@@ -290,6 +307,8 @@ Upstream facts worth knowing:
 ## Adding a new provider
 
 One registry entry — see [how-to-add-provider.md](how-to-add-provider.md).
+
+Raw HTTP transports (decisions, Gemini ASR, image, speech and speech stream, video create) read a response body only from a 2xx answer. A redirect or any other status is an error, whatever its body says, so the body is never parsed as a result.
 
 ## Health probes
 

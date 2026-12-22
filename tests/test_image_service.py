@@ -16,7 +16,11 @@ import aibroker.services.image_service as svc
 from aibroker.main import app
 from aibroker.providers import catalog
 from aibroker.providers import transport as t
-from aibroker.providers.provider_errors import classify_provider_error
+from aibroker.providers.provider_errors import (
+    billed_usage_of,
+    classify_provider_error,
+    is_timeout,
+)
 from aibroker.providers.registry import model_for, model_spec
 from aibroker.routes import images, proxy
 from aibroker.routing.chains import CAPABILITY_CHAINS, scope_for
@@ -183,6 +187,38 @@ async def test_a_reply_without_an_image_is_a_rejection(monkeypatch, payload, nee
         await gi.generate_via_gemini(model=MODEL, request=REQ, api_key="k")
 
 
+@pytest.mark.parametrize("payload", [
+    _reply(parts=[{"text": "no"}]),
+    {"promptFeedback": {"blockReason": "SAFETY"},
+     "usageMetadata": {"promptTokenCount": 544, "candidatesTokenCount": 1429}},
+], ids=["no-image", "blocked"])
+async def test_a_reply_without_an_image_carries_the_reported_usage(monkeypatch, payload):
+    _post_returns(monkeypatch, 200, payload)
+    with pytest.raises(gi.ImageRejected) as e:
+        await gi.generate_via_gemini(model=MODEL, request=REQ, api_key="k")
+    billed = billed_usage_of(e.value)
+    assert (billed["tokens_in"], billed["tokens_out"]) == (544, 1429)
+    assert billed["cost_usd"] == pytest.approx(gi.image_cost(MODEL, 544, 1429))
+
+
+@pytest.mark.parametrize("model", [MODEL, gi.NANO_BANANA_3])
+async def test_a_reply_without_an_image_never_assumes_image_tokens(monkeypatch, model):
+    """Only what Google counted: the size table stands in for a RETURNED image only."""
+    _post_returns(monkeypatch, 200, {"usageMetadata": {"promptTokenCount": 100}})
+    with pytest.raises(gi.ImageRejected) as e:
+        await gi.generate_via_gemini(model=model, request=REQ, api_key="k")
+    billed = billed_usage_of(e.value)
+    assert (billed["tokens_in"], billed["tokens_out"]) == (100, 0)
+    assert billed["cost_usd"] == pytest.approx(gi.image_cost(model, 100, 0))
+
+
+@pytest.mark.parametrize("usage", [None, {}, {"promptTokenCount": 0}])
+async def test_a_reply_without_an_image_or_usage_bills_nothing(monkeypatch, usage):
+    _post_returns(monkeypatch, 200, {"candidates": [], "usageMetadata": usage})
+    with pytest.raises(gi.ImageRejected) as e:
+        await gi.generate_via_gemini(model=MODEL, request=REQ, api_key="k")
+    assert billed_usage_of(e.value) is None
+
 async def test_http_errors(monkeypatch):
     _post_returns(monkeypatch, 400, "bad aspect")
     with pytest.raises(gi.ImageRejected):
@@ -283,6 +319,95 @@ async def test_rotation_failure_rejection_and_no_key(monkeypatch):
     assert await _run() is None
 
 
+def _bad_key_body(message: str) -> dict:
+    # The reason code sits past the adapter's truncation point, as in a long real body.
+    return {"error": {"code": 400, "message": message, "status": "INVALID_ARGUMENT",
+                      "details": [{"@type": "x" * 400},
+                                  {"reason": "API_KEY_INVALID"}]}}
+
+
+@pytest.mark.parametrize("message", [
+    "API key expired. Please renew the API key.",
+    "API key not valid. Please pass a valid API key.",
+    "Request had a bad credential.",                    # only the reason code says so
+])
+async def test_a_bad_key_400_is_not_a_refusal_of_the_request(monkeypatch, message):
+    _post_returns(monkeypatch, 400, _bad_key_body(message))
+    with pytest.raises(RuntimeError) as e:
+        await gi.generate_via_gemini(model=MODEL, request=REQ, api_key="k")
+    assert classify_provider_error(e.value, "gemini") == "auth"
+
+
+@pytest.mark.parametrize("body", [
+    "API key expired, reason API_KEY_INVALID",                              # not JSON
+    {"error": {"code": 400, "message": "API key expired. Please renew the API key."}},
+    {"error": {"code": 400, "message": '"reason": "API_KEY_INVALID"'}},
+    {"error": {"code": 400, "details": [{"reason": "OTHER", "note": "API_KEY_INVALID"}]}},
+    {"error": {"code": 400, "details": "API_KEY_INVALID"}},
+    {"error": "API_KEY_INVALID"},
+    ["API_KEY_INVALID"],
+], ids=["text", "message", "quoted-reason", "other-reason", "odd-details", "odd-error", "list"])
+async def test_only_a_structured_reason_makes_a_400_a_bad_key(monkeypatch, body):
+    async def fake(url, api_key, payload, timeout):
+        req = httpx.Request("POST", url)
+        if isinstance(body, str):
+            return httpx.Response(400, text=body, request=req)
+        return httpx.Response(400, json=body, request=req)
+    monkeypatch.setattr(gi, "_post_gemini_image", fake)
+    with pytest.raises(gi.ImageRejected) as e:
+        await gi.generate_via_gemini(model=MODEL, request=REQ, api_key="k")
+    assert classify_provider_error(e.value, "gemini") == "error"
+
+
+def _by_key(monkeypatch, replies):
+    """Real transport; `replies` are (status, json) per call."""
+    seen = []
+
+    async def fake(url, api_key, body, timeout):
+        status, payload = replies[len(seen)]
+        seen.append(api_key)
+        return httpx.Response(status, json=payload, request=httpx.Request("POST", url))
+    monkeypatch.setattr(gi, "_post_gemini_image", fake)
+    return seen
+
+
+async def test_image_lane_takes_the_next_key_after_a_bad_key_400(monkeypatch):
+    seen = _by_key(monkeypatch, [
+        (400, _bad_key_body("API key expired. Please renew the API key.")), (200, _reply())])
+    _wire(monkeypatch, picks=[_paid_key(1), _paid_key(2)],
+          gen=gi.GeminiImageTransport().generate_image)
+    penalize = AsyncMock(return_value="auth")
+    monkeypatch.setattr("aibroker.services.attempt._penalize", penalize)
+    assert (await _run()).key_label == "paid2"
+    assert len(seen) == 2
+    key, exc = penalize.await_args.args
+    assert key.id == 1 and classify_provider_error(exc, "gemini") == "auth"
+
+
+@pytest.mark.parametrize("reply", [
+    (400, {"error": {"code": 400, "message": "Unsupported prompt", "status": "INVALID_ARGUMENT"}}),
+    (200, {"promptFeedback": {"blockReason": "SAFETY"}}),
+    # Neither Google's refusal text nor the model's own words are a verdict on the key.
+    (400, {"error": {"code": 400, "message": "Cannot draw 'API key not valid' / API_KEY_INVALID",
+                     "status": "INVALID_ARGUMENT"}}),
+    (200, _reply(parts=[{"text": "I can't draw 'API key expired' (error 403)"}])),
+], ids=["http-400", "blocked", "400-quoting-key-words", "model-text"])
+async def test_a_refused_prompt_ends_at_once_without_touching_the_key(monkeypatch, reply):
+    seen = _by_key(monkeypatch, [reply, (200, _reply())])
+    _wire(monkeypatch, picks=[_paid_key(1), _paid_key(2)],
+          gen=gi.GeminiImageTransport().generate_image)
+    kinds = []
+
+    async def penalize(key, exc, **kw):
+        kinds.append(classify_provider_error(exc, key.provider))
+        return kinds[-1]
+    monkeypatch.setattr("aibroker.services.attempt._penalize", penalize)
+    with pytest.raises(gi.ImageRejected):
+        await _run()
+    assert len(seen) == 1
+    assert set(kinds) <= {"error"}      # "error" neither cools nor kills a key
+
+
 async def test_spent_cap_is_reported_without_calling_the_provider(monkeypatch):
     provider = AsyncMock()
 
@@ -291,6 +416,62 @@ async def test_spent_cap_is_reported_without_calling_the_provider(monkeypatch):
     _wire(monkeypatch, picks=[_paid_key()], gen=provider, reserve=blocked)
     assert isinstance(await _run(), _BudgetExhausted)
     provider.assert_not_awaited()
+
+
+# ─── a paid call that ran out of time may still be billed ────────────────
+
+
+@pytest.mark.parametrize("exc", [httpx.ReadTimeout("slow"), httpx.WriteTimeout("slow")],
+                         ids=["read", "write"])
+async def test_a_render_that_ran_out_of_time_may_still_be_billed(monkeypatch, exc):
+    _post_returns(monkeypatch, 0, exc=exc)
+    with pytest.raises(gi.ImageTimedOut, match="gave up") as e:
+        await gi.generate_via_gemini(model=MODEL, request=REQ, api_key="k")
+    assert e.value.may_still_bill
+    assert not is_timeout(e.value)      # a slow render never cools the key
+
+
+@pytest.mark.parametrize("exc", [httpx.ConnectTimeout("no route"), httpx.PoolTimeout("busy")],
+                         ids=["connect", "pool"])
+async def test_a_request_that_never_left_is_an_ordinary_error(monkeypatch, exc):
+    _post_returns(monkeypatch, 0, exc=exc)
+    with pytest.raises(RuntimeError, match="unreachable") as e:
+        await gi.generate_via_gemini(model=MODEL, request=REQ, api_key="k")
+    assert not isinstance(e.value, gi.ImageTimedOut)
+
+
+async def test_a_paid_timeout_asks_no_other_key(monkeypatch):
+    gen = AsyncMock(side_effect=[RuntimeError("gemini-image HTTP 429: quota"),
+                                 gi.ImageTimedOut("gemini-image gave up after 5s"),
+                                 (JPEG, _meta())])
+    calls = _wire(monkeypatch, picks=[_paid_key(1), _paid_key(2), _paid_key(3)], gen=gen)
+    with pytest.raises(svc.ImagePaidTimeout, match="provider gemini"):
+        await _run()
+    assert (gen.await_count, len(calls["pick"])) == (2, 2)
+
+
+async def test_a_timeout_on_a_free_key_keeps_rotating(monkeypatch):
+    free = _paid_key(1)
+    free.tier = "free"
+    gen = AsyncMock(side_effect=[gi.ImageTimedOut("gemini-image gave up after 5s"),
+                                 (JPEG, _meta())])
+    _wire(monkeypatch, picks=[free, _paid_key(2)], gen=gen)
+    assert (await _run()).key_label == "paid2"
+
+
+async def test_a_connect_timeout_on_a_paid_key_keeps_rotating(monkeypatch):
+    seen = []
+
+    async def fake(url, api_key, body, timeout):
+        seen.append(api_key)
+        if len(seen) == 1:
+            raise httpx.ConnectTimeout("no route")
+        return httpx.Response(200, json=_reply(), request=httpx.Request("POST", url))
+    monkeypatch.setattr(gi, "_post_gemini_image", fake)
+    _wire(monkeypatch, picks=[_paid_key(1), _paid_key(2)],
+          gen=gi.GeminiImageTransport().generate_image)
+    assert (await _run()).key_label == "paid2"
+    assert len(seen) == 2
 
 
 def test_job_payload_round_trips():

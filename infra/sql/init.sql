@@ -140,6 +140,7 @@ CREATE TABLE IF NOT EXISTS deep_jobs (
   result_meta JSONB,
   error_message TEXT,
   retry_count INTEGER NOT NULL DEFAULT 0,
+  worker_deaths INTEGER NOT NULL DEFAULT 0,  -- runs lost to a dead worker (035)
   run_after TIMESTAMP,          -- earliest eligible time (backoff); NULL = now
   started_at TIMESTAMP,         -- when a dispatcher claimed it (→ running)
   created_at TIMESTAMP NOT NULL DEFAULT now(),
@@ -375,3 +376,50 @@ CREATE TABLE IF NOT EXISTS media_dispatch (
   usage_id BIGINT
 );
 CREATE INDEX IF NOT EXISTS ix_media_dispatch_project_id ON media_dispatch(project_id);
+
+-- Subscription worker login status and model discovery (migrations 027 and 041).
+CREATE TABLE IF NOT EXISTS agent_login_status (
+    provider VARCHAR(32) NOT NULL,
+    account_id VARCHAR(64) NOT NULL,
+    logged_in BOOLEAN NOT NULL,
+    email VARCHAR(320),
+    plan VARCHAR(64),
+    detail VARCHAR(200),
+    checked_at TIMESTAMP NOT NULL,
+    changed_at TIMESTAMP NOT NULL,
+    model_discovery_at TIMESTAMP,
+    model_discovery JSONB,
+    PRIMARY KEY (provider, account_id)
+);
+
+-- Route queues (migrations 039-040, T1 §5): named queues of model steps; services/route_queues.py.
+CREATE TABLE IF NOT EXISTS route_queues (
+  name VARCHAR(64) PRIMARY KEY,
+  kind VARCHAR(16) NOT NULL DEFAULT 'request_type',
+  active_version INTEGER,
+  owner_project_id BIGINT REFERENCES projects(id) ON DELETE SET NULL,
+  created_at TIMESTAMP NOT NULL DEFAULT now(),
+  CONSTRAINT ck_route_queues_kind CHECK (kind IN ('request_type', 'agent', 'system'))
+);
+
+CREATE TABLE IF NOT EXISTS route_queue_versions (
+  name VARCHAR(64) NOT NULL REFERENCES route_queues(name) ON DELETE CASCADE,
+  version INTEGER NOT NULL,
+  status VARCHAR(16) NOT NULL DEFAULT 'draft',
+  capability VARCHAR(30) NOT NULL,
+  steps JSONB NOT NULL,
+  deadline_ms INTEGER NOT NULL,
+  hedge_after_ms INTEGER,
+  max_concurrency INTEGER,
+  budget_usd_day NUMERIC(12, 4),
+  data_policy VARCHAR(16) NOT NULL DEFAULT 'personal_ok',
+  json_required BOOLEAN NOT NULL DEFAULT FALSE,
+  created_by VARCHAR(128),
+  created_at TIMESTAMP NOT NULL DEFAULT now(),
+  note TEXT,
+  PRIMARY KEY (name, version),
+  CONSTRAINT ck_route_queue_versions_status CHECK (status IN ('draft', 'active', 'retired')),
+  CONSTRAINT ck_route_queue_versions_policy CHECK (data_policy IN ('personal_ok', 'no_personal')),
+  CONSTRAINT ck_route_queue_versions_deadline CHECK (deadline_ms > 0),
+  CONSTRAINT ck_route_queue_versions_concurrency CHECK (max_concurrency IS NULL OR max_concurrency > 0)
+);

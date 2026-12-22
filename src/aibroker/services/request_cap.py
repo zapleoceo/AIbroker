@@ -8,8 +8,12 @@ exactly one - no stale read like a Python-side compare against the ProjectRow
 loaded at auth. `total_request_cap IS NULL` (every pre-existing project) is
 unlimited and never writes.
 
-A request counts once admitted, whatever the provider then does: refunding on
-upstream failure would let a caller probe forever for free.
+A synchronous call counts once admitted (`admit_request`), whatever the provider
+then does: refunding on upstream failure would let a caller probe forever for free.
+A queued submit counts only when it creates a job (`admit_keyed_request`, inside the
+INSERT's transaction): refused submits, Idempotency-Key replays and deduplicated
+resubmits are free. The one unit given back (`return_request`): a queued job that ended
+`project_disabled` before any provider was tried.
 """
 from __future__ import annotations
 
@@ -56,8 +60,18 @@ async def admit_request(project: ProjectRow) -> None:
     raise RequestCapExhausted(int(live[0]), int(live[1]))
 
 
+async def return_request(project_id: int) -> None:
+    """Give back the unit of a queued job that never reached a provider. A job row does not
+    record whether it was charged, so a cap first set after the submit is credited too."""
+    async with get_session() as s:
+        await s.execute(text(
+            "UPDATE projects SET total_requests_used = total_requests_used - 1 "
+            "WHERE id = :id AND total_request_cap IS NOT NULL AND total_requests_used > 0"
+        ), {"id": project_id})
+
+
 async def admit_keyed_request(s: AsyncSession, project_id: int) -> None:
-    """Charge the winning idempotent insert within its transaction."""
+    """Charge a new job within its INSERT's transaction; raising rolls the job back."""
     row = (await s.execute(
         text(
             "UPDATE projects SET total_requests_used = total_requests_used + 1 "

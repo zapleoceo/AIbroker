@@ -147,23 +147,6 @@ class ApiKeyModelCooldownRow(Base):
     reason: Mapped[str | None] = mapped_column(String(200))
 
 
-class LeaseRow(Base):
-    __tablename__ = "leases"
-
-    id: Mapped[str] = mapped_column(String(64), primary_key=True)
-    api_key_id: Mapped[int] = mapped_column(
-        BigInteger, ForeignKey("api_keys.id", ondelete="CASCADE"), nullable=False
-    )
-    project_id: Mapped[int] = mapped_column(
-        BigInteger, ForeignKey("projects.id", ondelete="CASCADE"), nullable=False
-    )
-    workflow: Mapped[str | None] = mapped_column(String(50))
-    request_meta: Mapped[dict[str, Any]] = mapped_column(JSONB, default=dict, nullable=False)
-    leased_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now(), nullable=False)
-    lease_until: Mapped[datetime] = mapped_column(DateTime, nullable=False)
-    released_at: Mapped[datetime | None] = mapped_column(DateTime)
-
-
 class UsageLogRow(Base):
     __tablename__ = "usage_log"
 
@@ -174,9 +157,9 @@ class UsageLogRow(Base):
     project_id: Mapped[int | None] = mapped_column(
         BigInteger, ForeignKey("projects.id", ondelete="SET NULL")
     )
-    lease_id: Mapped[str | None] = mapped_column(
-        String(64), ForeignKey("leases.id", ondelete="SET NULL")
-    )
+    # Always NULL (vending mode removed). The `leases` table and this column's foreign key
+    # stay in the database (init.sql); the ORM has no model for them.
+    lease_id: Mapped[str | None] = mapped_column(String(64))
     provider: Mapped[str] = mapped_column(String(50), nullable=False)
     model: Mapped[str | None] = mapped_column(String(100))
     # The exact model that ANSWERED, when it is more than `model` (the routing
@@ -258,6 +241,9 @@ class DeepJobRow(Base):
     error_message: Mapped[str | None] = mapped_column(Text)
     # Queue state (migration 009): submit only enqueues; a dispatcher drains.
     retry_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    # Stale reclaims and media parkings after a dead worker (migration 035); capped per capability.
+    worker_deaths: Mapped[int] = mapped_column(Integer, default=0, server_default=text("0"),
+                                               nullable=False)
     run_after: Mapped[datetime | None] = mapped_column(DateTime)   # backoff; NULL = eligible now
     started_at: Mapped[datetime | None] = mapped_column(DateTime)  # claimed → running
     created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now(), nullable=False)
@@ -295,6 +281,8 @@ class AgentLoginStatusRow(Base):
     detail: Mapped[str | None] = mapped_column(String(200))
     checked_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
     changed_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
+    model_discovery_at: Mapped[datetime | None] = mapped_column(DateTime)
+    model_discovery: Mapped[dict[str, Any] | None] = mapped_column(JSONB)
 
 
 class AgentLoginSessionRow(Base):
@@ -323,7 +311,10 @@ class AgentRunRow(Base):
     The queue row owns status/result/retention; this row owns what only an
     agent run has (see docs/agent-runs.md)."""
     __tablename__ = "agent_runs"
-    __table_args__ = (
+    __table_args__ = (     # migrations 017 and 036
+        Index("ux_agent_runs_idem", "project_id", "idempotency_key", unique=True,
+              postgresql_where=text("idempotency_key IS NOT NULL"),
+              sqlite_where=text("idempotency_key IS NOT NULL")),
         Index("ux_agent_runs_executor_project", "executor_project_key", unique=True,
               postgresql_where=text("executor_project_key IS NOT NULL AND outcome IS NULL"),
               sqlite_where=text("executor_project_key IS NOT NULL AND outcome IS NULL")),

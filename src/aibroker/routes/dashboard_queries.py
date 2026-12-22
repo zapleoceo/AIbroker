@@ -215,7 +215,7 @@ def _top_names(per_model: dict[str, list[float]], n: int) -> list[str]:
 
 
 async def usage_by_model_series(start: datetime, end: datetime, bucket: str,
-                                top: int = 6) -> dict[str, Any]:
+                                top: int = 6, *, include_activity: bool = False) -> dict[str, Any]:
     """Stacked-chart data: per bucket, the top-N models + 'other', for both the
     spend and the calls view (the free lanes cost $0, so spend alone is blank)."""
     dialect = await _dialect()
@@ -224,6 +224,7 @@ async def usage_by_model_series(start: datetime, end: datetime, bucket: str,
     async with get_session() as s:
         rows = (await s.execute(text(
             f"SELECT {expr} AS b, COALESCE(model, provider) AS m, "
+            "SUM(CASE WHEN status = 'ok' THEN 0 ELSE 1 END) AS errors, "
             "COUNT(*) AS calls, COALESCE(SUM(cost_usd), 0) AS spend "
             f"FROM usage_log {_where(conds)} GROUP BY b, m"), p)).all()
     buckets = bucket_starts(start, end, bucket)
@@ -236,6 +237,8 @@ async def usage_by_model_series(start: datetime, end: datetime, bucket: str,
         for metric, val in (("spend", float(r.spend)), ("calls", float(r.calls))):
             metrics[metric].setdefault(r.m, [0.0] * len(buckets))[i] += val
     out: dict[str, Any] = {"buckets": [b.isoformat() + "Z" for b in buckets]}
+    if include_activity:
+        out["activity"] = [(_dt(r.b), r.m, int(r.calls), int(r.errors)) for r in rows]
     for metric, per_model in metrics.items():
         names = _top_names(per_model, top)
         series = [per_model[m] for m in names]
@@ -447,7 +450,14 @@ async def get_job(job_id: int) -> dict[str, Any] | None:
     async with get_session() as s:
         r = (await s.execute(text(
             "SELECT j.id, j.project_id, p.name AS project, j.capability, j.status, "
-            "j.retry_count, j.created_at, j.started_at, j.completed_at, j.error_message "
+            "j.retry_count, j.created_at, j.started_at, j.completed_at, j.error_message, "
+            # chat:batch / subscription-first route: key tier that answered, the subscription
+            # models tried before the API walk, why none was (or no further one was) used
+            "j.result_meta ->> 'key_tier' AS key_tier, "
+            "j.result_meta ->> 'pending_reason' AS pending_reason, "
+            "j.result_meta -> 'routing' ->> 'subscription_tried' AS routing_tried, "
+            "j.result_meta -> 'routing' -> 'last_failure' ->> 'error' AS routing_error, "
+            "j.result_meta -> 'routing' ->> 'skipped' AS routing_skipped "
             "FROM deep_jobs j LEFT JOIN projects p ON p.id = j.project_id "
             "WHERE j.id = :id"), {"id": job_id})).first()
     return _row(r, "created_at", "started_at", "completed_at") if r else None
@@ -543,8 +553,11 @@ async def job_overview() -> dict[str, Any]:
 
 
 async def audit_page(*, before_id: int | None, actor: str | None,
-                     action: str | None) -> tuple[list[dict[str, Any]], bool]:
-    q = select(AuditLogRow).order_by(AuditLogRow.id.desc()).limit(AUDIT_PAGE_SIZE + 1)
+                     action: str | None, with_details: bool = True) -> tuple[list[dict[str, Any]], bool]:
+    columns = [AuditLogRow.id, AuditLogRow.actor, AuditLogRow.action, AuditLogRow.target, AuditLogRow.created_at]
+    if with_details:
+        columns += [AuditLogRow.metadata_.label("metadata"), AuditLogRow.ip]
+    q = select(*columns).order_by(AuditLogRow.id.desc()).limit(AUDIT_PAGE_SIZE + 1)
     if before_id is not None:
         q = q.where(AuditLogRow.id < before_id)
     if actor:
@@ -553,8 +566,9 @@ async def audit_page(*, before_id: int | None, actor: str | None,
         like = action.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
         q = q.where(AuditLogRow.action.like(like, escape="\\"))
     async with get_session() as s:
-        rows = list((await s.execute(q)).scalars().all())
-    out = [{"id": r.id, "actor": r.actor, "action": r.action, "target": r.target,
-            "metadata": r.metadata_ or {}, "ip": r.ip, "created_at": r.created_at}
-           for r in rows[:AUDIT_PAGE_SIZE]]
+        rows = (await s.execute(q)).mappings().all()
+    out = [dict(r) for r in rows[:AUDIT_PAGE_SIZE]]
+    if with_details:
+        for item in out:
+            item["metadata"] = item["metadata"] or {}
     return out, len(rows) > AUDIT_PAGE_SIZE

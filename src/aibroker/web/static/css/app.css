@@ -78,6 +78,10 @@ img, svg { max-width: 100%; }
 .content { padding: 24px 28px 56px; width: 100%; max-width: 1400px; margin: 0 auto; display: grid; gap: 20px; }
 
 .tabbar { display: none; }
+/* The host supplies section navigation. Drawers and forms stay in this document. */
+[data-console] .app { grid-template-columns: minmax(0, 1fr); }
+[data-console] .rail, [data-console] .tabbar { display: none; }
+[data-console] .content { padding: 16px clamp(12px, 3vw, 28px) 28px; min-width: 0; }
 @media (max-width: 860px) {
   .app { grid-template-columns: minmax(0, 1fr); }
   .rail { display: none; }
@@ -302,6 +306,10 @@ details.adv > .adv-body { padding: 4px 14px 14px; }
 .tabs { display: flex; gap: 2px; border-bottom: 1px solid var(--line); overflow-x: auto; scrollbar-width: none; }
 .tabs a { padding: 9px 14px; color: var(--muted); font-weight: 550; border-bottom: 2px solid transparent; white-space: nowrap; margin-bottom: -1px; }
 .tabs a:hover { color: var(--text); text-decoration: none; }
+@media (max-width: 460px) {
+  [data-console] .tabs { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  [data-console] .tabs a { min-height: 42px; padding: 10px 4px; text-align: center; white-space: normal; }
+}
 .tabs a[aria-current="page"] { color: var(--accent); border-bottom-color: var(--accent); }
 
 /* ─── project cards ──────────────────────────────────────────────────── */

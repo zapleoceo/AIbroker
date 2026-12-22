@@ -1,4 +1,4 @@
-"""auth — FastAPI dependencies (require_project / require_admin / scope guards)."""
+"""auth — FastAPI dependencies (require_project / require_admin / project scopes)."""
 from __future__ import annotations
 
 import os
@@ -14,8 +14,8 @@ from aibroker.auth import (
     hash_project_key,
     require_admin,
     require_project,
-    require_scope,
 )
+from aibroker.auth_session import require_owner_session
 from aibroker.config import get_settings
 from aibroker.db import get_session
 from aibroker.db.models import ProjectRow
@@ -101,7 +101,19 @@ def test_project_ctx_has_scope():
     assert not ctx.has_scope("nonexistent")
 
 
-def test_require_scope_factory_returns_callable():
-    """require_scope("X") returns a dep factory."""
-    dep = require_scope("llm:chat")
-    assert callable(dep)
+# ─── Non-ASCII credentials are a 401, never a TypeError ─────────────────────
+# hmac.compare_digest refuses non-ASCII str, so a garbled key or cookie used to
+# surface as a 500.
+
+
+async def test_require_admin_non_ascii_key_raises_401():
+    with pytest.raises(HTTPException) as exc:
+        await require_admin(x_admin_key="ключ-é")
+    assert exc.value.status_code == 401
+
+
+async def test_owner_session_non_ascii_admin_header_raises_401():
+    req = _request({"x-admin-key": "ключ-é"})
+    with pytest.raises(HTTPException) as exc:
+        await require_owner_session(req)
+    assert exc.value.status_code == 401

@@ -36,8 +36,16 @@ from tests import dash_seed as ds
 
 # asyncio is patched module-wide, so every fake must wrap the ORIGINAL launcher.
 _REAL_EXEC = asyncio.create_subprocess_exec
-client = TestClient(app)
+client = TestClient(app, headers=ds.same_origin())
 EMAIL = "zaporozec_d@itstep.org"
+
+
+@pytest.fixture(autouse=True)
+def _claude_state(monkeypatch, tmp_path):
+    """A Claude sign-in needs a config dir: never the one of whoever runs the tests."""
+    home = tmp_path / "claude-state"
+    home.mkdir()
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(home))
 
 
 # ─── identity parsing ────────────────────────────────────────────────────────
@@ -386,6 +394,36 @@ def test_probe_codex_exits_without_answer(monkeypatch) -> None:
     assert "no account/read answer" in (ds.run(login_probe.probe("codex-sub")).detail or "")
 
 
+@pytest.mark.parametrize("account_type,repeat,expected", [
+    ("chatgpt", False, ("gpt-6.1-terra", "gpt-6.2-terra")),
+    ("chatgpt", True, None),
+    ("apiKey", False, None),
+])
+def test_probe_codex_models_reads_only_visible_paged_versioned_models(
+    monkeypatch, account_type, repeat, expected,
+) -> None:
+    script = f"""import sys, json
+for raw in sys.stdin:
+    request = json.loads(raw)
+    method = request['method']
+    if method == 'initialized': continue
+    result = {{}}
+    if method == 'account/read':
+        result['account'] = {{'type': {account_type!r}}}
+    if method == 'model/list':
+        assert {account_type!r} == 'chatgpt'
+        params = request['params']
+        assert params['includeHidden'] is False
+        data = ['gpt-6.2-terra'] if params.get('cursor') else ['gpt-6.1-terra', 'terra']
+        result['data'] = [{{'model': item, 'hidden': False}} for item in data]
+        result['data'].append({{'model': 'gpt-7.0-terra', 'hidden': True}})
+        result['nextCursor'] = 'second' if {repeat!r} or not params.get('cursor') else None
+    print(json.dumps({{'id': request['id'], 'result': result}}), flush=True)
+"""
+    _fake_exec(monkeypatch, login_probe, script)
+    assert ds.run(login_probe.probe_codex_models()) == expected
+
+
 def test_probes_time_out(monkeypatch) -> None:
     monkeypatch.setattr(login_probe, "PROBE_TIMEOUT_S", 1.0)
     _fake_exec(monkeypatch, login_probe, "import time;time.sleep(30)")
@@ -402,6 +440,9 @@ _CLAUDE_LOGIN = ("import sys\n"
                  "code = sys.stdin.readline().strip()\n"
                  "if code != 'good-code':\n"
                  "    print('Invalid code ' + code); sys.exit(1)\n"
+                 "import os, pathlib\n"
+                 "(pathlib.Path(os.environ['CLAUDE_CONFIG_DIR']) / '.credentials.json').write_text('{}')\n"
+                 "(pathlib.Path(os.environ['CLAUDE_CONFIG_DIR']) / '.claude.json').write_text('{\"oauthAccount\": {}}')\n"
                  "print('Login successful')\n")
 
 

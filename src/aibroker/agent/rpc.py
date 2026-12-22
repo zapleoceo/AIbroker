@@ -6,6 +6,7 @@ one-second polling path in charge of claiming queued jobs.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import errno
 import json
 import logging
@@ -85,12 +86,17 @@ async def _handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter,
     except (ValueError, UnicodeError, asyncio.IncompleteReadError,
             asyncio.LimitOverrunError, TimeoutError):
         response = _reply(400, {"error": "bad_request"})
+    except ConnectionError:
+        response = b""      # the client is already gone
+    # The API gives a wake call 0.25 s and hangs up: a reply nobody reads is not an error.
     try:
-        writer.write(response)
-        await writer.drain()
+        with contextlib.suppress(ConnectionError):
+            writer.write(response)
+            await writer.drain()
     finally:
         writer.close()
-        await writer.wait_closed()
+        with contextlib.suppress(ConnectionError):
+            await writer.wait_closed()
 
 
 def _log_polling_only(capability: str, path: Path) -> None:

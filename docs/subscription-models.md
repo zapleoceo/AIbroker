@@ -1,5 +1,7 @@
 # Subscription models in the universal jobs API
 
+For the project-specific sampled video route see [Video recognition](video-recognition.md).
+
 `GET /v1/models` (the Broker catalog endpoint; there is no
 `/v1/models/catalog` route) includes explicit route ids such as
 `claude-sub/claude-sonnet-5-5` and `codex-sub/gpt-6.1-sol`. Each row retains
@@ -114,6 +116,38 @@ availability from API-model catalogs. The default Codex
 route is disabled by `AGENT_SUBSCRIPTION_CODEX_ENABLED=false`. Enabling it
 requires separate approval of its sandbox profile and a live CLI canary.
 
+## Following a verified family in a queue
+
+A subscription step can set `follow_latest: true` and keep an exact
+subscription model as its fallback. `subscription_family()` recognizes Codex
+Astra, Sol, Terra and Luna and Claude Opus, Sonnet, Haiku and Fable.
+`queue_subscription_routes()` considers newer numeric versions of the same
+family from `verified_subscription_ids()`. The selected model still has to
+pass project policy, account access and the subscription billing gate before
+dispatch. If no newer pin is allowed, the existing fallback remains the step.
+A retired fallback pin still identifies the family. The route readiness check
+uses the same resolver as dispatch, so it can report a newly confirmed pin
+even when the original model is gone from the catalog.
+A started attempt consumes that step's budget. The queue uses its next step
+on failure, including quota exhaustion.
+
+An explicit project grant such as `family:codex-sub/terra` or
+`family:claude-sub/haiku` admits verified pins from that family on the
+project's existing accounts. An exact model grant keeps its existing meaning.
+Queue steps without the option and exact client requests retain their pins.
+The worker and job reads apply the same project policy.
+
+Account discovery and verification are distinct. A discovery process can use
+the [catalog for the signed-in ChatGPT account](https://developers.openai.com/siwc/token-sharing-open-source/models-and-inference)
+where supported, or collect suggestions from the Codex App Server or the
+Claude Code account picker. The [App Server catalog](https://developers.openai.com/siwc/token-sharing-open-source/codex-app-server)
+can include bundled and cached models, so it cannot verify account entitlement
+on its own. This release follows the existing verified registry. A future
+worker lifecycle can add proofs from an authorized subscription-only canary
+or an independently observed successful exact-model response on the same
+account. It must reject rerouted, unconfirmed, or API-billed runs and keep the
+previous verified model when no fresh proof is available.
+
 The implementation exposes configured candidates through `subscription_models()`, exact
 pin lookup in `subscription_model()`, and the availability check in
 `subscription_model_verified()`. For a subscription job,
@@ -209,6 +243,28 @@ Documentation drafted by the Haiku subscription subagent, Broker job `623380`:
 
 ## Subscription-first chat jobs (2026-11-26)
 
-A chat job can be answered by a subscription model even though the client asked for a normal chat capability. This happens only for a project listed in `SUBSCRIPTION_PRIMARY` ([routing.md](routing.md#subscription-first-chat-lanes-2026-11-26)). The subscription run never gets a shell (`no_shell`), because third-party chat text must not drive one. Its limits are short: wall 180 s, idle 120 s, deadline 300 s from job creation.
+A chat job can be answered by a subscription model even though the client asked for a normal chat capability. This happens only for a project listed in `SUBSCRIPTION_PRIMARY` ([routing.md](routing.md#subscription-first-chat-lanes-2026-11-26)). The subscription run never gets a shell (`no_shell`), because third-party chat text must not drive one. Its limits are short: wall 180 s, idle 120 s, deadline 300 s from job creation. Before the handoff the account must also be able to serve: the billing gate is on, the login is not reported logged out, and no quota or account-down pause is running. If not, the job stays on the API walk at once.
 
 If the subscription answers, the job finishes as a normal subscription job. If it fails (quota exhausted, 429, CLI or worker error, invalid JSON, timeout), the same job id goes back to the project's normal API walk. Subscription-first runs never wait for a quota reset; they fall back at once. The client-facing contract is in [api.md](api.md#subscription-first-projects-2026-11-26).
+
+From 2026-12-18 a listed lane may name an ordered `"models"` list (codex-sub and/or claude-sub). `choose` (`services/subscription_chain.py`) takes the first model that is routed on and verified, allowed by the project and agent policy, whose account can serve now and whose lane share has room; a model that already failed (`subscription_tried_models`) is skipped, so a failed Codex run goes to Claude before the API walk. chat:batch also has a lane-wide list, `CHAT_BATCH_SUBSCRIPTION_MODELS`, and may wait for a free lane share before the API walk. See [routing.md](routing.md#subscription-first-chat-lanes-2026-11-26).
+
+### Vera nightly analyst
+
+`GET /v1/queues/agent.office.nightly/readiness?require_subscription=true` reports configuration
+readiness for version 1 without reserving a slot or starting inference. Both `llm:chat` and
+`llm:agent` are required. Readiness needs at least one configured subscription and does not
+promise current quota or capacity.
+
+Submit with `POST /v1/jobs?queue=agent.office.nightly`, `workflow=office.nightly`,
+`labels.agent=nightly-analyst` and text messages. Omit model, key tier and tools. The
+built-in chat:smart route is fixed to `codex-sub/gpt-6.2-astra` then
+`claude-sub/claude-opus-5-5`, with up to 240 s per leg and 480 s total from job creation.
+Only Vera's already allowed owner account can run these exact models through this queue.
+The queue-specific authorization does not grant direct model pins or extend any other route.
+The worker rechecks the subscription and paid-continuation guard before launch. A skipped or
+failed final leg ends the job without a key-based API walk, including on the last retry.
+Use the normal job poll route for the outcome and route evidence.
+The `nightly_allowed` check ties `NIGHTLY_QUEUE` to `NIGHTLY_PROJECT` and the two
+`NIGHTLY_MODELS` of the immutable `NIGHTLY` version. Disabling either account's paid
+continuation verification makes the corresponding leg ineligible.

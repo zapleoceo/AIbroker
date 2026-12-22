@@ -1,12 +1,15 @@
 name: docs-check
 
-# Blocks pushes that touch src/ or infra/ but don't update /docs.
+# Checks docs for code changes outside the master release workflow.
 # Opt-out for pure refactors that don't change behavior:
 #   add "docs-not-needed" anywhere in the commit message.
 
 on:
+  # deploy.yml owns the docs gate for master pushes and PRs targeting master.
   push:
+    branches-ignore: [master]
   pull_request:
+    branches-ignore: [master]
 
 jobs:
   docs-updated:

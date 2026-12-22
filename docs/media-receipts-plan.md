@@ -13,7 +13,7 @@ API or a claim of provider-side exactly-once execution. Vivix remains disabled.
   bytes into the response; speech_service does not persist an artifact or receipt.
 - `routes/proxy.py:video_submit` accepts Idempotency-Key, but uses it only for the
   disabled Vivix branch. Gemini calls submit_job without forwarding that key.
-  In-flight payload dedup is best-effort, time-limited and not durable replay.
+  In-flight payload dedup is atomic on PostgreSQL (advisory lock on the payload hash), time-limited and not durable replay.
 - Known video job IDs can already be polled: `deep_jobs.get_job` filters by both
   job ID and project ID, and completed jobs expose stored video_base64. The gap
   is recovering a lost submit response by key, not absence of all video lookup.
@@ -25,7 +25,7 @@ API or a claim of provider-side exactly-once execution. Vivix remains disabled.
 - `video_service.run_video` and `speech_service.run_speech` rotate paid keys after
   failed attempts. Video also has dispatcher retries; job_queue stale recovery
   requeues non-agent jobs. Broker request dedup alone does not prevent these calls.
-- Ordinary Attempt errors book zero/refund and cancellation refunds. A durable
+- Ordinary Attempt errors book zero/refund (except answered Gemini image/speech replies with reported usage, which book that usage) and cancellation refunds. A durable
   media submission with an uncertain upstream outcome needs a distinct policy
   retaining its reservation. Do not silently change all existing providers.
 
@@ -67,6 +67,11 @@ reservation ID. Only the worker that wins that transition may call POST. Do not
 hold a DB transaction across network IO. Recovered `submitting` means `unknown`,
 even if the process may have died before sending: availability is sacrificed
 when a second charge cannot be ruled out. No automatic reset to prepared.
+
+Note (2026-12-13): one exception. A Gemini video create answered directly with HTTP 400,
+401, 402, 403, 404, 413, 422 or 429 is documented as unbilled. After a $0 booking the fence
+is lifted (`MediaDispatch.reopen`, phase back to `prepared`). Every other failure after the
+fence keeps the hold as described above.
 
 For video, split transport submission from polling/download. Save the returned
 provider interaction ID before continuing; `submitted` recovery performs GET
@@ -209,6 +214,10 @@ after dispatch retain unsettled reservations (`started`/`uncertain`) and do not
 book the ordinary zero-cost error/refund policy. This is deliberately conservative,
 including post-fence HTTP refusals where payment/nonacceptance is not proven.
 
+Note 2026-12-13: the rule above is for media calls. Queued speech (`/v1/speech/jobs`) releases
+its hold on the Google HTTP refusals 400, 401, 402, 403, 404, 413, 422 and 429, which Google
+does not bill; see [api.md](api.md). Other post-fence speech failures still retain the hold.
+
 `record_usage` invokes `finalize` in the same transaction as actual cost, usage ID
 and reservation settlement. Failure rolls back all of those writes. `booked`
 reuses the stored usage ID on GET recovery and verifies the returned cost/binding;
@@ -225,7 +234,7 @@ Cancellation before dispatch remains safe to cancel/refund; after dispatch it
 cannot authorize another POST or erase an unsettled hold. Known-ID polling may
 still hit normal retry limits, leaving its receipt/hold for explicit reconciliation.
 Completed artifacts retain existing job-retention behavior. Unresolved media jobs
-are excluded from purge; submission tombstones have no cascading job foreign key.
+are excluded from the in-app purge (`purge_finished_jobs`); the nightly retention script can still delete their job row (see deploy-ops.md, Retention), and the receipt and hold survive because submission tombstones have no cascading job foreign key.
 
 ### Mandatory rollout/dependency gate
 
@@ -361,10 +370,10 @@ provider receipt, the operator first confirms read-only on the provider side tha
 such video exists, then calls `POST /admin/media/jobs/{job_id}/resolve-no-submission`
 (`resolve_media_no_submission`, body `MediaNoSubmissionRequest`: `project_id`, and
 `evidence` of 3 to 200 characters). `resolve_unknown_without_submission()` accepts only
-a video job in status `error` whose media_dispatch phase is `unknown` and that has no
+a video or image job in status `error` whose media_dispatch phase is `unknown` and that has no
 `provider_id` and no usage booking. It releases the hold through the ordinary idempotent refund
 (`release_cost`), sets the error to `media outcome resolved: provider confirms no
-submission (<evidence>)` and writes the audit row `media.resolve_no_submission`. A job
+submission (<evidence>)` and writes the audit row `media.resolve_no_submission`. An image job never has a provider receipt, so its evidence is that Google did not bill the call; the billed case is `POST /admin/media/jobs/{job_id}/resolve-billed` (see api.md). Without the job row (deleted by retention), both resolvers work from the receipt and the hold alone (`job_allows_resolution`): the receipt's model says what kind of job it was, and the operator's evidence is all there is, since kept provider responses are lost with the row. A job
 with a provider receipt is refused with 409; use the reconcile route above for it.
 It also refuses with 409 and writes the audit row `media.resolve_no_submission_refused`
 when a kept provider response shows an accepted submission (a `video_id`, or a 2xx `POST`),

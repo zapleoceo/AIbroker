@@ -12,7 +12,7 @@ from collections.abc import Sequence
 from datetime import UTC, date, datetime
 from typing import Any
 
-from sqlalchemy import text
+from sqlalchemy import select, text
 from sqlalchemy.exc import OperationalError, ProgrammingError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -106,9 +106,8 @@ _INF = "999999999999"
 # 95% of a DAILY quota once a day, not once a second. With the shared layer the
 # staleness compounds up to ~2×TTL (~30s): a worker whose local TTL just
 # expired can adopt a shared verdict another worker computed almost a full TTL
-# ago, then keep it for its own TTL. Same in-process pattern as
-# cost_guard._global_cache: per uvicorn worker, no Redis dependency, worst
-# case each worker recomputes once per TTL.
+# ago, then keep it for its own TTL. In-process: per uvicorn worker, no Redis
+# dependency, worst case each worker recomputes once per TTL.
 _SATURATION_TTL_S = 15.0
 _saturated: dict[str, Any] = {"ids": frozenset(), "fetched_at": float("-inf")}
 
@@ -349,6 +348,16 @@ async def pick_and_reserve(
     if row is None:
         return None
     return _hydrate_key_row(row)  # pragma: no cover — Postgres-only pick path
+
+
+async def has_free_key(providers: Sequence[str], scope: str) -> bool:
+    """Is there a live free-tier key for `scope`? Cooling or out of quota for today still
+    counts: it can serve a later attempt."""
+    async with get_session() as s:
+        rows = await s.scalars(select(ApiKeyRow.scopes).where(
+            ApiKeyRow.provider.in_(providers), ApiKeyRow.tier == "free",
+            ApiKeyRow.is_active.is_(True), ApiKeyRow.is_alive.is_(True)))
+        return any(scope in (scopes or []) for scopes in rows)
 
 
 def _hydrate_key_row(row) -> ApiKeyRow:  # pragma: no cover — Postgres row → ORM-like

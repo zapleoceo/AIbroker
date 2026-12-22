@@ -1,12 +1,16 @@
 """routes/admin — X-Admin-Key gated CRUD."""
 from __future__ import annotations
 
+import asyncio
 import os
 
 import pytest
 from fastapi.testclient import TestClient
 
+from aibroker.auth import hash_project_key
 from aibroker.config import get_settings
+from aibroker.db import get_session
+from aibroker.db.models import ApiKeyRow, ProjectRow
 from aibroker.main import app
 
 client = TestClient(app)
@@ -16,6 +20,15 @@ ADMIN = "admin_test_key_for_ci_only"
 
 def _admin_headers():
     return {"X-Admin-Key": get_settings().ADMIN_KEY}
+
+
+def _store(row) -> None:
+    """Put a row in the test DB directly (explicit id: works on SQLite too)."""
+    async def _add() -> None:
+        async with get_session() as s:
+            s.add(row)
+
+    asyncio.run(_add())
 
 
 # ─── Auth ───────────────────────────────────────────────────────────────────
@@ -157,3 +170,113 @@ def test_create_key_rejects_unknown_provider():
     assert r.status_code == 400
     assert "unknown provider" in r.json()["detail"]
     assert "cerebras" in r.json()["detail"]
+
+
+# ─── Non-ASCII admin key ────────────────────────────────────────────────────
+
+
+def test_admin_route_non_ascii_key_is_401_not_500():
+    r = client.get("/admin/projects", headers={"X-Admin-Key": "ключ".encode()})
+    assert r.status_code == 401
+
+
+# ─── Scope and cost-cap validation (same rules as the dashboard) ────────────
+
+# Raw JSON literals: NaN / Infinity are not standard JSON, but the server's
+# parser accepts them, so the client can send them.
+BAD_CAPS = ["NaN", "Infinity", "-Infinity", "1e400", '"nan"', '"inf"', "-0.01", "-1"]
+CAP_FIELDS = ["daily_cost_cap_usd", "monthly_cost_cap_usd"]
+
+
+def _post_raw(path: str, body: str):
+    return client.post(path, headers={**_admin_headers(), "Content-Type": "application/json"},
+                       content=body)
+
+
+@pytest.mark.parametrize("field", CAP_FIELDS)
+@pytest.mark.parametrize("value", BAD_CAPS)
+def test_create_project_rejects_bad_cost_cap(field, value):
+    r = _post_raw("/admin/projects", f'{{"name": "capped", "{field}": {value}}}')
+    assert r.status_code == 422
+    assert field in r.json()["detail"]
+    assert client.get("/admin/projects", headers=_admin_headers()).json() == []
+
+
+@pytest.mark.parametrize("field", CAP_FIELDS)
+@pytest.mark.parametrize("value", BAD_CAPS)
+def test_create_key_rejects_bad_cost_cap(field, value):
+    r = _post_raw("/admin/keys",
+                  '{"provider": "cerebras", "label": "capped", '
+                  f'"token": "csk-fake-token-123", "{field}": {value}}}')
+    assert r.status_code == 422
+    assert field in r.json()["detail"]
+    assert client.get("/admin/keys", headers=_admin_headers()).json() == []
+
+
+@pytest.mark.parametrize("scope", ["llm:nope", "admin:read", "", " llm:chat"])
+def test_create_project_rejects_unknown_scope(scope):
+    r = client.post("/admin/projects", headers=_admin_headers(),
+                    json={"name": "scoped", "allowed_scopes": ["llm:chat", scope]})
+    assert r.status_code == 422
+    assert "scope" in r.json()["detail"]
+    assert client.get("/admin/projects", headers=_admin_headers()).json() == []
+
+
+@pytest.mark.parametrize("scope", ["llm:nope", "llm:agent", "llm:video:heygen"])
+def test_create_key_rejects_unknown_scope(scope):
+    """The project-only scopes are unknown to a provider key, as in the dashboard."""
+    r = client.post("/admin/keys", headers=_admin_headers(), json={
+        "provider": "cerebras", "label": "scoped", "token": "csk-fake-token-123",
+        "scopes": [scope]})
+    assert r.status_code == 422
+    assert "scope" in r.json()["detail"]
+    assert client.get("/admin/keys", headers=_admin_headers()).json() == []
+
+
+def test_rejected_upsert_leaves_stored_key_untouched():
+    _store(ApiKeyRow(id=1, provider="cerebras", label="kept", tier="free",
+                     scopes=["llm:chat"], token_encrypted="x", daily_cost_cap_usd=3.0))
+    r = client.post("/admin/keys", headers=_admin_headers(), json={
+        "provider": "cerebras", "label": "kept", "token": "csk-fake-token-123",
+        "scopes": ["llm:nope"]})
+    assert r.status_code == 422
+    stored = client.get("/admin/keys", headers=_admin_headers()).json()[0]
+    assert stored["scopes"] == ["llm:chat"]
+    assert stored["daily_cost_cap_usd"] == 3.0
+
+
+def test_upsert_accepts_zero_cap_and_known_scopes(monkeypatch):
+    async def _no_probe(*_a):
+        return None
+
+    monkeypatch.setattr("aibroker.providers.auto_discover.discover_and_store", _no_probe)
+    _store(ApiKeyRow(id=1, provider="gemini", label="ok", tier="paid",
+                     scopes=["llm:chat"], token_encrypted="x"))
+    r = client.post("/admin/keys", headers=_admin_headers(), json={
+        "provider": "gemini", "label": "ok", "token": "fake-token-123456",
+        "scopes": ["llm:speech", "llm:video"],
+        "daily_cost_cap_usd": 0, "monthly_cost_cap_usd": 12.5})
+    assert r.status_code == 200
+    assert r.json()["scopes"] == ["llm:speech", "llm:video"]
+    assert r.json()["daily_cost_cap_usd"] == 0
+
+
+def test_stored_project_with_unknown_scope_still_listed_and_authenticates():
+    """Validation applies to new writes only; old rows keep working."""
+    plain = "aib_prj_legacy_test_key"
+    _store(ProjectRow(id=1, name="legacy", project_key_hash=hash_project_key(plain),
+                      project_key_prefix=plain[:12], allowed_scopes=["admin:read"],
+                      is_active=True, notes=""))
+    listed = client.get("/admin/projects", headers=_admin_headers())
+    assert listed.status_code == 200
+    assert listed.json()[0]["allowed_scopes"] == ["admin:read"]
+    assert client.get("/v1/usage", headers={"X-Project-Key": plain}).status_code == 200
+
+
+@pytest.mark.skipif(ON_SQLITE, reason="BIGSERIAL needs Postgres")
+def test_create_project_accepts_project_only_scopes_and_zero_cap():
+    r = client.post("/admin/projects", headers=_admin_headers(), json={
+        "name": "agentic", "allowed_scopes": ["llm:agent", "llm:video:heygen"],
+        "daily_cost_cap_usd": 0})
+    assert r.status_code == 200
+    assert r.json()["daily_cost_cap_usd"] == 0

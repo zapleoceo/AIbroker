@@ -182,18 +182,280 @@ async def test_transport_opens_through_connect(monkeypatch):
     assert out == "session" and connect.await_args.kwargs["api_key"] == "k"
 
 
+# ─── local audio count (a turn whose usageMetadata never arrives) ────────
+
+
+SECOND_IN = bytes(gl.INPUT_RATE_HZ * 2)      # one second of 16-bit mono microphone
+SECOND_OUT = bytes(gl.OUTPUT_RATE_HZ * 2)    # one second of 16-bit mono answer
+
+
+def _frame(*, audio: bytes = b"", usage: tuple[int, int] | None = None,
+           meta: dict | None = None, end: str = "") -> dict:
+    """One upstream message. usage=(prompt, response) totals, or a raw `meta`;
+    end = "turnComplete" | "interrupted"."""
+    msg: dict = {}
+    content: dict = {}
+    if audio:
+        part = {"inlineData": {"data": base64.b64encode(audio).decode()}}
+        content["modelTurn"] = {"parts": [part]}
+    if end:
+        content[end] = True
+    if content:
+        msg["serverContent"] = content
+    if usage:
+        meta = {"promptTokenCount": usage[0], "responseTokenCount": usage[1]}
+    if meta:
+        msg["usageMetadata"] = meta
+    return msg
+
+
+async def _drain(session) -> None:
+    async for _ in session.events():
+        pass
+
+
+async def test_audio_without_any_usage_frame_is_still_counted():
+    session = gl.GeminiLiveSession(FakeSocket([_frame(audio=SECOND_OUT * 2)]), MODEL)
+    await session.send_audio(SECOND_IN)
+    await _drain(session)
+    usage = session.billed_usage()
+    assert (usage.audio_in, usage.audio_out) == (
+        gl.AUDIO_IN_TOKENS_PER_S, 2 * gl.AUDIO_OUT_TOKENS_PER_S)
+    assert (session.usage.tokens_in, session.usage.tokens_out) == (0, 0)   # reported: untouched
+
+
+async def test_the_unfinished_turn_is_added_to_the_reported_ones():
+    ws = FakeSocket([_frame(audio=SECOND_OUT, usage=(500, 200), end="turnComplete")])
+    session = gl.GeminiLiveSession(ws, MODEL)
+    await session.send_audio(SECOND_IN)
+    await _drain(session)
+    reported = session.billed_usage()
+    assert (reported.audio_in, reported.audio_out) == (500, 200)   # covered: nothing added
+    ws.incoming.append(_frame(audio=SECOND_OUT))                   # next turn, cut off
+    await session.send_audio(SECOND_IN)
+    await _drain(session)
+    usage = session.billed_usage()
+    assert (usage.audio_in, usage.audio_out) == (
+        500 + gl.AUDIO_IN_TOKENS_PER_S, 200 + gl.AUDIO_OUT_TOKENS_PER_S)
+
+
+async def test_the_local_count_wins_when_the_report_is_smaller():
+    session = gl.GeminiLiveSession(FakeSocket([_frame(audio=SECOND_OUT, usage=(3, 4))]), MODEL)
+    await session.send_audio(SECOND_IN)
+    await _drain(session)
+    usage = session.billed_usage()
+    assert (usage.audio_in, usage.audio_out) == (
+        gl.AUDIO_IN_TOKENS_PER_S, gl.AUDIO_OUT_TOKENS_PER_S)
+
+
+IN_S, OUT_S = gl.AUDIO_IN_TOKENS_PER_S, gl.AUDIO_OUT_TOKENS_PER_S
+# Reported numbers far above the local totals below, so the session-total floor
+# cannot hide a second counting of the same audio.
+BIG = (500, 200)
+
+
+async def _billed(*frames: dict, heard: int = 0) -> tuple[int, int]:
+    """(audio_in, audio_out) booked after `heard` seconds of microphone and then
+    `frames` from upstream."""
+    session = gl.GeminiLiveSession(FakeSocket(list(frames)), MODEL)
+    for _ in range(heard):
+        await session.send_audio(SECOND_IN)
+    await _drain(session)
+    usage = session.billed_usage()
+    return usage.audio_in, usage.audio_out
+
+
+@pytest.mark.parametrize("frames", [
+    [_frame(audio=SECOND_OUT), _frame(usage=BIG), _frame(audio=SECOND_OUT)],
+    [_frame(audio=SECOND_OUT, usage=BIG), _frame(audio=SECOND_OUT), _frame(audio=SECOND_OUT)],
+    [_frame(usage=BIG), _frame(audio=SECOND_OUT)],            # frame ahead of the audio
+], ids=["audio-frame-audio", "frame-with-first-audio", "frame-first"])
+async def test_output_after_the_frame_of_its_turn_is_not_counted_again(frames):
+    assert await _billed(*frames) == BIG
+
+
+@pytest.mark.parametrize("end", ["turnComplete", "interrupted"])
+async def test_output_of_the_next_turn_is_counted_again(end):
+    assert await _billed(
+        _frame(audio=SECOND_OUT, usage=BIG),
+        _frame(audio=SECOND_OUT, end=end),        # still the covered turn
+        _frame(audio=SECOND_OUT),                 # the next one, cut off
+    ) == (BIG[0], BIG[1] + OUT_S)
+
+
+@pytest.mark.parametrize("end", ["turnComplete", "interrupted"])
+async def test_a_frame_after_its_turn_ended_does_not_cover_the_next_turn(end):
+    assert await _billed(
+        _frame(audio=SECOND_OUT, end=end),
+        _frame(usage=BIG),                        # trails the turn it reports
+        _frame(audio=SECOND_OUT),
+    ) == (BIG[0], BIG[1] + OUT_S)
+
+
+async def test_output_after_a_frame_leaves_input_counting_alone():
+    session = gl.GeminiLiveSession(FakeSocket([_frame(audio=SECOND_OUT, usage=BIG)]), MODEL)
+    await _drain(session)
+    await session.send_audio(SECOND_IN)           # sent after the frame: not in its prompt
+    session.ws.incoming.append(_frame(audio=SECOND_OUT))
+    await _drain(session)
+    usage = session.billed_usage()
+    assert (usage.audio_in, usage.audio_out) == (BIG[0] + IN_S, BIG[1])
+
+
+TEXT_ONLY = [{"modality": "TEXT", "tokenCount": 7}]
+
+
+@pytest.mark.parametrize("meta", [
+    {"promptTokenCount": 500},
+    {"promptTokenCount": 500, "responseTokenCount": 7, "responseTokensDetails": TEXT_ONLY},
+], ids=["no-response", "response-is-text"])
+async def test_a_frame_without_output_audio_keeps_the_unreported_output(meta):
+    later = _frame(audio=SECOND_OUT)
+    assert await _billed(_frame(audio=SECOND_OUT), _frame(meta=meta), later,
+                         _frame(meta={"promptTokenCount": 1})) == (501, 2 * OUT_S)
+    assert await _billed(_frame(meta={"responseTokenCount": 200}, end="turnComplete"),
+                         _frame(audio=SECOND_OUT), _frame(meta=meta)) == (500, 200 + OUT_S)
+
+
+@pytest.mark.parametrize("meta", [
+    {"responseTokenCount": 200},
+    {"responseTokenCount": 200, "promptTokenCount": 7, "promptTokensDetails": TEXT_ONLY},
+], ids=["no-prompt", "prompt-is-text"])
+async def test_a_frame_without_input_audio_keeps_the_unreported_input(meta):
+    earlier = _frame(meta={"promptTokenCount": 500}, end="turnComplete")
+    session = gl.GeminiLiveSession(FakeSocket([earlier]), MODEL)
+    await _drain(session)
+    await session.send_audio(SECOND_IN)
+    session.ws.incoming.append(_frame(meta=meta))
+    await _drain(session)
+    usage = session.billed_usage()
+    assert (usage.audio_in, usage.audio_out) == (500 + IN_S, 200)
+
+
+@pytest.mark.parametrize("metas, booked", [
+    ([{"promptTokenCount": 500}], (500, OUT_S)),
+    ([{"responseTokenCount": 200}], (IN_S, 200)),
+    ([{"promptTokenCount": 500}, {"responseTokenCount": 200}], (500, 200)),
+], ids=["input-only", "output-only", "one-then-the-other"])
+async def test_each_direction_is_cleared_by_its_own_report(metas, booked):
+    frames = [_frame(audio=SECOND_OUT), *(_frame(meta=meta) for meta in metas)]
+    assert await _billed(*frames, heard=1) == booked
+
+
+async def test_covered_output_still_counts_in_the_session_total():
+    assert await _billed(_frame(audio=SECOND_OUT, usage=(3, 4)),
+                         _frame(audio=SECOND_OUT)) == (3, 2 * OUT_S)
+
+
+async def test_a_call_cut_by_the_time_limit_books_the_audio_heard(monkeypatch):
+    class HangingSocket(FakeSocket):
+        async def recv(self):
+            if not self.incoming:
+                await asyncio.Event().wait()
+            return await super().recv()
+
+    session = gl.GeminiLiveSession(HangingSocket([_frame(audio=SECOND_OUT)]), MODEL)
+    record = AsyncMock(return_value=91)
+    _wire(monkeypatch, picks=[_paid_key()], opener=AsyncMock(return_value=session), record=record)
+    out = await svc.run_live(project=PROJECT, req=_req(max_seconds=0.2),
+                             client=FakeCaller([SECOND_IN], hang=True))
+    heard = gl.LiveUsage(audio_in=gl.AUDIO_IN_TOKENS_PER_S, audio_out=gl.AUDIO_OUT_TOKENS_PER_S)
+    assert out.end_reason == "time_limit"
+    assert (out.tokens_in, out.tokens_out) == (heard.tokens_in, heard.tokens_out)
+    assert record.await_args.kwargs["cost_usd"] == pytest.approx(gl.live_cost(MODEL, heard))
+
+
+@pytest.mark.parametrize("error", [WebSocketDisconnect(1006), RuntimeError("closed")],
+                         ids=["disconnect", "send-after-close"])
+async def test_a_caller_gone_before_ready_ends_the_call_without_blaming_the_key(monkeypatch, error):
+    class Gone(FakeCaller):
+        async def send_event(self, event: dict) -> None:
+            raise error
+
+    ws = FakeSocket([])
+    opener = AsyncMock(return_value=gl.GeminiLiveSession(ws, MODEL))
+    record = AsyncMock(return_value=91)
+    calls = _wire(monkeypatch, picks=[_paid_key(1), _paid_key(2)], opener=opener, record=record)
+    penalize = AsyncMock(return_value="error")
+    monkeypatch.setattr("aibroker.services.attempt._penalize", penalize)
+    out = await svc.run_live(project=PROJECT, req=_req(greeting="hi"), client=Gone())
+    assert (out.end_reason, out.cost_usd, out.transcript) == ("caller_hung_up", 0.0, [])
+    assert opener.await_count == 1 and len(calls["pick"]) == 1
+    penalize.assert_not_awaited()
+    assert record.await_args.kwargs["status"] == "ok"      # the hold is settled at $0
+    assert ws.closed and ws.sent == []                     # no greeting to a dead call
+
+
+@pytest.mark.parametrize("close_fails", [False, True], ids=["closes", "close-fails"])
+async def test_an_upstream_failure_on_the_greeting_still_moves_to_the_next_key(
+        monkeypatch, close_fails):
+    class Broken(FakeSession):
+        async def send_text(self, text: str) -> None:
+            raise RuntimeError("greeting failed")
+
+    sessions = [Broken(close_fails=close_fails), Broken(close_fails=close_fails)]
+    opener = AsyncMock(side_effect=sessions)
+    _wire(monkeypatch, picks=[_paid_key(1), _paid_key(2)], opener=opener)
+    penalize = AsyncMock(return_value="error")
+    monkeypatch.setattr("aibroker.services.attempt._penalize", penalize)
+    with pytest.raises(svc.LiveFailed):
+        await svc.run_live(project=PROJECT, req=_req(greeting="hi"), client=FakeCaller())
+    assert opener.await_count == 2
+    # the key is judged on the greeting error, not on what closing did afterwards
+    assert [str(c.args[1]) for c in penalize.await_args_list] == ["greeting failed"] * 2
+    assert [session.closes for session in sessions] == [1, 1]
+
+
+async def test_a_failing_close_after_the_caller_left_still_does_not_blame_the_key(monkeypatch):
+    class Gone(FakeCaller):
+        async def send_event(self, event: dict) -> None:
+            raise WebSocketDisconnect(1006)
+
+    session = FakeSession(close_fails=True)
+    opener = AsyncMock(return_value=session)
+    calls = _wire(monkeypatch, picks=[_paid_key(1), _paid_key(2)], opener=opener)
+    penalize = AsyncMock(return_value="error")
+    monkeypatch.setattr("aibroker.services.attempt._penalize", penalize)
+    out = await svc.run_live(project=PROJECT, req=_req(greeting="hi"), client=Gone())
+    assert out.end_reason == "caller_hung_up"
+    assert opener.await_count == 1 and len(calls["pick"]) == 1
+    penalize.assert_not_awaited()
+    assert session.closes == 1 and session.texts == []
+
+
+@pytest.mark.parametrize("close_fails", [False, True], ids=["closes", "close-fails"])
+async def test_a_call_cancelled_at_ready_is_one_attempt_without_blaming_the_key(
+        monkeypatch, close_fails):
+    class Cancelled(FakeCaller):
+        async def send_event(self, event: dict) -> None:
+            raise asyncio.CancelledError
+
+    session = FakeSession(close_fails=close_fails)
+    opener = AsyncMock(return_value=session)
+    calls = _wire(monkeypatch, picks=[_paid_key(1), _paid_key(2)], opener=opener)
+    penalize = AsyncMock(return_value="error")
+    monkeypatch.setattr("aibroker.services.attempt._penalize", penalize)
+    with pytest.raises(asyncio.CancelledError):      # the cancel wins over a failing close
+        await svc.run_live(project=PROJECT, req=_req(greeting="hi"), client=Cancelled())
+    assert opener.await_count == 1 and len(calls["pick"]) == 1
+    penalize.assert_not_awaited()
+    assert session.closes == 1 and session.texts == []
+
+
 # ─── relay ──────────────────────────────────────────────────────────────
 
 
 class FakeSession:
-    def __init__(self, events=(), *, hang=False, fail=False) -> None:
+    def __init__(self, events=(), *, hang=False, fail=False, close_fails=False) -> None:
         self._events = list(events)
         self.hang = hang
         self.fail = fail
+        self.close_fails = close_fails
         self.audio: list[bytes] = []
         self.texts: list[str] = []
         self.tool_results: list[tuple[str, str]] = []
         self.closed = False
+        self.closes = 0
         self.usage = gl.LiveUsage(text_in=100, audio_in=320, audio_out=250)
         self.model_served = "gemini-3.8-live"
 
@@ -215,8 +477,14 @@ class FakeSession:
         self.tool_results.append((tool_id, result))
         return True
 
+    def billed_usage(self) -> gl.LiveUsage:
+        return self.usage
+
     async def close(self) -> None:
         self.closed = True
+        self.closes += 1
+        if self.close_fails:
+            raise OSError("close failed")
 
 
 class FakeCaller:
@@ -332,7 +600,20 @@ async def test_call_books_the_real_cost_and_returns_the_transcript(monkeypatch):
     assert (kw["capability"], kw["status"], kw["workflow"]) == ("live", "ok", "call")
     assert kw["cost_usd"] == pytest.approx(gl.live_cost(MODEL, session.usage))
     assert reserve.await_args.kwargs["estimated_cost"] == pytest.approx(
-        gl.estimate_live_cost(MODEL, 540))
+        gl.estimate_live_cost(MODEL, 540, system="Ты Марина"))
+
+
+@pytest.mark.parametrize("on", [True, False])
+async def test_the_hold_counts_instructions_and_tools_when_conservative(monkeypatch, on):
+    monkeypatch.setattr(svc.get_settings(), "CONSERVATIVE_RESERVATIONS", on)
+    reserve = AsyncMock(return_value=None)
+    _wire(monkeypatch, picks=[_paid_key()], opener=AsyncMock(return_value=FakeSession()),
+          reserve=reserve)
+    tools = [{"name": "hang_up", "description": "d" * 300, "parameters": {}}]
+    await svc.run_live(project=PROJECT, req=_req(tools=tools), client=FakeCaller(hang=True))
+    expected = (gl.estimate_live_cost(MODEL, 540, system="Ты Марина", tools=tools) if on
+                else gl.estimate_live_cost(MODEL, 540))
+    assert reserve.await_args.kwargs["estimated_cost"] == pytest.approx(expected)
 
 
 async def test_a_key_that_cannot_connect_is_skipped(monkeypatch):
@@ -346,7 +627,7 @@ async def test_a_key_that_cannot_connect_is_skipped(monkeypatch):
 async def test_every_key_failing_raises_live_failed(monkeypatch):
     _wire(monkeypatch, picks=[_paid_key(1), _paid_key(2)],
           opener=AsyncMock(side_effect=RuntimeError("boom")))
-    with pytest.raises(svc.LiveFailed, match="boom"):
+    with pytest.raises(svc.LiveFailed, match="gemini: provider_error"):
         await svc.run_live(project=PROJECT, req=_req(), client=FakeCaller())
 
 

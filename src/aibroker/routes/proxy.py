@@ -8,6 +8,7 @@ services.llm_service, shape the response. All orchestration lives in the service
 """
 from __future__ import annotations
 
+import asyncio
 import base64
 import logging
 from datetime import UTC, date, datetime
@@ -20,6 +21,7 @@ from fastapi import (
     File,
     Header,
     HTTPException,
+    Path,
     Query,
     Response,
     UploadFile,
@@ -27,7 +29,7 @@ from fastapi import (
 )
 from fastapi.encoders import jsonable_encoder
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel, Field, field_validator, model_validator
+from pydantic import BaseModel, Field, StrictBool, field_validator, model_validator
 
 from aibroker.agent.accounts import pick_account
 from aibroker.agent.auth_health import codex_auth_available
@@ -54,6 +56,7 @@ from aibroker.config import get_settings
 from aibroker.providers import catalog
 from aibroker.providers.catalog import UnknownModel
 from aibroker.providers.decisions import DecisionRequestInvalid, validate_questions
+from aibroker.providers.elevenlabs_tts import is_elevenlabs_pin, valid_elevenlabs_voice
 from aibroker.providers.gemini_tts import is_replicated_voice
 from aibroker.providers.gemini_video import VIDEO_MAX_S, VIDEO_MIN_S, VideoRequest
 from aibroker.providers.job_contract import (
@@ -66,28 +69,52 @@ from aibroker.providers.job_contract import (
     JOB_TEMPERATURE_MIN,
     subscription_prompt_problem,
     subscription_request_problem,
+    text_only_problem,
 )
 from aibroker.providers.media_inputs import media_kinds
 from aibroker.providers.provider_specs.heygen import HEYGEN_MODEL, HEYGEN_SCOPE
 from aibroker.providers.registry import reads_media
 from aibroker.providers.subscriptions import (
+    NIGHTLY_MODELS,
+    NIGHTLY_QUEUE,
     PROVIDERS,
+    VIDEO_QUEUE,
     subscription_model,
     subscription_model_verified,
     subscription_tools_accepted,
 )
-from aibroker.providers.vivix_inputs import VivixJobRequest
+from aibroker.providers.vivix import VIVIX_VIDEO_IDS
+from aibroker.providers.vivix_inputs import NamedVivixRequest, VivixJobRequest
 from aibroker.routes.jobs_control import idempotency_conflict, known_job_id
+from aibroker.routes.queue_refusal import QUEUE_ABSENT, QUEUES_OFF, QueueRefused
 from aibroker.routing import chain_for, pin_chain_for, scope_for
+from aibroker.routing.chains import TEXT_ONLY_CAPABILITIES, speech_pin_providers
 from aibroker.routing.key_tier import KeyTier, paid_lane
-from aibroker.services import job_wait, speech_jobs, transcription_jobs
+from aibroker.routing.queues import (
+    NAME_RE,
+    NIGHTLY,
+    SUBSCRIPTION_PROVIDERS,
+    QueueVersion,
+    video_queue_eligible,
+)
+from aibroker.services import (
+    job_wait,
+    route_queues,
+    speech_jobs,
+    subscription_chain,
+    transcription_jobs,
+    vivix_runtime,
+)
 from aibroker.services.deep_jobs import (
     AUDIO_FIELD,
+    PRIORITY_BATCH,
     VIDEO_MCP_WORKFLOW,
+    VIDEO_ROUTE_FIELD,
     IdempotencyConflict,
     build_request,
     get_job,
     get_jobs,
+    keyed_payload_hash,
     next_poll_after_s,
     payload_hash,
     priority_name,
@@ -107,10 +134,11 @@ from aibroker.services.llm_service import (
     run_transcribe,
 )
 from aibroker.services.project_usage import Bucket, default_range, project_usage
-from aibroker.services.request_cap import admit_request
+from aibroker.services.request_cap import RequestCapExhausted, admit_request
 from aibroker.services.speech_service import SpeechFailed, run_speech
 from aibroker.services.tool_contract import ToolDefinition, tool_model_provider, validate_choice
-from aibroker.services.video_service import VIDEO_FIELD, video_job_payload
+from aibroker.services.video_frames import video_messages
+from aibroker.services.video_service import VIDEO_FIELD, video_job_payload, video_route_meta
 from aibroker.services.vision_payload import inline_image_problem, inline_media_problem
 from aibroker.services.vivix_jobs import VivixDisabled
 from aibroker.services.vivix_jobs import submit as submit_vivix
@@ -176,6 +204,9 @@ class ChatRequest(BaseModel):
     # Codex subscription jobs only, no `tools`: the CLI runs with its command tools disabled
     # (image generation stays on), so the model cannot write files through a shell.
     no_shell: bool = False
+    # Subscription models only: keep the job on the pinned provider even when its account is
+    # out of quota (no quota failover, agent/failover.py). 400 with an API model.
+    strict_provider: bool = False
     # Key tier for this request (docs/api.md "Key tier"): "auto" keeps the free-first walk,
     # "paid" uses only paid keys from the first attempt, "free" only free keys. Ignored by
     # subscription models.
@@ -246,7 +277,18 @@ class EmbedRequest(BaseModel):
     workflow: str | None = None
 
 
+def _served_tier(value: object) -> Literal["free", "trial", "paid"] | None:
+    if value == "free":
+        return "free"
+    if value == "trial":
+        return "trial"
+    if value == "paid":
+        return "paid"
+    return None
+
+
 class EmbedResponse(BaseModel):
+    key_tier: Literal["free", "trial", "paid"] | None = None
     embeddings: list[list[float]]
     provider: str
     model: str
@@ -367,6 +409,7 @@ async def embed_endpoint(
         )
     return EmbedResponse(
         embeddings=outcome.embeddings, provider=outcome.provider, model=outcome.model,
+        key_tier=_served_tier(outcome.key_tier),
         model_served=outcome.model_served,
         tokens_in=outcome.tokens_in, cost_usd=outcome.cost_usd,
         latency_ms=outcome.latency_ms, key_label=outcome.key_label,
@@ -502,8 +545,8 @@ SPEECH_MAX_CHARS = 5000
 
 class SpeechRequest(BaseModel):
     text: str = Field(min_length=1, max_length=SPEECH_MAX_CHARS)
-    voice: str = Field("Kore", description="Gemini prebuilt voice name, e.g. Kore, Aoede, or a "
-                                            "replicated voice id of the project (voice_…).")
+    voice: str = Field("Kore", description="Gemini prebuilt or replicated voice ID. "
+                                            "Required ElevenLabs voice ID with an ElevenLabs model pin.")
     style: str | None = Field(None, max_length=300,
                               description="Delivery hint, e.g. 'warmly, calm pace'.")
     model: str | None = Field(None, description="override the lane model "
@@ -524,13 +567,17 @@ class SpeechRequest(BaseModel):
             raise ValueError("text must not be blank")
         return v
 
-    @field_validator("voice")
-    @classmethod
-    def _known_voice(_cls, v: str) -> str:
-        if v not in SPEECH_VOICES and not is_replicated_voice(v):
-            raise ValueError(f"unknown voice {v!r}; a replicated voice id (voice_…) or one of: "
+    @model_validator(mode="after")
+    def _known_voice(self) -> SpeechRequest:
+        if is_elevenlabs_pin(self.model):
+            if "voice" not in self.model_fields_set or not valid_elevenlabs_voice(self.voice):
+                raise ValueError("An ElevenLabs model requires an explicit ElevenLabs voice ID")
+            if self.style and self.style.strip():
+                raise ValueError("Speech style instructions are supported on Gemini only")
+        elif self.voice not in SPEECH_VOICES and not is_replicated_voice(self.voice):
+            raise ValueError(f"unknown voice {self.voice!r}; a replicated voice id (voice_…) or one of: "
                              f"{', '.join(sorted(SPEECH_VOICES))}")
-        return v
+        return self
 
 
 class SpeechResponse(BaseModel):
@@ -554,10 +601,9 @@ async def speech_endpoint(
     body: SpeechRequest,
     ctx: ProjectCtx = Depends(require_project),
 ) -> SpeechResponse:
-    """Text → speech, SYNCHRONOUS (a voice note renders in seconds). Gemini TTS
-    on paid keys carrying `llm:speech` only; audio comes back base64 (WAV)."""
+    """Synchronous WAV speech on paid llm:speech keys. ElevenLabs requires an explicit model pin."""
     _require_capability_scope(ctx, scope_for("speech"))
-    _validate_pin(body.model, "speech")
+    _validate_pin(body.model, "speech", speech_pin_providers())
     await admit_request(ctx.project)
     try:
         outcome = await run_speech(
@@ -567,9 +613,10 @@ async def speech_endpoint(
     except SpeechFailed as e:
         raise HTTPException(502, f"speech failed: {e}") from e
     if outcome is None:
+        provider = "elevenlabs" if is_elevenlabs_pin(body.model) else "gemini"
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail="no paid gemini key carries llm:speech",
+            detail=f"no paid {provider} key carries llm:speech",
         )
     return SpeechResponse(
         audio_base64=base64.b64encode(outcome.audio).decode(), mime_type=outcome.mime_type,
@@ -630,6 +677,11 @@ class JobEvidence(BaseModel):
         False, description="an observation was dropped or evicted at the cap of 10")
     observations_complete: bool = Field(
         True, description="false when observations_truncated: the summary may be incomplete")
+    failover: dict[str, Any] | None = Field(
+        None, description="set when the queued run moved to the other subscription provider "
+                          "because its own account was out of quota (docs/agent-runs.md "
+                          "\"Quota failover\"): from/to provider, account and model, reason, "
+                          "paused_until, at, hops")
     model_rerouted: bool | None = Field(
         None, description="false ONLY for a completed Codex app-server run (reroute notifications "
                           "are observed there and fail the run closed); null when unknown "
@@ -664,6 +716,8 @@ class DeepJobResponse(BaseModel):
     reasoning_tokens: int | None = None
     cost_usd: float | None = None
     billing_type: str | None = None
+    key_tier: Literal["free", "trial", "paid"] | None = Field(
+        None, description="Tier of the key that answered, if recorded. No inference from the request or price.")
     account_id: str | None = Field(
         None, description="subscription jobs: which login (account) served the run")
     latency_ms: int | None = None
@@ -675,6 +729,9 @@ class DeepJobResponse(BaseModel):
     tool_calls: list[dict[str, Any]] | None = None
     finish_reason: str | None = None
     refusal: str | None = None
+    route: dict[str, Any] | None = Field(
+        None, description="route queue name, version and execution result. Named video jobs "
+                          "report the route pinned at admission, with the chosen step after completion")
     files: list[dict[str, Any]] | None = None
     video_base64: str | None = Field(
         None, description="video jobs only: the finished clip (base64); `text` stays null")
@@ -753,7 +810,6 @@ async def deep_submit(
     messages = [m.model_dump() for m in body.messages]
     _require_image_access(ctx, messages, capability="chat:deep")
     _validate_pin(body.model, "chat:deep")
-    await admit_request(ctx.project)
     # submit_deep_job needs a real autoincrementing BIGSERIAL id — SQLite
     # doesn't do that for BigInteger, so this whole path is exercised only by
     # the Postgres-only test_deep_submit_creates_job_and_runs_in_background.
@@ -761,7 +817,7 @@ async def deep_submit(
         project=ctx.project,
         messages=messages,
         model=body.model, max_tokens=body.max_tokens, temperature=body.temperature,
-        workflow=body.workflow,
+        workflow=body.workflow, charge_request=True,
     )
     response.headers[REQUEST_ID_HEADER] = job_request_id(job_id)  # pragma: no cover
     return DeepSubmitResponse(  # pragma: no cover
@@ -793,6 +849,7 @@ def _job_evidence(meta: dict[str, Any], request: dict[str, Any] | None = None,
         run_status=outcome or run_status,
         observations_truncated=truncated, observations_complete=not truncated,
         model_rerouted=False if outcome == "completed" and meta.get("app_server_path") else None,
+        failover=(request or {}).get("failover"),
     )
 
 
@@ -819,9 +876,12 @@ def _job_response(row: Any, files: Any = _SYNC_FILES) -> DeepJobResponse:
     the same fail-safe reason."""
     request = getattr(row, "request", None) or {}
     meta = row.result_meta or {}
-    requested_model = (request.get("client_job") or {}).get("model") or request.get("model")
+    # A quota failover changes the route, never what the client asked for.
+    requested_model = ((request.get("failover") or {}).get("original_model")
+                       or (request.get("client_job") or {}).get("model") or request.get("model"))
     # Subscription runs only: the account is chosen at creation and never changes.
     account_id = request.get("account_id") if request.get("client_job") else None
+    named_video_route = video_route_meta(request.get(VIDEO_ROUTE_FIELD))
     now = datetime.now(UTC).replace(tzinfo=None)
     queued_ms, run_ms = job_timing(getattr(row, "created_at", None), meta.get("first_started_at"),
                                    getattr(row, "started_at", None),
@@ -836,12 +896,12 @@ def _job_response(row: Any, files: Any = _SYNC_FILES) -> DeepJobResponse:
         return DeepJobResponse(job_id=row.id, status="error", error=row.error_message,
                                requested_model=requested_model, account_id=account_id,
                                evidence=_job_evidence(row.result_meta or {}, request, "failed"),
-                               **tags)
+                               route=meta.get("route") or named_video_route, **tags)
     if row.status == "cancelled":
         return DeepJobResponse(job_id=row.id, status="cancelled",
                                requested_model=requested_model, account_id=account_id,
                                evidence=_job_evidence(row.result_meta or {}, request, "cancelled"),
-                               **tags)
+                               route=named_video_route, **tags)
     if row.status != "done":
         pending_tool = (row.result_meta or {}).get("client_tool") or {}
         call = None
@@ -853,7 +913,7 @@ def _job_response(row: Any, files: Any = _SYNC_FILES) -> DeepJobResponse:
                                           meta.get("pending_reason"), call is not None, now)
         return DeepJobResponse(
             job_id=row.id, status="pending", pending_reason=reason, retry_at=retry_at,
-            requested_model=requested_model, account_id=account_id,
+            requested_model=requested_model, account_id=account_id, route=named_video_route,
             evidence=_job_evidence(row.result_meta or {}, request, str(row.status)),
             cancel_requested=True if getattr(row, "cancel_requested", False) else None, **tags,
             poll_after_s=next_poll_after_s(row.created_at) if call is None else None,
@@ -880,11 +940,13 @@ def _job_response(row: Any, files: Any = _SYNC_FILES) -> DeepJobResponse:
         reasoning_tokens=meta.get("reasoning_tokens"),
         cost_usd=meta.get("cost_usd"), latency_ms=meta.get("latency_ms"),
         billing_type=meta.get("billing_type"),
+        key_tier=(None if meta.get("provider") in ("codex-sub", "claude-sub")
+                  or meta.get("billing_type") == "subscription" else _served_tier(meta.get("key_tier"))),
         key_label=meta.get("key_label"), request_id=meta.get("request_id"),
         vision_type=meta.get("vision_type"),
         vision_format=meta.get("vision_format"),
         tool_calls=meta.get("tool_calls"), finish_reason=meta.get("finish_reason"),
-        refusal=meta.get("refusal"),
+        refusal=meta.get("refusal"), route=meta.get("route") or named_video_route,
         files=live_files(meta.get("files")) if files is _SYNC_FILES else files,
         **tags,
     )
@@ -897,6 +959,28 @@ def _require_agent_read_access(ctx: ProjectCtx, row: Any) -> None:
     # Speech audio and receipt status are only served by the scoped no-store routes.
     if row.capability == "speech":
         raise HTTPException(404, "job not found")
+    request = row.request or {}
+    client = request.get("client_job") or {}
+    if request.get("queue") == NIGHTLY_QUEUE or (client.get("route") or {}).get("queue") == NIGHTLY_QUEUE:
+        if (ctx.project.id != NIGHTLY.owner_project_id or not ctx.has_scope(AGENT_SCOPE)
+                or not ctx.has_scope("llm:chat") or not project_allowed(ctx.project.id)):
+            raise HTTPException(403, "nightly route not available")
+        if row.capability.startswith("agent:"):
+            violation = policy_violation(ctx.project.id, request.get("model"), request.get("account_id", ""),
+                                         row.capability, queue=NIGHTLY_QUEUE)
+            if violation:
+                raise AgentPolicyViolation(violation)
+        return
+    if request.get("queue") == VIDEO_QUEUE or client.get("confirm_video_model") is True:
+        if (not ctx.has_scope(AGENT_SCOPE) or not ctx.has_scope("llm:vision")
+                or subscription_chain.video_problem(ctx.project)):
+            raise HTTPException(403, "video.recognize is not available to this project")
+        if client.get("confirm_video_model") is True:
+            problem = policy_violation(ctx.project.id, request.get("model"),
+                                       request.get("account_id", ""), row.capability, queue=VIDEO_QUEUE)
+            if problem:
+                raise AgentPolicyViolation(problem)
+        return
     if not row.capability.startswith("agent:"):
         return
     if not ctx.has_scope(AGENT_SCOPE):
@@ -940,9 +1024,10 @@ class JobSubmitResponse(BaseModel):
     labels: dict[str, str] | None = None
 
 
-def _client_request(body: ChatRequest) -> dict[str, Any]:
+def _client_request(body: ChatRequest, queue: str | None = None) -> dict[str, Any]:
     """The client payload as the plain path stores it (== the plain payload_hash input). Subscription
-    jobs hash THIS too for an Idempotency-Key, so the broker-picked account never causes a 409."""
+    jobs hash THIS too, with or without an Idempotency-Key: the broker-picked account must neither
+    cause a 409 nor let one request run twice past the in-flight dedup."""
     return build_request(
         messages=[m.model_dump(exclude_unset=True) for m in body.messages], model=body.model,
         max_tokens=body.max_tokens, temperature=body.temperature,
@@ -952,8 +1037,11 @@ def _client_request(body: ChatRequest) -> dict[str, Any]:
                 # only when set, so payload hashes of older clients do not change
                 **({"terminal_tools": body.terminal_tools} if body.terminal_tools else {})}
                if body.tools else {}) | ({"no_shell": True} if body.no_shell else {})
+        | ({"strict_provider": True} if body.strict_provider else {})
         # only when not "auto", so payload hashes of existing clients do not change
-        | ({"key_tier": body.key_tier} if body.key_tier != "auto" else {}))
+        | ({"key_tier": body.key_tier} if body.key_tier != "auto" else {})
+        # only for `?queue=` jobs, so payload hashes of capability jobs do not change
+        | ({"queue": queue} if queue else {}))
 
 
 async def _replay(ctx: ProjectCtx, job_id: int) -> JSONResponse:
@@ -1088,6 +1176,80 @@ async def speech_job_result(job_id: int, ctx: ProjectCtx = Depends(require_proje
     })
 
 
+async def _queue_capability(name: str, capability: str | None, model: str | None) -> str:
+    """The lane of route queue `name` for a `?queue=` submit; HTTP errors for a switched-off
+    feature, an unknown queue, a conflicting `capability` or a model pin."""
+    if not get_settings().ROUTE_QUEUES_ENABLED:
+        raise QueueRefused(503, "route queues are switched off", QUEUES_OFF)
+    version = await route_queues.resolve(name)
+    if version is None:
+        raise QueueRefused(404, f"unknown route queue {name!r}", QUEUE_ABSENT)
+    if name == NIGHTLY_QUEUE and version != NIGHTLY:
+        raise HTTPException(503, "nightly route changed")
+    if capability is not None and capability != version.capability:
+        raise HTTPException(400, f"queue {name!r} serves {version.capability}, "
+                                 f"not capability={capability}")
+    if version.capability == "video":
+        raise HTTPException(400, "Use POST /v1/video/jobs?queue=... for a video queue")
+    if model:
+        raise HTTPException(400, "model and queue are exclusive: the queue chooses the models")
+    return version.capability
+
+
+class QueueReadiness(BaseModel):
+    ready: bool = False
+    reason: str
+    queue: str
+    version: int | None = None
+
+
+@router.get("/queues/{name}/readiness")
+async def queue_readiness(
+    name: Annotated[str, Path(pattern=NAME_RE.pattern)],
+    require_subscription: bool = False,
+    ctx: ProjectCtx = Depends(require_project),
+) -> QueueReadiness:
+    """Read the current queue and project policy without starting jobs or provider calls."""
+    if not get_settings().ROUTE_QUEUES_ENABLED:
+        return QueueReadiness(queue=name, reason="queues_off")
+    try:
+        queue = await route_queues.resolve(name, fresh=True)
+    except route_queues.QueueUnavailable as e:
+        raise HTTPException(503, "Could not read route queue") from e
+    if queue is None or ((queue.capability == "video" or name == VIDEO_QUEUE)
+                         and queue.owner_project_id not in (None, ctx.project.id)):
+        return QueueReadiness(queue=name, reason="queue_inactive")
+    _require_capability_scope(ctx, scope_for(queue.capability))  # type: ignore[arg-type]
+    if (queue.capability == "video" and all(s.provider == "vivix" for s in queue.steps)
+            and vivix_runtime.get_runtime() is None):
+        return QueueReadiness(queue=name, version=queue.version, reason="vivix_disabled")
+    if name == NIGHTLY_QUEUE:
+        ready = (queue == NIGHTLY and ctx.has_scope(AGENT_SCOPE)
+                 and any(subscription_chain.nightly_allowed(ctx.project, model) for model in NIGHTLY_MODELS))
+        return QueueReadiness(queue=name, version=queue.version, ready=ready,
+                              reason="ready" if ready else "subscription_not_configured")
+    if name == VIDEO_QUEUE:
+        problem = (subscription_chain.video_problem(ctx.project) if ctx.has_scope(AGENT_SCOPE)
+                   else "subscription_project_not_allowed")
+        return QueueReadiness(queue=name, version=queue.version, reason=problem or "ready",
+                              ready=not problem)
+    steps = [step for step in queue.steps if step.provider in SUBSCRIPTION_PROVIDERS]
+    # The readiness gate and the worker must resolve opt-in family pins the same way.
+    proofs = await subscription_chain.queue_model_proofs(ctx.project, steps)
+    models, _ = subscription_chain.queue_subscription_routes(ctx.project, steps, frozenset(), proofs)
+    result = QueueReadiness(queue=name, version=queue.version, reason="ready")
+    if require_subscription and not models:
+        result.reason = "subscription_required"
+    elif models and (not ctx.has_scope(AGENT_SCOPE) or not project_allowed(ctx.project.id)):
+        result.reason = "subscription_project_not_allowed"
+    elif models and not any(subscription_chain.route_configured(ctx.project, model, proofs.get(model, frozenset()))
+                            for model in models):
+        result.reason = "subscription_not_configured"
+    else:
+        result.ready = True
+    return result
+
+
 @router.post("/jobs", response_model=JobSubmitResponse, status_code=status.HTTP_202_ACCEPTED,
              responses={200: {"model": DeepJobResponse,
                               "description": "Idempotent-Replay: same Idempotency-Key + payload"},
@@ -1095,7 +1257,8 @@ async def speech_job_result(job_id: int, ctx: ProjectCtx = Depends(require_proje
 async def jobs_submit(
     body: ChatRequest,
     response: Response,
-    capability: str = Query("chat:fast"),
+    capability: str | None = Query(None, description="chat lane; default chat:fast"),
+    queue: str | None = Query(None, description="route queue name (replaces `capability`)"),
     idempotency_key: Annotated[str | None, Header(
         description="<=128 chars [A-Za-z0-9._:-]; same key + payload returns the same job")] = None,
     x_trace_id: Annotated[str | None, Header(description="alternative to body `trace_id`")] = None,
@@ -1103,7 +1266,29 @@ async def jobs_submit(
 ) -> JobSubmitResponse | JSONResponse:
     """Submit any chat `capability` as an async job. Returns a job_id
     immediately — poll GET /v1/jobs/{job_id}. Takes the same body shape as the
-    removed sync chat (incl. response_format), but never holds the connection."""
+    removed sync chat (incl. response_format), but never holds the connection.
+    `queue=<name>` runs the job on a route queue (routing/queues.py) instead: the queue fixes
+    the lane and the models, so `model` is refused and `capability`, if given, must match."""
+    # A direct call (tests, internal callers) gets the Query() defaults themselves, not None.
+    queue = queue if isinstance(queue, str) else None
+    capability = capability if isinstance(capability, str) else None
+    if queue is not None:
+        capability = await _queue_capability(queue, capability, body.model)
+        if queue == NIGHTLY_QUEUE:
+            if not ctx.has_scope(AGENT_SCOPE) or not any(
+                    subscription_chain.nightly_allowed(ctx.project, model) for model in NIGHTLY_MODELS):
+                raise HTTPException(403, "nightly subscription not available")
+            if (body.key_tier != "auto" or body.tools or body.tool_choice or body.terminal_tools
+                    or body.workflow != "office.nightly" or (body.labels or {}).get("agent") != "nightly-analyst"
+                    or any(m.tool_calls or m.tool_call_id or not isinstance(m.content, str) for m in body.messages)):
+                raise HTTPException(400, "nightly-analyst expects office.nightly text without tools or key tier")
+        if queue == VIDEO_QUEUE:
+            if not ctx.has_scope(AGENT_SCOPE) or subscription_chain.video_problem(ctx.project):
+                raise HTTPException(403, "video.recognize is not available to this project")
+            if (body.key_tier == "paid" or body.tools or body.tool_choice or body.terminal_tools
+                    or body.response_format or any(m.tool_calls or m.tool_call_id for m in body.messages)):
+                raise HTTPException(400, "video.recognize accepts only a video and optional text")
+    capability = capability or "chat:fast"
     if capability not in _JOB_CAPABILITIES:
         raise HTTPException(
             400,
@@ -1118,12 +1303,18 @@ async def jobs_submit(
             check_token(idempotency_key, "Idempotency-Key")
     except ValueError as exc:
         raise HTTPException(422, str(exc)) from exc
-    client_hash = (payload_hash(ctx.project.id, capability, _client_request(body))
-                   if idempotency_key else None)
     priority = resolve_priority(body.priority, body.labels)
     subscription = subscription_model(body.model)
+    if capability in TEXT_ONLY_CAPABILITIES:
+        if problem := text_only_problem(body, subscription is not None):
+            raise HTTPException(400, problem)
+        priority = PRIORITY_BATCH     # mass analytics never jumps interactive work
+    client_hash = (payload_hash(ctx.project.id, capability, _client_request(body, queue))
+                   if idempotency_key or subscription else None)
     if body.no_shell and subscription is None:
         raise HTTPException(400, "unsupported_for_subscription_model: no_shell")
+    if body.strict_provider and subscription is None:
+        raise HTTPException(400, "unsupported_for_api_model: strict_provider")
     # Subscription jobs validate their own attachments in subscription_messages.
     _require_image_access(ctx, [m.model_dump(exclude_unset=True) for m in body.messages],
                           check_decode=subscription is None, capability=capability)
@@ -1168,7 +1359,6 @@ async def jobs_submit(
         prompt = prompt_for_messages(messages, body.response_format)
         if problem := subscription_prompt_problem(prompt):
             raise HTTPException(400, problem)
-        await admit_request(ctx.project)
         try:
             job_id, created = await create_run(
                 project=ctx.project, capability=PROVIDERS[subscription.provider], prompt=prompt,
@@ -1181,10 +1371,19 @@ async def jobs_submit(
                             "tools": [t.model_dump(exclude_none=True) for t in body.tools or []],
                             "tool_choice": body.tool_choice,
                             "terminal_tools": body.terminal_tools or [],
-                            **({"no_shell": True} if body.no_shell else {})},
+                            # the CLI ignores it; kept for a later move to an API lane
+                            "temperature": body.temperature,
+                            **({"key_tier": body.key_tier} if body.key_tier != "auto" else {}),
+                            **({"no_shell": True} if body.no_shell else {}),
+                            **({"strict_provider": True} if body.strict_provider else {})},
                 job_idempotency_key=idempotency_key, job_payload_hash=client_hash,
-                trace_id=trace_id, labels=body.labels, priority=priority,
+                trace_id=trace_id, labels=body.labels, priority=priority, charge_request=True,
             )
+        except RequestCapExhausted:
+            # a concurrent submit of this key may have taken the last unit: its run is the answer
+            if (known := await known_job_id(ctx.project.id, idempotency_key, client_hash)) is None:
+                raise
+            return await _replay(ctx, known)
         except RunRejected as exc:
             raise HTTPException(400, str(exc)) from exc
         except IdempotencyConflict as exc:   # lost the key race to a different payload
@@ -1203,7 +1402,17 @@ async def jobs_submit(
         raise HTTPException(400, problem)
     messages = [m.model_dump(exclude_unset=True) for m in body.messages]
     _validate_media_pin(body.model, capability, messages)
-    await admit_request(ctx.project)
+    video_extra = {}
+    if queue == VIDEO_QUEUE:
+        try:
+            messages = await asyncio.to_thread(video_messages, messages)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        except OSError as exc:
+            raise HTTPException(503, "video decoder unavailable") from exc
+        # Idempotency still identifies the original request. Only the sampled
+        # representation goes to the job row, shared by both providers.
+        video_extra["idempotency_payload"] = _client_request(body, queue)
     try:
         outcome = await submit_job_ex(
             project=ctx.project, capability=capability,
@@ -1213,9 +1422,10 @@ async def jobs_submit(
             extra=(({"tools": [t.model_dump(exclude_none=True) for t in body.tools],
                      "tool_choice": body.tool_choice} if body.tools else {})
                    # only when not "auto": the payload hash of existing clients is unchanged
-                   | ({"key_tier": body.key_tier} if body.key_tier != "auto" else {})) or None,
+                   | ({"key_tier": body.key_tier} if body.key_tier != "auto" else {})
+                   | ({"queue": queue} if queue else {})) or None,
             trace_id=trace_id, labels=body.labels, idempotency_key=idempotency_key,
-            priority=priority,
+            priority=priority, charge_request=True, **video_extra,
         )
     except IdempotencyConflict as exc:   # lost the key race to a different payload
         raise idempotency_conflict(exc) from exc
@@ -1349,11 +1559,10 @@ async def _submit_transcription(
     extra = {AUDIO_FIELD: base64.b64encode(audio).decode(), "filename": file.filename or "audio.ogg",
              **({"key_tier": key_tier} if key_tier != "auto" else {})}
     if key is None:  # preserve existing unkeyed admission, deduplication, and generic poll URL
-        await admit_request(ctx.project)
         job_id = await submit_job(
             project=ctx.project, capability="transcription",
             messages=[], model=None, max_tokens=0, temperature=0.0,
-            response_format=None, workflow=workflow, extra=extra,
+            response_format=None, workflow=workflow, extra=extra, charge_request=True,
         )
         poll_url = f"/v1/jobs/{job_id}"
     else:
@@ -1402,6 +1611,8 @@ class VideoJobRequest(BaseModel):
     workflow: str | None = None
     # docs/api.md "Key tier": video runs on paid keys only, so "free" is rejected.
     key_tier: KeyTier = "auto"
+    confirm_paid_generation: StrictBool | None = Field(
+        None, description="Required true for a new paid clip on a named video queue")
 
     @field_validator("key_tier")
     @classmethod
@@ -1432,19 +1643,40 @@ class VideoJobRequest(BaseModel):
 @router.post("/video/jobs", response_model=JobSubmitResponse,
              status_code=status.HTTP_202_ACCEPTED)
 async def video_submit(
-    body: VideoJobRequest | VivixJobRequest,
+    body: VideoJobRequest | VivixJobRequest | NamedVivixRequest,
     response: Response,
     ctx: ProjectCtx = Depends(require_project),
     idempotency_key: str | None = Header(None, alias="Idempotency-Key"),
+    queue: Annotated[str | None, Query(pattern=NAME_RE.pattern)] = None,
 ) -> JobSubmitResponse:
     """Prompt (+ optional reference image) → short video clip, ASYNC ONLY: returns a
     job_id at once, poll GET /v1/jobs/{id}; a finished job carries `video_base64`.
 
     Gemini Omni Flash on paid keys carrying `llm:video`. A generation takes tens of
     seconds to minutes, so there is no synchronous variant. A refused prompt ends
-    the job in `error` without retries; each finished clip is billed."""
+    the job in `error` without retries; each finished clip is billed.
+    A named video queue pins its model and version at admission. Confirm each new
+    paid clip explicitly using confirm_paid_generation and an Idempotency-Key."""
     _require_capability_scope(ctx, scope_for("video"))
+    if isinstance(body, NamedVivixRequest):
+        if not queue or body.confirm_paid_generation is not True or body.workflow == VIDEO_MCP_WORKFLOW:
+            raise HTTPException(422, "A named Vivix job requires a queue and explicit paid confirmation")
+        if not idempotency_key:
+            raise HTTPException(400, "Vivix requires Idempotency-Key")
+        _validate_video_key(idempotency_key)
+        client_payload = {"queue": queue, **body.model_dump()}
+        digest = keyed_payload_hash(ctx.project.id, "video", client_payload)
+        job_id = await known_job_id(ctx.project.id, idempotency_key, digest)
+        if job_id is not None:
+            response.headers["Idempotent-Replay"] = "true"
+        else:
+            version = await _named_video_version(ctx, queue)
+            job_id = await _named_vivix(ctx, body, version, idempotency_key, client_payload)
+        response.headers[REQUEST_ID_HEADER] = job_request_id(job_id)
+        return JobSubmitResponse(job_id=job_id, poll_url=f"/v1/jobs/{job_id}", poll_after_s=10)
     if isinstance(body, VivixJobRequest):
+        if queue is not None:
+            raise HTTPException(400, "The named video queue chooses the Vivix model")
         if not idempotency_key:
             raise HTTPException(400, "Vivix requires Idempotency-Key")
         try:
@@ -1460,7 +1692,8 @@ async def video_submit(
         return JobSubmitResponse(job_id=job_id, poll_url=f"/v1/jobs/{job_id}", poll_after_s=10)
     if body.workflow == VIDEO_MCP_WORKFLOW:
         raise HTTPException(400, "Workflow reserved for video MCP")
-    job_id = await submit_video_clip(body, ctx, idempotency_key, response)
+    job_id = (await _submit_named_video(body, ctx, queue, idempotency_key, response)
+              if queue is not None else await submit_video_clip(body, ctx, idempotency_key, response))
     response.headers[REQUEST_ID_HEADER] = job_request_id(job_id)
     return JobSubmitResponse(job_id=job_id, poll_url=f"/v1/jobs/{job_id}", poll_after_s=10)
 
@@ -1478,41 +1711,122 @@ async def submit_video_clip(body: VideoJobRequest, ctx: ProjectCtx, idempotency_
         if body.duration_s < 5 or body.resolution not in (None, "480p", "768p"):
             raise HTTPException(422, "HeyGen video requires 5–15 seconds and 480p/768p")
         model = model or HEYGEN_MODEL
-    elif body.resolution not in (None, "360p", "720p") or body.aspect_ratio == "1:1":
-        raise HTTPException(422, "Gemini video requires 360p/720p and 9:16 or 16:9")
     _validate_pin(model, "video", [body.provider])
+    payload = video_job_payload(_video_request(body))
+    if idempotency_key is not None:
+        _validate_video_key(idempotency_key)
+        return await _enqueue_keyed_video(ctx, payload, model, body.workflow, idempotency_key, response)
+    return await submit_job(
+        project=ctx.project, capability="video", messages=[], model=model,
+        max_tokens=0, temperature=0.0, response_format=None, workflow=body.workflow,
+        extra={VIDEO_FIELD: payload}, charge_request=True,
+    )
+
+
+def _video_request(body: VideoJobRequest) -> VideoRequest:
+    if body.provider == "gemini" and (
+            body.resolution not in (None, "360p", "720p") or body.aspect_ratio == "1:1"):
+        raise HTTPException(422, "Gemini video requires 360p/720p and 9:16 or 16:9")
     try:
         image = body.reference_image()
     except ValueError as e:
-        raise HTTPException(status.HTTP_400_BAD_REQUEST, str(e)) from e
-    request = VideoRequest(
+        raise HTTPException(400, str(e)) from e
+    return VideoRequest(
         prompt=body.prompt, duration_s=body.duration_s, aspect_ratio=body.aspect_ratio,
         resolution=body.resolution or ("768p" if body.provider == "heygen" else "720p"),
         image=image, image_mime=body.image_mime if image else None, provider=body.provider)
-    if idempotency_key is not None:
+
+
+def _validate_video_key(key: str) -> None:
+    try:
+        check_token(key, "Idempotency-Key")
+    except ValueError as exc:
+        raise HTTPException(400, "Invalid Idempotency-Key") from exc
+
+
+async def _submit_named_video(
+    body: VideoJobRequest, ctx: ProjectCtx, name: str, key: str | None, response: Response,
+) -> int:
+    if body.confirm_paid_generation is not True:
+        raise HTTPException(422, "confirm_paid_generation must be true for each named video request")
+    if not key:
+        raise HTTPException(400, "Named video queues require Idempotency-Key")
+    _validate_video_key(key)
+    if body.model is not None or body.provider != "gemini":
+        raise HTTPException(400, "The named video queue chooses the model and provider")
+    payload = video_job_payload(_video_request(body))
+    # Internal queue activation must not change the identity of a client retry.
+    client_payload = {VIDEO_FIELD: payload, "queue": name, "workflow": body.workflow}
+    phash = keyed_payload_hash(ctx.project.id, "video", client_payload)
+    if (known := await known_job_id(ctx.project.id, key, phash)) is not None:
+        response.headers["Idempotent-Replay"] = "true"
+        return known
+    version = await _named_video_version(ctx, name)
+    step = next((s for s in version.steps if s.provider == "gemini"), None)
+    if step is None:
+        raise HTTPException(422, "No compatible Gemini prompt step; Vivix requires provider and typed inputs")
+    snapshot = {"queue": name, "version": version.version, "timeout_ms": step.timeout_ms}
+    return await _enqueue_keyed_video(ctx, payload, step.model, body.workflow, key, response,
+                                      snapshot=snapshot, client_payload=client_payload)
+
+
+async def _named_video_version(ctx: ProjectCtx, name: str) -> QueueVersion:
+    if not get_settings().ROUTE_QUEUES_ENABLED:
+        raise QueueRefused(503, "route queues are switched off", QUEUES_OFF)
+    try:
+        version = await route_queues.resolve(name, fresh=True)
+    except route_queues.QueueUnavailable as exc:
+        raise HTTPException(503, "Could not read route queue") from exc
+    if version is None or version.owner_project_id not in (None, ctx.project.id):
+        raise QueueRefused(404, f"unknown route queue {name!r}", QUEUE_ABSENT)
+    if version.capability != "video":
+        raise HTTPException(400, f"queue {name!r} does not serve video")
+    return version
+
+
+async def _named_vivix(ctx: ProjectCtx, body: NamedVivixRequest, version: QueueVersion,
+                       key: str, client_payload: dict[str, Any]) -> int:
+    # Compatibility is established without network activity. From authorization onwards the
+    # selected model is final, even when the provider's outcome is unknown.
+    for step in version.steps:
+        if step.provider != "vivix" or not step.model:
+            continue
         try:
-            check_token(idempotency_key, "Idempotency-Key")
-        except ValueError as exc:
-            raise HTTPException(400, "Invalid Idempotency-Key") from exc
+            request = VivixJobRequest(provider="vivix", model=step.model.split("/", 1)[1],
+                                      inputs=body.inputs, workflow=body.workflow)
+        except ValueError:
+            continue
+        snapshot = {"queue": version.name, "version": version.version, "timeout_ms": step.timeout_ms}
         try:
-            outcome = await submit_job_ex(
-                project=ctx.project, capability="video", messages=[], model=model,
-                max_tokens=0, temperature=0.0, response_format=None, workflow=body.workflow,
-                extra={VIDEO_FIELD: video_job_payload(request)},
-                idempotency_key=idempotency_key, keyed_admission=True,
-            )
+            return await submit_vivix(ctx.project, request, key, snapshot=snapshot, client_payload=client_payload)
+        except VivixDisabled as exc:
+            raise HTTPException(503, str(exc)) from exc
         except IdempotencyConflict as exc:
-            raise idempotency_conflict(exc) from exc
-        if outcome.replayed and response is not None:
-            response.headers["Idempotent-Replay"] = "true"
-        return outcome.job_id
-    await admit_request(ctx.project)
-    return await submit_job(
-        project=ctx.project, capability="video",
-        messages=[], model=body.model, max_tokens=0, temperature=0.0,
-        response_format=None, workflow=body.workflow,
-        extra={VIDEO_FIELD: video_job_payload(request)},
-    )
+            raise HTTPException(409, "Idempotency-Key conflict") from exc
+        except ValueError as exc:
+            raise HTTPException(400, "Vivix admission refused") from exc
+    raise HTTPException(422, "No compatible Vivix step for these inputs")
+
+
+async def _enqueue_keyed_video(
+    ctx: ProjectCtx, payload: dict[str, Any], model: str | None, workflow: str | None,
+    key: str, response: Response | None, *, snapshot: dict[str, Any] | None = None,
+    client_payload: dict[str, Any] | None = None,
+) -> int:
+    extra = {VIDEO_FIELD: payload}
+    if snapshot is not None:
+        extra[VIDEO_ROUTE_FIELD] = snapshot
+    try:
+        outcome = await submit_job_ex(
+            project=ctx.project, capability="video", messages=[], model=model,
+            max_tokens=0, temperature=0.0, response_format=None, workflow=workflow, extra=extra,
+            idempotency_key=key, keyed_admission=True, idempotency_payload=client_payload,
+        )
+    except IdempotencyConflict as exc:
+        raise idempotency_conflict(exc) from exc
+    if outcome.replayed and response is not None:
+        response.headers["Idempotent-Replay"] = "true"
+    return outcome.job_id
 
 
 def _too_many_waiters() -> HTTPException:
@@ -1558,11 +1872,16 @@ class JobsWaitRequest(BaseModel):
 class JobsWaitResponse(BaseModel):
     done: list[DeepJobResponse] = Field(
         description="terminal jobs (done | error | cancelled), each exactly as GET /v1/jobs/{id}")
-    pending: list[int] = Field(description="the caller's jobs that are not terminal yet")
+    pending: list[int] = Field(
+        description="the caller's jobs not delivered in `done`: not terminal yet, or `deferred`")
     unknown: list[str] = Field(
         default_factory=list,
         description="ids that are not this project's pollable jobs (foreign, pruned, typed "
                     "speech / keyed transcription, malformed); never retried by the broker")
+    deferred: list[int] = Field(
+        default_factory=list,
+        description="finished jobs (also listed in `pending`) whose results did not fit this "
+                    "response: wait for them again or GET /v1/jobs/{id}")
 
 
 def _job_id_of(raw: int | str) -> int | None:
@@ -1577,7 +1896,8 @@ def _job_id_of(raw: int | str) -> int | None:
 async def jobs_wait(body: JobsWaitRequest, ctx: ProjectCtx = Depends(require_project)
                     ) -> JobsWaitResponse:
     """Batch long poll: returns as soon as ANY listed job of the caller's project is
-    terminal (all terminal ones are returned), or after `wait` s with done=[]."""
+    terminal (all terminal ones are returned, up to the response size budget; the rest are
+    `deferred`), or after `wait` s with done=[]."""
     ids: list[int] = []
     unknown: list[str] = []
     for raw in body.ids:
@@ -1586,7 +1906,7 @@ async def jobs_wait(body: JobsWaitRequest, ctx: ProjectCtx = Depends(require_pro
             unknown.append(str(raw))
         elif job_id not in ids:
             ids.append(job_id)
-    rows = await get_jobs(ids, ctx.project.id, generic=True)
+    rows = await get_jobs(ids, ctx.project.id, generic=True, results=False)
     visible: dict[int, Any] = {}
     for job_id in ids:
         row = rows.get(job_id)
@@ -1602,13 +1922,14 @@ async def jobs_wait(body: JobsWaitRequest, ctx: ProjectCtx = Depends(require_pro
     pending = [i for i, r in visible.items() if r.status not in job_wait.TERMINAL_STATUSES]
     if body.wait > 0 and pending and len(pending) == len(visible):
         await _long_wait(ctx, pending, body.wait)
-        visible.update(await get_jobs(pending, ctx.project.id, generic=True))
-    done = [_job_response(r, await _row_files(r)) for r in visible.values()
-            if r.status in job_wait.TERMINAL_STATUSES]
+        visible.update(await get_jobs(pending, ctx.project.id, generic=True, results=False))
+    finished = [i for i, r in visible.items() if r.status in job_wait.TERMINAL_STATUSES]
+    deferred = await job_wait.over_budget(finished)
+    full = await get_jobs([i for i in finished if i not in deferred], ctx.project.id, generic=True)
+    done = [_job_response(full[i], await _row_files(full[i])) for i in finished if i in full]
     return JobsWaitResponse(
-        done=done, pending=[i for i, r in visible.items()
-                            if r.status not in job_wait.TERMINAL_STATUSES],
-        unknown=unknown)
+        done=done, pending=[i for i in visible if i not in full], unknown=unknown,
+        deferred=[i for i in finished if i in deferred])
 
 
 # ─── Model catalog ──────────────────────────────────────────────────────────
@@ -1687,7 +2008,7 @@ async def usage_endpoint(
 
 @router.get("/models", response_model=ModelsResponse)
 async def list_models(ctx: ProjectCtx = Depends(require_project)) -> ModelsResponse:
-    """Every model a caller can pin via `model` (any authenticated project key).
+    """Model pins and typed video queue options, including disabled Vivix entries.
 
     Built from the provider registry — see providers/catalog.py. Pin either an
     `id` (`gemini/gemini-2.5-flash`) or a bare `name` (`gpt-oss-120b`); a name
@@ -1695,5 +2016,15 @@ async def list_models(ctx: ProjectCtx = Depends(require_project)) -> ModelsRespo
     then fixed provider rank)."""
     auth_available = (await codex_auth_available()
                       if get_settings().AGENT_SUBSCRIPTION_CODEX_ENABLED else False)
-    return ModelsResponse(data=catalog.listing(
-        ctx.project.id, codex_auth_available=auth_available))
+    data = catalog.listing(ctx.project.id, codex_auth_available=auth_available)
+    for record in data:
+        if record.get("owned_by") == "gemini" and video_queue_eligible("gemini", str(record["id"])):
+            record.update(video_queue_eligible=True, video_queue_active=True)
+    enabled = vivix_runtime.get_runtime() is not None
+    for model in VIVIX_VIDEO_IDS:
+        data.append({"id": model, "name": model.split("/", 1)[1], "object": "model", "source": "broker",
+                     "owned_by": "vivix", "billing_type": "api", "available": enabled,
+                     "capabilities": ["video"], "output_modalities": ["video"], "price": {"kind": "unknown"},
+                     "video_queue_eligible": True, "video_queue_active": enabled, "supports_tools": False,
+                     "also_served_by": [], "modalities": ["text", "image", "audio", "video"]})
+    return ModelsResponse(data=data)

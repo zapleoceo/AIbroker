@@ -267,6 +267,7 @@ async def test_embed_happy_path():
     data = r.json()
     assert data["embeddings"] == [[0.1, 0.2, 0.3]]
     assert data["provider"] == "voyage"
+    assert data["key_tier"] == "free"
     assert data["tokens_in"] == 5
     assert data["request_id"] == 101
 

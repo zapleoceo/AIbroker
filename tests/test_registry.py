@@ -55,7 +55,7 @@ def test_model_ids_are_unique_across_providers():
 def test_every_model_is_priced_or_explicitly_marked():
     """A model nobody priced silently books $0 and blinds every daily cap. Each
     ModelSpec is litellm-priced (verified here against litellm's own map), has an
-    explicit override / per-minute price, or is marked free / local."""
+    explicit override / per-minute / per-character price, or is marked free / local."""
     import litellm
 
     from aibroker.providers import cost  # noqa: F401 — registers the overrides
@@ -72,6 +72,8 @@ def test_every_model_is_priced_or_explicitly_marked():
             assert m.input_usd_per_mtok is not None and m.output_usd_per_mtok is not None, m.id
         elif m.pricing == "per_minute":
             assert m.usd_per_minute and m.usd_per_minute > 0, m.id
+        elif m.pricing == "per_character":
+            assert m.usd_per_kchar and m.usd_per_kchar > 0, m.id
         else:
             assert m.pricing in ("free", "local"), m.id
     assert not unpriced, (
@@ -151,7 +153,7 @@ def test_views_match_the_tables_they_replaced():
 
     assert {n for n, s in REGISTRY.items() if s.native_tools} == TOOL_PROVIDERS
     assert {"openai", "anthropic", "gemini", "mistral"} == TOOL_PROVIDERS
-    assert registry.paid_providers() == {"deepseek", "anthropic", "openai", "vivix", "heygen"}
+    assert registry.paid_providers() == {"deepseek", "anthropic", "openai", "vivix", "heygen", "elevenlabs"}
     assert registry.cache_sticky_providers() == {"deepseek", "anthropic"}
     assert registry.providers_with_json("unreliable") == {"cerebras", "cohere", "openrouter", "groq"}
     assert registry.providers_with_json("incapable") == {"zai"}

@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="en">
+<html lang="en"{% if console_frame %} data-console="{{ console_origin }}" data-section="{{ active }}"{% endif %}>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
@@ -68,7 +68,7 @@
     <a class="tab" href="{{ n.href }}" {% if active == n.key %}aria-current="page"{% endif %}>{{ m.icon(n.icon) }}<span>{{ t(n.en, n.ru) }}</span></a>
     {% endfor %}
     <button type="button" class="tab" @click="more = !more" :aria-expanded="more"
-            {% if active in ("audit", "settings") %}aria-current="page"{% endif %}>
+            {% if active in ("holds", "audit", "settings") %}aria-current="page"{% endif %}>
       {{ m.icon("more") }}<span>{{ t("More", "Ещё") }}</span></button>
   </nav>
   <div class="sheet-scrim" x-show="more" x-cloak @click="more = false"></div>

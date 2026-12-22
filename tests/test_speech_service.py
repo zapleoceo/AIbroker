@@ -130,7 +130,7 @@ async def test_every_key_failing_raises_speech_failed(monkeypatch):
     async def dead(**kw):
         raise RuntimeError("boom")
     _wire(monkeypatch, picks=[_paid_key(1), _paid_key(2)], synth=dead)
-    with pytest.raises(svc.SpeechFailed, match="boom"):
+    with pytest.raises(svc.SpeechFailed, match="gemini: provider_error"):
         await _run()
 
 

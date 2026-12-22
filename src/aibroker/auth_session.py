@@ -6,6 +6,10 @@ Flow:
   3. We verify HMAC-SHA256 signature using bot_token-derived key
   4. We check user_id == OWNER_TELEGRAM_ID (single-owner broker)
   5. We set an HMAC-signed cookie with TTL — browser is now authenticated
+
+A payload is accepted once and only for a few minutes; logout revokes every session
+issued so far (state shared between workers: session_store). If that store is down no
+session is issued and no cookie session is accepted (503).
 """
 from __future__ import annotations
 
@@ -14,16 +18,19 @@ import hmac
 import logging
 import time
 from dataclasses import dataclass
+from urllib.parse import urlsplit
 
 from fastapi import HTTPException, Request
 
+from aibroker import session_store
 from aibroker.config import get_settings
 
 log = logging.getLogger(__name__)
 
 COOKIE_NAME = "aib_session"
 SESSION_TTL_S = 30 * 24 * 3600   # 30 days
-TG_AUTH_FRESHNESS_S = 24 * 3600  # accept TG widget auth_date within 1 day
+TG_AUTH_FRESHNESS_S = 5 * 60     # oldest auth_date accepted from the TG widget
+TG_AUTH_SKEW_S = 60              # tolerated clock difference for a future auth_date
 
 
 def verify_telegram_widget(data: dict[str, str]) -> int | None:
@@ -41,15 +48,16 @@ def verify_telegram_widget(data: dict[str, str]) -> int | None:
     data_check_string = "\n".join(f"{k}={v}" for k, v in pairs)
     secret_key = hashlib.sha256(s.TELEGRAM_BOT_TOKEN.encode()).digest()
     expected = hmac.new(secret_key, data_check_string.encode(), hashlib.sha256).hexdigest()
-    if not hmac.compare_digest(expected, incoming_hash):
+    if not hmac.compare_digest(expected.encode(), incoming_hash.encode()):
         log.warning("TG widget signature mismatch")
         return None
     try:
         auth_date = int(data.get("auth_date", "0"))
     except ValueError:
         return None
-    if abs(time.time() - auth_date) > TG_AUTH_FRESHNESS_S:
-        log.warning("TG widget auth_date too old")
+    age = time.time() - auth_date
+    if age > TG_AUTH_FRESHNESS_S or age < -TG_AUTH_SKEW_S:
+        log.warning("TG widget auth_date outside the accepted window")
         return None
     try:
         return int(data["id"])
@@ -67,9 +75,10 @@ def _session_secret() -> str:
     return s
 
 
-def issue_session_cookie(user_id: int) -> tuple[str, int]:
-    """Return (cookie_value, max_age_seconds). Format: <user_id>.<exp>.<hmac>."""
-    exp = int(time.time()) + SESSION_TTL_S
+def issue_session_cookie(user_id: int, *, after: int = 0) -> tuple[str, int]:
+    """Return (cookie_value, max_age_seconds). Format: <user_id>.<exp>.<hmac>.
+    The issue time is exp - SESSION_TTL_S; `after` is the logout cutoff it must exceed."""
+    exp = max(int(time.time()), after + 1) + SESSION_TTL_S
     payload = f"{user_id}.{exp}"
     sig = hmac.new(_session_secret().encode(), payload.encode(),
                     hashlib.sha256).hexdigest()
@@ -93,9 +102,51 @@ def verify_session_cookie(value: str | None) -> int | None:
     expected = hmac.new(_session_secret().encode(),
                         f"{user_id}.{exp}".encode(),
                         hashlib.sha256).hexdigest()
-    if not hmac.compare_digest(expected, sig):
+    if not hmac.compare_digest(expected.encode(), sig.encode()):
         return None
     return user_id
+
+
+# ─── CSRF: unsafe methods must come from our own pages ──────────────────────
+
+_SAFE_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
+
+
+def _has_admin_key(request: Request) -> bool:
+    admin_hdr = request.headers.get("x-admin-key")
+    # Bytes, not str: compare_digest raises TypeError on non-ASCII str (a 500).
+    return bool(admin_hdr) and hmac.compare_digest(admin_hdr.encode(),
+                                                   get_settings().ADMIN_KEY.encode())
+
+
+def _is_own_url(url: str) -> bool:
+    try:
+        parts = urlsplit(url)
+    except ValueError:
+        return False
+    own = f"https://{get_settings().PUBLIC_HOST}"       # the one canonical origin
+    return f"{parts.scheme}://{parts.netloc}".lower() == own.lower()
+
+
+def require_same_origin(request: Request) -> None:
+    """403 for an unsafe request a browser did not send from https://PUBLIC_HOST.
+    The cookie's SameSite=Lax alone lets sibling subdomains post with it. A
+    present Origin decides alone, an opaque "null" included; only without the
+    header: Sec-Fetch-Site, then Referer. None of them -> refused. X-Admin-Key is
+    never attached by a browser on its own: exempt."""
+    if request.method in _SAFE_METHODS or _has_admin_key(request):
+        return
+    origin = request.headers.get("origin")
+    fetch_site = request.headers.get("sec-fetch-site")
+    if origin is not None:
+        ok = _is_own_url(origin)
+    elif fetch_site:
+        ok = fetch_site == "same-origin"
+    else:
+        ok = _is_own_url(request.headers.get("referer", ""))
+    if not ok:
+        log.warning("cross-origin %s refused on %s", request.method, request.url.path)
+        raise HTTPException(status_code=403, detail="cross-origin request refused")
 
 
 # ─── FastAPI dependency ─────────────────────────────────────────────────────
@@ -106,15 +157,33 @@ class OwnerSession:
     user_id: int
 
 
-def require_owner_session(request: Request) -> OwnerSession:
-    """Accept either valid session cookie OR X-Admin-Key (for curl/CI)."""
+class StoreUnavailable(HTTPException):
+    """503: a cookie session was presented while logouts cannot be checked.
+    main.py answers it in plain text."""
+
+    def __init__(self) -> None:
+        super().__init__(status_code=503, detail=(
+            "The session store (database) is unavailable, so this request was refused: it "
+            "cannot be checked that your session has not been logged out. Nothing was "
+            "shown or changed. Try again later."))
+
+
+async def require_owner_session(request: Request) -> OwnerSession:
+    """Accept either a live session cookie OR X-Admin-Key (for curl/CI). A cookie
+    session may change state only from our own origin (require_same_origin), and is
+    accepted only while the session store can be read (StoreUnavailable)."""
     s = get_settings()
     # 1. Admin key fallback — for curl/ops without browser
-    admin_hdr = request.headers.get("x-admin-key")
-    if admin_hdr and hmac.compare_digest(admin_hdr, s.ADMIN_KEY):
+    if _has_admin_key(request):
         return OwnerSession(user_id=0)  # 0 = admin-key actor
     # 2. Cookie session
-    uid = verify_session_cookie(request.cookies.get(COOKIE_NAME))
+    cookie = request.cookies.get(COOKIE_NAME)
+    uid = verify_session_cookie(cookie)
     if uid is not None and uid == s.OWNER_TELEGRAM_ID:
-        return OwnerSession(user_id=uid)
+        require_same_origin(request)
+        cutoff = await session_store.revoked_before()
+        if cutoff is None:
+            raise StoreUnavailable
+        if int(cookie.split(".")[1]) - SESSION_TTL_S > cutoff:
+            return OwnerSession(user_id=uid)
     raise HTTPException(status_code=401, detail="login required")

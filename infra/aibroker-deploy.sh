@@ -1,6 +1,8 @@
 #!/bin/bash
 # Restricted deploy entrypoint — invoked via authorized_keys command=, so it
-# takes no arguments and can do nothing else even if the key leaks.
+# takes no arguments and can do nothing else even if the key leaks. Its only
+# input is the commit to deploy (SSH_ORIGINAL_COMMAND), accepted when it is on
+# origin/master and does not move the checkout backwards.
 #
 # Install with: infra/install-deploy.sh (copies this to /usr/local/bin/).
 # It lives in the repo, not only on the box, so a change to how production is
@@ -25,19 +27,41 @@ AGENT_SERVICES="agent-worker agent-worker-claude2 agent-worker-codex"
 # AIBROKER_DEPLOY_DIR exists only so tests can run this script; the forced-command
 # ssh cannot pass env, so prod always uses the default.
 REMOTE_DIR="${AIBROKER_DEPLOY_DIR:-/var/www/aibroker}"
+
+# The commit whose gates passed. CI sends it as the ssh command; under command=
+# sshd does not run that string, it only hands it over here. Never eval it.
+TARGET="${SSH_ORIGINAL_COMMAND:-}"
+if [[ ! "$TARGET" =~ ^[0-9a-f]{40}$ ]]; then
+    echo "::error:: no commit to deploy: expected a full 40-hex commit id"
+    exit 2
+fi
+
 cd "$REMOTE_DIR"
+
+# One deploy at a time: without the lock two runs could both pass the ancestry
+# check below and the older one reset last.
+exec 9>.git/aibroker-deploy.lock
+flock -w 300 9 || { echo "::error:: another deploy still holds the lock"; exit 15; }
 
 echo "--- git fetch ---"
 git fetch --quiet origin master
-git reset --hard --quiet origin/master
+if ! git merge-base --is-ancestor "$TARGET" origin/master; then
+    echo "::error:: $TARGET is not on origin/master"
+    exit 13
+fi
+# Forward only: a late or re-run workflow for an older commit must not roll back.
+if ! git merge-base --is-ancestor HEAD "$TARGET"; then
+    echo "::error:: refusing to deploy $TARGET: the server is at $(git rev-parse HEAD), which it does not contain"
+    exit 14
+fi
+git reset --hard --quiet "$TARGET"
 git log --oneline -1
 
 echo "--- compose build ---"
 docker compose build --quiet
-# Workers are FROM aibroker-api:latest and one `compose build` has no ordering,
-# so a worker could be built on the stale base: build them after the base.
-# Always built, so the image is ready even while a worker is stopped.
-docker compose --profile agent build --quiet $AGENT_SERVICES
+# The three worker services share this image. Build it once, after its API
+# base, so the image is also ready for workers that are currently stopped.
+docker compose --profile agent build --quiet agent-worker
 
 # Stopping a worker is the documented rollback (docs/agent-runs.md): deploy must
 # not start a worker the owner stopped, only refresh the ones that are running.
@@ -91,7 +115,7 @@ fi
 echo "all services match the compose file"
 
 # ── Health gate, every service (not just api) ───────────────────────────────
-# Services without a healthcheck (both agent workers) report an empty Health; for
+# Services without a healthcheck (the agent workers) report an empty Health; for
 # those "running" is all we can assert. `ps -a` so an exited container shows up
 # instead of vanishing from the list. Anything still "starting" keeps us waiting;
 # "unhealthy" or a non-running state fails the deploy. `ps -a` also lists leftover
@@ -117,6 +141,8 @@ for i in $(seq 1 60); do
 
     if [ -z "$BAD" ]; then
         echo "all services healthy after $((i * 3))s"
+        # CI fails the deploy unless this line names the commit it sent.
+        echo "deployed-sha: $(git rev-parse HEAD)"
         # Record WHAT is running, so the deploy log answers "which config?"
         # without anyone having to guess from a status column.
         for c in aibroker-vision-local; do

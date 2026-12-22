@@ -8,7 +8,7 @@ ENV PYTHONUNBUFFERED=1 \
 WORKDIR /app
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    curl ca-certificates \
+    curl ca-certificates ffmpeg util-linux \
     && rm -rf /var/lib/apt/lists/*
 
 # Install deps first so they cache in their own layer independent of src edits.

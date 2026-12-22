@@ -5,9 +5,9 @@ both win a transition (e.g. a cancel racing a code submit). docs/subscription-lo
 """
 from __future__ import annotations
 
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
-from sqlalchemy import select, update
+from sqlalchemy import select, text, update
 
 from aibroker.agent.login_seal import seal
 from aibroker.db import get_session
@@ -17,6 +17,8 @@ REQUESTED, STARTING, AWAITING = "requested", "starting", "awaiting_user"
 CODE_SUBMITTED, VERIFYING = "code_submitted", "verifying"
 DONE, FAILED, EXPIRED, CANCELLED = "done", "failed", "expired", "cancelled"
 ACTIVE = (REQUESTED, STARTING, AWAITING, CODE_SUBMITTED, VERIFYING)
+POLLING = (REQUESTED, STARTING, CODE_SUBMITTED, VERIFYING)
+_SHOW_FINISHED = timedelta(hours=1)
 
 
 def _now() -> datetime:
@@ -33,10 +35,23 @@ async def _swap(session_id: int, expect: tuple[str, ...], **values: object) -> b
         return result.rowcount == 1
 
 
-async def start_session(provider: str, account_id: str) -> int:
-    """Open a new re-login, cancelling any unfinished one of the same account first."""
-    now = _now()
+async def start_session(provider: str, account_id: str, *, reuse_active: bool = False) -> int:
+    """Open a re-login, reusing the active one when a caller retries a start."""
     async with get_session() as s:
+        # A worker's first sign-in has no row to lock. Serialize the short start transaction
+        # without blocking reads or requiring connection state under transaction pooling.
+        if s.get_bind().dialect.name == "postgresql":
+            await s.execute(text("LOCK TABLE agent_login_sessions IN SHARE ROW EXCLUSIVE MODE"))
+        now = _now()
+        if reuse_active:
+            existing_id = (await s.execute(
+                select(AgentLoginSessionRow.id)
+                .where(AgentLoginSessionRow.provider == provider,
+                       AgentLoginSessionRow.account_id == account_id,
+                       AgentLoginSessionRow.state.in_(ACTIVE))
+                .order_by(AgentLoginSessionRow.id.desc()).limit(1))).scalar_one_or_none()
+            if existing_id is not None:
+                return int(existing_id)
         await s.execute(
             update(AgentLoginSessionRow)
             .where(AgentLoginSessionRow.provider == provider,
@@ -49,6 +64,12 @@ async def start_session(provider: str, account_id: str) -> int:
         s.add(row)
         await s.flush()
         return int(row.id)
+
+
+def visible_session(row: AgentLoginSessionRow | None, now: datetime) -> AgentLoginSessionRow | None:
+    if row is None or row.state in ACTIVE or now - row.updated_at <= _SHOW_FINISHED:
+        return row
+    return None
 
 
 async def latest_session(provider: str, account_id: str) -> AgentLoginSessionRow | None:
@@ -104,6 +125,12 @@ async def claim_requested(provider: str, account_id: str) -> AgentLoginSessionRo
 
 async def advance(session_id: int, expect: tuple[str, ...], **values: object) -> bool:
     return await _swap(session_id, expect, **values)
+
+
+async def is_over(session_id: int) -> bool:
+    """True when the session was cancelled, replaced or already finished."""
+    row = await get_login(session_id)
+    return row is None or row.state not in ACTIVE
 
 
 async def take_code(session_id: int) -> str | None:

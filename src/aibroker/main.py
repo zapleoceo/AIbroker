@@ -9,7 +9,7 @@ from typing import Any
 
 import structlog
 from fastapi import FastAPI, Request
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, PlainTextResponse
 from starlette.types import ASGIApp, Receive, Scope, Send
 
 from aibroker import __version__
@@ -17,6 +17,7 @@ from aibroker.agent.constants import AgentProjectNotAllowed
 from aibroker.agent.policy import AgentPolicyViolation
 from aibroker.agent.project_access import access_refresh_loop, refresh_access
 from aibroker.agent.worker import agent_worker_loop
+from aibroker.auth_session import StoreUnavailable
 from aibroker.config import get_settings
 from aibroker.db import close_engine, init_engine
 from aibroker.logging_setup import configure_logging
@@ -29,10 +30,17 @@ from aibroker.routes import (
     jobs_control,
     landing,
     live,
+    management,
+    management_observability,
+    management_projects,
     proxy,
     speech_stream,
     video_mcp,
+    voice_reply,
 )
+from aibroker.routes.management_providers import router as management_providers_router
+from aibroker.routes.management_subscriptions import router as management_subscriptions_router
+from aibroker.routes.queue_refusal import QueueRefused
 from aibroker.services import job_wait
 from aibroker.services.job_queue import dispatcher_loop
 from aibroker.services.request_cap import RequestCapExhausted
@@ -188,6 +196,12 @@ app.add_middleware(_SecurityHeadersMiddleware)
 app.add_middleware(_RequestIdMiddleware)
 
 
+@app.exception_handler(QueueRefused)
+async def _queue_refused(_: Request, exc: QueueRefused) -> JSONResponse:
+    """A `?queue=` submit refused before any job exists: `detail` plus `error.{type,stage}`."""
+    return JSONResponse(exc.body(), status_code=exc.status_code)
+
+
 @app.exception_handler(AgentProjectNotAllowed)
 async def _agent_project_not_allowed(_: Request, exc: AgentProjectNotAllowed) -> JSONResponse:
     """403 with a stable body: the project is not in AGENT_ALLOWED_PROJECT_IDS (fail-closed)."""
@@ -212,14 +226,25 @@ async def _request_cap_exhausted(_: Request, exc: RequestCapExhausted) -> JSONRe
     )
 
 
+@app.exception_handler(StoreUnavailable)
+async def _session_store_unavailable(_: Request, exc: StoreUnavailable) -> PlainTextResponse:
+    return PlainTextResponse(exc.detail, status_code=exc.status_code)
+
+
 app.include_router(landing.router)
 app.include_router(health.router)
 app.include_router(proxy.router, prefix="/v1")
 app.include_router(speech_stream.router, prefix="/v1")
+app.include_router(voice_reply.router, prefix="/v1")
 app.include_router(images.router, prefix="/v1")
 app.include_router(jobs_control.router, prefix="/v1")
 app.include_router(agent.router, prefix="/v1")
 app.include_router(live.router, prefix="/v1")
 app.include_router(admin.router, prefix="/admin")
+app.include_router(management.router)
+app.include_router(management_projects.router)
 app.include_router(dashboard.router)
+app.include_router(management_observability.router)
 app.include_router(video_mcp.router)
+app.include_router(management_providers_router)
+app.include_router(management_subscriptions_router)

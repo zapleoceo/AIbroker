@@ -240,21 +240,35 @@ services:
       REDIS_URL: redis://redis:6379/0
       TOKEN_SECRET: ${TOKEN_SECRET:?TOKEN_SECRET must be set}
       ADMIN_KEY: ${ADMIN_KEY:?ADMIN_KEY must be set}
+      CONSOLE_MANAGEMENT_KEY_SHA256: ${CONSOLE_MANAGEMENT_KEY_SHA256:-}
+      CONSOLE_MANAGEMENT_SCOPES: ${CONSOLE_MANAGEMENT_SCOPES:-}
+      HUB_MANAGEMENT_KEY_SHA256: ${HUB_MANAGEMENT_KEY_SHA256:-}
+      HUB_MANAGEMENT_SCOPES: ${HUB_MANAGEMENT_SCOPES:-}
       INTERNAL_SECRET: ${INTERNAL_SECRET:?INTERNAL_SECRET must be set}
       TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN:-}
       TELEGRAM_BOT_USERNAME: ${TELEGRAM_BOT_USERNAME:-}
       OWNER_TELEGRAM_ID: ${OWNER_TELEGRAM_ID:-0}
       SESSION_SECRET: ${SESSION_SECRET:-}
       GLOBAL_DAILY_CAP_USD: ${GLOBAL_DAILY_CAP_USD:-20.0}
+      REFUSE_UNPRICED_PAID_CALLS: ${REFUSE_UNPRICED_PAID_CALLS:-true}
+      CONSOLE_ONLY_HTML: ${CONSOLE_ONLY_HTML:-1}
       PUBLIC_HOST: ${PUBLIC_HOST:-aib.zapleo.com}
       LOG_LEVEL: ${LOG_LEVEL:-INFO}
+      CONSERVATIVE_RESERVATIONS: ${CONSERVATIVE_RESERVATIONS:-true}
       # Empty/unreachable degrades safely to gemini/openrouter/openai.
       VISION_LOCAL_URL: ${VISION_LOCAL_URL:-http://aibroker-vision-local:8080}
       # Agent-run allowlist (fail-closed when empty); the agent-worker needs the same value.
       AGENT_ALLOWED_PROJECT_IDS: ${AGENT_ALLOWED_PROJECT_IDS:-}
       # Subscription-first chat lanes (services/subscription_primary.py, JSON); empty = off
       SUBSCRIPTION_PRIMARY: ${SUBSCRIPTION_PRIMARY:-}
+      SNIFFER_SUBSCRIPTION_PROJECT_ID: ${SNIFFER_SUBSCRIPTION_PROJECT_ID:-0}
+      # The primary Claude login is confirmed separately from Claude 2. Zero admits no project.
+      CLAUDE_HANDOFF_PROJECT_ID: ${CLAUDE_HANDOFF_PROJECT_ID:-0}
+      AGENT_PAID_CONTINUATION_VERIFIED_OFF: ${AGENT_PAID_CONTINUATION_VERIFIED_OFF:-false}
+      # Read by that handoff only: it skips the subscription while the worker would refuse the run.
+      AGENT_CODEX_PAID_CONTINUATION_VERIFIED_OFF: ${AGENT_CODEX_PAID_CONTINUATION_VERIFIED_OFF:-false}
       AGENT_FILES_IN_TABLE: ${AGENT_FILES_IN_TABLE:-false}   # migration 025 rollout flag (docs/deploy-ops.md)
+      ROUTE_QUEUES_ENABLED: ${ROUTE_QUEUES_ENABLED:-false}   # route queues (B1): off until the owner turns it on, docs/deploy-ops.md
       # Per-project model/account policy (JSON, fail-closed); the agent-worker re-checks it.
       AGENT_PROJECT_POLICY: ${AGENT_PROJECT_POLICY:-}
       # "default" retains the Settings default without nesting JSON in Compose interpolation.
@@ -363,7 +377,9 @@ services:
       pgbouncer:
         condition: service_started
     environment:
-      DATABASE_URL: postgresql+asyncpg://aibroker:${POSTGRES_PASSWORD}@pgbouncer:6432/aibroker
+      # Restricted role once the server step ran (infra/agent-db-role/apply.sh sets AGENT_DATABASE_URL);
+      # unset = the same URL as before (docs/runbooks/db-roles.md).
+      DATABASE_URL: ${AGENT_DATABASE_URL:-postgresql+asyncpg://aibroker:${POSTGRES_PASSWORD}@pgbouncer:6432/aibroker}
       # Light DB use: a small pool (api keeps the 10/20 default).
       DB_POOL_SIZE: "2"
       DB_MAX_OVERFLOW: "3"
@@ -382,6 +398,7 @@ services:
       AGENT_DRAIN_S: ${AGENT_DRAIN_S:-180}
       # Stays false until the owner has checked the Claude account settings (docs/agent-runs.md).
       AGENT_PAID_CONTINUATION_VERIFIED_OFF: ${AGENT_PAID_CONTINUATION_VERIFIED_OFF:-false}
+      AGENT_SUBSCRIPTION_DISCOVERY_ENABLED: ${AGENT_CLAUDE_DISCOVERY_ENABLED:-false}
       AGENT_ALLOWED_PROJECT_IDS: ${AGENT_ALLOWED_PROJECT_IDS:-}
       AGENT_FILES_IN_TABLE: ${AGENT_FILES_IN_TABLE:-false}   # migration 025 rollout flag (docs/deploy-ops.md)
       AGENT_IMAGES_TOTAL_BYTES: ${AGENT_IMAGES_TOTAL_BYTES:-25165824}
@@ -435,7 +452,9 @@ services:
       pgbouncer:
         condition: service_started
     environment:
-      DATABASE_URL: postgresql+asyncpg://aibroker:${POSTGRES_PASSWORD}@pgbouncer:6432/aibroker
+      # Restricted role once the server step ran (infra/agent-db-role/apply.sh sets AGENT_DATABASE_URL);
+      # unset = the same URL as before (docs/runbooks/db-roles.md).
+      DATABASE_URL: ${AGENT_DATABASE_URL:-postgresql+asyncpg://aibroker:${POSTGRES_PASSWORD}@pgbouncer:6432/aibroker}
       # Light DB use: a small pool (api keeps the 10/20 default).
       DB_POOL_SIZE: "2"
       DB_MAX_OVERFLOW: "3"
@@ -455,6 +474,7 @@ services:
       # Its OWN confirmation: the owner's check of the first account never covers this Team seat.
       # The container still sees the standard setting name; only the .env source differs.
       AGENT_PAID_CONTINUATION_VERIFIED_OFF: ${AGENT_CLAUDE2_PAID_CONTINUATION_VERIFIED_OFF:-false}
+      AGENT_SUBSCRIPTION_DISCOVERY_ENABLED: ${AGENT_CLAUDE2_DISCOVERY_ENABLED:-false}
       AGENT_ALLOWED_PROJECT_IDS: ${AGENT_ALLOWED_PROJECT_IDS:-}
       AGENT_FILES_IN_TABLE: ${AGENT_FILES_IN_TABLE:-false}   # migration 025 rollout flag (docs/deploy-ops.md)
       AGENT_IMAGES_TOTAL_BYTES: ${AGENT_IMAGES_TOTAL_BYTES:-25165824}
@@ -502,7 +522,9 @@ services:
       pgbouncer:
         condition: service_started
     environment:
-      DATABASE_URL: postgresql+asyncpg://aibroker:${POSTGRES_PASSWORD}@pgbouncer:6432/aibroker
+      # Restricted role once the server step ran (infra/agent-db-role/apply.sh sets AGENT_DATABASE_URL);
+      # unset = the same URL as before (docs/runbooks/db-roles.md).
+      DATABASE_URL: ${AGENT_DATABASE_URL:-postgresql+asyncpg://aibroker:${POSTGRES_PASSWORD}@pgbouncer:6432/aibroker}
       # 6-7 parallel Codex runs (AGENT_CONCURRENCY_CODEX): a larger pool than the other workers.
       DB_POOL_SIZE: "4"
       DB_MAX_OVERFLOW: "6"
@@ -524,6 +546,7 @@ services:
       CLAUDE_CONFIG_DIR: ""
       # Independent owner check of the Codex account; never inherit Claude's approval.
       AGENT_CODEX_PAID_CONTINUATION_VERIFIED_OFF: ${AGENT_CODEX_PAID_CONTINUATION_VERIFIED_OFF:-false}
+      AGENT_SUBSCRIPTION_DISCOVERY_ENABLED: ${AGENT_CODEX_DISCOVERY_ENABLED:-false}
       # Parallel Codex runs per container; the limits below are sized for 7. The code default is 1.
       AGENT_CONCURRENCY_CODEX: ${AGENT_CONCURRENCY_CODEX:-1}
       # Slots kept for interactive (priority 0) runs, capped at concurrency - 1.

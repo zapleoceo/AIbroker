@@ -22,6 +22,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from aibroker.agent import events as ev
+from aibroker.agent.accounts import QUOTA_RESET_MARGIN_S, reported_pause
 from aibroker.agent.adapter import AgentCLI, AgentRunSpec
 from aibroker.agent.attachments import write_attachments
 from aibroker.agent.billing import check_billing_mode
@@ -33,7 +34,8 @@ from aibroker.agent.constants import project_allowed
 from aibroker.agent.executor_profile import profile_tools
 from aibroker.agent.images import collect_out_images
 from aibroker.agent.lock import Lease, StaleLease, check_fence, run_ownership, session_lock
-from aibroker.agent.policy import policy_violation
+from aibroker.agent.login_status import current_model_proof
+from aibroker.agent.policy import policy_violation, worker_model_allowed
 from aibroker.agent.project_access import refresh_access
 from aibroker.agent.registry import make_adapter
 from aibroker.agent.run_workspace import (
@@ -44,6 +46,7 @@ from aibroker.agent.run_workspace import (
 from aibroker.agent.runs import (
     RunConflict,
     append_event,
+    end_disabled_run,
     park_for_quota,
     record_usage,
     requeue_run,
@@ -51,12 +54,16 @@ from aibroker.agent.runs import (
 from aibroker.agent.workspace import collect_files
 from aibroker.config import get_settings
 from aibroker.db import get_session
-from aibroker.db.models import AgentRunRow, DeepJobRow, ProjectRow
+from aibroker.db.models import AgentLoginStatusRow, AgentRunRow, DeepJobRow, ProjectRow
 from aibroker.providers.subscriptions import (
+    NIGHTLY_QUEUE,
     PROVIDERS,
+    VIDEO_MODEL,
+    VIDEO_QUEUE,
     subscription_tools_accepted,
 )
 from aibroker.services.job_meta import log_tag
+from aibroker.services.project_gate import is_disabled, project_enabled
 
 log = logging.getLogger(__name__)
 
@@ -138,6 +145,76 @@ def _access_problem(run: AgentRunRow) -> tuple[str, str] | None:
     return None
 
 
+async def _worker_model_problem(run: AgentRunRow, req: dict[str, Any]) -> tuple[str, str] | None:
+    """Recheck the same exact account proof before a queued discovery handoff can start."""
+    client = req.get("client_job") or {}
+    provider = client.get("provider")
+    model = f"{provider}/{run.model}"
+    reason = ("discovered_model_unverified", "the worker no longer has current proof for this model")
+    if (not isinstance(provider, str) or PROVIDERS.get(provider) != run.capability
+            or not run.model or client.get("model") != model
+            or client.get("subscription_first") is not True or client.get("no_shell") is not True
+            or client.get("tools") or req.get("allowed_tools") or req.get("attachments")
+            or run.resume_session_id or not project_allowed(run.project_id)
+            or not worker_model_allowed(run.project_id, model, run.account_id)):
+        return reason
+    try:
+        async with get_session() as db:
+            login = await db.get(AgentLoginStatusRow, (provider, run.account_id))
+    except Exception:  # noqa: BLE001 - an unconfirmed proof cannot authorize inference
+        log.warning("worker model proof unavailable for run %d", run.run_id)
+        return reason
+    return None if login is not None and current_model_proof(login, _now()) == model else reason
+
+
+async def _request_access_problem(run: AgentRunRow, req: dict[str, Any]) -> tuple[str, str] | None:
+    client = req.get("client_job") or {}
+    if (client.get("route") or {}).get("queue") == NIGHTLY_QUEUE:
+        from aibroker.services.subscription_chain import nightly_allowed
+
+        model = client.get("model")
+        provider = client.get("provider")
+        if (client.get("capability") != "chat:smart" or client.get("workflow") != "office.nightly"
+                or (client.get("fallback_request") or {}).get("queue") != NIGHTLY_QUEUE
+                or client.get("subscription_first") is not True or client.get("no_shell") is not True
+                or req.get("run_mode") != "autonomous" or req.get("accept_paid_continuation_risk") is not False
+                or client.get("tools") or req.get("allowed_tools") or req.get("attachments") or run.resume_session_id
+                or model != f"{provider}/{run.model}" or PROVIDERS.get(provider) != run.capability
+                or req.get("model") != run.model or req.get("account_id") != run.account_id or run.account_id != "owner"):
+            return "nightly_not_allowed", "invalid nightly handoff"
+        async with get_session() as db:
+            project = await db.get(ProjectRow, run.project_id)
+        if not project or not nightly_allowed(project, model):
+            return "nightly_not_allowed", "nightly access revoked"
+        return None
+    if client.get("confirm_video_model") or (client.get("route") or {}).get("queue") == VIDEO_QUEUE:
+        if (client.get("confirm_video_model") is not True or client.get("provider") != "codex-sub"
+                or client.get("model") != VIDEO_MODEL or client.get("capability") != "vision"
+                or (client.get("route") or {}).get("queue") != VIDEO_QUEUE
+                or (client.get("fallback_request") or {}).get("queue") != VIDEO_QUEUE
+                or client.get("subscription_first") is not True or client.get("no_shell") is not True
+                or client.get("tools") or req.get("allowed_tools") or not req.get("attachments")
+                or run.resume_session_id or not project_allowed(run.project_id)):
+            return "video_not_allowed", "invalid video handoff"
+        async with get_session() as db:
+            project = await db.get(ProjectRow, run.project_id)
+        if not project or not {"llm:agent", "llm:vision"} <= set(project.allowed_scopes or []):
+            return "video_not_allowed", "video scopes revoked"
+        denial = policy_violation(run.project_id, run.model, run.account_id, run.capability,
+                                  queue=VIDEO_QUEUE)
+        return (denial, "video policy refused") if denial else None
+    if (req.get("client_job") or {}).get("worker_verified_model") is True:
+        return await _worker_model_problem(run, req)
+    return _access_problem(run)
+
+
+async def _end_disabled(run: AgentRunRow, job: DeepJobRow, lease: Lease | None = None) -> str:
+    """The project was deactivated: end the claimed run before its CLI starts."""
+    await end_disabled_run(run.run_id, run.project_id, lease=lease,
+                           never_started=not (run.last_seq or run.quota_waits or job.retry_count))
+    return "failed"
+
+
 async def execute_run(run_id: int, cfg: ExecConfig) -> str | None:
     """Run one claimed run -> its outcome, or None when it was put back in the queue
     (resume session busy)."""
@@ -148,6 +225,8 @@ async def execute_run(run_id: int, cfg: ExecConfig) -> str | None:
         return None
     if run.outcome is not None:
         return run.outcome
+    if not await project_enabled(run.project_id):
+        return await _end_disabled(run, job)
     if run.capability == "agent:codex" and not get_settings().AGENT_SUBSCRIPTION_CODEX_ENABLED:
         return await _finish(run_id, ev.RunFailed(
             error_class="route_disabled", message="codex subscription route is not enabled"), {})
@@ -159,7 +238,7 @@ async def execute_run(run_id: int, cfg: ExecConfig) -> str | None:
         return await _finish(run_id, ev.RunFailed(
             error_class="route_disabled", message="client tools are not verified"), {})
     totals: dict[str, int | None] = {}
-    problem = _access_problem(run)          # access removed while the run was queued
+    problem = await _request_access_problem(run, req)    # access removed while queued
     if problem is not None:
         # The dashboard snapshot can be REFRESH_S old (a box ticked a moment ago): confirm against
         # the database before a terminal failure.
@@ -167,7 +246,7 @@ async def execute_run(run_id: int, cfg: ExecConfig) -> str | None:
             await refresh_access()
         except Exception:  # noqa: BLE001 - decide on the snapshot we have
             log.exception("agent access refresh failed before refusing run %s", run_id)
-        problem = _access_problem(run)
+        problem = await _request_access_problem(run, req)
     if problem is not None:
         return await _finish(run_id, ev.RunFailed(error_class=problem[0], message=problem[1]), totals)
     if _now() >= job.created_at + timedelta(seconds=float(req.get("deadline_s", 21600))):
@@ -188,6 +267,9 @@ async def execute_run(run_id: int, cfg: ExecConfig) -> str | None:
         if owner is None:
             log.warning("agent run %d is already being executed", run_id)
             return None
+        paused = await _known_account_pause(run, job, cfg, owner)
+        if paused is not None:
+            return paused
         return await _while_owned(owner, _execute_with_session(run, job, adapter, cfg))
 
 
@@ -325,9 +407,9 @@ def _now() -> datetime:
 
 
 async def _wait_for_quota(run: AgentRunRow, job: DeepJobRow, failed: ev.RunFailed,
-                          totals: dict[str, int | None], mode: str, cfg: ExecConfig,
+                          totals: dict[str, int | None], mode: str | None, cfg: ExecConfig,
                           lease: Lease | None = None) -> str:
-    """Quota exhausted = WAIT: requeue until the reported reset time (+5 s), else
+    """Quota exhausted = WAIT: requeue until the reported reset time (+QUOTA_RESET_MARGIN_S), else
     exponential backoff capped at quota_backoff_cap_s. Same account, same subscription
     route - never API/OpenRouter, never another account. Past the run's overall
     deadline it ends `run.failed` (quota_exhausted) carrying the CLI's wording and reset time -
@@ -337,6 +419,7 @@ async def _wait_for_quota(run: AgentRunRow, job: DeepJobRow, failed: ev.RunFaile
         # the project's API walk (services/subscription_primary.py).
         return await _finish(run.run_id, ev.RunFailed(
             error_class="quota_exhausted", reset_at=failed.reset_at,
+            reset_estimate=failed.reset_estimate,
             message=f"{failed.message} (subscription-first: back to the API walk)"),
             totals, mode, lease)
     now = _now()
@@ -344,7 +427,7 @@ async def _wait_for_quota(run: AgentRunRow, job: DeepJobRow, failed: ev.RunFaile
     if failed.reset_at:
         with contextlib.suppress(ValueError):
             reset = datetime.fromisoformat(failed.reset_at).astimezone(UTC).replace(tzinfo=None)
-    delay = max(0.0, (reset - now).total_seconds()) + 5.0 if reset else min(
+    delay = max(0.0, (reset - now).total_seconds()) + QUOTA_RESET_MARGIN_S if reset else min(
         cfg.quota_backoff_base_s * 2 ** run.quota_waits, cfg.quota_backoff_cap_s)
     not_before = now + timedelta(seconds=delay)
     deadline = job.created_at + timedelta(seconds=float(job.request.get("deadline_s", 21600)))
@@ -352,11 +435,40 @@ async def _wait_for_quota(run: AgentRunRow, job: DeepJobRow, failed: ev.RunFaile
         when = f"reset {failed.reset_at}" if reset else f"next retry {not_before.isoformat()}Z"
         return await _finish(run.run_id, ev.RunFailed(
             error_class="quota_exhausted", reset_at=failed.reset_at,
+            reset_estimate=failed.reset_estimate,
             message=f"{failed.message} ({when} is past the job deadline)"), totals, mode, lease)
     await record_usage(run.run_id, totals, mode, lease)
     await park_for_quota(run.run_id, not_before, reset_reported=reset is not None, lease=lease,
-                         reason=failed.message[:300])
+                         reason=failed.message[:300], reset_estimate=failed.reset_estimate)
     return "waiting_quota"
+
+
+_ADOPTED_CLI = " (CLI: "
+
+
+async def _known_account_pause(run: AgentRunRow, job: DeepJobRow, cfg: ExecConfig,
+                               lease: Lease | None = None) -> str | None:
+    """The account already reported when its usage limit resets (another run got the CLI's
+    wording): wait for that reset - or end/hand back the run - WITHOUT starting the CLI, so a
+    queue of runs does not burn one limit error each (prod 2026-12-18: 44 SIM runs retried every
+    30 min). None = no known pause, start normally."""
+    try:
+        pause = await reported_pause(run.account_id, run.capability)
+    except Exception:  # noqa: BLE001 - unreadable: the CLI itself will report the limit
+        log.exception("agent run %d: account pause lookup failed", run.run_id)
+        return None
+    if pause is None:
+        return None
+    reset, wording = pause
+    reset_iso = reset.replace(tzinfo=UTC).isoformat()
+    message = f"account {run.account_id} usage limit until {reset_iso}"
+    if _ADOPTED_CLI in wording:      # adopted from a run that adopted it: keep only the CLI's text
+        wording = wording.split(_ADOPTED_CLI, 1)[1].removesuffix(")")
+    if wording:
+        message += f"{_ADOPTED_CLI}{wording})"   # the CLI's own wording, for diagnostics
+    return await _wait_for_quota(run, job, ev.RunFailed(
+        error_class="quota_exhausted", reset_at=reset_iso, message=message),
+        {}, run.billing_mode, cfg, lease)
 
 
 async def _drive(run: AgentRunRow, job: DeepJobRow, adapter: AgentCLI,
@@ -414,12 +526,19 @@ async def _drive_held_gate(run: AgentRunRow, job: DeepJobRow, adapter: AgentCLI,
             return await _finish(run_id, refusal, totals, mode, lease)
         async with get_session() as s:
             project = await s.get(ProjectRow, run.project_id)
+        # again: the auth-gate wait may have outlived the check in execute_run
+        if is_disabled(project):
+            return await _end_disabled(run, job, lease)
+        if ((req.get("client_job") or {}).get("worker_verified_model") is True
+                and (problem := await _worker_model_problem(run, req))):
+            return await _finish(run_id, ev.RunFailed(error_class=problem[0], message=problem[1]),
+                                 totals, mode, lease)
         await append_event(run_id, ev.BillingAttested(
             auth_method=auth.auth_method, api_provider=auth.api_provider,
             paid_continuation_verified_off=verified_off,
             fallback="none",       # this path never falls back to API billing; recorded per run
             account_id=run.account_id,
-            project_daily_cap_usd=(None if project is None or project.daily_cost_cap_usd is None
+            project_daily_cap_usd=(None if project.daily_cost_cap_usd is None
                                    else float(project.daily_cost_cap_usd))), lease)
         bad_model = await _check_model(adapter, run.model)
         if bad_model is not None:
@@ -429,17 +548,19 @@ async def _drive_held_gate(run: AgentRunRow, job: DeepJobRow, adapter: AgentCLI,
         except ValueError as exc:
             return await _finish(run_id, ev.RunFailed(error_class="attachment_invalid",
                                                       message=str(exc)[:500]), totals, mode, lease)
+        client = req.get("client_job") or {}
         spec = AgentRunSpec(
             run_id=run_id, capability=run.capability, prompt=req["prompt"],
             workspace=workspace, account_id=run.account_id, session_id=run.resume_session_id,
             allowed_tools=(list(req.get("allowed_tools") or []) if ws.ephemeral
                            else profile_tools(run.capability)), model=run.model,
             attachments=attached,
-            client_tools=list((req.get("client_job") or {}).get("tools") or []),
-            tool_choice=(req.get("client_job") or {}).get("tool_choice"),
+            client_tools=list(client.get("tools") or []),
+            tool_choice=client.get("tool_choice"),
             fence_leases=(lease,) if lease is not None else (),
-            # the caller's `no_shell` can only take tools away, never add them
-            no_shell=bool((req.get("client_job") or {}).get("no_shell")))
+            no_shell=bool(client.get("no_shell")),
+            confirm_video_model=client.get("confirm_video_model") is True,
+            sniffer_direct_tools=client.get("sniffer_direct_tools") is True)
         if isinstance(adapter, CodexCLI):
             adapter.snapshot_artifacts()
         # 1 s of slack: file mtimes come from the kernel's coarse clock and can lag time.time()

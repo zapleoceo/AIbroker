@@ -8,12 +8,14 @@ job that has no attempt yet (pending / running) still appears, straight from
 `deep_jobs`.
 
 Aggregation happens in the database inside the range window (a bounded scan of
-`ix_usage_created_at`), and only the requested page is joined to its served
-attempt / project / key — so the cost follows the window, not the table.
+`ix_usage_created_at`). The default page joins its served attempt, project and
+key after pagination. Displayed-column filters and sort keys join only the
+necessary lookups before pagination.
 Portable SQL: the same text runs on Postgres and on the SQLite test database.
 """
 from __future__ import annotations
 
+import math
 import re
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -70,16 +72,15 @@ _DURATION_SQL = {
 }
 _SEARCH_RE = re.compile(r"(?:(job|u)-)?(\d+)")
 
-# Whitelisted ORDER BY (alias-prefixed at use) — user input only selects a key.
-_SORTS: dict[str, str] = {
-    "time": "{a}sort_time DESC, {a}gk DESC",
-    "cost": "{a}cost_usd DESC, {a}sort_time DESC",
-    "latency": "{a}latency_ms DESC, {a}sort_time DESC",
-    "tokens": "({a}tokens_in + {a}tokens_out) DESC, {a}sort_time DESC",
+_METRICS = {"latency": "{a}latency_ms", "tokens": "({a}tokens_in + {a}tokens_out)", "cost": "{a}cost_usd"}
+# Whitelisted ORDER BY expressions. Display lookups are joined before pagination
+# only when one of these columns is used to sort or filter.
+_SORTS = {
+    "time": "{a}sort_time", "id": "LOWER({a}gk)", "project": "LOWER({a}sort_project)",
+    "type": "{a}sort_kind", "status": "{a}state",
+    "provider": "LOWER({a}sort_provider)", "model": "LOWER({a}sort_model)", **_METRICS,
 }
-_ASC = {"time": "{a}sort_time ASC, {a}gk ASC", "cost": "{a}cost_usd ASC, {a}sort_time DESC",
-        "latency": "{a}latency_ms ASC, {a}sort_time DESC",
-        "tokens": "({a}tokens_in + {a}tokens_out) ASC, {a}sort_time DESC"}
+_MAX_INT = 2**63 - 1
 
 # The one place a request's state is derived: a job's own state wins while it is
 # live / when it ended; otherwise a request is ok iff some attempt succeeded.
@@ -89,6 +90,8 @@ _STATE_SQL = (
     "WHEN r.job_status = 'cancelled' THEN 'cancelled' "
     "WHEN r.ok_id IS NOT NULL THEN 'ok' ELSE 'failed' END"
 )
+_KIND_SQL = ("CASE WHEN r.is_agent = 1 THEN 'agent' WHEN r.job_id IS NOT NULL "
+             "THEN 'job' ELSE 'direct' END")
 
 _GROUPED = (
     f"SELECT {_GK} AS gk, MIN(u.id) AS first_id, MAX(u.id) AS last_id, "
@@ -106,10 +109,14 @@ _JOB_COLS = ("j.id AS job_id, j.status AS job_status, j.created_at AS job_create
              "j.retry_count AS job_retries, j.error_message AS job_error, "
              "j.labels ->> 'exam_run_id' AS lbl_exam, j.labels ->> 'run_id' AS lbl_run")
 # Same column count/order in both halves of the UNION: plain jobs carry NULLs.
-_AGENT_NONE = "0 AS is_agent, NULL AS agent_provider, NULL AS agent_model, NULL AS agent_served"
+_AGENT_NONE = ("0 AS is_agent, NULL AS agent_provider, NULL AS agent_model, NULL AS agent_served, "
+               "NULL AS failover_from, NULL AS failover_reason")
 _AGENT_COLS = (f"CASE WHEN {_AGENT_LIKE} THEN 1 ELSE 0 END AS is_agent, "
                f"{_AGENT_PROVIDER} AS agent_provider, ar.model AS agent_model, "
-               "j.result_meta ->> 'model_served' AS agent_served")
+               "j.result_meta ->> 'model_served' AS agent_served, "
+               # quota failover (agent/failover.py): the provider the run left, and why
+               "j.request -> 'failover' ->> 'from_provider' AS failover_from, "
+               "j.request -> 'failover' ->> 'reason' AS failover_reason")
 
 
 def parse_label(raw: str | None) -> tuple[str | None, str] | None:
@@ -146,6 +153,35 @@ def search_target(term: str | None) -> tuple[str, int | None] | None:
     return (m.group(1) or "any", int(m.group(2)))
 
 
+def _metric_bound(text_value: str | None, metric: str) -> int | float | None:
+    if not text_value or not text_value.strip():
+        return None
+    if metric == "cost":
+        amount = float(text_value)
+        if math.isfinite(amount) and amount >= 0:
+            return amount
+    elif (quantity := _opt_int(text_value)) is not None and quantity <= _MAX_INT:
+        return quantity
+    raise ValueError(f"Invalid {metric} bound")
+
+
+def _metric_ranges(params: Mapping[str, str]) -> tuple[tuple[str, int | float | None, int | float | None], ...]:
+    ranges = []
+    for name in _METRICS:
+        low = _metric_bound(params.get(name + "_min"), name)
+        high = _metric_bound(params.get(name + "_max"), name)
+        if low is not None and high is not None and low > high:
+            raise ValueError(f"Invalid {name} range")
+        if low is not None or high is not None:
+            ranges.append((name, low, high))
+    return tuple(ranges)
+
+
+def _contains_pattern(value: str) -> str:
+    literal = value.replace("!", "!!").replace("%", "!%").replace("_", "!_")
+    return f"%{literal}%"
+
+
 @dataclass
 class RequestFilter:
     start: datetime | None = None
@@ -159,16 +195,30 @@ class RequestFilter:
     kind: str | None = None            # job | direct | agent
     label: str | None = None           # exam_run_id / run_id label of a job
     search: str | None = None          # request id (exact)
+    match_request_id: bool = False     # detail has already resolved the reference
     sort: str = "time"
     desc: bool = True
     page: int = 0
+    request_id: str | None = None
+    request_kind: str | None = None
+    project_name: str | None = None
+    provider_name: str | None = None
+    model_name: str | None = None
+    metric_ranges: tuple[tuple[str, int | float | None, int | float | None], ...] = ()
 
     @classmethod
     def from_params(cls, params: Mapping[str, str], start: datetime | None,
-                    end: datetime | None) -> RequestFilter:
+                    end: datetime | None, *, strict_metrics: bool = False) -> RequestFilter:
         status = {"error": "failed"}.get(params.get("status", ""), params.get("status"))
         sort = params.get("sort", "time")
         kind = params.get("type")
+        request_kind = params.get("request_kind")
+        try:
+            metric_ranges = _metric_ranges(params)
+        except ValueError:
+            if strict_metrics:
+                raise
+            metric_ranges = ()
         return cls(
             start=start, end=end,
             project_id=_opt_int(params.get("project")),
@@ -183,6 +233,12 @@ class RequestFilter:
             sort=sort if sort in _SORTS else "time",
             desc=params.get("dir", "desc") != "asc",
             page=min(_opt_int(params.get("page")) or 0, 10_000),
+            request_id=_opt_str(params.get("request_id"), 64),
+            request_kind=request_kind if request_kind in KINDS else None,
+            project_name=_opt_str(params.get("project_name")),
+            provider_name=_opt_str(params.get("provider_name")),
+            model_name=_opt_str(params.get("model_name")),
+            metric_ranges=metric_ranges,
         )
 
     def as_query(self) -> dict[str, str]:
@@ -191,16 +247,27 @@ class RequestFilter:
         for key, val in (("project", self.project_id), ("workflow", self.workflow),
                          ("capability", self.capability), ("provider", self.provider),
                          ("model", self.model), ("status", self.status), ("type", self.kind),
-                         ("label", self.label), ("q", self.search)):
+                         ("label", self.label), ("q", self.search), ("request_id", self.request_id),
+                         ("request_kind", self.request_kind), ("project_name", self.project_name),
+                         ("provider_name", self.provider_name), ("model_name", self.model_name)):
             if val is not None:
                 out[key] = str(val)
+        for metric, low, high in self.metric_ranges:
+            if low is not None:
+                out[f"{metric}_min"] = str(low)
+            if high is not None:
+                out[f"{metric}_max"] = str(high)
         if self.sort != "time" or not self.desc:
             out["sort"] = self.sort
             out["dir"] = "desc" if self.desc else "asc"
         return out
 
     def order_by(self, alias: str) -> str:
-        return (_SORTS if self.desc else _ASC)[self.sort].format(a=alias)
+        direction = "DESC" if self.desc else "ASC"
+        if self.sort == "time":
+            return f"{alias}sort_time {direction}, {alias}gk {direction}"
+        col = _SORTS[self.sort].format(a=alias)
+        return f"{col} {direction} NULLS LAST, {alias}sort_time DESC, {alias}gk DESC"
 
     def _usage_conditions(self, since: datetime | None) -> tuple[list[str], dict[str, Any]]:
         """Attempt-level conditions — every attempt of a request shares these,
@@ -222,7 +289,7 @@ class RequestFilter:
             conds.append("1 = 0")          # agent runs have no usage_log attempts
         if self.label:
             conds.append(f"u.request_id LIKE '{_JOB_PREFIX}%'")   # labels live on jobs only
-        target = search_target(self.search)
+        target = ("rid", None) if self.match_request_id else search_target(self.search)
         if target:
             kind, num = target
             if kind == "rid":
@@ -238,6 +305,8 @@ class RequestFilter:
     def _job_conditions(self, since: datetime | None) -> tuple[list[str], dict[str, Any]] | None:
         """Conditions for jobs WITHOUT attempts (they only exist in deep_jobs:
         queued, or agent runs), or None when this filter can never match one."""
+        if self.match_request_id:
+            return None
         if self.workflow or self.kind == "direct":
             return None
         conds, p = _win(self.start if since is None else max(since, self.start or since),
@@ -290,10 +359,42 @@ class RequestFilter:
         if lab := _label_sql({"lbl_exam": "r2.lbl_exam", "lbl_run": "r2.lbl_run"}, self.label):
             conds.append(lab[0])
             p["lbl"] = lab[1]
+        if self.request_kind is not None:
+            conds.append("r2.sort_kind = :request_kind")
+            p["request_kind"] = self.request_kind
+        for col, value in (("gk", self.request_id), ("sort_project", self.project_name),
+                           ("sort_provider", self.provider_name), ("sort_model", self.model_name)):
+            if value is not None:
+                key = f"shown_{col}"
+                conds.append(f"LOWER(r2.{col}) LIKE LOWER(:{key}) ESCAPE '!'")
+                p[key] = _contains_pattern(value)
+        for metric, low, high in self.metric_ranges:
+            col = _METRICS[metric].format(a="r2.")
+            if low is not None:
+                conds.append(f"{col} >= :{metric}_min")
+                p[f"{metric}_min"] = low
+            if high is not None:
+                conds.append(f"{col} <= :{metric}_max")
+                p[f"{metric}_max"] = high
         return conds, p
 
+    def _ranking_joins(self) -> tuple[str, str]:
+        cols = joins = ""
+        if self.sort == "project" or self.project_name:
+            cols += ", ranked_project.name AS sort_project"
+            joins += " LEFT JOIN projects ranked_project ON ranked_project.id = r.project_id"
+        if self.sort in ("provider", "model") or self.provider_name or self.model_name:
+            cols += (", COALESCE(ranked_attempt.provider, r.agent_provider) AS sort_provider, "
+                     "COALESCE(ranked_attempt.model_served, r.agent_served, ranked_attempt.model, r.agent_model) "
+                     "AS sort_model")
+            joins += " LEFT JOIN usage_log ranked_attempt ON ranked_attempt.id = COALESCE(r.ok_id, r.last_id)"
+        if self.sort == "type" or self.request_kind:
+            cols += f", {_KIND_SQL} AS sort_kind"
+        return cols, joins
+
     def sql(self, since: datetime | None = None,
-            dialect: str = "postgresql") -> tuple[str, dict[str, Any]]:
+            dialect: str = "postgresql", *, paged: bool = True,
+            include_queue: bool = False) -> tuple[str, dict[str, Any]]:
         """The CTE chain up to (and including) the filtered, ordered page
         window `pg`; `take` / `offset` are bound by the caller. `since` keeps
         only requests that started at or after it (see _SLICES)."""
@@ -303,12 +404,20 @@ class RequestFilter:
             extra = f", MAX(CASE WHEN {hit} THEN 1 ELSE 0 END) AS prov_hit"
             p.update({k: v for k, v in (("prov", self.provider), ("mod", self.model)) if v})
         grouped = _GROUPED.format(extra=extra, where=_where(uc), gk=_GK)
+        job_cols = _JOB_COLS
+        if include_queue:
+            # Keyed video jobs store the queue in their immutable route snapshot.
+            if dialect == "sqlite":
+                route = "COALESCE(json_extract(j.request, '$.queue'), json_extract(j.request, '$.video_route.queue'))"
+            else:
+                route = "COALESCE(j.request ->> 'queue', j.request -> 'video_route' ->> 'queue')"
+            job_cols += f", {route} AS route_queue"
         prov_cols = ", g.prov_hit" if hit else ""
         joined = (
             "SELECT g.gk, g.first_id, g.last_id, g.ok_id, g.tries, g.first_at, "
             "g.project_id, g.capability, g.workflow, g.cost_usd, g.tokens_in, "
             "g.tokens_out, g.cache_read_tokens, g.cache_write_tokens, g.latency_ms"
-            f"{prov_cols}, {_JOB_COLS}, {_AGENT_NONE} FROM g "
+            f"{prov_cols}, {job_cols}, {_AGENT_NONE} FROM g "
             f"LEFT JOIN deep_jobs j ON g.gk = {_JOB_GK}"
         )
         jc = self._job_conditions(since)
@@ -321,18 +430,19 @@ class RequestFilter:
                 "j.capability, NULL, 0.0, COALESCE(ar.usage_input_tokens, 0), "
                 "COALESCE(ar.usage_output_tokens, 0), COALESCE(ar.usage_cache_read_tokens, 0), "
                 f"0, CASE WHEN {_AGENT_LIKE} THEN COALESCE({_DURATION_SQL.get(dialect, '0')}, 0) "
-                f"ELSE 0 END{hit_col}, {_JOB_COLS}, {_AGENT_COLS} "
+                f"ELSE 0 END{hit_col}, {job_cols}, {_AGENT_COLS} "
                 f"FROM deep_jobs j LEFT JOIN agent_runs ar ON ar.run_id = j.id {_where(conds)}"
             )
         oc, op = self._outer_conditions(since)
         p.update(op)
+        ranks, lookups = self._ranking_joins()
+        window = f"ORDER BY {self.order_by('r2.')} LIMIT :take OFFSET :offset" if paged else ""
         sql = (
             f"WITH g AS ({grouped}), r AS ({joined}), "
             f"r2 AS (SELECT r.*, {_STATE_SQL} AS state, "
             "COALESCE(r.job_created, r.first_at) AS sort_time, "
-            "COALESCE(r.ok_id, r.last_id) AS served_id FROM r), "
-            f"pg AS (SELECT * FROM r2 {_where(oc)} ORDER BY {self.order_by('r2.')} "
-            "LIMIT :take OFFSET :offset) "
+            f"COALESCE(r.ok_id, r.last_id) AS served_id{ranks} FROM r{lookups}), "
+            f"pg AS (SELECT * FROM r2 {_where(oc)} {window}) "
         )
         return sql, p
 
@@ -425,7 +535,10 @@ async def request_detail(ref: str) -> dict[str, Any] | None:
         job = None
     if not attempts and job is None:
         return None
-    found, _ = await query_requests(RequestFilter(search=rid or f"u-{ref}"), page_size=1)
+    # An attempt reference already pins its stored request id. A caller can set
+    # X-Request-Id to a number, so do not re-interpret it as a job or usage row id.
+    filters = RequestFilter(search=rid or f"u-{ref}", match_request_id=bool(rid and not job_m))
+    found, _ = await query_requests(filters, page_size=1)
     if not found:
         return None
     return {"summary": found[0], "job": job, "attempts": attempts}

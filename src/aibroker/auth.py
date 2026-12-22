@@ -11,12 +11,13 @@ import hmac
 import secrets
 from dataclasses import dataclass
 
-from fastapi import Depends, Header, HTTPException, Request, status
+from fastapi import Header, HTTPException, Request, status
 from sqlalchemy import select
 
 from aibroker.config import get_settings
 from aibroker.db import get_session
 from aibroker.db.models import ProjectRow
+from aibroker.services.agent_attribution import observe_submit
 
 # ─── Project key generation/verification ────────────────────────────────────
 
@@ -29,10 +30,6 @@ def generate_project_key(prefix: str = "aib_prj_") -> str:
 def hash_project_key(key: str) -> str:
     """Constant-time-safe hash (sha256 — sufficient for high-entropy random keys)."""
     return hashlib.sha256(key.encode()).hexdigest()
-
-
-def verify_project_key(plaintext: str, stored_hash: str) -> bool:
-    return hmac.compare_digest(hash_project_key(plaintext), stored_hash)
 
 
 def client_ip(request: Request) -> str:
@@ -65,7 +62,10 @@ class ProjectCtx:
 async def require_admin(
     x_admin_key: str | None = Header(None, alias="X-Admin-Key"),
 ) -> AdminCtx:
-    if not x_admin_key or not hmac.compare_digest(x_admin_key, get_settings().ADMIN_KEY):
+    # Bytes, not str: compare_digest raises TypeError on non-ASCII str (a 500).
+    if not x_admin_key or not hmac.compare_digest(
+        x_admin_key.encode(), get_settings().ADMIN_KEY.encode()
+    ):
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="X-Admin-Key required",
@@ -100,16 +100,5 @@ async def require_project(
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid project key"
         )
+    await observe_submit(proj, request)
     return ProjectCtx(project=proj, actor=f"project:{proj.name}")
-
-
-def require_scope(scope: str):
-    """Factory: require X-Project-Key AND that the project has `scope`."""
-    async def dep(ctx: ProjectCtx = Depends(require_project)) -> ProjectCtx:
-        if not ctx.has_scope(scope):
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail=f"project lacks scope: {scope}",
-            )
-        return ctx
-    return dep

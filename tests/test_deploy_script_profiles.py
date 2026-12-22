@@ -4,6 +4,9 @@ Services under `profiles:` are invisible to a plain `docker compose build/up/ps`
 so deploy never rebuilt or checked them (agent-worker ran stale code on prod,
 2026-10-13). The script names them explicitly; this test keeps that list equal to
 the compose file and pins the build order and the `ps -a` health gate.
+
+Also pins that production gets exactly the commit whose CI gates passed, never an
+older one than it already has.
 """
 
 import os
@@ -13,27 +16,15 @@ import subprocess
 from pathlib import Path
 
 import pytest
+import yaml
 
 ROOT = Path(__file__).resolve().parent.parent
 SCRIPT = (ROOT / "infra" / "aibroker-deploy.sh").read_text(encoding="utf-8")
-COMPOSE = (ROOT / "docker-compose.yml").read_text(encoding="utf-8")
+COMPOSE_SERVICES = yaml.safe_load((ROOT / "docker-compose.yml").read_text(encoding="utf-8"))["services"]
 
 
 def _profiled_services() -> set[str]:
-    found: set[str] = set()
-    in_services = False
-    current = ""
-    for line in COMPOSE.splitlines():
-        if re.match(r"^services:\s*$", line):
-            in_services = True
-        elif re.match(r"^\S", line):
-            in_services = False
-        elif in_services:
-            if m := re.match(r"^  ([\w.-]+):\s*$", line):
-                current = m.group(1)
-            elif current and re.match(r"^    profiles:", line):
-                found.add(current)
-    return found
+    return {name for name, service in COMPOSE_SERVICES.items() if service.get("profiles")}
 
 
 def _agent_services_var() -> set[str]:
@@ -47,16 +38,12 @@ def test_agent_services_list_matches_compose_profiles():
     assert _agent_services_var() == profiled
 
 
-def test_agent_build_line_covers_profiled_services_after_default_build():
-    lines = SCRIPT.splitlines()
-    default = [i for i, ln in enumerate(lines) if re.match(r"^docker compose build\b", ln)]
-    agent = [i for i, ln in enumerate(lines) if re.match(r"^docker compose --profile agent build\b", ln)]
-    assert default, "default `docker compose build` missing"
-    assert agent, "agent-profile build missing"
-    assert max(default) < min(agent), "default services must build before the workers (base image)"
-    assert "$AGENT_SERVICES" in lines[agent[0]] or all(
-        s in lines[agent[0]] for s in _profiled_services()
-    )
+def test_agent_workers_share_the_image_built_from_agent_worker():
+    canonical = COMPOSE_SERVICES["agent-worker"]
+    assert "agent" in canonical["profiles"]
+    for name in _profiled_services():
+        assert COMPOSE_SERVICES[name]["image"] == canonical["image"], name
+        assert COMPOSE_SERVICES[name]["build"] == canonical["build"], name
 
 
 def test_health_gate_sees_exited_containers():
@@ -76,7 +63,7 @@ def test_worker_up_and_dry_run_use_active_agent_only():
 DEPLOY_SH = ROOT / "infra" / "aibroker-deploy.sh"
 needs_bash = pytest.mark.skipif(shutil.which("bash") is None, reason="bash not available")
 AGENT_UP = "docker compose --profile agent up -d --no-deps"
-AGENT_BUILD = "docker compose --profile agent build --quiet agent-worker agent-worker-claude2 agent-worker-codex"
+AGENT_BUILD = "docker compose --profile agent build --quiet agent-worker"
 
 STUB_DOCKER = r"""#!/bin/bash
 echo "docker $*" >> "$STUB_LOG"
@@ -89,10 +76,20 @@ case "$args" in
     echo "api|healthy|running|aibroker-api"
     echo "redis||running|aibroker-redis"
     echo "api||exited|aibroker-api-run-abc123"
-    for s in $STUB_RUNNING; do echo "$s||running|aibroker-$s"; done ;;
+    for s in agent-worker agent-worker-claude2 agent-worker-codex; do
+      case " $STUB_RUNNING " in
+        *" $s "*) echo "$s||running|aibroker-$s" ;;
+        *) echo "$s||exited|aibroker-$s" ;;
+      esac
+    done ;;
 esac
 exit 0
 """
+
+
+def _stub(bindir: Path, name: str, body: str) -> None:
+    (bindir / name).write_bytes(body.encode())
+    (bindir / name).chmod(0o755)
 
 
 def _run_deploy(tmp_path: Path, running: str, ps_fail: bool = False):
@@ -102,9 +99,10 @@ def _run_deploy(tmp_path: Path, running: str, ps_fail: bool = False):
         ("docker", STUB_DOCKER),
         ("git", "#!/bin/bash\nexit 0\n"),
         ("sleep", "#!/bin/bash\nexit 0\n"),
+        ("flock", "#!/bin/bash\nexit 0\n"),
     ):
-        (bindir / name).write_bytes(body.encode())
-        (bindir / name).chmod(0o755)
+        _stub(bindir, name, body)
+    (tmp_path / ".git").mkdir()
     log = tmp_path / "log.txt"
     log.write_text("")
     env = {
@@ -113,6 +111,7 @@ def _run_deploy(tmp_path: Path, running: str, ps_fail: bool = False):
         "AIBROKER_DEPLOY_DIR": str(tmp_path),
         "STUB_LOG": str(log),
         "STUB_RUNNING": running,
+        "SSH_ORIGINAL_COMMAND": "a" * 40,
     }
     if ps_fail:
         env["STUB_PS_FAIL"] = "1"
@@ -130,13 +129,14 @@ def _run_deploy(tmp_path: Path, running: str, ps_fail: bool = False):
 @needs_bash
 @pytest.mark.parametrize(
     "running",
-    ["agent-worker agent-worker-claude2 agent-worker-codex", "agent-worker", ""],
-    ids=["all", "one", "none"],
+    ["agent-worker agent-worker-claude2 agent-worker-codex", "agent-worker-codex", ""],
+    ids=["all", "only-codex", "none"],
 )
 def test_deploy_recreates_only_running_workers(tmp_path, running):
     proc, log = _run_deploy(tmp_path, running)
     assert proc.returncode == 0, proc.stdout + proc.stderr
-    assert log.index("docker compose build --quiet") < log.index(AGENT_BUILD)
+    builds = [line for line in log if line.startswith("docker compose ") and " build " in line]
+    assert builds == ["docker compose build --quiet", AGENT_BUILD]
     ups = [ln for ln in log if ln.startswith(AGENT_UP)]
     dry = [ln for ln in log if ln.startswith("docker compose --profile agent up -d --dry-run")]
     if running:
@@ -187,7 +187,7 @@ def test_stopped_workers_get_no_start_or_up_during_deploy(tmp_path):
         touching = [
             ln
             for ln in log
-            if stopped in ln and not ln.startswith(AGENT_BUILD) and " ps " not in ln
+            if stopped in ln and " ps " not in ln
         ]
         assert touching == [], touching
     assert not [ln for ln in log if FORCING.search(ln)], log
@@ -203,3 +203,156 @@ def test_a_failed_gate_still_raises_the_deploy_alert():
     assert set(needs.replace(" ", "").split(",")) == set(jobs)
     assert "always()" in notify and "contains(needs.*.result, 'failure')" in notify
     assert "Notify on failure" not in jobs["deploy"]
+
+
+# --- the deployed commit is the gated one ---------------------------------------
+# Real git (origin plus a server checkout), stubbed docker.
+
+needs_git = pytest.mark.skipif(shutil.which("git") is None, reason="git not available")
+
+
+def _git(cwd: Path, *args: str) -> str:
+    cmd = ["git", "-c", "user.name=t", "-c", "user.email=t@example.test",
+           "-c", "commit.gpgsign=false", *args]
+    done = subprocess.run(cmd, cwd=cwd, check=True, capture_output=True, text=True)
+    return done.stdout.strip()
+
+
+class _Server:
+    """Server checkout at `old`; origin/master already has `old -> gated -> later`."""
+
+    def __init__(self, tmp_path: Path):
+        self.origin = tmp_path / "origin"
+        self.checkout = tmp_path / "server"
+        self.bindir = tmp_path / "bin"
+        self.log = tmp_path / "log.txt"
+        self.origin.mkdir()
+        self.bindir.mkdir()
+        self.log.write_text("")
+        for name, body in (("docker", STUB_DOCKER), ("sleep", "#!/bin/bash\nexit 0\n"),
+                           ("flock", "#!/bin/bash\nexit 0\n")):
+            _stub(self.bindir, name, body)
+        _git(self.origin, "init", "-q", "-b", "master")
+        self.old = self.commit("old")
+        _git(tmp_path, "clone", "-q", str(self.origin), str(self.checkout))
+        self.gated = self.commit("gated")
+        self.later = self.commit("later")
+
+    def commit(self, message: str) -> str:
+        _git(self.origin, "commit", "-q", "--allow-empty", "-m", message)
+        return _git(self.origin, "rev-parse", "HEAD")
+
+    def head(self) -> str:
+        return _git(self.checkout, "rev-parse", "HEAD")
+
+    def deploy(self, command: str | None):
+        env = {
+            **os.environ,
+            "PATH": str(self.bindir) + os.pathsep + os.environ["PATH"],
+            "AIBROKER_DEPLOY_DIR": str(self.checkout),
+            "STUB_LOG": str(self.log),
+            "STUB_RUNNING": "",
+        }
+        env.pop("SSH_ORIGINAL_COMMAND", None)
+        if command is not None:
+            env["SSH_ORIGINAL_COMMAND"] = command
+        return subprocess.run([shutil.which("bash"), str(DEPLOY_SH)], env=env,
+                              capture_output=True, text=True, timeout=60, check=False)
+
+
+@needs_bash
+@needs_git
+def test_deploys_the_requested_commit_not_the_tip_of_master(tmp_path):
+    server = _Server(tmp_path)
+    proc = server.deploy(server.gated)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert server.head() == server.gated
+    assert f"deployed-sha: {server.gated}" in proc.stdout.splitlines()
+
+
+@needs_bash
+@needs_git
+def test_an_older_commit_never_rolls_the_server_back(tmp_path):
+    server = _Server(tmp_path)
+    assert server.deploy(server.later).returncode == 0
+    server.log.write_text("")
+    proc = server.deploy(server.gated)  # finished out of order, or an old run re-run
+    assert proc.returncode == 14, proc.stdout + proc.stderr
+    assert server.head() == server.later
+    assert server.log.read_text() == ""
+    assert "deployed-sha:" not in proc.stdout
+
+
+@needs_bash
+@needs_git
+def test_the_same_commit_can_be_deployed_again(tmp_path):
+    server = _Server(tmp_path)
+    assert server.deploy(server.gated).returncode == 0
+    proc = server.deploy(server.gated)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert server.head() == server.gated
+
+
+@needs_bash
+@needs_git
+def test_a_commit_that_is_not_on_master_is_refused(tmp_path):
+    server = _Server(tmp_path)
+    _git(server.checkout, "commit", "-q", "--allow-empty", "-m", "local only")
+    local = server.head()
+    proc = server.deploy(local)
+    assert proc.returncode == 13, proc.stdout + proc.stderr
+    assert server.log.read_text() == ""
+
+
+@needs_bash
+@pytest.mark.parametrize("command", [None, "", "origin/master", "abc1234", "A" * 40,
+                                     "a" * 40 + "; id"])
+def test_anything_but_a_full_commit_id_is_refused_before_any_work(tmp_path, command):
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    log = tmp_path / "log.txt"
+    log.write_text("")
+    for name in ("git", "docker", "flock"):
+        _stub(bindir, name, f'#!/bin/bash\necho {name} >> "$STUB_LOG"\n')
+    env = {**os.environ, "PATH": str(bindir) + os.pathsep + os.environ["PATH"],
+           "AIBROKER_DEPLOY_DIR": str(tmp_path), "STUB_LOG": str(log)}
+    env.pop("SSH_ORIGINAL_COMMAND", None)
+    if command is not None:
+        env["SSH_ORIGINAL_COMMAND"] = command
+    proc = subprocess.run([shutil.which("bash"), str(DEPLOY_SH)], env=env,
+                          capture_output=True, text=True, timeout=60, check=False)
+    assert proc.returncode == 2, proc.stdout + proc.stderr
+    assert log.read_text() == ""
+
+
+def _trigger_step_script() -> str:
+    text = (ROOT / ".github" / "workflows" / "deploy.yml").read_text(encoding="utf-8")
+    step = text.split("      - name: Trigger restricted deploy\n", 1)[1]
+    step = step.split("\n      - name:", 1)[0]
+    assert "shell: bash" in step
+    block = step.split("        run: |\n", 1)[1]
+    return "".join(line[10:] + "\n" for line in block.splitlines())
+
+
+@needs_bash
+@pytest.mark.parametrize(
+    ("server_says", "ssh_exit", "passes"),
+    [("deployed-sha: {sha}", 0, True), ("all services healthy", 0, False),
+     ("deployed-sha: {other}", 0, False), ("deployed-sha: {sha}", 14, False)],
+    ids=["confirmed", "old-entrypoint", "another-commit", "server-failed"],
+)
+def test_workflow_sends_the_gated_commit_and_requires_confirmation(
+    tmp_path, server_says, ssh_exit, passes
+):
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    sha, other = "a" * 40, "b" * 40
+    said = server_says.format(sha=sha, other=other)
+    _stub(bindir, "ssh",
+          f'#!/bin/bash\necho "${{@: -1}}" > sent.txt\necho "{said}"\nexit {ssh_exit}\n')
+    env = {**os.environ, "PATH": str(bindir) + os.pathsep + os.environ["PATH"],
+           "GITHUB_SHA": sha, "HOST": "host.test", "PORT": "1"}
+    proc = subprocess.run([shutil.which("bash"), "-c", _trigger_step_script()], cwd=tmp_path,
+                          env=env, capture_output=True, text=True, timeout=60, check=False)
+    assert (proc.returncode == 0) is passes, proc.stdout + proc.stderr
+    assert (tmp_path / "sent.txt").read_text().strip() == sha

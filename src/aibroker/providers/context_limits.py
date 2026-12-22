@@ -20,6 +20,7 @@ that CAN serve it, so the answer (and its quality) is identical.
 from __future__ import annotations
 
 import json
+import re
 from typing import Any
 
 from aibroker.providers.media_inputs import MEDIA_BLOCK_TYPES, media_chars
@@ -102,6 +103,52 @@ def estimate_prompt_tokens(messages: list[dict[str, Any]]) -> int:
         if tool_fields:
             chars += len(json.dumps(tool_fields, ensure_ascii=False, separators=(",", ":")))
     return chars // 4
+
+
+# Anything past Latin / Greek / Cyrillic: CJK, Hangul, Indic, Thai, emoji, ...
+_WIDE_RUNS = re.compile(r"[^\x00-\u052f]+")
+
+
+def _extra_quarter_tokens(text: str) -> int:
+    """What non-ASCII text adds to the 4-chars/token count, in quarter tokens:
+    Latin / Greek / Cyrillic letters count 2 per token, wider scripts 1."""
+    if text.isascii():
+        return 0
+    non_ascii = len(text) - len(text.encode("ascii", "ignore"))
+    wide = len(text) - len(_WIDE_RUNS.sub("", text))
+    return non_ascii + 2 * wide
+
+
+def conservative_text_tokens(text: str) -> int:
+    """Token count of `text` for a cost RESERVATION: ASCII at 4 chars/token,
+    denser scripts higher (see _extra_quarter_tokens)."""
+    return (len(text) + _extra_quarter_tokens(text)) // 4
+
+
+def _text_parts(message: dict[str, Any]):
+    content = message.get("content")
+    if isinstance(content, str):
+        yield content
+    elif isinstance(content, list):
+        for block in content:
+            if isinstance(block, dict) and block.get("type") == "text":
+                yield block.get("text") or ""
+    if message.get("tool_calls") is not None:
+        yield json.dumps(message["tool_calls"], ensure_ascii=False)
+
+
+def reservation_prompt_tokens(messages: list[dict[str, Any]],
+                              tools: list[dict[str, Any]] | None = None) -> int:
+    """Input tokens to RESERVE for a chat / live prompt, tool declarations included;
+    never below the routing estimate. Routing and size learning keep
+    estimate_prompt_tokens."""
+    extra = sum(_extra_quarter_tokens(part) for m in messages for part in _text_parts(m))
+    tokens = estimate_prompt_tokens(messages) + extra // 4
+    if tools:
+        declared = json.dumps(tools, ensure_ascii=False)
+        # //3 is the rate the walk has always used for schemas (JSON is token-dense).
+        tokens += max(len(declared) // 3 + 1, conservative_text_tokens(declared))
+    return tokens
 
 
 def is_too_large_error(exc: Exception) -> bool:

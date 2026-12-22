@@ -117,6 +117,27 @@ class RunWaitingQuota(_Event):
     attempt: int
     reset_reported: bool = False
     reason: str = ""      # the CLI's limit wording (<=300 chars), kept for a deadline expiry
+    # A reset time read from the wording but not confirmed (no zone, past time rolled forward,
+    # stale date): visible only, the wait used the backoff.
+    reset_estimate: str | None = None
+    # The pool (account + agent lane) that hit the limit, fixed when the event is written: a run
+    # whose row later moves to another pool (failover) never carries this pause along.
+    pool_account_id: str | None = None
+    pool_capability: str | None = None
+
+
+class RunFailover(_Event):
+    """Non-terminal: the queued run moved to the other subscription provider because its own
+    account was out of quota (agent/failover.py). Written before the new route starts."""
+    type: Literal["run.failover"] = "run.failover"
+    from_capability: str
+    from_account_id: str
+    from_model: str
+    to_capability: str
+    to_account_id: str
+    to_model: str
+    reason: Literal["quota_wait", "primary_paused"]
+    paused_until: str | None = None
 
 
 class BillingAttested(_Event):
@@ -143,6 +164,9 @@ class RunFailed(_Event):
     error_class: str
     message: str = ""
     reset_at: str | None = None   # ISO UTC when a quota limit resets, if the CLI said
+    reset_estimate: str | None = None    # read but unconfirmed reset (see RunWaitingQuota)
+    pool_account_id: str | None = None   # the pool the failure belongs to (any error class)
+    pool_capability: str | None = None
 
 
 class RunCancelled(_Event):
@@ -156,7 +180,7 @@ class RunTimedOut(_Event):
 
 AnyEvent = (RunStarted | WorkspaceReady | SessionAssigned | ModelRerouted | ModelObserved | MessageDelta | ToolCall | ToolResult
             | FileChanged | Usage | RunCompleted | RunFailed | RunCancelled | RunTimedOut | RunWaitingQuota
-            | BillingAttested)
+            | BillingAttested | RunFailover)
 AgentEvent = Annotated[AnyEvent, Field(discriminator="type")]
 _ADAPTER: TypeAdapter[AgentEvent] = TypeAdapter(AgentEvent)
 

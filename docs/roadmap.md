@@ -19,7 +19,7 @@
 | Выбор ключа | `routing/selector.py` (278) | атомарный LRU/random pick, reserve | ✅ гонки закрыты |
 | Cooldown | `routing/cooldown.py` (215) | адаптивный backoff по сигналу провайдера | ✅ |
 | Cost guard | `routing/cost_guard.py` (181) | admission по $-cap | ✅ embed/transcribe/decisions тоже резервируют (2026-09-07) |
-| Провайдеры | `providers/litellm_adapter.py` (450) | call_llm/embed/transcribe | ⚠️ растёт if-провайдер |
+| Провайдеры | `providers/litellm_client.py`, `providers/transport.py` (тогда один большой адаптер) | call_llm/embed/transcribe | ⚠️ растёт if-провайдер |
 | Async | `services/deep_jobs.py` (161) | submit+poll (ТОЛЬКО chat:deep) | ✅ готовый паттерн |
 | Мониторинг | `monitor.py` (131) | реоживление dead/cooldown ключей | ✅ |
 | Дашборд | `routes/dashboard*.py` (5 модулей) | routes / assets / data / scopes / render | ✅ расслоён (Фаза 5) |
@@ -82,7 +82,7 @@ services/engine.py         (ЕДИНЫЙ движок исполнения — �
         │
         ▼
 routing/selector.py        (атомарный pick — как есть)
-providers/litellm_adapter  (тонкий вызов — квирки уезжают в адаптеры)
+providers/litellm_client   (тонкий вызов — квирки уезжают в адаптеры)
 ```
 
 **Принципы:**
@@ -208,7 +208,7 @@ ModelHandler(provider, model):
   - `routes/dashboard_assets.py` (385) — статика: login-HTML, CSS, JS, cache-заголовки (`_NO_STORE`/`_LONG_CACHE`). Лист без зависимостей.
   - `routes/dashboard_data.py` (289) — read-only агрегаты по `usage_log` + date-range/latency-bucket хелперы. Без HTML.
   - `routes/dashboard_scopes.py` (43) — канон `llm:*` scope + parse/validate/checkbox. Лист.
-  - `routes/dashboard_render.py` (774) — генерация HTML (`_render`, `_render_project_detail`) + презентационные хелперы.
+  - HTML тогда генерировал отдельный Python-модуль (774); позже его заменили Jinja-шаблоны `web/templates/`.
 - ✅ Порядок зависимостей — DAG без циклов: assets/scopes/data (листья) ← render ← dashboard (роуты).
 - ✅ Ассеты извлечены байт-в-байт (проверено live: css/js/login 200, идентичные размеры).
 - ✅ Тесты, которые импортировали внутренние символы, переведены на новый дом символа (без re-export костылей). 474 passed. diff-cover 97–100% на новых строках.

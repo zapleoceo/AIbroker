@@ -156,7 +156,8 @@ services/attempt.py        ONE key attempt: reserve → decrypt → call → rel
   │    ├─ gemini_asr.py            gemini-3.5-transcribe + in-transport fallback
   │    ├─ gemini_tts.py            gemini-3.8-flash-tts (raw HTTP, /v1/speech)
   │    ├─ gemini_tts_stream.py     the same TTS as a stream (raw HTTP, /v1/speech/stream, PCM parts)
-  │    ├─ gemini_live.py           GeminiLiveSession (setup, send_audio, send_text, events, close) / GeminiLiveTransport / connect_gemini_live (WebSocket, /v1/live)
+  │    ├─ gemini_voice_reply.py    one short reply text for a live call (raw HTTP, /v1/voice/reply)
+  │    ├─ gemini_live.py           GeminiLiveSession (setup, send_audio, send_text, events, close, billed_usage; PcmBytes counts sent/received PCM for billing) / GeminiLiveTransport / connect_gemini_live (WebSocket, /v1/live)
   │    ├─ gemini_video.py          gemini-omni-1.2-flash, Interactions API (raw HTTP, /v1/video/jobs): GeminiVideoTransport / generate_via_gemini
   │    └─ decisions.py             OpenRouter decisions endpoint
   ├─ providers/registry.py         ProviderSpec / ModelSpec / ProbeSpec + views (LEAF)
@@ -166,7 +167,10 @@ services/attempt.py        ONE key attempt: reserve → decrypt → call → rel
   ├─ providers/prompt_cache.py     anthropic marks, cache-token parsing, stable cache key
   ├─ providers/adapters.py         per-provider REQUEST quirks (instances live on the specs)
   ├─ providers/provider_errors.py  sign tables (scoped signs come from the specs) + verdicts
+  ├─ providers/public_errors.py    client-facing text of a failed provider call (scrubbed; full text stays in the log)
   ├─ routing/chains.py             capability → provider ORDER + scope (policy)
+  ├─ routing/queues.py             route queues: QueueVersion / QueueStep, problems + validated (rules, policy only)
+  ├─ services/route_queues.py      route queues at run time: resolve (submit cache; the worker reads fresh and gets QueueUnavailable on a read error), queue_slot (Redis leases via lease_acquire / lease_release), route_payload; tables in db/queue_models.py (RouteQueueRow, RouteQueueVersionRow)
   ├─ routing/selector.py           key pick (SKIP LOCKED), record_usage, only_key_id
   ├─ routing/affinity.py           key pin + route pin (shared_state, fail-open)
   ├─ routing/cooldown.py, circuit.py, cost_guard.py, shared_state.py
@@ -270,7 +274,9 @@ broker finishes its fallback chain). See `docs/api.md`.
   `services/deep_jobs.submit_job` inserts one `pending` row in `deep_jobs` and
   returns a `job_id` immediately. That's it — a cheap durable INSERT that
   always succeeds, whatever the provider pool is doing. (`/v1/deep` is a
-  backward-compatible alias for `capability=chat:deep`.)
+  backward-compatible alias for `capability=chat:deep`.) `POST /v1/jobs?queue=<name>` runs the job on a
+  route queue (`routing/queues.py`, `services/route_queues.py`): the queue's steps replace the capability
+  walk, the job stores `request.queue`, and the poll returns `route`. See [routing.md](routing.md#route-queues-2026-12-18).
 - **Dispatcher = drain.** `services/job_queue.py`'s `dispatcher_loop` runs once
   per uvicorn worker (started from the app lifespan). Woken instantly by
   submit's `pg_notify('aib_jobs')` via a dedicated asyncpg LISTEN connection
@@ -282,7 +288,17 @@ broker finishes its fallback chain). See `docs/api.md`.
   `UPDATE … WHERE id IN (SELECT … FOR UPDATE SKIP LOCKED) RETURNING <explicit
   column list>` (`_JOB_COLUMNS`, guarded by a test against the model), so the
   workers never double-claim — flips them to `running`, and runs each through
-  the SAME `run_chat` the sync path uses. On success → `done`; the client's
+  the SAME `run_chat` the sync path uses. Before running a claimed job the dispatcher checks that its project
+  is still active (`services/project_gate.py`); a deactivated or deleted project ends the job
+  `project_disabled` with no provider call, and `run_attempt` re-checks before each provider attempt of a
+  queued job. The check is `project_enabled` (the live `is_active` flag; a missing project counts as disabled).
+  `queued_job()` marks the attempts made for a queued job, and `check_queued_attempt`, called by `run_attempt`,
+  raises `ProjectDisabled` for such an attempt. The dispatcher returns the request-cap unit through
+  `return_request` (in `services/request_cap.py`) when the job never reached a provider. A job whose call went
+  out is never reported as `project_disabled` (see [budget-reservations.md](budget-reservations.md));
+  `is_disabled` and `QueuedJob` / `note_call_sent` in the same module carry that state, and
+  `SENT_CALL_NOT_RETRIED` names the failed-sent case. The LLM dispatcher's `fail_disabled_project_runs`
+  (`agent/runs.py`) ends pending agent runs of disabled projects. On success → `done`; the client's
   next `GET /v1/jobs/{id}` poll reads the result row from Postgres (works on
   whichever worker answers).
   *Slot refill:* every in-flight job task carries a done-callback that sets the
@@ -302,10 +318,27 @@ broker finishes its fallback chain). See `docs/api.md`.
 - **Resilience (why a queue, not fire-and-forget).**
   - *Survives a deploy.* On a graceful SIGTERM the dispatcher waits `JOB_SHUTDOWN_GRACE_S`
     (default 5 s, max 8 s) for in-flight calls, then returns the jobs it still holds to
-    `pending` via `release_claimed_jobs()` (`running` → `pending`; see deploy-ops.md). A
+    `pending` via `release_claimed_jobs()` (`running` → `pending`; see deploy-ops.md; a paid call it interrupts counts toward the
+    worker-death cap below). A
     `running` row whose worker was hard-killed (SIGKILL, crash) is detected
     (`started_at` past `_STALE_RUNNING_S`) and re-queued by the next tick —
     a few minutes of broker downtime delays answers, never drops them.
+  - *Worker-death retry limit.* The stale reclaim caps dead-worker losses per capability
+    (`job_queue._max_worker_deaths`, counted in `deep_jobs.worker_deaths`): video and image use
+    `VIDEO_MAX_RETRIES` and `IMAGE_MAX_RETRIES` (2), transcription `_TRANSCRIPTION_MAX_WORKER_DEATHS`
+    (2), and everything else `JOB_MAX_RETRIES` (8). Capacity waits and failed attempts do not
+    count. A paid image call that times out (`ImagePaidTimeout`) is not counted here: it ends in `error` with `IMAGE_UNKNOWN` and is never re-run (see api.md, image section). A graceful shutdown counts only when it interrupts a paid provider call (paid-tier key,
+    or a free key on a paid OpenRouter model) that was still in flight, or had answered without its
+    result being stored: past the cap the job ends in `error` ("gave up after repeated interruptions
+    of a paid call"), and a job with `cancel_requested` is not ended this way. Free-key calls, jobs
+    that never reached a provider and paid calls that had already failed with an error are not
+    counted (a timed-out paid image call ends with a held budget instead, see above); video calls under the media_dispatch fence follow the receipt rules. The flag is `PaidCall.sent` (dataclass in `services/attempt.py`): `run_attempt` sets it when a paid call goes out and resets it if the call ends in an error, unless the error has `may_still_bill` (a timed-out image call: no answer, but the provider may charge); `release_claimed_jobs()` reads it at shutdown. A stale reclaim still bumps `retry_count`, so the failed-attempt caps
+    and the final paid-tier retry are unchanged. A video job with a known provider receipt past
+    the video cap is parked for manual reconciliation, not reclaimed.
+  - *Maintenance sweeps are isolated.* Stale requeue, job retention, speech audio purge and log
+    retention each run through `_run_sweep`. A failure is logged and never stops claiming or
+    another sweep. A failed stale requeue is retried after an exponential backoff (1 s, up to
+    30 s); a failed purge waits for its next scheduled round.
   - *Backpressure.* A flood of submits no longer means a flood of concurrent
     provider calls — at most `JOB_MAX_CONCURRENCY` per worker; the rest wait.
   - *Retries transient no-capacity.* If `run_chat` returns None (whole pool
@@ -323,7 +356,9 @@ broker finishes its fallback chain). See `docs/api.md`.
   `Idempotency-Key` skips the in-flight dedup: an existing job for the same
   `(project, key)` is returned (`replayed`), a different payload raises
   `IdempotencyConflict` (409), and a lost insert race on the partial unique index
-  returns the winner. Cancel lives in `services/job_control.py`
+  returns the winner. Keyless submits (the in-flight dedup) are atomic on PostgreSQL too:
+  a transaction-level advisory lock on `payload_hash` serialises their look-and-insert.
+  Cancel lives in `services/job_control.py`
   (`POST /v1/jobs/{id}/cancel`, `POST /v1/jobs/cancel`): a `pending` row becomes the new
   terminal status `cancelled` under `SELECT … FOR UPDATE` (so it is either cancelled or
   claimed, never both); a `running` row only gets `cancel_requested`. `run_chat` takes a
@@ -363,7 +398,9 @@ its API process and sleeps on it. Three things set the event:
 - **Per-process sweep (safety net).** While anyone waits, one query per second checks all ids being
   waited on for a terminal status. It catches transitions written by paths that do not publish
   (stale-run reaper, agent runs, media reconciliation) and Redis outages. Its cost is bounded per process,
-  not per waiter, and it does not run when nobody waits.
+  not per waiter, and it does not run when nobody waits. The sweep and the Redis subscriber are each
+  started only if not already running: one shared task per process, never restarted by new waiters.
+  Without `REDIS_URL` only the sweep runs.
 - **Lost wake-up guard.** A waiter registers its events first and only then does the one DB re-check,
   so a transition that lands in between is caught by that check.
 
@@ -373,22 +410,28 @@ already sets on these paths, so no nginx change is needed.
 
 **Code map.** `wait_any()` registers an `asyncio.Event` for each id, then re-checks the DB once, and sleeps
 until an event fires or the wait ends. `publish_terminal()` is called by `deep_jobs._finish` and publishes
-the id on Redis (it also wakes local waiters directly). `terminal_ids()` is the one-query status check used
-by the waiter and by the sweep. `TooManyWaiters` is raised when a project holds `MAX_WAITERS_PER_PROJECT`
+the id on Redis (it also wakes local waiters directly). `terminal_ids()` is the status check used
+by the waiter and by the sweep; it queries in batches of 10,000 ids (asyncpg caps one statement at 32767 bind parameters). `TooManyWaiters` is raised when a project holds `MAX_WAITERS_PER_PROJECT`
 open waits and maps to HTTP 429. `get_jobs()` is the batch form of `get_job`, used by `POST /v1/jobs/wait`.
 The route handler `jobs_wait` (in `routes/proxy.py`) takes the request model `JobsWaitRequest` and returns
 `JobsWaitResponse`.
 
+**Response budget.** The route reads the listed jobs with `get_jobs(results=False)`, which leaves
+`result_text`/`result_meta` unloaded; `over_budget()` then decides, from sizes computed in the database,
+which finished jobs fit one `POST /v1/jobs/wait` response (16 MiB, `MAX_RESPONSE_BYTES`), and only those
+results are loaded.
+
 
 ## Tests & CI
 
-`.github/workflows/ci.yml` runs on every push/PR: a **unit** job on in-memory
-SQLite (the bulk), and an **integration** job against a real `postgres:16`
-service so the Postgres-only paths — selector, reserved-lane, monitor,
-bootstrap — actually execute. `conftest` binds the engine to `DATABASE_URL`
-(NullPool on Postgres so the sync TestClient's event-loop portal doesn't collide
-with pooled asyncpg connections). The `deploy.yml` test gate keeps the coverage
-floor on master.
+`.github/workflows/deploy.yml` runs on PRs targeting `master` and on pushes to
+`master`. The SQLite suite checks repo-wide and changed-line coverage in one
+run. Three integration shards use real `postgres:16` services to cover
+Postgres-only paths including selector, reserved lane, monitor, and bootstrap.
+`conftest` binds the engine to `DATABASE_URL` (NullPool on Postgres so the sync
+TestClient's event-loop portal doesn't collide with pooled asyncpg connections).
+`.github/workflows/ci.yml` runs the standalone suites on demand and for PRs
+targeting branches other than `master`.
 
 ## Dashboard
 
@@ -498,22 +541,16 @@ the ok/err split already on the Calls KPI card — via a second query, no less.
 Removed 2026-07-01 rather than kept as a redundant tile.
 
 All form posts go through `require_owner_session`; an unauth POST returns
-401. Every mutation writes an `audit_log` row through
+401. A cookie session's unsafe request must also pass `require_same_origin`
+(Origin must be `https://PUBLIC_HOST`, else 403); an `X-Admin-Key` request is exempt. Every mutation writes an `audit_log` row through
 `telemetry.audit()`.
 
-**Static shell vs data (2026-07-05).** The ~17KB of CSS + JS behind the
-dashboard never changes per request, but used to be inlined into the same
-HTML document as live key/project/usage data — and the whole document is
-served `Cache-Control: no-store` (the data must never be Chrome-heuristic-
-cached, see the login-page no-store note above). Every navigation was
-re-downloading and re-parsing identical markup. Split into
-`_DASHBOARD_CSS`/`_DASHBOARD_JS`, served from `GET /dashboard/assets.css`
-and `GET /dashboard/assets.js` — both public (no user data in them) and
-long-cached (`Cache-Control: public, max-age=31536000, immutable`),
-versioned via `?v={ASSETS_VERSION}` (a sha256 of the CSS+JS content,
-`routes/dashboard_assets.py`) in `_dash_html`, so the URL changes exactly when
-the content does. The HTML document itself still `<link>`s/`<script src>`s
-these and stays `no-store`.
+**Static files.** The dashboard's CSS, JS and vendored libraries are real files under
+`src/aibroker/web/static/`, served from `GET /dashboard/static/{path}`: public (no user data in
+them), long-cached (`Cache-Control: public, max-age=31536000, immutable`) and versioned via
+`?v={ASSETS_VERSION}`, a sha256 of the files' content (`routes/dashboard_assets.py`), so the URL
+changes exactly when the content does. The pages themselves are Jinja templates
+(`web/templates/`) served `no-store`; see [dashboard.md](dashboard.md).
 
 ### Add-key form is provider-driven
 
@@ -582,10 +619,9 @@ Discovered by hard experience: my first version only counted requests,
 and the dashboard happily showed Cerebras at 6 % while three keys were
 already past 100 % of the token quota (Cerebras emailed user a
 '90 % free tokens' alert before the dashboard caught up). Fixed
-2026-06-28; regression test `test_main_render_keys_show_token_axis_when_dominant`
-locks it in.
+2026-06-28.
 
-Render (`dashboard_render.py`): compact per-axis chips (`'84% tok · 15%
+Render (`routes/dashboard_views.py`): compact per-axis chips (`'84% tok · 15%
 req'`) from `axes_for_key()`, with the dominant axis driving the bar width.
 Bar coloured by `severity_class()` (blue <70 %, yellow 70-89 %, red ≥90 %).
 Tooltip spells out used/cap per axis + the cap's source. (The older

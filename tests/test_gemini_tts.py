@@ -9,7 +9,7 @@ import pytest
 
 import aibroker.providers.gemini_tts as tts
 from aibroker.providers import transport as t
-from aibroker.providers.provider_errors import classify_provider_error
+from aibroker.providers.provider_errors import billed_usage_of, classify_provider_error
 from aibroker.providers.registry import model_for, model_spec
 
 MODEL = "gemini/gemini-3.8-flash-tts"
@@ -85,6 +85,16 @@ async def test_http_error_keeps_status_for_the_classifier():
     assert classify_provider_error(ei.value, "gemini") == "rate_limit"
 
 
+async def test_bad_key_400_is_auth_even_when_the_reason_is_past_the_cut():
+    body = {"error": {"code": 400, "message": "API key expired.",
+                      "details": [{"@type": "x" * 400}, {"reason": "API_KEY_INVALID"}]}}
+    with patch.object(tts, "_post_gemini_tts", _post_returning(400, body)), \
+            pytest.raises(RuntimeError) as ei:
+        await tts.synthesize_via_gemini(model=MODEL, text="x", voice="Kore",
+                                        style=None, api_key="k")
+    assert classify_provider_error(ei.value, "gemini") == "auth"
+
+
 async def test_reply_without_audio_is_a_failure_not_an_empty_success():
     body = {"candidates": [{"content": {"parts": [{"text": "sorry"}]}}]}
     with patch.object(tts, "_post_gemini_tts", _post_returning(200, body)), \
@@ -92,6 +102,24 @@ async def test_reply_without_audio_is_a_failure_not_an_empty_success():
         await tts.synthesize_via_gemini(model=MODEL, text="x", voice="Kore",
                                         style=None, api_key="k")
 
+
+async def test_a_reply_without_audio_carries_the_reported_usage():
+    body = {"candidates": [{"finishReason": "SAFETY"}],
+            "usageMetadata": {"promptTokenCount": 14, "candidatesTokenCount": 132}}
+    with patch.object(tts, "_post_gemini_tts", _post_returning(200, body)), \
+            pytest.raises(RuntimeError, match="no audio") as e:
+        await tts.synthesize_via_gemini(model=MODEL, text="x", voice="Kore",
+                                        style=None, api_key="k")
+    billed = billed_usage_of(e.value)
+    assert (billed["tokens_in"], billed["tokens_out"]) == (14, 132)
+    assert billed["cost_usd"] == pytest.approx(tts.tts_cost(MODEL, 14, 132))
+
+    body.pop("usageMetadata")
+    with patch.object(tts, "_post_gemini_tts", _post_returning(200, body)), \
+            pytest.raises(RuntimeError, match="no audio") as e:
+        await tts.synthesize_via_gemini(model=MODEL, text="x", voice="Kore",
+                                        style=None, api_key="k")
+    assert billed_usage_of(e.value) is None
 
 async def test_network_error_is_wrapped():
     async def boom(*a, **kw):

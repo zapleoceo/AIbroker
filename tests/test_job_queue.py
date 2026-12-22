@@ -13,6 +13,7 @@ import pytest
 from aibroker.db import get_session
 from aibroker.db.models import DeepJobRow, ProjectRow
 from aibroker.services import job_queue
+from aibroker.services.deep_jobs import AUDIO_FIELD
 from aibroker.services.job_queue import (
     _backoff_s,
     _dialect_name,
@@ -666,6 +667,7 @@ async def test_shutdown_requeues_inflight_job_without_burning_retries():
     row = await _row(970001)
     assert row.status == "pending" and row.started_at is None
     assert row.retry_count == 2                      # operator restart: no retry burnt
+    assert row.worker_deaths == 0                    # claimed, never called a provider
     # DB clock (SQLite CURRENT_TIMESTAMP truncates to seconds)
     assert before.replace(microsecond=0) <= row.run_after <= datetime.now(UTC).replace(tzinfo=None)
     assert not job_queue._CLAIMED
@@ -725,10 +727,10 @@ async def test_release_claimed_jobs_survives_a_failing_row():
     job_queue._CLAIMED.update({970099: started, 970005: started})
     real = job_queue._release_claim
 
-    async def flaky(job_id, st):
+    async def flaky(job_id, st, paid_sent=False):
         if job_id == 970099:
             raise RuntimeError("db blip")
-        return await real(job_id, st)
+        return await real(job_id, st, paid_sent)
 
     with patch.object(job_queue, "_release_claim", flaky):
         assert await job_queue.release_claimed_jobs() == 1
@@ -801,3 +803,291 @@ async def test_stale_running_requeue_runs_at_startup_then_at_most_every_60s():
         stop.set()
         await asyncio.wait_for(task, timeout=5)
     assert requeue.await_count == 1
+
+
+# ─── stale reclaim: per-capability worker-death caps ─────────────────────────
+
+
+def test_worker_death_cap_is_lower_for_paid_media_and_transcription():
+    from aibroker.services.image_service import IMAGE_MAX_RETRIES
+    from aibroker.services.video_service import VIDEO_MAX_RETRIES
+
+    assert job_queue._max_worker_deaths("image") == IMAGE_MAX_RETRIES
+    assert job_queue._max_worker_deaths("video") == VIDEO_MAX_RETRIES
+    assert job_queue._max_worker_deaths("transcription") == 2
+    assert job_queue._max_worker_deaths("chat:fast") == job_queue._MAX_RETRIES
+    # A failed transcription attempt (not a dead worker) keeps the general budget.
+    assert job_queue._max_retries_for("transcription") is None
+
+
+async def test_new_job_has_no_worker_deaths():
+    pid = await _make_project(["llm:chat"])
+    await _running_job(970010, pid, datetime(2026, 10, 13, 9, 0, 0))
+    assert (await _row(970010)).worker_deaths == 0
+
+
+@pytest.mark.skipif(ON_SQLITE, reason="make_interval - Postgres only")
+@pytest.mark.parametrize(("capability", "deaths", "retry_count", "expected"), [
+    ("image", 1, 0, "pending"), ("image", 2, 0, "error"),
+    ("video", 1, 0, "pending"), ("video", 2, 0, "error"),
+    ("transcription", 1, 0, "pending"), ("transcription", 2, 0, "error"),
+    ("chat:fast", job_queue._MAX_RETRIES - 1, 0, "pending"),
+    ("chat:fast", job_queue._MAX_RETRIES, 0, "error"),
+    # Capacity waits and failed attempts do not eat the worker-death cap.
+    ("image", 0, 7, "pending"), ("transcription", 0, 7, "pending"),
+    ("chat:fast", 0, job_queue._MAX_RETRIES, "pending"),
+])
+async def test_requeue_stale_running_counts_worker_deaths(capability, deaths, retry_count, expected):
+    from sqlalchemy import text
+
+    pid = await _make_project(["llm:chat"])
+    jid = await _enqueue(pid, capability)
+    async with get_session() as s:
+        await s.execute(
+            text("UPDATE deep_jobs SET status='running', retry_count=:rc, worker_deaths=:wd, "
+                 "started_at = now() - make_interval(secs => :old) WHERE id = :id"),
+            {"rc": retry_count, "wd": deaths, "old": job_queue._STALE_RUNNING_S + 60, "id": jid},
+        )
+    await job_queue._requeue_stale_running()
+    row = await _row(jid)
+    assert row.status == expected
+    assert (row.worker_deaths, row.retry_count) == (deaths + 1, retry_count + 1)
+    assert (row.completed_at is not None) == (expected == "error")
+
+
+@pytest.mark.skipif(ON_SQLITE, reason="applies the real SQL migration: Postgres only (CI integration job)")
+async def test_migration_035_adds_worker_deaths_to_existing_rows():
+    from pathlib import Path
+
+    from sqlalchemy import text
+
+    sql = (Path(__file__).resolve().parents[1]
+           / "infra/sql/migrations/035_deep_jobs_worker_deaths.sql").read_text(encoding="utf-8")
+    source = "\n".join(line for line in sql.splitlines() if not line.lstrip().startswith("--"))
+    schema = "deaths_upgrade_" + os.urandom(4).hex()
+    async with get_session() as s:
+        assert (await s.scalar(text("SELECT current_database()"))).endswith("_test")
+        try:
+            await s.execute(text(f'CREATE SCHEMA "{schema}"'))
+            await s.execute(text(f'SET LOCAL search_path TO "{schema}"'))
+            await s.execute(text("CREATE TABLE deep_jobs (id BIGINT PRIMARY KEY, retry_count INTEGER)"))
+            await s.execute(text("INSERT INTO deep_jobs VALUES (1, 5)"))
+            for _ in range(2):                      # idempotent
+                for statement in source.split(";"):
+                    if statement.strip():
+                        await s.execute(text(statement))
+            row = (await s.execute(text("SELECT retry_count, worker_deaths FROM deep_jobs"))).one()
+            assert tuple(row) == (5, 0)
+        finally:
+            await s.rollback()
+
+
+# ─── maintenance sweeps never stop claiming ──────────────────────────────────
+
+
+async def test_failing_stale_requeue_does_not_stop_claiming():
+    stop = asyncio.Event()
+    requeue = AsyncMock(side_effect=RuntimeError("bad maintenance row"))
+    claim = AsyncMock(return_value=[])
+    with patch.object(job_queue, "_dialect_name", AsyncMock(return_value="sqlite")), \
+         patch.object(job_queue, "_requeue_stale_running", requeue), \
+         patch.object(job_queue, "_POLL_INTERVAL_S", 0.01), \
+         patch.object(job_queue, "_claim_batch", claim):
+        task = asyncio.create_task(job_queue.dispatcher_loop(stop))
+        await asyncio.sleep(0.3)
+        stop.set()
+        await asyncio.wait_for(task, timeout=5)
+    assert claim.await_count > 5
+    assert requeue.await_count == 1       # retried on its own backoff, not every tick
+
+
+async def test_failing_stale_requeue_is_retried_after_its_backoff():
+    stop = asyncio.Event()
+    requeue = AsyncMock(side_effect=[RuntimeError("blip"), None])
+    with patch.object(job_queue, "_dialect_name", AsyncMock(return_value="sqlite")), \
+         patch.object(job_queue, "_requeue_stale_running", requeue), \
+         patch.object(job_queue, "_POLL_INTERVAL_S", 0.05), \
+         patch.object(job_queue, "_claim_batch", AsyncMock(return_value=[])):
+        task = asyncio.create_task(job_queue.dispatcher_loop(stop))
+        await asyncio.sleep(1.4)          # first backoff is 1 s
+        stop.set()
+        await asyncio.wait_for(task, timeout=5)
+    assert requeue.await_count == 2
+
+
+async def test_failing_purge_stops_neither_the_other_purges_nor_claiming():
+    stop = asyncio.Event()
+
+    async def no_listener(wake, stop_event):
+        await stop_event.wait()
+
+    logs, speech = AsyncMock(), AsyncMock()
+    claim = AsyncMock(return_value=[])
+    with patch.object(job_queue, "_dialect_name", AsyncMock(return_value="postgresql")), \
+         patch.object(job_queue, "_listen_for_jobs", no_listener), \
+         patch.object(job_queue, "_requeue_stale_running", AsyncMock()), \
+         patch.object(job_queue, "purge_finished_jobs", AsyncMock(side_effect=RuntimeError("x"))), \
+         patch.object(job_queue.speech_jobs, "_purge_speech_audio", speech), \
+         patch.object(job_queue, "purge_old_logs", logs), \
+         patch.object(job_queue, "_claim_batch", claim):
+        task = asyncio.create_task(job_queue.dispatcher_loop(stop))
+        await asyncio.sleep(0.1)
+        stop.set()
+        await asyncio.wait_for(task, timeout=5)
+    speech.assert_awaited_once()
+    logs.assert_awaited_once()
+    claim.assert_awaited()
+
+
+# ─── shutdown during a paid provider call counts towards the death cap ────────
+
+
+@pytest.fixture
+def no_ledger(monkeypatch):
+    """run_attempt without crypto and ledger writes; only the send marker is under test."""
+    from aibroker.services import attempt as att
+
+    monkeypatch.setattr(att, "decrypt", lambda token: "plain")
+    monkeypatch.setattr(att, "record_usage", AsyncMock(return_value=1))
+
+
+async def _attempt(call, *, tier: str = "paid", media_dispatch=None):
+    """One real run_attempt on a made-up key (no reservation, no penalty)."""
+    from types import SimpleNamespace
+
+    from aibroker.services.attempt import Attempt, run_attempt
+
+    return await run_attempt(Attempt(
+        key=SimpleNamespace(id=4, label="k4", tier=tier, provider="groq", token_encrypted="x"),
+        project=SimpleNamespace(id=1, name="p"), provider="groq", model="groq/m",
+        capability="image", workflow=None, call=call, reserve=False, penalize=False,
+        note_affinity=False, media_dispatch=media_dispatch))
+
+
+async def _hang(_plain: str = ""):
+    await asyncio.Event().wait()
+
+
+async def _interrupt(job_id: int, run, *, capability: str = "image", deaths: int = 0,
+                     cancel_requested: bool = False, request: dict | None = None) -> DeepJobRow:
+    """Claim a job, let `run` get as far as it blocks, shut the dispatcher down."""
+    pid = await _make_project(["llm:chat"])
+    started = datetime(2026, 10, 13, 10, 0, 0, job_id % 1_000_000)
+    async with get_session() as s:
+        s.add(DeepJobRow(
+            id=job_id, project_id=pid, capability=capability, status="running", retry_count=3,
+            worker_deaths=deaths, cancel_requested=cancel_requested, started_at=started,
+            request=request or {}))
+    reached = asyncio.Event()
+
+    async def execute(_row):
+        await run(reached)
+
+    job_queue._CLAIMED.clear()
+    with patch.object(job_queue, "_execute", execute):
+        task = asyncio.create_task(
+            job_queue._execute_guarded(DeepJobRow(id=job_id, started_at=started)))
+        await asyncio.wait_for(reached.wait(), timeout=5)
+        await job_queue._shutdown_inflight({task}, grace_s=0.01)
+    assert not job_queue._CLAIMED
+    return await _row(job_id)
+
+
+async def _in_paid_call(reached, **kw):
+    async def call(_plain):
+        reached.set()
+        await _hang()
+
+    await _attempt(call, **kw)
+
+
+async def test_shutdown_during_paid_call_counts_a_death(no_ledger):
+    row = await _interrupt(971001, _in_paid_call)
+    assert row.status == "pending" and row.started_at is None and row.run_after is not None
+    assert (row.worker_deaths, row.retry_count) == (1, 3)
+
+
+async def test_shutdown_sees_a_call_made_in_a_child_task(no_ledger):
+    """The deep-call backstop wraps the walk in wait_for, i.e. possibly another task."""
+    async def run(reached):
+        await asyncio.create_task(_in_paid_call(reached))
+
+    assert (await _interrupt(971002, run)).worker_deaths == 1
+
+
+async def test_shutdown_after_an_answered_paid_call_counts_a_death(no_ledger):
+    async def answer(_plain):
+        return "t", {"cost_usd": 0.1}
+
+    async def run(reached):
+        await _attempt(answer)
+        reached.set()                    # interrupted before the result was stored
+        await _hang()
+
+    assert (await _interrupt(971003, run)).worker_deaths == 1
+
+
+async def test_shutdown_during_free_call_is_not_counted(no_ledger):
+    row = await _interrupt(971004, lambda reached: _in_paid_call(reached, tier="free"))
+    assert (row.status, row.worker_deaths) == ("pending", 0)
+
+
+async def test_shutdown_after_a_failed_paid_attempt_is_not_counted(no_ledger):
+    async def refuse(_plain):
+        raise RuntimeError("503")
+
+    async def run(reached):
+        await _attempt(refuse)
+        await _in_paid_call(reached, tier="free")
+
+    assert (await _interrupt(971005, run)).worker_deaths == 0
+
+
+async def test_shutdown_during_media_dispatch_call_is_left_to_the_receipt_rules(no_ledger):
+    from types import SimpleNamespace
+
+    dispatch = SimpleNamespace(bind=lambda *a: None, started=AsyncMock(return_value=False))
+    row = await _interrupt(971006, lambda reached: _in_paid_call(reached, media_dispatch=dispatch))
+    assert (row.status, row.worker_deaths) == ("pending", 0)
+
+
+@pytest.mark.parametrize(("job_id", "capability", "deaths", "status"), [
+    (971010, "image", 1, "pending"), (971011, "image", 2, "error"),
+    (971012, "transcription", 2, "error"),
+    (971013, "chat:fast", job_queue._MAX_RETRIES - 1, "pending"),
+    (971014, "chat:fast", job_queue._MAX_RETRIES, "error"),
+])
+async def test_paid_interruptions_stop_at_the_capability_cap(no_ledger, job_id, capability,
+                                                             deaths, status):
+    row = await _interrupt(job_id, _in_paid_call, capability=capability, deaths=deaths,
+                           request={AUDIO_FIELD: "YWJj", "keep": 1})
+    assert (row.status, row.worker_deaths, row.retry_count) == (status, deaths + 1, 3)
+    assert (row.completed_at is not None) == (status == "error")
+    if status == "error":
+        assert row.error_message == "gave up after repeated interruptions of a paid call"
+        assert not row.request.get(AUDIO_FIELD) and row.request["keep"] == 1
+
+
+async def test_paid_interruption_past_cap_leaves_a_cancelled_job_to_be_cancelled(no_ledger):
+    row = await _interrupt(971015, _in_paid_call, deaths=2, cancel_requested=True)
+    assert (row.status, row.worker_deaths) == ("pending", 3)
+
+
+# ─── a timed-out call keeps the paid mark ───
+
+
+async def _timed_out_call(_plain):
+    from aibroker.providers.gemini_image import ImageTimedOut
+
+    raise ImageTimedOut("gemini-image gave up after 180s")
+
+
+@pytest.mark.parametrize(("job_id", "tier", "deaths"), [(972010, "paid", 1), (972011, "free", 0)])
+async def test_shutdown_after_a_timed_out_call_counts_it_if_it_was_paid(no_ledger, job_id, tier,
+                                                                        deaths):
+    async def run(reached):
+        await _attempt(_timed_out_call, tier=tier)
+        reached.set()                          # interrupted before the requeue was written
+        await _hang()
+
+    assert (await _interrupt(job_id, run)).worker_deaths == deaths

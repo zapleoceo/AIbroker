@@ -14,7 +14,7 @@ from aibroker.providers.catalog import price_info
 from aibroker.providers.quotas import axes_for_key, severity_class
 from aibroker.providers.registry import all_models, get_spec, provider_names, spec_or_default
 from aibroker.routes.dashboard_labels import KeyStatus, key_status, reason_labels
-from aibroker.routing.chains import CAPABILITY_CHAINS
+from aibroker.routing.chains import CAPABILITY_CHAINS, speech_pin_providers
 from aibroker.web import format as fmt
 
 NEAR_CAP_PCT = 85
@@ -194,7 +194,8 @@ def build_kpis(cur: Mapping[str, Any], prev: Mapping[str, Any] | None, p95: int 
 
 def build_attention(key_rows: Sequence[dict[str, Any]], groups: Sequence[Mapping[str, Any]],
                     project_cards: Sequence[Mapping[str, Any]],
-                    jobs: Mapping[str, Any] | None) -> list[dict[str, Any]]:
+                    jobs: Mapping[str, Any] | None,
+                    holds: Sequence[Any] = ()) -> list[dict[str, Any]]:
     """What needs the owner's eyes, worst first. Each item is bilingual and
     links to the page where it can be fixed."""
     items: list[dict[str, Any]] = []
@@ -250,6 +251,15 @@ def build_attention(key_rows: Sequence[dict[str, Any]], groups: Sequence[Mapping
         add("warn", "Job queue: a job has been running for a very long time",
             "Очередь: задача выполняется слишком долго",
             "/dashboard/requests?type=job&status=running&range=all")
+    if holds:
+        n, old = len(holds), sum(h.aged for h in holds)
+        money = fmt.money(sum(h.amount for h in holds))
+        add("bad" if old else "warn",
+            f"{fmt.plural_en(n, 'money hold', 'money holds')} with unknown outcome "
+            f"({money}, {old} not reconciled)",
+            f"{fmt.plural_ru(n, 'холд', 'холда', 'холдов')} с неизвестным исходом "
+            f"({money}, не сверено: {old})",
+            "/dashboard/holds")
     order = {"bad": 0, "warn": 1, "info": 2}
     items.sort(key=lambda i: order[i["sev"]])
     return items
@@ -354,7 +364,9 @@ def _model_view(spec: Any, provider: str, observed: Mapping[tuple[str, str], Map
         "id": spec.id, "caps": caps, "groups": groups,
         "group_labels": [labels.get(g, (g.capitalize(), g.capitalize())) for g in groups],
         "routed": routed, "rotation": spec.id in rotation_ids,
+        "pin_only": not routed and "speech" in caps and provider in speech_pin_providers(),
         "price_in": pin, "price_out": pout, "per_minute": price.get("usd_per_minute"),
+        "per_kchar": price.get("usd_per_kchar"),
         "free": kind in ("free", "local") or (pin == 0 and pout in (0, None)),
         "calls": obs.get("calls", 0), "success": obs.get("success"), "p50": obs.get("p50"),
         "cooling_keys": cooling.get(spec.id, 0),

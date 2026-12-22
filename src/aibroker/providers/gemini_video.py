@@ -40,7 +40,6 @@ _API = "https://generativelanguage.googleapis.com/v1beta"
 _INTERACTIONS_URL = f"{_API}/interactions"
 # Output tokens Google bills per second of generated video (pricing page, 2026-11).
 VIDEO_TOKENS_PER_S = {"360p": 1931, "720p": 5792}
-VIDEO_ASPECT_RATIOS = ("9:16", "16:9")
 VIDEO_MIN_S, VIDEO_MAX_S = 3, 15
 # Pre-call reservation only: prompt characters per token, and what one reference
 # image is assumed to cost on input.
@@ -48,6 +47,10 @@ _CHARS_PER_TOKEN = 4
 _IMAGE_TOKENS = 1500
 _WAITING = frozenset({"in_progress", "queued", "pending", "processing"})
 _FILE_ID_RE = re.compile(r"/files/([^/:?]+)")
+# Google bills no tokens for an HTTP 4xx answer (https://aistudio.google.com/docs/billing,
+# "Am I charged for failed, blocked, or canceled requests?"). Listed one by one: 408, 409
+# and 499 do not say the request was refused, so they keep the hold like a 5xx.
+_UNBILLED_CREATE_STATUSES = frozenset({400, 401, 402, 403, 404, 413, 422, 429})
 
 
 class VideoRejected(ValueError):
@@ -65,6 +68,7 @@ class VideoRequest:
     image: bytes | None = None
     image_mime: str | None = None
     provider: str = "gemini"
+    timeout_s: float | None = None
 
 
 def video_cost(model: str, tokens_in: int, tokens_out: int) -> float:
@@ -119,7 +123,9 @@ def _video_part(data: dict[str, Any]) -> dict[str, Any] | None:
 
 async def _send(method: str, url: str, api_key: str, body: dict[str, Any] | None,
                 timeout: float) -> httpx.Response:  # pragma: no cover — thin network I/O, exercised via the mocked transport tests
-    async with httpx.AsyncClient(timeout=timeout, follow_redirects=True) as client:
+    # A download may redirect; the create POST never does: following it would send a second,
+    # billable create, or take another server's answer for the receipt.
+    async with httpx.AsyncClient(timeout=timeout, follow_redirects=method == "GET") as client:
         return await client.request(method, url, json=body,
                                     headers={"x-goog-api-key": api_key})
 
@@ -155,11 +161,16 @@ async def _call(method: str, url: str, api_key: str, body: dict[str, Any] | None
         raise RuntimeError(f"gemini-video gave up on {what} after {budget.total_s:g}s") from e
     except httpx.HTTPError as e:
         raise RuntimeError(f"gemini-video unreachable ({what}): {e}") from e
-    if resp.status_code == 400:
-        raise VideoRejected(f"gemini-video HTTP 400: {resp.text[:300]}")
-    if resp.status_code >= 400:
-        raise RuntimeError(f"gemini-video HTTP {resp.status_code} ({what}): {resp.text[:200]}")
-    return resp
+    if 200 <= resp.status_code < 300:
+        return resp
+    error = (VideoRejected(f"gemini-video HTTP 400: {resp.text[:300]}")
+             if resp.status_code == 400 else
+             RuntimeError(f"gemini-video HTTP {resp.status_code} ({what}): {resp.text[:200]}"))
+    # Read by run_attempt. Only the create POST (the one POST here), answered directly: a
+    # refused poll or download follows an accepted, billable generation.
+    error.unbilled_rejection = (method == "POST" and not resp.history
+                                and resp.status_code in _UNBILLED_CREATE_STATUSES)
+    raise error
 
 
 async def _await_interaction(data: dict[str, Any], api_key: str, budget: _Budget,
@@ -199,7 +210,10 @@ async def generate_via_gemini(
 ) -> tuple[bytes, dict[str, Any]]:
     """Prompt (+ optional reference image) -> MP4 bytes, waiting out the generation."""
     settings = get_settings()
-    budget = _Budget(settings.GEMINI_VIDEO_TIMEOUT_S, dispatch)
+    ceiling_s = settings.GEMINI_VIDEO_TIMEOUT_S
+    if request.timeout_s is not None:
+        ceiling_s = min(ceiling_s, request.timeout_s)
+    budget = _Budget(ceiling_s, dispatch)
     poll_s = settings.GEMINI_VIDEO_POLL_S
     t0 = time.time()
     body = interaction_body(model, request)  # validation before the durable fence

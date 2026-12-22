@@ -3,6 +3,17 @@
 (function () {
   "use strict";
 
+  // Only the fixed navigation key crosses the frame boundary. Never send
+  // location, title, IDs, form state or credentials, or accept commands here.
+  var host = document.documentElement.dataset.console;
+  if (host && window.parent !== window) {
+    window.addEventListener("message", function (event) {
+      if (event.origin === host && event.source === window.parent && event.data === "aib:section?") {
+        window.parent.postMessage("aib:section:" + document.documentElement.dataset.section, host);
+      }
+    });
+  }
+
   // ── Timezone cookie ─────────────────────────────────────────────────────
   // Tell the server the viewer's zone so day-bucketed figures ('today', the
   // per-key quota bars) follow the viewer's calendar day. Reload once on the
@@ -22,6 +33,7 @@
   // ── Language (EN/RU) ────────────────────────────────────────────────────
   var LANG_KEY = "aib_lang";
   function storedLang() {
+    if (host) return "ru";
     var q = new URLSearchParams(location.search).get("lang");
     if (q === "ru" || q === "en") return q;
     try { var s = localStorage.getItem(LANG_KEY); if (s === "ru" || s === "en") return s; } catch (e) {}
@@ -194,6 +206,7 @@
         usable: function (scope) { return !this.info || this.info.scopes.indexOf(scope) !== -1; },
         pick: function () {
           var m = this.info; if (!m) return;
+          this.$root.querySelector("#kf-tier").value = m.default_tier || "free";
           var boxes = this.$root.querySelectorAll('input[name="scopes"]');
           var wantEdit = m.capabilities.indexOf("chat:edit") !== -1;
           boxes.forEach(function (cb) {

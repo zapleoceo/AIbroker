@@ -28,6 +28,7 @@ Capability = Literal[
     "chat:code",
     "chat:edit",
     "chat:deep",
+    "chat:batch",
     "structured",
     "vision",
     "transcription",
@@ -58,6 +59,10 @@ CAPABILITY_CHAINS: dict[Capability, list[str]] = {
     "chat:edit": ["gemini", "deepseek", "anthropic"],
     # Long-context / async reasoning (1M ctx Nemotron); single provider by design.
     "chat:deep": ["nvidia"],
+    # Mass text analytics (owner 2026-12-18, SIM): a flat-rate subscription first (Codex or
+    # Claude, services/subscription_primary.py), then gemini FREE keys, then the gemini PAID
+    # key under the project's $ cap (FREE_THEN_PAID_CAPABILITIES). Text only, no tools.
+    "chat:batch": ["gemini"],
     # Always JSON -> no zai (no response_format); cerebras' only model was deleted.
     "prefilter": ["groq", "gemini", "openrouter", "sambanova", "cloudflare"],
     # Small fast NON-reasoning models first (gpt-oss "thinks" ~16s on one phrase).
@@ -99,6 +104,8 @@ CAPABILITY_SCOPE: dict[Capability, str] = {
     "chat:code": "llm:chat",
     "chat:edit": "llm:edit",
     "chat:deep": "llm:deep",
+    # Same keys as the other chat lanes (every gemini key carries llm:chat).
+    "chat:batch": "llm:chat",
     "structured": "llm:chat",
     "prefilter": "llm:chat",
     "translate": "llm:chat",
@@ -120,14 +127,22 @@ CAPABILITY_SCOPE: dict[Capability, str] = {
 }
 
 
-def usable_scopes_for_provider(provider: str) -> frozenset[str]:
-    """Scopes this provider can ACTUALLY serve — it must be in the capability's
-    chain AND have a model wired for it. Any other scope on its key is inert and
-    only misleads the operator (anthropic + `llm:audio`, ...)."""
+_EXPLICIT_SYNC_SPEECH = ("elevenlabs",)
+
+
+def speech_pin_providers() -> list[str]:
+    """Providers a synchronous speech caller can choose with a model pin."""
+    return [*chain_for("speech"), *_EXPLICIT_SYNC_SPEECH]
+
+
+def usable_scopes_for_provider(provider: str, *, default_only: bool = False) -> frozenset[str]:
+    """Scopes served by default chains and, unless requested otherwise, explicit speech pins."""
+    explicit_speech = () if default_only else _EXPLICIT_SYNC_SPEECH
     return frozenset(
         CAPABILITY_SCOPE[cap]
         for cap, chain in CAPABILITY_CHAINS.items()
-        if provider in chain and model_for(provider, cap)
+        if (provider in chain or (cap == "speech" and provider in explicit_speech))
+        and model_for(provider, cap)
     )
 
 
@@ -135,6 +150,15 @@ def usable_scopes_for_provider(provider: str) -> frozenset[str]:
 # reachable solely through the job queue's final-retry paid_only escalation
 # (vision is a bulk backfill nobody waits on: slow-but-free beats fast-but-paid).
 FREE_WALK_CAPABILITIES: frozenset[str] = frozenset({"vision"})
+
+
+# Capabilities whose API walk takes every FREE-tier key of the chain first and only then the
+# paid keys, provider by provider (a mixed provider such as gemini would otherwise pick its paid
+# key in random order among the free ones). The paid pass stays under the project's $ cap.
+FREE_THEN_PAID_CAPABILITIES: frozenset[str] = frozenset({"chat:batch"})
+
+# Text-only lanes: images, inline media and client tools are refused at submit (400).
+TEXT_ONLY_CAPABILITIES: frozenset[str] = frozenset({"chat:batch"})
 
 
 def free_first_walk(capability: str, chain: list[str], *, paid_only: bool) -> list[str]:
@@ -171,7 +195,7 @@ def chain_for(capability: Capability) -> list[str]:
 # Lanes that are the same KIND of call (a chat completion): a model wired for one
 # chat lane can legitimately be pinned on another (providers/catalog._serves).
 CHAT_FAMILY = frozenset({"chat:fast", "chat:smart", "chat:sales", "chat:code",
-                         "chat:edit", "chat:deep", "structured", "prefilter",
+                         "chat:edit", "chat:deep", "chat:batch", "structured", "prefilter",
                          "translate"})
 
 
