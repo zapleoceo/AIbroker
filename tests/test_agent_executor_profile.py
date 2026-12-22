@@ -283,6 +283,42 @@ async def test_executor_run_syncs_records_workspace_ready_and_keeps_workspace(pr
 
 
 @needs_git
+async def test_completed_run_pushes_its_edits_as_a_new_branch_only(profile, cfg, upstream):
+    url, work = upstream
+    _, pid = await _project()
+    rid = await _run(pid)
+    async with get_session() as s:
+        job = await s.get(DeepJobRow, rid)
+        job.request = {**job.request, "publish_message": "office: add notes"}
+    master = _git(work, "rev-parse", "HEAD")
+    fake = FakeAgentCLI([("write", "notes.txt", "hi"), ev.RunCompleted(final_text="done")])
+    register_adapter("agent:claude", lambda: fake)
+    assert await execute_run(rid, cfg) == "completed"
+    published = [e.payload for e in await list_events(rid) if e.type == "workspace.published"]
+    assert len(published) == 1
+    branch = published[0]["branch"]
+    assert branch == f"office/vera3/run-{rid}" and published[0]["files"] == 1
+    assert published[0]["base_sha"] == master and not published[0]["error_class"]
+    _git(work, "fetch", "origin")
+    assert _git(work, "rev-parse", f"origin/{branch}") == published[0]["head_sha"]
+    assert _git(work, "show", f"origin/{branch}:notes.txt") == "hi"
+    assert _git(work, "log", "-1", "--format=%s", f"origin/{branch}") == "office: add notes"
+    assert _git(work, "rev-parse", "origin/master") == master
+
+
+@needs_git
+async def test_run_without_edits_pushes_nothing(profile, cfg, upstream):
+    _, pid = await _project()
+    rid = await _run(pid)
+    register_adapter("agent:claude", lambda: FakeAgentCLI([ev.RunCompleted(final_text="ok")]))
+    assert await execute_run(rid, cfg) == "completed"
+    published = [e.payload for e in await list_events(rid) if e.type == "workspace.published"]
+    assert published and published[0]["branch"] is None and published[0]["files"] == 0
+    _git(upstream[1], "fetch", "origin")
+    assert "office/" not in _git(upstream[1], "branch", "-r")
+
+
+@needs_git
 async def test_executor_applies_the_profile_tools_whatever_the_stored_request_says(profile,
                                                                                     cfg):
     _, pid = await _project()

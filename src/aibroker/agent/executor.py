@@ -42,6 +42,7 @@ from aibroker.agent.run_workspace import (
     close_run_workspace,
     open_run_workspace,
     prepare_run_workspace,
+    publish_run_workspace,
 )
 from aibroker.agent.runs import (
     RunConflict,
@@ -590,6 +591,11 @@ async def _drive_held_gate(run: AgentRunRow, job: DeepJobRow, adapter: AgentCLI,
             out_images = await asyncio.to_thread(_collect_out_images, workspace, files, images, cfg)
             terminal = ev.RunCompleted(final_text=terminal.final_text,
                                        files=[*files, *images, *out_images])
+            if isinstance(prepared, ev.WorkspaceReady):
+                published = await publish_run_workspace(
+                    ws, prepared, run_id, req.get("publish_message"), project_id=job.project_id)
+                if published is not None:
+                    await append_event(run_id, published, lease)
         return await _finish(run_id, terminal, totals, mode, lease)
     finally:
         close_run_workspace(ws)

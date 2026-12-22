@@ -12,6 +12,11 @@ FROM ${BASE_IMAGE}
 USER root
 ARG CLAUDE_CODE_VERSION=2.1.322
 ARG CODEX_VERSION=0.171.0
+# git + ssh: the agent-executor profile clones the project repo and pushes the run branch
+# with a per-repo deploy key (docs/agent-runs.md#profile-agent-executor).
+RUN apt-get update && apt-get install -y --no-install-recommends git openssh-client \
+    && rm -rf /var/lib/apt/lists/* \
+    && git --version
 COPY --from=node /usr/local/bin/node /usr/local/bin/node
 COPY --from=node /usr/local/lib/node_modules /usr/local/lib/node_modules
 RUN ln -s ../lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm \

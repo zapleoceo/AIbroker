@@ -14,6 +14,7 @@ from aibroker.agent.executor_profile import (
     executor_profile_config,
     project_workspace_path,
 )
+from aibroker.agent.executor_publish import publish_project_changes
 from aibroker.agent.executor_repo import ExecutorRepoError, sync_project_repo
 from aibroker.agent.workspace import cleanup_workspace, create_workspace
 
@@ -75,6 +76,30 @@ async def prepare_run_workspace(ws: RunWorkspace, cfg: ExecutorProfileConfig | N
         return ev.RunFailed(error_class="workspace_sync_failed", message=str(exc)[:300])
     return ev.WorkspaceReady(project_key=repo.project_key, head_sha=synced.head_sha,
                              branch=synced.branch, fresh_clone=synced.fresh_clone)
+
+
+async def publish_run_workspace(ws: RunWorkspace, ready: ev.WorkspaceReady, run_id: int,
+                                message: object, cfg: ExecutorProfileConfig | None = None, *,
+                                project_id: int | None = None) -> ev.WorkspacePublished | None:
+    """After a completed executor run: push its edits as a new branch. None for ephemeral runs."""
+    if ws.ephemeral or not ws.held:
+        return None
+    cfg = cfg or executor_profile_config()
+    repo = cfg.repo_for(project_id, ws.project_key) if project_id is not None else None
+    if repo is None:
+        return ev.WorkspacePublished(project_key=ready.project_key, base_sha=ready.head_sha,
+                                     error_class="workspace_not_allowed")
+    try:
+        pushed = await publish_project_changes(Path(ws.path), repo, cfg.credentials_dir,
+                                               cfg.git_timeout_s, run_id=run_id, message=message)
+    except ExecutorRepoError as exc:
+        log.warning("executor publish failed for %s: %s", ws.project_key, exc)
+        return ev.WorkspacePublished(project_key=ready.project_key, base_sha=ready.head_sha,
+                                     error_class="workspace_publish_failed")
+    if pushed is None:
+        return ev.WorkspacePublished(project_key=ready.project_key, base_sha=ready.head_sha)
+    return ev.WorkspacePublished(project_key=ready.project_key, base_sha=ready.head_sha,
+                                 branch=pushed.branch, head_sha=pushed.head_sha, files=pushed.files)
 
 
 def close_run_workspace(ws: RunWorkspace) -> None:

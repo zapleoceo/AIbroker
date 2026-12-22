@@ -51,6 +51,18 @@ class WorkspaceReady(_Event):
     fresh_clone: bool
 
 
+class WorkspacePublished(_Event):
+    """agent-executor profile only: the run's edits pushed as a new branch, or why not.
+    `branch` is None with `files` 0 when nothing changed; `error_class` is set when the push failed."""
+    type: Literal["workspace.published"] = "workspace.published"
+    project_key: str = Field(min_length=1, max_length=63)
+    branch: str | None = Field(default=None, max_length=200)
+    base_sha: str = Field(min_length=7, max_length=64)
+    head_sha: str | None = Field(default=None, min_length=7, max_length=64)
+    files: int = Field(default=0, ge=0)
+    error_class: str | None = Field(default=None, max_length=64)
+
+
 class SessionAssigned(_Event):
     type: Literal["session.assigned"] = "session.assigned"
     session_id: str = Field(min_length=1, max_length=128)
@@ -178,7 +190,7 @@ class RunTimedOut(_Event):
     limit: Literal["wall", "idle", "deadline"] = "wall"
 
 
-AnyEvent = (RunStarted | WorkspaceReady | SessionAssigned | ModelRerouted | ModelObserved | MessageDelta | ToolCall | ToolResult
+AnyEvent = (RunStarted | WorkspaceReady | WorkspacePublished | SessionAssigned | ModelRerouted | ModelObserved | MessageDelta | ToolCall | ToolResult
             | FileChanged | Usage | RunCompleted | RunFailed | RunCancelled | RunTimedOut | RunWaitingQuota
             | BillingAttested | RunFailover)
 AgentEvent = Annotated[AnyEvent, Field(discriminator="type")]

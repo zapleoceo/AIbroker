@@ -300,6 +300,7 @@ reported - never dollars. Text is clipped to `MAX_TEXT_CHARS` on store.
 |---|---|---|
 | `run.started` | `RunStarted` | capability, account_id, resumed_session_id |
 | `workspace.ready` | `WorkspaceReady` | project_key, head_sha, branch, fresh_clone (agent-executor only, after `run.started`) |
+| `workspace.published` | `WorkspacePublished` | project_key, branch, base_sha, head_sha, files, error_class (agent-executor only, after the CLI's completion, before the terminal event) |
 | `session.assigned` | `SessionAssigned` | session_id (first one wins) |
 | `message.delta` | `MessageDelta` | text |
 | `tool.call` / `tool.result` | `ToolCall` / `ToolResult` | call_id, name, input / ok, output |
@@ -1281,13 +1282,18 @@ HTTP route and Orchestra remains to be checked by its client.
 
 Purpose: a Vera Office executor drives a broker subscription worker (Claude Code or Codex CLI)
 on a real project repo. The run works in a persistent per-project directory with the repo
-synced to its branch, not in a throwaway `run-<id>` workspace. Opt-in: the default
+synced to its branch, not in a throwaway `run-<id>` workspace. When the run completes with
+edits, the worker publishes them as a new branch (see Publish below). Opt-in: the default
 `profile: ephemeral` path is unchanged.
 
 **Request** (`POST /v1/agent/runs`, `AgentRunRequest`):
 - `profile`: `"ephemeral"` (default) or `"agent-executor"`.
 - `project_key`: a key of `AGENT_EXECUTOR_REPOS`, required with `agent-executor`; matches
   `^[a-z0-9][a-z0-9_-]{0,62}$`. Sent with `ephemeral` it is a 422.
+- `publish_message` (optional, 1-200 chars): the commit message of the run branch. Whitespace is
+  collapsed and the text is cut to 200 characters; empty after that gives `office: agent-executor run <run_id>`.
+  Sent with `ephemeral` it is a 422. Stored in the run request only when set, so existing payload
+  hashes are unchanged.
 
 **Submit rules** (agent-executor only, checked in this order; the ephemeral path has none of them):
 - 503: profile disabled (`AGENT_EXECUTOR_REPOS` empty or malformed, including a repo without a
@@ -1295,7 +1301,7 @@ synced to its branch, not in a throwaway `run-<id>` workspace. Opt-in: the defau
 - 403: the broker project is in no repo's `project_ids`, or the `project_key`'s repo does not list it
   (`this project is not bound to that project_key`).
 - 422: unknown `project_key`; non-empty `allowed_tools` (the profile's list is used instead);
-  `project_key` with the ephemeral profile.
+  `project_key` or `publish_message` with the ephemeral profile.
 - 409 `project_workspace_busy`: an unfinished agent-executor run of any capability holds the
   project. The database enforces this: `ux_agent_runs_executor_project` (migration 036) is a unique
   index on `agent_runs.executor_project_key` WHERE `outcome IS NULL`, and a violation in
@@ -1319,6 +1325,21 @@ clone is fetched, then `checkout -B`, `reset --hard` and `clean -fdx`, so leftov
 runs are discarded. A workspace whose `origin` is a different URL is refused
 (`workspace_sync_failed`).
 
+**Publish.** After the CLI's `run.completed` and before the terminal event, the worker
+(`publish_run_workspace` in `agent/run_workspace.py`, which calls `publish_project_changes` in
+`agent/executor_publish.py`) commits the workspace edits and pushes them as a NEW branch
+`office/<project_key>/run-<run_id>` (`run_branch`): `git push origin HEAD:refs/heads/<branch>`
+with the repo's deploy key (same key as the sync). Author "Vera Office executor
+<office-executor@users.noreply.github.com>"; the message is `publish_message` (see Request).
+Rules: no force push, the default branch is never pushed (a run branch equal to it is refused),
+the agent CLI has no git access, and the worker does the push. Review and merge stay with the
+caller (Office opens the pull request).
+- No edits (`git status` empty): no branch; `branch` and `head_sha` null, `files` 0.
+- Edits pushed: `branch`, `head_sha` and `files` (changed paths) set.
+- Failure: the run outcome stays `completed`. `error_class` is `workspace_publish_failed` (git
+  error or timeout; only the git exit code is kept, never git output) or `workspace_not_allowed`
+  (the broker project was removed from the repo's `project_ids` after submit).
+
 **Credentials.** `AGENT_EXECUTOR_REPOS` is JSON:
 `{"<key>": {"url": "git@github.com:owner/repo.git", "credential": "<name>", "branch": "master", "project_ids": [<broker project id>, ...]}}`.
 `branch` defaults to `master`. `project_ids` is required and may be empty: the broker projects that may submit this key. `[]` means nobody (every submit gets 403). Revoke a binding by removing its project id or emptying the list. No HTTPS and no PAT: `url` is an SSH remote of github.com in that
@@ -1335,11 +1356,19 @@ repository by the owner or coordinator: one key per repo, never shared between r
 private part lives only in that worker's own volume (one volume per worker x project). A URL
 outside the two forms above, or a bad key, branch or credential name, turns the profile off at
 load (logged as an error). Git failures expose only the exit code.
-`AGENT_EXECUTOR_GIT_TIMEOUT_S` bounds each git call.
+`AGENT_EXECUTOR_GIT_TIMEOUT_S` bounds each git call. The same key is used by the sync and by the
+publish push; the worker image (`infra/agent-worker/Dockerfile`) installs `git` and `openssh-client` for both.
 
 **Events.** `workspace.ready` (`WorkspaceReady`: `project_key`, `head_sha`, `branch`,
 `fresh_clone`) is written after `run.started` and before `billing.attested`. It carries no URL,
-path or credential. Failures before the CLI starts end the run with `run.failed` and
+path or credential.
+
+`workspace.published` (`WorkspacePublished`: `project_key`, `branch` (null when nothing changed),
+`base_sha` (the `head_sha` of `workspace.ready`), `head_sha` (null when nothing pushed), `files`,
+`error_class`) is written after the CLI's terminal completion and before the terminal event is
+stored. It is not terminal and carries no URL, path, credential or git output.
+
+Failures before the CLI starts end the run with `run.failed` and
 `error_class`:
 - `workspace_busy`: the in-process guard (`_BUSY`) already holds the project. It stays in the
   worker as defense in depth behind the database index and the submit pre-check.
@@ -1366,8 +1395,11 @@ path or credential. Failures before the CLI starts end the run with `run.failed`
 `open_run_workspace`, `prepare_run_workspace`, `close_run_workspace`. `agent/executor_capacity.py`:
 `ExecutorCapacity`, `project_key_in_flight`, `executor_capacity`. `agent/runs.py`:
 `ExecutorProjectBusy` (raised by `create_run` on the migration 036 index violation). `agent/events.py`:
-`WorkspaceReady`. `routes/agent.py`: `_executor_tools` (submit) and `agent_executor_capacity`
-(capacity route). `agent/executor.py` opens, prepares and closes the workspace around `run.started`.
+`WorkspaceReady`, `WorkspacePublished`. `agent/executor_publish.py`: `publish_project_changes`,
+`run_branch`, `commit_message`, `PublishedBranch`, `AUTHOR_NAME`, `AUTHOR_EMAIL`. `agent/run_workspace.py`:
+`publish_run_workspace` (the worker's publish step). `routes/agent.py`: `_executor_tools` (submit,
+also checks `publish_message`) and `agent_executor_capacity` (capacity route). `agent/executor.py` opens,
+prepares, publishes (completed runs only) and closes the workspace around `run.started`.
 
 **Off by default.** The profile is off while `AGENT_EXECUTOR_REPOS` is empty or malformed (a repo without a
 `project_ids` or with a non-positive or non-integer id makes all of it malformed), or while no repo is bound to any broker project, i.e. all `project_ids` empty, or while `AGENT_EXECUTOR_SLOTS=0`. The ephemeral
@@ -1384,10 +1416,13 @@ path or credential. Failures before the CLI starts end the run with `run.failed`
   workers must not share one root.
 - (e) Apply migration 036 (`infra/sql/migrations/036_agent_runs_executor_project.sql`) before
   deploying this code. See [deploy-ops.md](deploy-ops.md#schema-migrations).
-- (f) Whether Bash or `git push` should ever be in the profile. Not today.
+- (f) Whether Bash or an agent-side `git push` should ever be in the profile. Not today: the worker
+  pushes the run branch itself, and the CLI keeps the fixed tool list.
+- (g) Deploy key write access on each repo (the publish push needs it, not only the sync), and the
+  `AGENT_EXECUTOR_CREDENTIALS_HOST_DIR` secrets directory on the server (see [deploy-ops.md](deploy-ops.md)).
 
 **Readiness.** Not verified against a real CLI or GitHub. Only tested on a local bare repo
-(`tests/test_agent_executor_profile.py`).
+(`tests/test_agent_executor_profile.py`), including the publish step; a real push to GitHub is not verified.
 
 ## Not done yet
 

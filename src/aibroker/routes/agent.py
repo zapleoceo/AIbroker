@@ -74,6 +74,9 @@ class AgentRunRequest(BaseModel):
                                        "its repo synced; needs project_key")
     project_key: str | None = Field(None, pattern=PROJECT_KEY_PATTERN,
                                     description="agent-executor only: a configured project")
+    publish_message: str | None = Field(
+        None, min_length=1, max_length=200,
+        description="agent-executor only: commit message of the pushed run branch")
 
 
 class AgentRunSubmitResponse(BaseModel):
@@ -208,6 +211,7 @@ async def agent_run_submit(
             accept_paid_continuation_risk=body.accept_paid_continuation_risk,
             attachments=[a.model_dump() for a in body.attachments], charge_request=True,
             executor_project_key=body.project_key if allowed_tools is not None else None,
+            publish_message=body.publish_message if allowed_tools is not None else None,
         )
     except RunRejected as e:
         raise HTTPException(400, str(e)) from e
@@ -222,8 +226,9 @@ async def agent_run_submit(
 async def _executor_tools(body: AgentRunRequest, project_id: int) -> list[str] | None:
     """None on the ephemeral path; the profile's fixed tool list for agent-executor."""
     if body.profile != PROFILE_EXECUTOR:
-        if body.project_key is not None:
-            raise HTTPException(422, "project_key is only for profile agent-executor")
+        if body.project_key is not None or body.publish_message is not None:
+            raise HTTPException(422, "project_key and publish_message are only for profile "
+                                     "agent-executor")
         return None
     try:
         tools = check_executor_submit(executor_profile_config(), project_id, body.capability,
