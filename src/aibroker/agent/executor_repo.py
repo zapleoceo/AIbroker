@@ -7,7 +7,8 @@ event. Host keys are pinned (AGENT_EXECUTOR_CREDENTIALS_DIR/known_hosts, StrictH
 
 The git directory is NOT in the workspace: it is <workspace root>/.git-store/<project_key>.git, which
 the agent's sandbox can neither read nor write (the workspace root is denied to it). Every worker git
-call names it with --git-dir, so a `.git` the agent makes in its workspace is never opened.
+call names it with --git-dir, so a `.git` the agent makes in its workspace is never opened. No git call
+works in the live workspace either: a checkout is made beside the store and moved into place.
 """
 from __future__ import annotations
 
@@ -16,9 +17,10 @@ import contextlib
 import logging
 import os
 import shlex
-import shutil
 import signal
 import stat
+import time
+import uuid
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -144,29 +146,72 @@ async def _in_thread(func: Callable[..., None], *args: Any) -> None:
         raise
 
 
-def _remove_tree(path: Path) -> None:
-    """Delete a directory whatever modes the agent left in it; links are removed, not followed."""
+def _empty_trash(trash: Path) -> None:
+    """Delete what `_discard` set aside. Every directory is first moved up into `trash`, so neither a
+    path longer than PATH_MAX nor a deep nesting can stop it. A failure costs disk space, never a run:
+    the next call tries again."""
+    try:
+        todo = list(trash.iterdir())
+        while todo:
+            item = todo.pop()
+            if item.is_symlink() or not item.is_dir():
+                item.unlink()
+                continue
+            item.chmod(0o700)
+            with os.scandir(item) as entries:
+                children = [(e.name, e.is_dir(follow_symlinks=False)) for e in entries]
+            for name, is_dir in children:
+                child = item / name
+                if not is_dir:
+                    child.unlink()
+                    continue
+                child.chmod(0o700)       # moving a directory needs write access to it
+                moved = trash / uuid.uuid4().hex
+                child.rename(moved)
+                todo.append(moved)
+            item.rmdir()
+    except OSError as exc:
+        log.warning("cannot delete old workspace files in %s: %s", trash.name, exc.strerror)
+
+
+def _discard(path: Path, store: Path) -> None:
+    """Take a directory out of the way at once, whatever the agent left in it, then delete it."""
     if path.is_symlink():
         raise ExecutorRepoError("workspace path is a symlink")
     if not path.exists():
         return
+    trash = store.with_name(f"{store.name}.trash")
+    trash.mkdir(parents=True, exist_ok=True, mode=0o700)
     path.chmod(0o700)
-    for folder, dirs, _files in os.walk(path):
-        for name in dirs:
-            entry = Path(folder, name)
-            if not entry.is_symlink():
-                entry.chmod(0o700)
-    shutil.rmtree(path)
+    path.rename(trash / uuid.uuid4().hex)
+    _empty_trash(trash)
 
 
-def _empty_workspace(workspace: Path) -> None:
-    _remove_tree(workspace)
-    workspace.mkdir(parents=True, mode=0o700)
+def _new_dir(path: Path, store: Path) -> None:
+    _discard(path, store)
+    path.mkdir(parents=True, mode=0o700)
 
 
-def _swap_store(fresh: Path, store: Path) -> None:
-    _remove_tree(store)
+def _replace_workspace(tree: Path, workspace: Path, store: Path) -> None:
+    _discard(workspace, store)
+    tree.rename(workspace)
+
+
+def _swap_store(fresh: Path, store: Path, refs_kept: bool) -> None:
+    if store.exists() and not refs_kept:
+        aside = store.with_name(f"{store.name}.damaged-{time.time_ns()}")
+        store.rename(aside)
+        log.error("unpublished branches could not be read from a damaged store, kept as %s", aside.name)
+    _discard(store, store)
     fresh.replace(store)
+
+
+def _drop_leftovers(store: Path) -> None:
+    """Locks of a killed git, and the index. Nobody else uses the store (one worker process, one holder
+    per project, every git reaped), so a lock found here is stale; the index is rebuilt by checkout."""
+    for lock in list(store.rglob("*.lock")):
+        lock.unlink(missing_ok=True)
+    (store / "index").unlink(missing_ok=True)
 
 
 async def _fetch(store: Path, repo: ExecutorRepo, env: dict[str, str], timeout_s: float) -> None:
@@ -174,19 +219,31 @@ async def _fetch(store: Path, repo: ExecutorRepo, env: dict[str, str], timeout_s
     await _git(["fetch", "--no-tags", "--", repo.url, refspec], store, env, timeout_s, store=store)
 
 
+async def refuse_submodules(store: Path, commit: str, timeout_s: float) -> None:
+    """A gitlink (mode 160000) makes git open whatever repository lies at that path, config and
+    filters included, and the agent could have made that repository."""
+    tree = await _git(["ls-tree", "-r", "-z", "--full-tree", commit], store, _git_env({}), timeout_s,
+                      store=store)
+    if any(entry.startswith("160000 ") for entry in tree.split("\0")):
+        raise ExecutorRepoError("the branch contains a submodule, which agent-executor does not support")
+
+
 async def _checkout(store: Path, workspace: Path, repo: ExecutorRepo, timeout_s: float) -> str:
-    """Fill an EMPTIED workspace from the store (no key needed) -> the base commit id."""
-    await _in_thread(_empty_workspace, workspace)
-    env = _git_env({})
-    await _git(["checkout", "--force", "--detach", f"refs/remotes/origin/{repo.branch}"],
-               workspace, env, timeout_s, store=store, work_tree=workspace)
-    return await _git(["rev-parse", "HEAD"], store, env, timeout_s, store=store)
+    """Make the files of origin/<branch> beside the store and put them in the workspace's place
+    -> the base commit id. A process of an earlier run keeps only the directory that was moved away."""
+    env, ref = _git_env({}), f"refs/remotes/origin/{repo.branch}"
+    await refuse_submodules(store, ref, timeout_s)
+    tree = store.with_name(f"{workspace.name}.tree")
+    await _in_thread(_new_dir, tree, store)
+    await _git(["checkout", "--force", "--detach", ref], tree, env, timeout_s, store=store,
+               work_tree=tree)
+    head = await _git(["rev-parse", "HEAD"], store, env, timeout_s, store=store)
+    await _in_thread(_replace_workspace, tree, workspace, store)
+    return head
 
 
 async def _stored_url(store: Path, timeout_s: float) -> str | None:
-    """The remote the store was made for; None when there is no usable store."""
-    if not store.is_dir():
-        return None
+    """The remote the store was made for; None when it does not say."""
     try:
         return await _git(["config", "--get", "remote.origin.url"], store, _git_env({}), timeout_s,
                           store=store)
@@ -196,35 +253,129 @@ async def _stored_url(store: Path, timeout_s: float) -> str | None:
         return None
 
 
-async def sync_project_repo(workspace: Path, repo: ExecutorRepo, credentials_dir: str,
-                            timeout_s: float) -> SyncedRepo:
-    """Fetch into the project's store, then fill an emptied workspace from origin/<branch>: the run
-    starts from the remote branch, never from leftovers.
+async def _damaged(store: Path, repo: ExecutorRepo, timeout_s: float) -> bool:
+    """Whether git itself finds the store broken. A network, key or disk problem leaves it intact."""
+    try:
+        await _git(["fsck", "--no-dangling", "--no-progress"], store, _git_env({}), timeout_s,
+                   store=store)
+    except ExecutorRepoTimeout:
+        raise
+    except ExecutorRepoError:
+        log.warning("git store of %s is damaged: rebuilding it", repo.project_key)
+        return True
+    return False
 
-    A store that a killed git left locked or damaged is rebuilt once, beside the old one, and
-    replaces it only when complete. A timeout is not retried: the next run finds the leftovers."""
-    env = _git_env(ssh_env(credentials_dir, repo))
-    store = project_git_dir(workspace)
+
+async def _refresh_store(store: Path, repo: ExecutorRepo, env: dict[str, str],
+                         timeout_s: float) -> bool:
+    """Fetch into the existing store; False when there is none or it is proven damaged."""
     store.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    if not store.is_dir():
+        return False
+    await _in_thread(_drop_leftovers, store)
     url = await _stored_url(store, timeout_s)
-    if url is not None and url != repo.url:
+    if url is None:
+        return False
+    if url != repo.url:
         raise ExecutorRepoError("workspace repo points at a different remote")
-    if url is not None:
-        try:
-            await _fetch(store, repo, env, timeout_s)
-            head = await _checkout(store, workspace, repo, timeout_s)
-            return SyncedRepo(head_sha=head, branch=repo.branch, fresh_clone=False)
-        except ExecutorRepoTimeout:
-            raise
-        except ExecutorRepoError as exc:
-            log.warning("git store of %s is unusable (%s): rebuilding it", repo.project_key, exc)
+    try:
+        await _fetch(store, repo, env, timeout_s)
+    except ExecutorRepoTimeout:
+        raise
+    except ExecutorRepoError:
+        if await _damaged(store, repo, timeout_s):
+            return False
+        raise
+    return True
+
+
+def _run_branches(store: Path) -> set[str]:
+    """Names of the run branches as the files say: git itself leaves out a branch whose commit is gone."""
+    heads = store / "refs" / "heads"
+    names = {p.relative_to(heads).as_posix() for p in (heads / "office").rglob("*") if p.is_file()}
+    packed = store / "packed-refs"
+    if packed.is_file():
+        for line in packed.read_text("utf-8", "replace").splitlines():
+            ref = line.partition(" ")[2]
+            if ref.startswith("refs/heads/office/"):
+                names.add(ref.removeprefix("refs/heads/"))
+    return names
+
+
+async def _rebuild_store(store: Path, repo: ExecutorRepo, env: dict[str, str],
+                         timeout_s: float) -> None:
+    """Make the store beside the old one; it replaces it only when the fetch is complete. The run
+    branches of the old one (a failed push leaves them only there) are copied over; when they cannot
+    be read, the old store is kept under another name."""
     fresh = store.with_name(f"{store.name}.new")
-    await _in_thread(_remove_tree, fresh)
+    await _in_thread(_discard, fresh, store)
     await _git(["init", "--quiet", "--bare", "--template=", "--", str(fresh)], store.parent,
                _git_env({}), timeout_s)
     await _git(["config", "remote.origin.url", repo.url], fresh, _git_env({}), timeout_s,
                store=fresh)
     await _fetch(fresh, repo, env, timeout_s)
-    await _in_thread(_swap_store, fresh, store)
-    head = await _checkout(store, workspace, repo, timeout_s)
-    return SyncedRepo(head_sha=head, branch=repo.branch, fresh_clone=True)
+    refs_kept = True
+    if store.is_dir():
+        try:
+            await _git(["fetch", "--no-tags", "--", str(store),
+                        "+refs/heads/office/*:refs/heads/office/*"], fresh, _git_env({}), timeout_s,
+                       store=fresh)
+            refs_kept = _run_branches(store) <= _run_branches(fresh)
+        except ExecutorRepoTimeout:
+            raise
+        except ExecutorRepoError:
+            refs_kept = False
+    await _in_thread(_swap_store, fresh, store, refs_kept)
+
+
+async def sync_project_repo(workspace: Path, repo: ExecutorRepo, credentials_dir: str,
+                            timeout_s: float) -> SyncedRepo:
+    """Fetch into the project's store, then replace the workspace with the files of origin/<branch>:
+    the run starts from the remote branch, never from leftovers.
+
+    Only a store that git finds damaged is rebuilt, once. A timeout or a network error is not
+    retried and changes nothing."""
+    env = _git_env(ssh_env(credentials_dir, repo))
+    store = project_git_dir(workspace)
+    fresh = not await _refresh_store(store, repo, env, timeout_s)
+    if fresh:
+        await _rebuild_store(store, repo, env, timeout_s)
+    try:
+        head = await _checkout(store, workspace, repo, timeout_s)
+    except ExecutorRepoTimeout:
+        raise
+    except ExecutorRepoError:
+        if fresh or not await _damaged(store, repo, timeout_s):
+            raise
+        await _rebuild_store(store, repo, env, timeout_s)
+        fresh = True
+        head = await _checkout(store, workspace, repo, timeout_s)
+    return SyncedRepo(head_sha=head, branch=repo.branch, fresh_clone=fresh)
+
+
+async def remote_head(repo: ExecutorRepo, branch: str, credentials_dir: str, cwd: Path,
+                      timeout_s: float) -> str | None:
+    """The commit the remote has for exactly this branch now; None when it has no such branch."""
+    ref = f"refs/heads/{branch}"
+    listed = await _git(["ls-remote", "--", repo.url, ref], cwd,
+                        _git_env(ssh_env(credentials_dir, repo)), timeout_s)
+    # ls-remote matches by suffix, so take the line that names exactly this ref
+    return next((sha for sha, _, name in (line.partition("\t") for line in listed.splitlines())
+                 if name == ref), None)
+
+
+async def read_project_heads(workspace: Path, repo: ExecutorRepo, credentials_dir: str,
+                             timeout_s: float) -> tuple[str, str]:
+    """(local, remote) head of the repo's branch: what a run would start from after a fresh fetch, and
+    what the remote itself answers. Works in the store only; the workspace is not opened."""
+    env = _git_env(ssh_env(credentials_dir, repo))
+    store = project_git_dir(workspace)
+    if not await _refresh_store(store, repo, env, timeout_s):
+        await _rebuild_store(store, repo, env, timeout_s)
+    ref = f"refs/remotes/origin/{repo.branch}"
+    await refuse_submodules(store, ref, timeout_s)       # a run would be refused as well
+    local = await _git(["rev-parse", "--verify", ref], store, _git_env({}), timeout_s, store=store)
+    remote = await remote_head(repo, repo.branch, credentials_dir, store.parent, timeout_s)
+    if remote is None:
+        raise ExecutorRepoError("the remote does not list the configured branch")
+    return local, remote

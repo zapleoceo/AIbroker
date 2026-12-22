@@ -16,9 +16,11 @@ from sqlalchemy import select, update
 from aibroker.agent import events as ev
 from aibroker.agent.constants import AGENT_CAPABILITIES
 from aibroker.agent.executor import ExecConfig, exec_config_from_settings, execute_run
+from aibroker.agent.executor_profile import executor_profile_config
 from aibroker.agent.lock import expired_owner_leases, owner_key
 from aibroker.agent.login_gate import login_pending
 from aibroker.agent.real_cli import register_real_adapters
+from aibroker.agent.run_workspace import confirm_lost_publish
 from aibroker.agent.runs import RunConflict, append_event
 from aibroker.config import get_settings
 from aibroker.db import get_session
@@ -28,6 +30,8 @@ from aibroker.services.deep_jobs import PRIORITY_INTERACTIVE
 log = logging.getLogger(__name__)
 
 STALE_GRACE_S = 300.0
+# How long another worker leaves a run with an unknown push to the one that has the deploy keys.
+LOST_PUBLISH_WAIT_S = 900.0
 # Housekeeping (stale / overdue-waiting / unclaimed sweeps) deals in minutes-to-hours
 # deadlines, so it runs on this cadence; only the claim runs on every tick.
 HOUSEKEEPING_EVERY_S = 30.0
@@ -169,7 +173,30 @@ async def fail_abandoned_runs() -> int:
     return failed
 
 
+async def _settle_lost_publish(account_id: str, key: str, run_id: int) -> bool:
+    """An executor run that stopped around its push gets the real result before it is failed.
+    False = not yet: only the worker with the deploy keys can ask the remote."""
+    async with get_session() as s:
+        run = await s.get(AgentRunRow, run_id)
+        last = (await s.execute(
+            select(AgentRunEventRow).where(
+                AgentRunEventRow.run_id == run_id,
+                AgentRunEventRow.type.in_(("workspace.publishing", "workspace.published")))
+            .order_by(AgentRunEventRow.seq.desc()).limit(1))).scalar_one_or_none()
+    if (run is None or run.outcome is not None or last is None
+            or last.type != "workspace.publishing"):
+        return True
+    if (run.capability not in worker_capabilities()
+            or not executor_profile_config().enabled_for(run.capability)):
+        return _now() - last.ts > timedelta(seconds=LOST_PUBLISH_WAIT_S)
+    published = await confirm_lost_publish(last.payload, run.project_id)
+    await append_event(run_id, published, only_if_unowned=(account_id, key))
+    return True
+
+
 async def _fail_unowned(account_id: str, key: str, run_id: int, message: str) -> int:
+    if not await _settle_lost_publish(account_id, key, run_id):
+        return 0
     seq = await append_event(run_id, ev.RunFailed(error_class="worker_lost", message=message),
                              only_if_unowned=(account_id, key))
     return int(seq > 0)

@@ -335,7 +335,8 @@ def test_anything_but_a_full_commit_id_is_refused_before_any_work(tmp_path, comm
 # --- schema gate: a missing migration stops the deploy before anything changes -----
 
 SCHEMA_FILE = "infra/sql/required-schema.txt"
-COLUMN, INDEX = "executor_project_key", "ux_agent_runs_executor_project"
+COLUMN = "worker_deaths executor_project_key model_discovery_at model_discovery"      # all of them
+INDEX = "ux_agent_runs_executor_project"
 
 
 def _commit_schema_file(server: _Server, text: str) -> str:
@@ -374,7 +375,7 @@ def test_an_applied_migration_lets_the_deploy_through(tmp_path):
     assert proc.returncode == 0, proc.stdout + proc.stderr
     assert server.head() == target
     asked = [ln for ln in server.log.read_text().splitlines() if "psql" in ln]
-    assert len(asked) == 2 and not any(re.search(r"\b(ALTER|CREATE|INSERT)\b", ln) for ln in asked)
+    assert len(asked) == 5 and not any(re.search(r"\b(ALTER|CREATE|INSERT)\b", ln) for ln in asked)
 
 
 @needs_bash

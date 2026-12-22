@@ -48,6 +48,11 @@ class ExecutorRepo:
     # the broker projects bound to THIS repo (Dot #9027): a project may submit only its own repos
     project_ids: frozenset[int] = frozenset()
 
+    @property
+    def slug(self) -> str:
+        """owner/name of the remote (its last two path parts)."""
+        return "/".join(re.split(r"[:/]", self.url.removesuffix(".git"))[-2:])
+
 
 @dataclass(frozen=True)
 class ExecutorProfileConfig:

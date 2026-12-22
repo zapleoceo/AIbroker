@@ -204,8 +204,9 @@ worker's named Unix-socket volume. The socket directory is uid 10001 mode
 configured candidate ids and the text-only jobs contract;
 `GET /internal/v1/health` reports queue readiness; and
 `POST /internal/v1/wake` accepts only a numeric job id and returns `202` even
-when the job is unknown or belongs elsewhere. The worker checks the database
-and project policy when claiming it. No prompt or credential crosses RPC. A caller that closes the connection before the reply is sent (the API gives a wake 0.25 s) is not logged as an error.
+when the job is unknown or belongs elsewhere. `POST /internal/v1/workspace-check` fetches one bound
+executor repo and returns its heads (see Workspace check below). The worker checks the database
+and project policy when claiming a job. No prompt or credential crosses RPC. A caller that closes the connection before the reply is sent (the API gives a wake 0.25 s) is not logged as an error.
 The ordinary `/v1/jobs` and `/v1/agent/runs` clients are unchanged. If RPC is
 unavailable, the worker still polls the database. The RPC volumes contain no
 CLI auth files, have no host port, and do not change worker networks or the
@@ -300,6 +301,7 @@ reported - never dollars. Text is clipped to `MAX_TEXT_CHARS` on store.
 |---|---|---|
 | `run.started` | `RunStarted` | capability, account_id, resumed_session_id |
 | `workspace.ready` | `WorkspaceReady` | project_key, head_sha, branch, fresh_clone (agent-executor only, after `run.started`) |
+| `workspace.publishing` | `WorkspacePublishing` | project_key, branch, base_sha, head_sha, files (agent-executor only, right before the push; not a result) |
 | `workspace.published` | `WorkspacePublished` | project_key, branch, base_sha, head_sha, files, error_class (agent-executor only, after the CLI's completion, before the terminal event) |
 | `session.assigned` | `SessionAssigned` | session_id (first one wins) |
 | `message.delta` | `MessageDelta` | text |
@@ -1332,10 +1334,22 @@ a fresh clone per run: a clone inside the workspace would still be agent-writabl
 runs, so it needs an outside directory as well, plus a full download each time. Consequence: the agent
 has no `git diff` or `git log` of the project.
 
-Recovery: a git call that times out or is cancelled is killed with its children (ssh) and reaped. If
-the next sync finds the store locked, damaged or half made, it builds a new one beside it and swaps it
-in only when the fetch is complete (`fresh_clone: true`). A store made for a different URL is refused
-(`workspace_sync_failed`), not replaced.
+The checkout is made beside the store and then moved into the workspace's place, so no git call works in
+a directory a process can write. A process that outlived an earlier run keeps only the old directory. That
+directory is renamed into `.git-store/<project_key>.git.trash/` and deleted there. Deep nesting, long paths
+or odd modes cannot block the project; what cannot be deleted costs disk space, is logged, and is tried again
+at the next sync.
+
+Recovery: a git call that times out or is cancelled is killed with its children (ssh) and reaped. The next
+sync removes stale locks and the index. The store is rebuilt (`fresh_clone: true`) only when it is missing,
+does not name its remote, or `git fsck` fails after a failed fetch or checkout. A network, key or disk error
+is reported and changes nothing. A rebuild makes the new store beside the old one, copies the `office/*`
+branches over (a failed push leaves them only there), and swaps it in when complete. If those branches cannot
+be read, the old store stays as `<project_key>.git.damaged-<time>` with an error in the log; an operator
+deletes it. A store made for a different URL is refused (`workspace_sync_failed`), not replaced.
+
+Submodules are not supported: a base with a gitlink (mode 160000) is refused by the sync, the publish and the
+workspace check (`refuse_submodules`), because git would open whatever repository the agent put there.
 
 **Publish.** After the CLI's `run.completed` and before the terminal event, the worker
 (`publish_run_workspace` in `agent/run_workspace.py`, which calls `publish_project_changes` in
@@ -1348,13 +1362,19 @@ Rules: no force push, the default branch is never pushed (a run branch equal to 
 the agent CLI has no git access, and the worker does the push. Review and merge stay with the
 caller (Office opens the pull request).
 The worker's git runs outside the agent's sandbox. It uses only the store's config (no global config,
-hooks, fsmonitor, or ignore and attribute files from HOME). Only the fetch and the push get the deploy
-key; both work in the store and never touch the workspace.
+hooks, fsmonitor, or ignore and attribute files from HOME). Only the fetch, the push and `ls-remote` get the
+deploy key; they never touch the workspace.
+git does not read the live workspace. The worker opens it by directory descriptor and hard-links the files into
+`.git-store/<project_key>.publish`, which the agent cannot reach, and git works on that copy. A repository
+created after the check is therefore never opened. What remains: a process that outlived the CLI can still
+change file contents while they are read, so the commit may mix two moments. It cannot run code in the
+worker's git, reach the key, or change the next run's files.
 - Left out of the commit: `.agent-home/` always; `out/` and `inputs/` unless the project itself has a
   directory of that name at `base_sha`. If it has, files the broker put there are published too.
 - Refused, nothing is pushed, `error_class` `workspace_path_refused` (`ExecutorPathRefused`): any
-  change under `.github/` (any letter case; additions, edits, deletions and moves), or a git
-  repository nested below the top of the workspace. The other edits of that run are not published
+  change under `.github/` (any letter case; additions, edits, deletions and moves), a git
+  repository nested below the top of the workspace, a directory the worker cannot list, or more than 100
+  directories inside each other. The other edits of that run are not published
   either, and the next run of the project discards them. This check protects only the broker's path:
   the deploy key itself can still push such a change, so the GitHub ruleset stays an owner step.
 - No edits: no branch; `branch` and `head_sha` null, `files` 0.
@@ -1362,6 +1382,16 @@ key; both work in the store and never touch the workspace.
 - Failure: the run outcome stays `completed`. `error_class` is `workspace_publish_failed` (git
   error or timeout; only the git exit code is kept, never git output) or `workspace_not_allowed`
   (the broker project was removed from the repo's `project_ids` after submit).
+- Unknown push result: after a failed or timed-out push the worker asks the remote for exactly that branch
+  (`remote_head`). The run's commit there means published. If the remote cannot be asked, `error_class` is
+  `workspace_publish_unconfirmed` (`ExecutorPublishUnconfirmed`) and `branch`, `head_sha` and `files` name what
+  MAY be on the remote: look the branch up before treating the edits as lost.
+- Lost worker (shutdown, lost lease, crash): `workspace.publishing` (`WorkspacePublishing`) with the exact branch
+  and commit is stored before the push. The sweep that fails the run as `worker_lost` first reads the remote and
+  stores the `workspace.published` result (`confirm_lost_publish`). Only the worker with the deploy keys can do
+  it; other workers leave such a run alone for 15 minutes and then fail it without a result.
+- Cancel: checked right before the push, then nothing is pushed. A cancel during the push does not interrupt
+  it: the result is recorded and the run ends `cancelled`.
 
 **Credentials.** `AGENT_EXECUTOR_REPOS` is JSON:
 `{"<key>": {"url": "git@github.com:owner/repo.git", "credential": "<name>", "branch": "master", "project_ids": [<broker project id>, ...]}}`.
@@ -1415,6 +1445,38 @@ Failures before the CLI starts end the run with `run.failed` and
 - `agent:claude` always reads `enabled: false`, `free: 0` (`EXECUTOR_CAPABILITIES`).
 - `projects`: the caller project's keys (`keys_of`) that no unfinished executor run of any capability holds.
 - Needs `llm:agent`, and the caller's project in some repo's `project_ids` (else 403).
+
+**Workspace check.** `POST /v1/agent/executor/workspace-check` (`WorkspaceCheckRequest`:
+`{capability, project_key, nonce}`) answers whether the executor worker can fetch the project's repo
+right now (`WorkspaceCheckResponse`): `{project_key, repo, branch, local_head, remote_head, nonce}`.
+`repo` is `owner/name`; `local_head` is the commit a run would start from after a fresh fetch into the
+store; `remote_head` is what the remote answers to `git ls-remote`. They differ only when somebody
+pushed between the two calls. No run is created, no CLI starts, no model or subscription is used, and
+the workspace directory is not opened. It proves READ access: not that the key may push, and not that
+the CLI login works. The route is `agent_executor_workspace_check`.
+- *Route.* Only the worker has the deploy keys and stores, so the API forwards the request
+  (`request_workspace_check` in `agent/rpc.py`) over the existing private worker socket as
+  `POST /internal/v1/workspace-check` with the broker project id and the key.
+  `check_workspace` in `agent/executor_check.py` checks the binding again in the worker's own config,
+  fetches (`read_project_heads`) and returns commit ids. No key, path or git output crosses the socket,
+  and the API gets no new mount. Unlike a wake, this needs the socket: without it the answer is 503.
+- *Nonce.* 16-200 characters of `A-Z a-z 0-9 _ -`. It stays in the API process: returned as sent, never
+  logged, stored or passed to the worker.
+- *Refusals before the worker is asked*, in the order of submit: 401, 403 (scope or project gate), 503
+  (Codex route or profile off, `agent:claude`), 403 / 422 (binding / unknown key), 409
+  `project_workspace_busy` while the project has an unfinished run. Submit's policy on model and account
+  does not apply: the request names neither.
+- *From the worker:* 403 (not bound in its config), 409 (a run took the project meanwhile), 429 with
+  `Retry-After` (one check per project key at a time and per 10 s, `CHECK_EVERY_S`), 502
+  `workspace_check_failed`, 503 (worker unreachable, stopping or too old), 504
+  `workspace_check_timeout`.
+- *Time limit.* The worker answers within 40 s (`CHECK_WAIT_S`), the API within about 45 s; use a client
+  timeout of 50 s. After a 504 the fetch goes on in the worker, each git call bounded by
+  `AGENT_EXECUTOR_GIT_TIMEOUT_S`, so the first check of a large repo can end in 504 and a later one
+  succeeds. `stop_checks` ends it when the worker shuts down.
+- *With runs.* Check and sync take turns on one lock per project (`store_lock`). A run submitted during
+  a check waits for it and does not fail. A check never starts while a run holds the project
+  (`workspace_in_use`).
 
 **Code map.** `agent/executor_profile.py`: `ExecutorProfileRefused`, `ExecutorRepo`,
 `ExecutorProfileConfig` (`repo_for`, `keys_of`), `executor_profile_config`, `parse_repos`, `parse_tools`,

@@ -1,6 +1,13 @@
 # Schema the code of THIS commit cannot run without. infra/aibroker-deploy.sh reads this file from the
 # commit it is about to deploy and stops, before it changes anything, when an entry is missing in the
 # database. It never applies a migration. Add a line together with a migration that must land first.
+#
+# NOT a complete schema: it starts at migration 035, older ones are taken as applied. 039 and 040 are left
+# out on purpose: ROUTE_QUEUES_ENABLED is off by default, and without the tables the system queues use
+# their built-in version (only named queues and their console pages need the tables).
 # <column|index> <table.column|index name> <migration file>
+column deep_jobs.worker_deaths 035_deep_jobs_worker_deaths.sql
 column agent_runs.executor_project_key 036_agent_runs_executor_project.sql
 index ux_agent_runs_executor_project 036_agent_runs_executor_project.sql
+column agent_login_status.model_discovery_at 041_subscription_discovery.sql
+column agent_login_status.model_discovery 041_subscription_discovery.sql

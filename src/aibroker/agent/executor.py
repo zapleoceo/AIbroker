@@ -32,6 +32,7 @@ from aibroker.agent.codex_refresh_proof import PROOF as REFRESH_PROOF
 from aibroker.agent.codex_refresh_proof import RefreshProof
 from aibroker.agent.constants import project_allowed
 from aibroker.agent.executor_profile import profile_tools
+from aibroker.agent.executor_publish import PublishedBranch
 from aibroker.agent.images import collect_out_images
 from aibroker.agent.lock import Lease, StaleLease, check_fence, run_ownership, session_lock
 from aibroker.agent.login_status import current_model_proof
@@ -488,6 +489,10 @@ async def _drive(run: AgentRunRow, job: DeepJobRow, adapter: AgentCLI,
             await gate.close()
 
 
+class _PublishCancelled(Exception):
+    """The run was cancelled before its edits were pushed."""
+
+
 async def _drive_held_gate(run: AgentRunRow, job: DeepJobRow, adapter: AgentCLI, cfg: ExecConfig,
                            lease: Lease | None, req: dict[str, Any], totals: dict[str, int | None],
                            gate: _AuthGate | None) -> str:
@@ -593,10 +598,25 @@ async def _drive_held_gate(run: AgentRunRow, job: DeepJobRow, adapter: AgentCLI,
             terminal = ev.RunCompleted(final_text=terminal.final_text,
                                        files=[*files, *images, *out_images])
             if isinstance(prepared, ev.WorkspaceReady):
-                published = await publish_run_workspace(
-                    ws, prepared, run_id, req.get("publish_message"), project_id=job.project_id)
+                base_sha, project_key = prepared.head_sha, prepared.project_key
+
+                async def announce(made: PublishedBranch) -> None:
+                    if await _cancel_flag(run_id):
+                        raise _PublishCancelled
+                    await append_event(run_id, ev.WorkspacePublishing(
+                        project_key=project_key, branch=made.branch, base_sha=base_sha,
+                        head_sha=made.head_sha, files=made.files), lease)
+
+                try:
+                    published = await publish_run_workspace(
+                        ws, prepared, run_id, req.get("publish_message"), project_id=job.project_id,
+                        before_push=announce)
+                except _PublishCancelled:
+                    return await _finish(run_id, ev.RunCancelled(), totals, mode, lease)
                 if published is not None:
                     await append_event(run_id, published, lease)
+                if await _cancel_flag(run_id):     # came during the push: the branch stays on record
+                    terminal = ev.RunCancelled()
         return await _finish(run_id, terminal, totals, mode, lease)
     finally:
         close_run_workspace(ws)

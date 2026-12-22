@@ -875,10 +875,43 @@ asks the database BEFORE `git reset`, the build and any `up`. A missing entry, a
 unreadable line or a database error ends the deploy with exit 16: the checkout and all containers
 stay as they were. It prints the command that applies the migration and never runs it. After the
 operator applied it, re-run the failed deploy job. A commit without the file is not checked. Add a
-line to the file with every migration that must land before its code.
+line to the file with every migration that must land before its code. The list starts at migration 035
+and is not a complete schema; its header says what is left out.
 
 Like every change of the script, the gate works only after `infra/install-deploy.sh` ran on the
 server. Until then the old copy deploys without this check.
+
+**Release order for the change that brings this gate (migration 036).** The merge deploys at once, and the
+script installed on the server at that moment is the old one. So the migration goes first:
+
+1. On the server, with `SHA` = the full commit id of the reviewed pull request head:
+
+   ```
+   git -C /var/www/aibroker fetch origin "$SHA"
+   git -C /var/www/aibroker show "$SHA":infra/sql/migrations/036_agent_runs_executor_project.sql \
+     | docker exec -i aibroker-postgres psql -v ON_ERROR_STOP=1 -U aibroker aibroker
+   ```
+
+   Only a `fetch`: do not check anything out. The running code ignores the new column.
+2. Verify, on the same server:
+
+   ```
+   docker exec -i aibroker-postgres psql -v ON_ERROR_STOP=1 -U aibroker aibroker <<'SQL'
+   SELECT table_name, column_name FROM information_schema.columns WHERE table_schema = 'public'
+     AND (table_name, column_name) IN (('deep_jobs', 'worker_deaths'),
+       ('agent_runs', 'executor_project_key'), ('agent_login_status', 'model_discovery_at'),
+       ('agent_login_status', 'model_discovery'));
+   SELECT indisvalid FROM pg_index WHERE indexrelid = to_regclass('ux_agent_runs_executor_project');
+   SQL
+   ```
+
+   Four column rows and `indisvalid = t`. **Do not merge otherwise.** For an invalid index: `DROP INDEX
+   CONCURRENTLY IF EXISTS ux_agent_runs_executor_project;`, then step 1 again. A missing 035 or 041 column
+   means that migration was never applied: apply it the same way.
+3. Merge. The deploy (still by the old script) finds the schema in place.
+4. Run `bash /var/www/aibroker/infra/install-deploy.sh` on the server. The gate protects every LATER release.
+5. Keep `AGENT_EXECUTOR_REPOS` empty until the owner steps in
+   [agent-runs.md](agent-runs.md#profile-agent-executor) are done. The merge itself enables nothing.
 
 ### Agent workers in every deploy (since 2026-10-13)
 

@@ -17,7 +17,7 @@ from httpx import ASGITransport, AsyncClient
 from sqlalchemy import insert
 
 from aibroker.agent import events as ev
-from aibroker.agent import run_workspace
+from aibroker.agent import executor_publish, executor_repo, run_workspace, worker
 from aibroker.agent.constants import AGENT_SCOPE
 from aibroker.agent.executor import ExecConfig, execute_run
 from aibroker.agent.executor_capacity import executor_capacity, project_key_in_flight
@@ -33,6 +33,7 @@ from aibroker.agent.executor_profile import (
 )
 from aibroker.agent.executor_publish import (
     ExecutorPathRefused,
+    ExecutorPublishUnconfirmed,
     PublishedBranch,
     publish_project_changes,
 )
@@ -44,6 +45,7 @@ from aibroker.agent.executor_repo import (
     sync_project_repo,
 )
 from aibroker.agent.fake import FakeAgentCLI
+from aibroker.agent.lock import owner_key
 from aibroker.agent.registry import clear_adapters, register_adapter
 from aibroker.agent.runs import ExecutorProjectBusy, append_event, create_run, list_events
 from aibroker.auth import generate_project_key, hash_project_key
@@ -52,7 +54,9 @@ from aibroker.db import get_session
 from aibroker.db.models import AgentRunRow, DeepJobRow, ProjectRow
 from aibroker.main import app
 
-needs_git = pytest.mark.skipif(shutil.which("git") is None, reason="git is not installed")
+# publishing walks the workspace by directory descriptor, which only a POSIX system has
+needs_git = pytest.mark.skipif(shutil.which("git") is None or os.name != "posix",
+                               reason="needs git on a POSIX system")
 _PID = [17000]
 _GIT_ID = ["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false"]
 
@@ -89,6 +93,7 @@ def profile(monkeypatch, tmp_path, upstream):
     monkeypatch.setattr(s, "AGENT_EXECUTOR_GIT_TIMEOUT_S", 60.0)
     monkeypatch.setattr(s, "AGENT_SUBSCRIPTION_CODEX_ENABLED", True)
     run_workspace._BUSY.clear()
+    run_workspace._STORE_LOCKS.clear()       # a lock belongs to the event loop of one test
     clear_adapters()
     yield s
     clear_adapters()
@@ -448,7 +453,7 @@ async def test_an_interrupted_git_does_not_block_the_next_run(tmp_path, upstream
         store.rename(store.with_name(store.name + ".new"))
     (ws / "half").write_text("x")
     synced = await sync_project_repo(ws, repo, str(tmp_path), 60)
-    assert synced.fresh_clone and synced.head_sha == base
+    assert synced.fresh_clone is (damage != "index-lock") and synced.head_sha == base
     assert (ws / "README").read_text() == "v1" and not (ws / "half").exists()
     assert not store.with_name(store.name + ".new").exists()
 
@@ -463,6 +468,234 @@ async def test_a_failed_rebuild_keeps_the_old_store(tmp_path, upstream):
     (tmp_path / "away.git").rename(bare)
     synced = await sync_project_repo(ws, repo, str(tmp_path), 60)
     assert not synced.fresh_clone and synced.head_sha == base
+
+
+@needs_git
+async def test_a_network_error_never_rebuilds_the_store_or_loses_a_branch(tmp_path, upstream):
+    repo, ws, base = await _synced(tmp_path, upstream[0])
+    store, bare = project_git_dir(ws), tmp_path / "up.git"
+    _git(store, "update-ref", "refs/heads/office/vera3/run-7", base)       # a push that failed
+    inode = store.stat().st_ino
+    bare.rename(tmp_path / "away.git")
+    with pytest.raises(ExecutorRepoError):
+        await sync_project_repo(ws, repo, str(tmp_path), 60)
+    (tmp_path / "away.git").rename(bare)
+    assert not (await sync_project_repo(ws, repo, str(tmp_path), 60)).fresh_clone
+    assert store.stat().st_ino == inode
+    assert _git(store, "rev-parse", "refs/heads/office/vera3/run-7") == base
+
+
+@needs_git
+@pytest.mark.parametrize("readable", [True, False])
+async def test_a_rebuild_keeps_unpublished_branches(tmp_path, upstream, readable):
+    repo, ws, base = await _synced(tmp_path, upstream[0])
+    store = project_git_dir(ws)
+    (ws / "notes.txt").write_text("hi")
+    made = await _publish(tmp_path, repo, ws, base)
+    if readable:
+        (store / "config").unlink()
+    else:
+        for part in [p for p in (store / "objects").rglob("*") if p.is_file()]:
+            part.chmod(0o600)
+            part.write_bytes(b"")
+    synced = await sync_project_repo(ws, repo, str(tmp_path), 60)
+    assert synced.fresh_clone and synced.head_sha == base
+    aside = list(store.parent.glob("vera3.git.damaged-*"))
+    if readable:
+        assert _git(store, "rev-parse", f"refs/heads/{made.branch}") == made.head_sha and not aside
+    else:
+        assert len(aside) == 1 and (aside[0] / "refs/heads" / made.branch).is_file()
+
+
+@needs_git
+async def test_a_very_deep_directory_does_not_block_the_project(tmp_path, upstream):
+    repo, ws, base = await _synced(tmp_path, upstream[0])
+    fd = os.open(ws, os.O_RDONLY)
+    for _ in range(1500):          # longer than PATH_MAX and deeper than the recursion limit
+        os.mkdir("directory", dir_fd=fd)
+        inner = os.open("directory", os.O_RDONLY, dir_fd=fd)
+        os.close(fd)
+        fd = inner
+    os.fchmod(fd, 0)
+    os.close(fd)
+    with pytest.raises(ExecutorPathRefused, match="deeply"):
+        await _publish(tmp_path, repo, ws, base)
+    synced = await sync_project_repo(ws, repo, str(tmp_path), 60)
+    assert synced.head_sha == base and [p.name for p in ws.iterdir()] == ["README"]
+    trash = project_git_dir(ws).with_name("vera3.git.trash")
+    assert list(trash.iterdir()) == []
+
+
+# --- what git may never open ----------------------------------------------------
+
+
+def _hidden_repo(path: Path, marker: Path) -> None:
+    """A repo with a clean filter that git would run for `git status`, in an unlistable directory."""
+    path.mkdir(exist_ok=True)
+    _git(path, "init")
+    (path / ".gitattributes").write_text("* filter=x\n")
+    (path / "file").write_text("v1")
+    _git(path, "add", "--all")
+    _git(path, "commit", "-m", "x")
+    _git(path, "config", "filter.x.clean", f"touch '{marker}'; cat")
+    (path / "file").write_text("v2 longer")
+    path.chmod(0o111)
+
+
+@needs_git
+@pytest.mark.skipif(getattr(os, "geteuid", lambda: 0)() == 0, reason="root can list any directory")
+async def test_an_unlistable_directory_refuses_the_publish(tmp_path, upstream):
+    repo, ws, base = await _synced(tmp_path, upstream[0])
+    _hidden_repo(ws / "sub", tmp_path / "owned")
+    with pytest.raises(ExecutorPathRefused, match="cannot be read"):
+        await _publish(tmp_path, repo, ws, base)
+    assert not (tmp_path / "owned").exists()
+    _git(upstream[1], "fetch", "origin")
+    assert "office/" not in _git(upstream[1], "branch", "-r")
+
+
+@needs_git
+async def test_a_submodule_in_the_base_is_refused_by_sync_and_by_publish(tmp_path, upstream,
+                                                                         monkeypatch):
+    url, work = upstream
+    link = _git(work, "rev-parse", "HEAD")
+    _git(work, "update-index", "--add", "--cacheinfo", f"160000,{link},sub")
+    _git(work, "commit", "-m", "submodule")
+    _git(work, "push", "origin", "HEAD:master")
+    with pytest.raises(ExecutorRepoError, match="submodule"):
+        await _synced(tmp_path, url)
+
+    async def allow(*_a):
+        return None
+
+    with monkeypatch.context() as patched:      # as if the sync had let it through
+        patched.setattr(executor_repo, "refuse_submodules", allow)
+        repo, ws, base = await _synced(tmp_path, url)
+    _hidden_repo(ws / "sub", tmp_path / "owned")
+    with pytest.raises(ExecutorRepoError, match="submodule"):
+        await _publish(tmp_path, repo, ws, base)
+    assert not (tmp_path / "owned").exists()
+
+
+@needs_git
+async def test_a_repo_made_after_the_check_is_not_opened(tmp_path, upstream, monkeypatch):
+    """A process that outlived the CLI: git works on the copy, so the new repo is not in its way."""
+    url, work = upstream
+    repo, ws, base = await _synced(tmp_path, url)
+    (ws / "sub").mkdir()
+    (ws / "sub" / "a.txt").write_text("a")
+    real = executor_publish._copy_workspace
+
+    def then_attack(*args):
+        real(*args)
+        _hidden_repo(ws / "sub", tmp_path / "owned")
+
+    monkeypatch.setattr(executor_publish, "_copy_workspace", then_attack)
+    assert await _publish(tmp_path, repo, ws, base) is not None
+    assert _pushed_files(work, base) == ["sub/a.txt"] and not (tmp_path / "owned").exists()
+
+
+# --- a push whose result is not known --------------------------------------------
+
+
+def _push_then_fail(monkeypatch, *, really: bool) -> None:
+    real = executor_publish._git
+
+    async def git(args, *a, **k):
+        if args[0] != "push":
+            return await real(args, *a, **k)
+        if really:
+            await real(args, *a, **k)
+        raise ExecutorRepoTimeout("git push timed out")
+
+    monkeypatch.setattr(executor_publish, "_git", git)
+
+
+@needs_git
+async def test_a_push_that_landed_counts_although_git_reported_a_failure(tmp_path, upstream,
+                                                                         monkeypatch):
+    url, work = upstream
+    repo, ws, base = await _synced(tmp_path, url)
+    (ws / "notes.txt").write_text("hi")
+    _push_then_fail(monkeypatch, really=False)
+    with pytest.raises(ExecutorRepoTimeout):
+        await _publish(tmp_path, repo, ws, base)
+    monkeypatch.undo()
+    _push_then_fail(monkeypatch, really=True)
+    made = await _publish(tmp_path, repo, ws, base)
+    _git(work, "fetch", "origin")
+    assert made is not None and _git(work, "rev-parse", f"origin/{made.branch}") == made.head_sha
+
+
+@needs_git
+async def test_an_unreachable_remote_leaves_the_push_unconfirmed(tmp_path, upstream, monkeypatch):
+    repo, ws, base = await _synced(tmp_path, upstream[0])
+    (ws / "notes.txt").write_text("hi")
+    _push_then_fail(monkeypatch, really=False)
+
+    async def unreachable(*_a):
+        raise ExecutorRepoError("git ls-remote failed with exit code 128")
+
+    monkeypatch.setattr(executor_publish, "remote_head", unreachable)
+    with pytest.raises(ExecutorPublishUnconfirmed) as caught:
+        await _publish(tmp_path, repo, ws, base)
+    assert caught.value.made.branch == "office/vera3/run-1" and caught.value.made.files == 1
+
+
+@needs_git
+@pytest.mark.parametrize("when", ["before", "during"])
+async def test_a_cancel_around_the_push_ends_the_run_cancelled(profile, cfg, upstream, monkeypatch, when):
+    _, pid = await _project()
+    rid = await _run(pid)
+    real = run_workspace.publish_project_changes
+
+    async def cancel() -> None:
+        async with get_session() as s:
+            (await s.get(AgentRunRow, rid)).cancel_requested = True
+
+    async def publish(*args, before_push, **kw):
+        async def hook(made):
+            if when == "before":
+                await cancel()
+            await before_push(made)
+            await cancel()
+
+        return await real(*args, before_push=hook, **kw)
+
+    monkeypatch.setattr(run_workspace, "publish_project_changes", publish)
+    register_adapter("agent:codex", lambda: FakeAgentCLI(
+        [("write", "notes.txt", "hi"), ev.RunCompleted(final_text="done")]))
+    assert await execute_run(rid, cfg) == "cancelled"
+    types = [e.type for e in await list_events(rid)]
+    _git(upstream[1], "fetch", "origin")
+    pushed = f"office/vera3/run-{rid}" in _git(upstream[1], "branch", "-r")
+    assert pushed is (when == "during") and ("workspace.published" in types) is pushed
+    if pushed:
+        assert types[-3:] == ["workspace.publishing", "workspace.published", "run.cancelled"]
+
+
+@needs_git
+@pytest.mark.parametrize("landed", [True, False])
+async def test_the_sweep_records_the_push_of_a_lost_worker(profile, tmp_path, upstream, monkeypatch, landed):
+    _, pid = await _project()
+    rid = await _run(pid)
+    _, _, base = await _synced(tmp_path, upstream[0])
+    branch = f"office/vera3/run-{rid}"
+    await append_event(rid, ev.WorkspacePublishing(project_key="vera3", branch=branch, base_sha=base,
+                                                   head_sha=base, files=2))
+    if landed:
+        _git(upstream[1], "push", "origin", f"HEAD:refs/heads/{branch}")
+    async with get_session() as s:
+        started = (await s.get(DeepJobRow, rid)).started_at
+    lost = ("acc", owner_key(rid, started), rid, "the process running it stopped")
+    monkeypatch.setattr(profile, "AGENT_WORKER_CAPABILITIES", "agent:claude")
+    assert await worker._fail_unowned(*lost) == 0            # left to the worker that has the key
+    monkeypatch.setattr(profile, "AGENT_WORKER_CAPABILITIES", "agent:codex")
+    assert await worker._fail_unowned(*lost) == 1
+    published, failed = (await list_events(rid))[-2:]
+    assert failed.payload["error_class"] == "worker_lost"
+    assert published.payload["branch"] == (branch if landed else None)
+    assert published.payload["error_class"] == (None if landed else "workspace_publish_failed")
 
 
 def _alive(pid: int) -> bool:
