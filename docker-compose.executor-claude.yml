@@ -1,0 +1,132 @@
+# Turns the Claude executor on (docs/agent-runs.md, "Claude executor"). Used on top of the other files:
+#   COMPOSE_FILE=docker-compose.yml:docker-compose.executor.yml:docker-compose.executor-claude.yml
+#
+# Login claude-2 then runs agent-executor runs of ONE project and nothing else; ordinary Claude runs use
+# `owner`. Its container gets that project's workspace only. Deploy keys and git stores are in agent-git.
+# AGENT_EXECUTOR_CLAUDE_PROJECT has no default on purpose: with this file and an empty value claude-2 would
+# take ordinary runs next to the project's files, so compose refuses instead. Rollback = remove this file from
+# COMPOSE_FILE, not an empty value.
+# AGENT_DATABASE_URL has no default here either: the fallback of the base file is the database superuser. Both
+# containers also check at run time that they are connected as aibroker_agent (agent/db_role.py).
+services:
+  api:
+    environment:
+      AGENT_EXECUTOR_REPOS: ${AGENT_EXECUTOR_REPOS:-}   # empty = off; a {} default breaks a set value
+      AGENT_EXECUTOR_SLOTS: ${AGENT_EXECUTOR_SLOTS:-1}
+      AGENT_EXECUTOR_ALLOWED_TOOLS: ${AGENT_EXECUTOR_ALLOWED_TOOLS:-Read(**),Glob(**),Grep(**),Edit(**),Write(**)}
+      AGENT_EXECUTOR_CLAUDE_PROJECT: ${AGENT_EXECUTOR_CLAUDE_PROJECT:?set the one project key of the Claude executor}
+    volumes:
+      # health and workspace-check only; the API gets no deploy key and cannot sync or push
+      - agent_git_api:/run/aibroker-agent-git/api
+
+  # The other workers only need to know that claude-2 is reserved.
+  agent-worker:
+    environment:
+      AGENT_EXECUTOR_CLAUDE_PROJECT: ${AGENT_EXECUTOR_CLAUDE_PROJECT:?set the one project key of the Claude executor}
+
+  agent-worker-codex:
+    environment:
+      AGENT_EXECUTOR_CLAUDE_PROJECT: ${AGENT_EXECUTOR_CLAUDE_PROJECT:?set the one project key of the Claude executor}
+
+  agent-worker-claude2:
+    environment:
+      DATABASE_URL: ${AGENT_DATABASE_URL:?run infra/agent-db-role/apply.sh first}
+      AGENT_EXECUTOR_REPOS: ${AGENT_EXECUTOR_REPOS:-}   # empty = off; a {} default breaks a set value
+      AGENT_EXECUTOR_SLOTS: ${AGENT_EXECUTOR_SLOTS:-1}
+      AGENT_EXECUTOR_ALLOWED_TOOLS: ${AGENT_EXECUTOR_ALLOWED_TOOLS:-Read(**),Glob(**),Grep(**),Edit(**),Write(**)}
+      AGENT_EXECUTOR_CLAUDE_PROJECT: ${AGENT_EXECUTOR_CLAUDE_PROJECT:?set the one project key of the Claude executor}
+      AGENT_EXECUTOR_WORKSPACE_ROOT: /var/lib/aibroker/executor-workspaces
+      AGENT_EXECUTOR_GIT_TIMEOUT_S: ${AGENT_EXECUTOR_GIT_TIMEOUT_S:-300}
+      AGENT_EXECUTOR_MIN_FREE_MB: ${AGENT_EXECUTOR_MIN_FREE_MB:-4096}
+      AGENT_EXECUTOR_MAX_WORKSPACE_MB: ${AGENT_EXECUTOR_MAX_WORKSPACE_MB:-2048}
+    volumes:
+      # the workspace of the one project; no deploy key and no git store may ever be mounted here
+      - agent_claude2_executor:/var/lib/aibroker/executor-workspaces
+      - agent_git_worker:/run/aibroker-agent-git/worker
+
+  # The only container with the Claude project's deploy key and git store. No CLI login, no prompt, no port.
+  agent-git:
+    profiles: ["agent"]
+    build:
+      context: .
+      dockerfile: infra/agent-worker/Dockerfile
+      args:
+        BASE_IMAGE: ${AGENT_BASE_IMAGE:-aibroker-api:latest}
+    image: aibroker-agent-worker
+    container_name: aibroker-agent-git
+    command: ["python", "-m", "aibroker.agent.git_service"]
+    depends_on:
+      pgbouncer:
+        condition: service_started
+    environment:
+      # Reads run rows and events, writes nothing (same role as the workers).
+      DATABASE_URL: ${AGENT_DATABASE_URL:?run infra/agent-db-role/apply.sh first}
+      DB_POOL_SIZE: "1"
+      DB_MAX_OVERFLOW: "2"
+      # Required by the settings model, unused here: placeholders, NOT the broker secrets.
+      TOKEN_SECRET: agent-worker-placeholder-token-secret
+      ADMIN_KEY: agent-worker-placeholder-admin-key
+      INTERNAL_SECRET: agent-worker-placeholder-internal-secret
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+      HOME: /tmp                                # not the CLI state directory of the image
+      AGENT_EXECUTOR_REPOS: ${AGENT_EXECUTOR_REPOS:-}   # empty = off; a {} default breaks a set value
+      AGENT_EXECUTOR_SLOTS: ${AGENT_EXECUTOR_SLOTS:-1}
+      AGENT_EXECUTOR_CLAUDE_PROJECT: ${AGENT_EXECUTOR_CLAUDE_PROJECT:?set the one project key of the Claude executor}
+      AGENT_EXECUTOR_WORKSPACE_ROOT: /var/lib/aibroker/git-stores
+      AGENT_EXECUTOR_CREDENTIALS_DIR: /run/secrets/aibroker-executor
+      AGENT_EXECUTOR_GIT_TIMEOUT_S: ${AGENT_EXECUTOR_GIT_TIMEOUT_S:-300}
+      AGENT_EXECUTOR_MIN_FREE_MB: ${AGENT_EXECUTOR_MIN_FREE_MB:-4096}
+      AGENT_EXECUTOR_MAX_WORKSPACE_MB: ${AGENT_EXECUTOR_MAX_WORKSPACE_MB:-2048}
+    volumes:
+      - agent_git_stores:/var/lib/aibroker/git-stores
+      - agent_claude2_executor:/var/lib/aibroker/run-workspaces/claude
+      - agent_git_worker:/run/aibroker-agent-git/worker
+      - agent_git_api:/run/aibroker-agent-git/api
+      # deploy keys <credential> (0400, uid 10001) + pinned known_hosts. A directory of its own: the Codex
+      # worker must not see the key of the Claude project.
+      - ${AGENT_GIT_CREDENTIALS_HOST_DIR:-/var/www/aibroker-secrets/agent-git}:/run/secrets/aibroker-executor:ro
+    tmpfs:
+      - /tmp:size=64m,uid=10001,gid=10001,mode=1777
+    read_only: true
+    init: true
+    networks: [agent_db]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    # NEEDS OWNER OK before first start: resource limits. Measure the first clone (docs/agent-runs.md).
+    cpus: 1
+    mem_limit: ${AGENT_GIT_MEM_LIMIT:-384m}
+    pids_limit: 64
+    stop_grace_period: 60s       # longer than STOP_WAIT_S in git_service.py
+    # The process answers on its socket. A missing key or project does not make it unhealthy: that closes the
+    # executor (claude_ready) and must not fail a deploy of everything else.
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - |
+          import socket
+          s = socket.socket(socket.AF_UNIX)
+          s.settimeout(4)
+          s.connect("/run/aibroker-agent-git/api/git.sock")
+          s.sendall(b"GET /internal/v1/health HTTP/1.1\r\n\r\n")
+          assert s.recv(64).startswith(b"HTTP/1.1 200 ")
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+    restart: unless-stopped
+    logging: {driver: json-file, options: {max-size: 10m, max-file: 3}}
+
+volumes:
+  # Workspace of the Claude executor project, shared by agent-worker-claude2 and agent-git.
+  agent_claude2_executor:
+    driver: local
+  # Git stores; agent-git only. An unpublished run branch exists only here: do not delete it blindly.
+  agent_git_stores:
+    driver: local
+  # Private Unix sockets of agent-git: every call / questions of the API.
+  agent_git_worker:
+    driver: local
+  agent_git_api:
+    driver: local

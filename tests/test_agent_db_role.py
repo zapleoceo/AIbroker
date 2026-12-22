@@ -229,6 +229,17 @@ def test_rollback_then_drop(tmp_path):
     assert "DROP ROLE aibroker_agent" in server.read("sql.log")
 
 
+@needs_bash
+def test_rollback_waits_until_the_claude_executor_is_off(tmp_path):
+    server = _Server(tmp_path)
+    assert server.run() == 0, server.output
+    with server.env_file.open("a", newline="\n") as env:
+        env.write("COMPOSE_FILE=docker-compose.yml:docker-compose.executor-claude.yml\n")
+    before = server.env_file.read_text()
+    assert server.run("rollback") != 0
+    assert server.env_file.read_text() == before and "turn it off first" in server.output
+
+
 # --- the role itself, on PostgreSQL --------------------------------------------------------------
 
 

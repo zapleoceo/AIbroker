@@ -30,7 +30,7 @@ from datetime import UTC, datetime
 from pathlib import Path, PurePath
 
 from aibroker.agent.adapter import AgentRunSpec, AuthAttestation, BillingMode, StreamEvent
-from aibroker.agent.constants import RPC_SOCKETS
+from aibroker.agent.constants import GIT_WORKER_SOCKET, RPC_SOCKETS
 from aibroker.agent.events import FileRef, SessionAssigned
 from aibroker.agent.executor_profile import executor_profile_config
 from aibroker.agent.images import export_generated_pngs, snapshot_generated_paths
@@ -76,6 +76,9 @@ def executor_private_dirs() -> list[str]:
                       if _ABS_PATH.match(d) and os.path.isdir(d) and (cfg.enabled or not _empty_image_dir(d))]
     socket_dir = RPC_SOCKETS["agent:codex"].parent.as_posix()
     own = [socket_dir] if _ABS_PATH.match(socket_dir) and os.path.isdir(socket_dir) else []
+    git_dir = GIT_WORKER_SOCKET.parent.as_posix()        # an empty mount point unless Codex uses agent-git
+    if _ABS_PATH.match(git_dir) and os.path.isdir(git_dir) and not _empty_image_dir(git_dir):
+        own.append(git_dir)
     return [d.rstrip("/") for d in (*own, *keys_and_repos)]
 
 

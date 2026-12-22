@@ -380,22 +380,63 @@ def drop_run_note(workspace: Path) -> None:
     _run_note(workspace).unlink(missing_ok=True)
 
 
-async def workspace_kept(workspace: Path, run_id: int, base_sha: str, timeout_s: float) -> bool:
-    """Whether the workspace still holds the files this run left when it was parked, and the store
-    still has the commit it started from."""
+def noted_base(workspace: Path, run_id: int) -> str | None:
+    """The base commit in the note, when the note is about this run."""
     try:
-        if _run_note(workspace).read_text("utf-8") != f"{run_id} {base_sha}":
-            return False
+        noted, _, base_sha = _run_note(workspace).read_text("utf-8").partition(" ")
     except OSError:
-        return False
-    if workspace.is_symlink() or not workspace.is_dir():
-        return False
+        return None
+    return base_sha if noted == str(run_id) else None
+
+
+def _unsaved_mark(workspace: Path) -> Path:
+    """Exists while the workspace holds the edits of a finished run that are in no commit yet."""
     store = project_git_dir(workspace)
+    return store.with_name(f"{workspace.name}.unsaved")
+
+
+def mark_unsaved(workspace: Path, run_id: int) -> None:
+    _unsaved_mark(workspace).write_text(str(run_id), "utf-8")
+
+
+def drop_unsaved_mark(workspace: Path) -> None:
+    _unsaved_mark(workspace).unlink(missing_ok=True)
+
+
+def set_unsaved_aside(workspace: Path) -> None:
+    """Move a marked workspace to `<key>.unsaved-<run id>` beside the mark, where nothing deletes it."""
+    mark = _unsaved_mark(workspace)
+    if not mark.exists():
+        return
+    if workspace.is_symlink():
+        raise ExecutorRepoError("workspace path is a symlink")
+    if workspace.exists():
+        run_id = mark.read_text("utf-8") or time.time_ns()       # empty: the disk was full
+        aside = mark.with_name(f"{mark.name}-{run_id}")
+        workspace.chmod(0o700)
+        workspace.rename(aside)
+        log.error("the edits of a finished run were never committed, kept as %s", aside.name)
+    mark.unlink()
+
+
+def run_files_kept(workspace: Path, run_id: int, base_sha: str) -> bool:
+    """Whether the workspace still holds the files this run left when it was parked."""
+    return (noted_base(workspace, run_id) == base_sha
+            and not workspace.is_symlink() and workspace.is_dir())
+
+
+async def has_commit(store: Path, base_sha: str, timeout_s: float) -> bool:
     try:
         await _git(["cat-file", "-e", f"{base_sha}^{{commit}}"], store, _git_env({}), timeout_s, store=store)
     except ExecutorRepoError:
         return False
     return True
+
+
+async def workspace_kept(workspace: Path, run_id: int, base_sha: str, timeout_s: float) -> bool:
+    """`run_files_kept`, and the store still has the commit the run started from."""
+    return run_files_kept(workspace, run_id, base_sha) and await has_commit(
+        project_git_dir(workspace), base_sha, timeout_s)
 
 
 async def sync_project_repo(workspace: Path, repo: ExecutorRepo, credentials_dir: str,

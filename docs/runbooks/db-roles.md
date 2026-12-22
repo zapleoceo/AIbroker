@@ -69,13 +69,15 @@ to leave. To remove them fully:
 ## Agent-worker role (aibroker_agent)
 
 The three CLI agent-worker containers (`aibroker-agent-worker`, `aibroker-agent-worker-claude2`,
-`aibroker-agent-worker-codex`; see [agent-runs.md](../agent-runs.md)) connect as `aibroker_agent`.
+`aibroker-agent-worker-codex`; see [agent-runs.md](../agent-runs.md)) connect as `aibroker_agent`. So does
+`aibroker-agent-git`, which only reads, where the Claude executor is on.
 This role is independent of `aibroker_app` above: either can be set up, used or removed without the
 other. The definition is `infra/agent-db-role/role.sql`; the setup script is `infra/agent-db-role/apply.sh`.
 
 Compose gives the workers `DATABASE_URL: ${AGENT_DATABASE_URL:-<owner URL>}`. Until the server step
 writes `AGENT_DATABASE_URL` into the server `.env`, the workers keep the owner URL, so a deploy before
-that step changes nothing.
+that step changes nothing. `docker-compose.executor-claude.yml` has no such fallback: `agent-git` and
+`agent-worker-claude2` need the variable there and check that they are connected as this role.
 
 ### Order
 
@@ -139,7 +141,27 @@ One role serves all three workers, so it does not separate them. The role still:
 - reads the prompts, results and events of all agent runs of all projects and accounts;
 - reads and writes the login session and login status rows of all accounts;
 - writes the run and queue rows, including `capability` and `request`, so it can re-queue an agent-run
-  job into the API walk.
+  job into the API walk or change the prompt of another project's run;
+- appends events to any agent run. So agent-git checks the commit ids and the branch of an event against its own
+  store before it pushes, and the worker takes profile and project of an executor run from
+  `agent_runs.executor_project_key`, which this role cannot write.
+
+### A role per worker (not built)
+
+It would limit an escape from one worker's CLI to the runs of that worker's login. It needs a migration; this
+is only the design.
+
+- One login role per worker, for example `aibroker_agent_claude2`, with the grants above and its own password
+  and URL variable, so that no container can read another one's URL.
+- Row level security on `agent_runs`: `USING` and `WITH CHECK (account_id = '<login>' AND capability = '<capability>')`.
+  Both parts are needed: the Codex login is also called `owner`.
+- `deep_jobs`, `agent_run_events` and `deep_job_files`: the row's run must be visible by that rule
+  (`EXISTS (SELECT 1 FROM agent_runs ...)`), for reads and for writes.
+- `agent_login_status`, `agent_login_sessions` and `agent_session_leases`: only rows of that provider and login. The lease
+  key formats must be read first; they were not checked for this text.
+- `agent-git`: a role with SELECT on `agent_runs`, `deep_jobs` and `agent_run_events` of executor runs, and no writes.
+- Before building it, check every query a worker makes for rows of other logins (the sweep of lost runs, the login status
+  loop, duplicate and session lookups) and measure the claim query with the policies on.
 
 ### pgbouncer recreate
 
@@ -153,7 +175,8 @@ After a recreate:
 ### Rollback and removal
 
 - **Rollback:** `bash infra/agent-db-role/apply.sh rollback` removes `AGENT_DATABASE_URL` from `.env`.
-  Recreate the workers with the printed command; they connect as the owner again. The role stays.
+  Recreate the workers with the printed command; they connect as the owner again. The role stays. While
+  `COMPOSE_FILE` names `docker-compose.executor-claude.yml` the script refuses: turn the Claude executor off first.
 - **Removal:** after the rollback and the worker recreate, run `bash infra/agent-db-role/apply.sh drop`.
   It refuses while `AGENT_DATABASE_URL` is in `.env` or a worker container was created with the role's URL.
   It then runs `drop.sql`: removes the event trigger, the `deep_jobs` policies (row security off), the

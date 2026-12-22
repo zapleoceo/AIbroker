@@ -34,8 +34,10 @@ RUN pip install --no-cache-dir --no-deps -e .
 # monitor hit PermissionError there once we dropped root (2026-07-10).
 RUN useradd --create-home --uid 10001 app \
     && mkdir -p /var/lib/aibroker /run/aibroker-agent-rpc/claude /run/aibroker-agent-rpc/codex \
-    && chown -R app:app /app /var/lib/aibroker /run/aibroker-agent-rpc \
-    && chmod 0700 /run/aibroker-agent-rpc/claude /run/aibroker-agent-rpc/codex
+        /run/aibroker-agent-git/worker /run/aibroker-agent-git/api \
+    && chown -R app:app /app /var/lib/aibroker /run/aibroker-agent-rpc /run/aibroker-agent-git \
+    && chmod 0700 /run/aibroker-agent-rpc/claude /run/aibroker-agent-rpc/codex \
+        /run/aibroker-agent-git/worker /run/aibroker-agent-git/api
 USER app
 
 EXPOSE 8000

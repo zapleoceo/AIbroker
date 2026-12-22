@@ -16,7 +16,9 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 import stat
+import unicodedata
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -37,6 +39,7 @@ from aibroker.agent.executor_repo import (
     ssh_env,
 )
 from aibroker.agent.images import OUT_DIR
+from aibroker.agent.redact import redact
 
 log = logging.getLogger(__name__)
 
@@ -44,6 +47,22 @@ AUTHOR_NAME = "Vera Office executor"
 AUTHOR_EMAIL = "office-executor@users.noreply.github.com"
 MESSAGE_CHARS = 200
 REFUSED_TOP_DIR = ".github"      # workflows run with the repository's own secrets and token
+# Read by an agent CLI, an editor, a shell or a git hook on the machine of whoever checks the branch out,
+# before anybody reviewed it: refused in every directory.
+REFUSED_DIRS = frozenset({
+    ".agents", ".claude", ".clinerules", ".codex", ".continue", ".cursor", ".devcontainer", ".gemini",
+    ".githooks", ".husky", ".idea", ".kiro", ".mise", ".opencode", ".roo", ".vscode", ".windsurf", ".yarn",
+    ".zed"})
+REFUSED_FILES = re.compile(
+    r"\.devcontainer\.json|\.envrc|\.mcp\.json|\.npmrc|\.yarnrc(\.yml)?|\.tool-versions"
+    r"|\.pre-commit-config\.ya?ml|\.?lefthook(-local)?\.(ya?ml|toml|jsonc?)|\.?mise(\..+)?\.toml"
+    r"|.*\.code-workspace|\.cursorrules|\.windsurfrules|[._]exrc|[._]vimrc|\.nvimrc|\.nvim\.lua"
+    r"|opencode\.jsonc?|\.aider\.conf\.ya?ml|\.pnpmfile\.[cm]?js|bunfig\.toml", re.DOTALL)
+REFUSED_MISE = re.compile(r"(^|/)(\.config/mise(/|$)|mise/(config[^/]*\.toml$|conf\.d(/|$)))")
+# Instructions the next agent in the checkout follows. The owner may relax this (docs/agent-runs.md).
+REFUSED_AGENT_NOTES = frozenset({"agents.md", "agents.override.md", "claude.md", "claude.local.md", "gemini.md"})
+_SHORT_NAME = re.compile(r"~[0-9]")      # CLAUDE~1: how Windows also names .claude
+PATH_CHARS = 160                         # of a path in a refusal
 MAX_DEPTH = 100                  # directories inside each other; bounds the recursion and the open files
 CONFIRM_TIMEOUT_S = 30.0         # asking the remote what became of a push
 
@@ -71,44 +90,140 @@ def run_branch(project_key: str, run_id: int) -> str:
     return f"office/{project_key}/run-{run_id}"
 
 
+def _plain(name: str) -> str:
+    """One path component as Windows or macOS may open it: any letter case, without invisible characters,
+    an NTFS stream name (`:...`) and trailing dots or spaces."""
+    seen = "".join(c for c in name if unicodedata.category(c) != "Cf")
+    return seen.partition(":")[0].rstrip(". ").casefold()
+
+
+def _shown(path: str) -> str:
+    """The path for a refusal: no secret, bounded, and repr makes invisible characters visible."""
+    return repr(redact(path)[:PATH_CHARS])
+
+
+def refused_change(path: str) -> str | None:
+    """Why an executor may not publish a change of this repo path; None when it may."""
+    parts = [_plain(part) for part in re.split(r"[/\\]", path)]
+    if any(_SHORT_NAME.search(part) for part in parts):
+        return f"the run changed a path that Windows can take for another file (a short name): {_shown(path)}"
+    if parts[0] == REFUSED_TOP_DIR:
+        return f"the run changed files under .github/: {_shown(path)}"
+    if (REFUSED_DIRS.intersection(parts) or REFUSED_FILES.fullmatch(parts[-1])
+            or REFUSED_MISE.search("/".join(parts))):
+        return f"the run changed a file that runs on a developer's machine: {_shown(path)}"
+    if parts[-1] in REFUSED_AGENT_NOTES:
+        return f"the run changed the instructions of coding agents: {_shown(path)}"
+    return None
+
+
+def link_leaves_project(target: str, depth: int) -> bool:
+    """Whether a link `depth` directories below the root may lead out of the project. `..` counts only at
+    the start: after a name it could follow another link, so such a target is refused as well. Read as
+    Windows would too: a backslash separates, `C:` is a drive."""
+    target = target.replace("\\", "/")
+    parts = [p for p in target.split("/") if p not in ("", ".")]
+    up = next((i for i, part in enumerate(parts) if part != ".."), len(parts))
+    return (target.startswith("/") or re.match(r"[A-Za-z]:", target) is not None
+            or up > depth or ".." in parts[up:])
+
+
 def commit_message(message: object, run_id: int) -> str:
     text = " ".join(str(message or "").split())[:MESSAGE_CHARS]
     return text or f"office: agent-executor run {run_id}"
 
 
-def _link_files(source: int, target: Path, skipped: list[str], depth: int = 0) -> None:
+def _link_files(source: int, target: Path, skipped: list[str], outside: list[str],
+                above: tuple[str, ...] = ()) -> None:
     """Hard-link every file below the open directory `source` into `target`. Directories are opened by
     descriptor and links are never followed, so a swap during the walk cannot lead outside. Anything
-    that cannot be listed is refused: git would still have looked inside it."""
+    that cannot be listed is refused: git would still have looked inside it. `outside` collects the
+    links that may lead out of the project, read from the copy, which is what git will commit."""
+    depth = len(above)
     for name in os.listdir(source):
         if depth == 0 and (name == ".git" or name in skipped):
             continue             # git never looks at a top-level .git when --git-dir names another
-        if name.casefold() == ".git":
+        if _plain(name) in (".git", "git~1"):
             raise ExecutorPathRefused("the workspace holds a nested git repository")
         mode = os.stat(name, dir_fd=source, follow_symlinks=False).st_mode
         if stat.S_ISREG(mode) or stat.S_ISLNK(mode):
             os.link(name, target / name, src_dir_fd=source, follow_symlinks=False)
+            linked = target / name
+            if linked.is_symlink() and link_leaves_project(os.readlink(linked), depth):
+                outside.append("/".join((*above, name)))
         elif stat.S_ISDIR(mode):       # sockets and pipes are left out, as git does
             if depth >= MAX_DEPTH:
                 raise ExecutorPathRefused("the workspace directories are nested too deeply")
             (target / name).mkdir(mode=0o700)
             child = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=source)
             try:
-                _link_files(child, target / name, skipped, depth + 1)
+                _link_files(child, target / name, skipped, outside, (*above, name))
             finally:
                 os.close(child)
 
 
-def _copy_workspace(workspace: Path, copy: Path, store: Path, skipped: list[str]) -> None:
+def _copy_workspace(workspace: Path, copy: Path, store: Path, skipped: list[str],
+                    outside: list[str]) -> None:
     _new_dir(copy, store)
     try:
         source = os.open(workspace, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
         try:
-            _link_files(source, copy, skipped)
+            _link_files(source, copy, skipped, outside)
         finally:
             os.close(source)
     except PermissionError as exc:
         raise ExecutorPathRefused("the workspace has a directory that cannot be read") from exc
+
+
+def _refused_link(outside: list[str], paths: list[str]) -> str | None:
+    """A link among the changed `paths` that may lead out of the project. One the base already has is not
+    this run's doing. Both sides as `_git` decodes and strips its output."""
+    changed = {path.strip() for path in paths}
+    for link in outside:
+        path = os.fsencode(link).decode("utf-8", "replace").strip()
+        if path in changed:
+            return f"the run made a link that leads out of the project: {_shown(path)}"
+    return None
+
+
+async def commit_run_changes(workspace: Path, repo: ExecutorRepo, timeout_s: float, *, run_id: int,
+                             base_sha: str, message: object = None,
+                             leave_out: tuple[str, ...] = ()) -> PublishedBranch | None:
+    """The workspace as one commit on `base_sha`, on the run's branch in the store only. None when
+    nothing changed. `leave_out`: exclude pathspecs whose paths stay as they are in the base."""
+    branch = run_branch(repo.project_key, run_id)
+    if branch == repo.branch:
+        raise ExecutorRepoError("run branch equals the default branch")
+    store = project_git_dir(workspace)
+    await refuse_submodules(store, base_sha, timeout_s)
+    copy = store.with_name(f"{workspace.name}.publish")
+    try:
+        return await _commit_changes(workspace, copy, store, timeout_s, branch, run_id, base_sha, message,
+                                     leave_out)
+    finally:
+        await _in_thread(_discard, copy, store)
+
+
+async def push_run_branch(store: Path, repo: ExecutorRepo, credentials_dir: str, timeout_s: float,
+                          made: PublishedBranch) -> None:
+    """Push that commit as that branch. Only the push and the question about its result get the deploy
+    key, and they read the store alone. Raises ExecutorPublishUnconfirmed when nobody knows."""
+    try:
+        await _git(["push", "--no-verify", "--", repo.url, f"{made.head_sha}:refs/heads/{made.branch}"],
+                   store, _git_env(ssh_env(credentials_dir, repo)), timeout_s, store=store)
+    except ExecutorRepoError:       # the remote may have taken it all the same (a timeout, a lost answer)
+        try:
+            found = await remote_head(repo, made.branch, credentials_dir, store.parent,
+                                      min(timeout_s, CONFIRM_TIMEOUT_S))
+        except ExecutorRepoError as exc:
+            raise ExecutorPublishUnconfirmed(made) from exc
+        if found != made.head_sha:
+            raise
+    try:                            # the remote has it now, so the store need not keep it
+        await _git(["update-ref", "-d", f"refs/heads/{made.branch}", made.head_sha], store, _git_env({}),
+                   timeout_s, store=store)
+    except ExecutorRepoError as exc:
+        log.warning("could not drop the published %s from the store: %s", made.branch, exc)
 
 
 async def publish_project_changes(workspace: Path, repo: ExecutorRepo, credentials_dir: str,
@@ -117,44 +232,21 @@ async def publish_project_changes(workspace: Path, repo: ExecutorRepo, credentia
                                   before_push: Callable[[PublishedBranch], Awaitable[None]] | None = None,
                                   ) -> PublishedBranch | None:
     """None when the run left the tree as it was at `base_sha`; raises ExecutorRepoError (exit code
-    only), ExecutorPathRefused or ExecutorPublishUnconfirmed. Only the push and the question about its
-    result get the deploy key, and they read the store alone. `before_push` is awaited with the exact
+    only), ExecutorPathRefused or ExecutorPublishUnconfirmed. `before_push` is awaited with the exact
     branch and commit right before the push; what it raises stops the push."""
-    branch = run_branch(repo.project_key, run_id)
-    if branch == repo.branch:
-        raise ExecutorRepoError("run branch equals the default branch")
-    store = project_git_dir(workspace)
-    await refuse_submodules(store, base_sha, timeout_s)
-    copy = store.with_name(f"{workspace.name}.publish")
-    try:
-        made = await _commit_changes(workspace, copy, store, timeout_s, branch, run_id, base_sha, message)
-    finally:
-        await _in_thread(_discard, copy, store)
+    made = await commit_run_changes(workspace, repo, timeout_s, run_id=run_id, base_sha=base_sha,
+                                    message=message)
     if made is None:
         return None
     if before_push is not None:
         await before_push(made)
-    try:
-        await _git(["push", "--no-verify", "--", repo.url, f"{made.head_sha}:refs/heads/{branch}"], store,
-                   _git_env(ssh_env(credentials_dir, repo)), timeout_s, store=store)
-    except ExecutorRepoError:       # the remote may have taken it all the same (a timeout, a lost answer)
-        try:
-            found = await remote_head(repo, branch, credentials_dir, store.parent,
-                                      min(timeout_s, CONFIRM_TIMEOUT_S))
-        except ExecutorRepoError as exc:
-            raise ExecutorPublishUnconfirmed(made) from exc
-        if found != made.head_sha:
-            raise
-    try:                            # the remote has it now, so the store need not keep it
-        await _git(["update-ref", "-d", f"refs/heads/{branch}", made.head_sha], store, _git_env({}),
-                   timeout_s, store=store)
-    except ExecutorRepoError as exc:
-        log.warning("could not drop the published %s from the store: %s", branch, exc)
+    await push_run_branch(project_git_dir(workspace), repo, credentials_dir, timeout_s, made)
     return made
 
 
 async def _commit_changes(workspace: Path, copy: Path, store: Path, timeout_s: float, branch: str,
-                          run_id: int, base_sha: str, message: object) -> PublishedBranch | None:
+                          run_id: int, base_sha: str, message: object,
+                          leave_out: tuple[str, ...]) -> PublishedBranch | None:
     env = _git_env({"GIT_AUTHOR_NAME": AUTHOR_NAME, "GIT_AUTHOR_EMAIL": AUTHOR_EMAIL,
                     "GIT_COMMITTER_NAME": AUTHOR_NAME, "GIT_COMMITTER_EMAIL": AUTHOR_EMAIL})
 
@@ -162,7 +254,8 @@ async def _commit_changes(workspace: Path, copy: Path, store: Path, timeout_s: f
     tracked = (await _git(["ls-tree", "--name-only", "-z", base_sha, "--", OUT_DIR, INPUT_DIR], store,
                           env, timeout_s, store=store)).split("\0")
     skipped = [AGENT_HOME_DIR, *(d for d in (OUT_DIR, INPUT_DIR) if d not in tracked)]
-    await _in_thread(_copy_workspace, workspace, copy, store, skipped)
+    outside: list[str] = []
+    await _in_thread(_copy_workspace, workspace, copy, store, skipped, outside)
 
     async def git(*args: str) -> str:
         return await _git(list(args), copy, env, timeout_s, store=store, work_tree=copy)
@@ -170,15 +263,16 @@ async def _commit_changes(workspace: Path, copy: Path, store: Path, timeout_s: f
     # The index of the checkout may be gone (a workspace check drops it while a run is parked). Without
     # it, a tracked file that .gitignore matches would look deleted.
     await git("read-tree", base_sha)
-    await git("add", "--all", "--", ".", *(f":(top,exclude){d}" for d in skipped))
+    await git("add", "--all", "--", ".", *(f":(top,exclude){d}" for d in skipped), *leave_out)
     # --no-renames: a file moved out of .github must show its old path too
     diff = await git("diff", "--cached", "--name-only", "--no-renames", "--no-ext-diff", "-z",
                      base_sha)
     paths = [p for p in diff.split("\0") if p]
     if not paths:
         return None
-    if any(p.split("/", 1)[0].casefold() == REFUSED_TOP_DIR for p in paths):
-        raise ExecutorPathRefused("the run changed files under .github/")
+    refused = next(filter(None, map(refused_change, paths)), None) or _refused_link(outside, paths)
+    if refused is not None:
+        raise ExecutorPathRefused(refused)
     tree = await git("write-tree")
     head = await git("commit-tree", tree, "-p", base_sha, "-m", commit_message(message, run_id))
     await git("update-ref", f"refs/heads/{branch}", head)       # kept if the push fails

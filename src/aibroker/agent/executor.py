@@ -32,7 +32,11 @@ from aibroker.agent.codex_refresh_proof import PROOF as REFRESH_PROOF
 from aibroker.agent.codex_refresh_proof import RefreshProof
 from aibroker.agent.constants import project_allowed
 from aibroker.agent.executor_disk import watch_workspace, workspace_problem
-from aibroker.agent.executor_profile import executor_profile_config, profile_tools
+from aibroker.agent.executor_profile import (
+    executor_profile_config,
+    profile_tools,
+    reserved_run_problem,
+)
 from aibroker.agent.executor_publish import PublishedBranch
 from aibroker.agent.images import collect_out_images
 from aibroker.agent.lock import Lease, StaleLease, check_fence, run_ownership, session_lock
@@ -42,6 +46,7 @@ from aibroker.agent.project_access import refresh_access
 from aibroker.agent.registry import make_adapter
 from aibroker.agent.run_workspace import (
     close_run_workspace,
+    note_finished_run,
     open_run_workspace,
     prepare_run_workspace,
     publish_run_workspace,
@@ -234,6 +239,10 @@ async def execute_run(run_id: int, cfg: ExecConfig) -> str | None:
     if run.capability == "agent:codex" and not get_settings().AGENT_SUBSCRIPTION_CODEX_ENABLED:
         return await _finish(run_id, ev.RunFailed(
             error_class="route_disabled", message="codex subscription route is not enabled"), {})
+    if run.capability == "agent:claude" and (
+            reserved := reserved_run_problem(run.account_id, run.executor_project_key)):
+        return await _finish(run_id, ev.RunFailed(
+            error_class="account_unavailable", message=reserved), {})
     req = dict(job.request)
     client_tools = (req.get("client_job") or {}).get("tools") or []
     provider = next((p for p, cap in PROVIDERS.items() if cap == run.capability), "")
@@ -499,7 +508,7 @@ async def _drive_held_gate(run: AgentRunRow, job: DeepJobRow, adapter: AgentCLI,
                            lease: Lease | None, req: dict[str, Any], totals: dict[str, int | None],
                            gate: _AuthGate | None) -> str:
     run_id = run.run_id
-    ws = open_run_workspace(cfg.workspace_root, run_id, req)
+    ws = open_run_workspace(cfg.workspace_root, run_id, run.executor_project_key)
     workspace = ws.path
     try:
         async with get_session() as s:
@@ -597,6 +606,7 @@ async def _drive_held_gate(run: AgentRunRow, job: DeepJobRow, adapter: AgentCLI,
                 message=f"{run.model} is not available on this subscription account "
                         f"({terminal.message[:500]})")
         if isinstance(terminal, ev.RunCompleted):
+            note_finished_run(ws)
             paths = changed + [f.path for f in terminal.files]
             files = await asyncio.to_thread(
                 collect_files, workspace, paths, max_bytes=cfg.file_max_bytes,

@@ -68,7 +68,7 @@ async def check_workspace(capability: str, project_id: int, project_key: str) ->
     if not cfg.enabled_for(capability):
         return 503, {"error": f"agent-executor is not enabled for {capability} in the worker"}
     repo = cfg.repo_for(project_id, project_key)       # the worker's own config decides, not the API
-    if repo is None:
+    if repo is None or not cfg.serves(capability, project_key):
         return 403, {"error": "this project is not bound to that project_key"}
     if workspace_in_use(project_key):
         return _busy(project_key)

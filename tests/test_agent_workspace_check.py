@@ -170,7 +170,7 @@ async def test_a_run_waits_for_a_check_and_a_check_never_overtakes_a_run(monkeyp
     monkeypatch.setattr(run_workspace, "sync_project_repo", sync)
     check = asyncio.create_task(executor_check.check_workspace("agent:codex", 7, "vera3"))
     await started.wait()
-    ws = run_workspace.open_run_workspace("", 1, {"profile": "agent-executor", "project_key": "vera3"})
+    ws = run_workspace.open_run_workspace("", 1, "vera3")
     run = asyncio.create_task(run_workspace.prepare_run_workspace(ws, project_id=7,
                                                                   capability="agent:codex"))
     await asyncio.sleep(0.02)

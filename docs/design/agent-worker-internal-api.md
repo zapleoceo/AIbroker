@@ -28,7 +28,7 @@ Internal operations:
 | --- | --- | --- |
 | `GET /internal/v1/provider` | none | Provider id, configured candidate ids, text-only job features and statuses. No account metadata or verification claim. |
 | `POST /internal/v1/wake` | Numeric `job_id` | `202` acknowledges the signal for every syntactically valid ID. An unknown, terminal, wrong-provider, or unauthorized job is silently ignored. No direct CLI execution in the HTTP handler. |
-| `POST /internal/v1/workspace-check` | Broker `project_id` and `project_key` | Codex worker only: after its own binding check, fetches the repo into the trusted store and returns repo, branch and two commit ids, or an error text without paths or git output. Rate-limited, 40 s limit. It has no polling fallback: without the socket the public route answers 503. |
+| `POST /internal/v1/workspace-check` | `capability`, Broker `project_id` and `project_key` | Codex worker, and `agent-git` for `agent:claude` (its own sockets, see [agent-runs.md](../agent-runs.md#profile-agent-executor)): after its own binding check, fetches the repo into the trusted store and returns repo, branch and two commit ids, or an error text without paths or git output. Rate-limited, 40 s limit. It has no polling fallback: without the socket the public route answers 503. |
 | `GET /internal/v1/health` | none | Readiness and capability only; no auth or environment values. |
 
 The worker must verify the job's assigned provider and project policy before

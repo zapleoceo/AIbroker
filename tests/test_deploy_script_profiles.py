@@ -20,7 +20,12 @@ import yaml
 
 ROOT = Path(__file__).resolve().parent.parent
 SCRIPT = (ROOT / "infra" / "aibroker-deploy.sh").read_text(encoding="utf-8")
-COMPOSE_SERVICES = yaml.safe_load((ROOT / "docker-compose.yml").read_text(encoding="utf-8"))["services"]
+COMPOSE_SERVICES = {
+    # the base file last: an override repeats only parts of a service the base defines
+    name: service
+    for file in ("docker-compose.executor-claude.yml", "docker-compose.yml")
+    for name, service in yaml.safe_load((ROOT / file).read_text(encoding="utf-8"))["services"].items()
+}
 
 
 def _profiled_services() -> set[str]:
@@ -76,12 +81,13 @@ case "$args" in
     echo "api|healthy|running|aibroker-api"
     echo "redis||running|aibroker-redis"
     echo "api||exited|aibroker-api-run-abc123"
-    for s in agent-worker agent-worker-claude2 agent-worker-codex; do
+    for s in agent-worker agent-worker-claude2 agent-worker-codex agent-git; do
       case " $STUB_RUNNING " in
         *" $s "*) echo "$s||running|aibroker-$s" ;;
         *) echo "$s||exited|aibroker-$s" ;;
       esac
     done ;;
+  *" config --quiet "*) [ -n "${STUB_CONFIG_FAIL:-}" ] && exit 1 ;;
   *" exec aibroker-postgres psql "*)
     [ -n "${STUB_DB_FAIL:-}" ] && exit 1
     for name in ${STUB_DB_INVALID:-}; do
@@ -138,7 +144,7 @@ def _run_deploy(tmp_path: Path, running: str, ps_fail: bool = False):
 @needs_bash
 @pytest.mark.parametrize(
     "running",
-    ["agent-worker agent-worker-claude2 agent-worker-codex", "agent-worker-codex", ""],
+    ["agent-worker agent-worker-claude2 agent-worker-codex agent-git", "agent-worker-codex", ""],
     ids=["all", "only-codex", "none"],
 )
 def test_deploy_recreates_only_running_workers(tmp_path, running):
@@ -192,7 +198,7 @@ def test_only_the_guarded_up_can_create_a_profiled_worker():
 def test_stopped_workers_get_no_start_or_up_during_deploy(tmp_path):
     proc, log = _run_deploy(tmp_path, "agent-worker")  # claude2 and codex were stopped by the owner
     assert proc.returncode == 0, proc.stdout + proc.stderr
-    for stopped in ("agent-worker-claude2", "agent-worker-codex"):
+    for stopped in ("agent-worker-claude2", "agent-worker-codex", "agent-git"):
         touching = [
             ln
             for ln in log
@@ -437,6 +443,87 @@ def test_an_unreadable_schema_line_never_reaches_the_database(tmp_path):
     proc = server.deploy(target)
     assert proc.returncode == 16, proc.stdout + proc.stderr
     assert server.head() == server.old and server.log.read_text() == ""
+
+
+# --- compose gate: a variable the new compose files need is asked for before anything changes ---
+
+CLAUDE_COMPOSE = "docker-compose.executor-claude.yml"
+
+
+def _commit_compose(server: _Server, *names: str) -> str:
+    for name in names:
+        (server.origin / name).parent.mkdir(exist_ok=True)
+        (server.origin / name).write_text("services: {}\n")
+        _git(server.origin, "add", name)
+    return server.commit("compose")
+
+
+@needs_bash
+@needs_git
+@pytest.mark.parametrize("compose_file, fail, code", [
+    (None, "", 0), (f'"docker-compose.yml:{CLAUDE_COMPOSE}"', "", 0),
+    (f"docker-compose.yml:{CLAUDE_COMPOSE}", "1", 17),
+    ("docker-compose.yml:docker-compose.gone.yml", "", 17), ("docker-compose.yml:../other.yml", "", 17)],
+    ids=["no-setting", "two-files", "variable-missing", "file-missing", "outside"])
+def test_the_target_compose_files_are_read_before_the_checkout_moves(tmp_path, compose_file, fail, code):
+    server = _Server(tmp_path)
+    target = _commit_compose(server, "docker-compose.yml", CLAUDE_COMPOSE)
+    (server.checkout / ".env").write_text("" if compose_file is None else f"COMPOSE_FILE={compose_file}\n")
+    proc = server.deploy(target, STUB_CONFIG_FAIL=fail)
+    assert proc.returncode == code, proc.stdout + proc.stderr
+    assert server.head() == (target if code == 0 else server.old)
+    log = server.log.read_text().splitlines()
+    checks = [ln for ln in log if " config --quiet" in ln]
+    if code:
+        assert log == checks                                 # no build, no up
+        assert "nothing was changed" in proc.stdout
+    else:
+        assert log[0] == checks[0] and "/docker-compose.yml" in checks[0]
+        assert (f"/{CLAUDE_COMPOSE}" in checks[0]) is (compose_file is not None)
+
+
+@needs_bash
+@needs_git
+@pytest.mark.parametrize("name, where, said", [
+    ("docker-compose.local.yml", "server", "exists only on this server"),
+    ("docker-compose.gone.yml", "nowhere", "does not have"),
+    ("infra/docker-compose.x.yml", "target", "not at the top of the checkout"),
+    ("compose.yml", "target", "reads only files named docker-compose"),
+    ("docker-compose.x.yaml", "target", None),
+], ids=["untracked", "gone", "subdirectory", "other-name", "yaml"])
+def test_the_compose_gate_says_why_it_cannot_read_a_file(tmp_path, name, where, said):
+    server = _Server(tmp_path)
+    target = _commit_compose(server, "docker-compose.yml", *([name] if where == "target" else []))
+    if where == "server":
+        (server.checkout / name).write_text("services: {}\n")
+    (server.checkout / ".env").write_text(f"COMPOSE_FILE=docker-compose.yml:{name}\n")
+    proc = server.deploy(target)
+    assert proc.returncode == (17 if said else 0), proc.stdout + proc.stderr
+    assert server.head() == (server.old if said else target)
+    if said:
+        line = next(ln for ln in proc.stdout.splitlines() if f"names {name}, " in ln)
+        assert said in line and "nothing was changed" in line
+
+
+@needs_bash
+@needs_git
+@pytest.mark.parametrize("setting", ["", "COMPOSE_FILE=\n", "COMPOSE_FILE=docker-compose.yml\n"],
+                         ids=["unset", "empty", "named"])
+@pytest.mark.parametrize("where", ["target", "server"])
+def test_the_compose_gate_reads_the_override_file_compose_would_load(tmp_path, where, setting):
+    override = "docker-compose.override.yml"
+    server = _Server(tmp_path)
+    target = _commit_compose(server, "docker-compose.yml", *([override] if where == "target" else []))
+    if where == "server":
+        (server.checkout / override).write_text("services: {}\n")
+    (server.checkout / ".env").write_text(setting)
+    proc = server.deploy(target, STUB_CONFIG_FAIL="1")
+    assert proc.returncode == 17, proc.stdout + proc.stderr
+    assert server.head() == server.old
+    check = server.log.read_text().splitlines()[0]
+    loaded = "docker-compose.yml" not in setting             # compose adds it only without COMPOSE_FILE
+    assert " config --quiet" in check and (override in check) is loaded
+    assert (f"{server.checkout}/{override}" in check) is (loaded and where == "server")
 
 
 def test_the_schema_file_names_real_migrations_and_objects():

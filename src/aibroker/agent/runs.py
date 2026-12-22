@@ -79,6 +79,11 @@ async def _find_by_idempotency(project_id: int, key: str) -> tuple[AgentRunRow, 
     return (row[0], row[1]) if row else None
 
 
+async def idempotency_key_used(project_id: int, key: str | None) -> bool:
+    """A submit with this key creates nothing: `create_run` returns the key's run or a conflict."""
+    return key is not None and await _find_by_idempotency(project_id, key) is not None
+
+
 def _inflight_where(project_id: int, capability: str) -> tuple[Any, ...]:
     cutoff = _now() - timedelta(seconds=_DEDUP_WINDOW_S)
     return (DeepJobRow.project_id == project_id, DeepJobRow.capability == capability,

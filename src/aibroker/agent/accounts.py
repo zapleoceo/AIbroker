@@ -14,6 +14,7 @@ from typing import Any
 
 from sqlalchemy import and_, case, func, or_, select
 
+from aibroker.agent.executor_profile import reserved_accounts
 from aibroker.agent.job_status import STATUS_ERROR, error_code
 from aibroker.config import get_settings
 from aibroker.db import get_session
@@ -42,9 +43,9 @@ ACCOUNT_DOWN_CODES = frozenset({"subscription_disabled", "auth_refresh_failed"})
 
 def excluded_accounts() -> frozenset[str]:
     """Accounts the operator took out of new-run selection (AGENT_CLAUDE_EXCLUDED_ACCOUNTS,
-    comma-separated; empty = none)."""
+    comma-separated; empty = none), and the login reserved for the Claude executor."""
     raw = get_settings().AGENT_CLAUDE_EXCLUDED_ACCOUNTS
-    return frozenset(a.strip() for a in raw.split(",") if a.strip())
+    return frozenset(a.strip() for a in raw.split(",") if a.strip()) | reserved_accounts()
 
 
 def _now() -> datetime:
