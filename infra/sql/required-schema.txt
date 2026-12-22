@@ -12,3 +12,4 @@ column agent_runs.executor_project_key 036_agent_runs_executor_project.sql
 unique_index agent_runs.ux_agent_runs_executor_project 036_agent_runs_executor_project.sql
 column agent_login_status.model_discovery_at 041_subscription_discovery.sql
 column agent_login_status.model_discovery 041_subscription_discovery.sql
+column agent_login_status.quota_reading 043_subscription_quota.sql

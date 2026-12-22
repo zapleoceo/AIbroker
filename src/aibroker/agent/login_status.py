@@ -130,6 +130,7 @@ async def record_status(provider: str, account_id: str, report: LoginReport,
                 or (report.email is not None and row.email != report.email)
                 or (report.plan is not None and row.plan != report.plan)):
             row.model_discovery = row.model_discovery_at = None
+            row.quota_reading = None
         row.logged_in = report.logged_in
         row.email = report.email or row.email
         row.plan = report.plan or row.plan

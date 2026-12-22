@@ -1,0 +1,86 @@
+"""Keeps the last quota measurement of one subscription login in its own status row.
+
+Written by that login's worker (refresh_quota), read by the executor capacity answer
+(current_reading). docs/subscription-logins.md.
+"""
+from __future__ import annotations
+
+import logging
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
+from typing import Any
+
+from aibroker.agent.lock import check_fence, session_lock
+from aibroker.agent.login_gate import login_pending
+from aibroker.agent.quota_probe import probe_quota
+from aibroker.db import get_session
+from aibroker.db.models import AgentLoginStatusRow
+from aibroker.providers.subscriptions import PROVIDERS
+
+log = logging.getLogger(__name__)
+# Below two login probes (300 s each), so the second one after a measurement takes a new one.
+QUOTA_REFRESH = timedelta(minutes=9)
+QUOTA_STALE_AFTER = timedelta(hours=1)
+
+
+@dataclass(frozen=True)
+class QuotaReading:
+    """`measured_at` is naive UTC; `windows` as quota_probe.probe_quota returned them."""
+    measured_at: datetime
+    windows: list[dict[str, Any]]
+
+
+def _now() -> datetime:
+    return datetime.now(UTC).replace(tzinfo=None)
+
+
+def stored_reading(row: AgentLoginStatusRow) -> QuotaReading | None:
+    raw = row.quota_reading
+    if not isinstance(raw, dict) or not isinstance(raw.get("windows"), list):
+        return None
+    try:
+        measured_at = datetime.fromisoformat(raw.get("measured_at") or "")
+    except (TypeError, ValueError):
+        return None
+    return QuotaReading(measured_at, raw["windows"])
+
+
+def current_reading(row: AgentLoginStatusRow, now: datetime) -> QuotaReading | None:
+    """The stored measurement while it is recent and belongs to the current sign-in."""
+    reading = stored_reading(row)
+    if (reading is None or reading.measured_at < row.changed_at
+            or now - reading.measured_at > QUOTA_STALE_AFTER):
+        return None
+    return reading
+
+
+async def refresh_quota(provider: str, account_id: str) -> None:
+    """Measure when the last measurement is older than QUOTA_REFRESH. A CLI that gives no answer
+    changes nothing: the old measurement ages out by itself."""
+    # The keys of model discovery: Codex may rotate its credentials during any backend call.
+    key = (("__codex_auth__", "refresh") if provider == "codex-sub" else
+           ("__model_discovery__", f"{provider}:{account_id}"))
+    async with session_lock(*key) as lease:
+        if lease is None or await login_pending(PROVIDERS[provider]):
+            return
+        now = _now()
+        async with get_session() as db:
+            login = await db.get(AgentLoginStatusRow, (provider, account_id))
+            if login is None or not login.logged_in:
+                return
+            last = stored_reading(login)
+            if last is not None and now - last.measured_at < QUOTA_REFRESH:
+                return
+            identity = (login.changed_at, login.email)
+        windows = await probe_quota(provider)
+        if windows is None:
+            log.warning("no quota measurement for %s/%s", provider, account_id)
+            return
+        if lease.lost.is_set():
+            return
+        async with get_session() as db:
+            await check_fence(db, lease)
+            login = await db.get(AgentLoginStatusRow, (provider, account_id), with_for_update=True)
+            if (login is not None and login.logged_in
+                    and identity == (login.changed_at, login.email)):
+                login.quota_reading = {"measured_at": now.isoformat(), "windows": windows}

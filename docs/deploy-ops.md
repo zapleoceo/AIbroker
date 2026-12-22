@@ -925,14 +925,14 @@ script installed on the server at that moment is the old one. So the migration g
    SELECT table_name, column_name FROM information_schema.columns WHERE table_schema = 'public'
      AND (table_name, column_name) IN (('deep_jobs', 'worker_deaths'),
        ('agent_runs', 'executor_project_key'), ('agent_login_status', 'model_discovery_at'),
-       ('agent_login_status', 'model_discovery'));
+       ('agent_login_status', 'model_discovery'), ('agent_login_status', 'quota_reading'));
    SELECT indisvalid FROM pg_index WHERE indexrelid = to_regclass('ux_agent_runs_executor_project');
    SQL
    ```
 
-   Four column rows and `indisvalid = t`. **Do not merge otherwise.** For an invalid index: `DROP INDEX
-   CONCURRENTLY IF EXISTS ux_agent_runs_executor_project;`, then step 1 again. A missing 035 or 041 column
-   means that migration was never applied: apply it the same way.
+   Five column rows and `indisvalid = t`. **Do not merge otherwise.** For an invalid index: `DROP INDEX
+   CONCURRENTLY IF EXISTS ux_agent_runs_executor_project;`, then step 1 again. A missing 035, 041 or 043
+   column means that migration was never applied: apply it the same way.
 3. Merge. The deploy (still by the old script) finds the schema in place.
 4. Run `bash /var/www/aibroker/infra/install-deploy.sh` on the server. The gate protects every LATER release.
 5. Leave `COMPOSE_FILE` out of `.env` until the owner steps in
