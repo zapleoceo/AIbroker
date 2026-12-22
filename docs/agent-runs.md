@@ -1171,10 +1171,11 @@ even expecting a refusal.
 Under Docker's default seccomp profile the Codex sandbox (bubblewrap, which
 needs user and mount namespaces) failed with "Operation not permitted". With
 the dedicated seccomp profile it reached Docker's AppArmor `deny mount,` and
-reported `Failed to make / slave`. The seven-rule `aibroker-codex` addition below
-passed one isolated fake-data canary on 2026-10-12. The tested profile was
-loaded in enforce mode on the host; this change brings the deployed file into
-line with it. The Codex worker and subscription route remain off.
+reported `Failed to make / slave`. The earlier seven-rule `aibroker-codex`
+addition below passed one isolated fake-data canary on 2026-10-12. The tested
+profile was loaded in enforce mode on the host. The file has since gained one
+rule (see AppArmor below); that rule is not yet loaded or tested. The Codex
+worker and subscription route remain off.
 
 **Seccomp: `infra/agent-worker/codex-seccomp.json`** = Docker's default profile
 (`moby-seccomp-default.json`, verbatim copy of moby/profiles main `seccomp/default.json`, last commit
@@ -1199,19 +1200,26 @@ rendered baseline `apparmor-docker-default.rendered`) with exactly ONE block rep
 `mount` rules making `/` a slave/private mount and building the new root (tmpfs, proc, bind/rbind and
 read-only remounts) and `pivot_root`. Everything else - the `/proc` write denies, `/sys` denies, sysrq,
 kcore, network family denies, signals, ptrace - is unchanged (a test compares the two files). The rule
-set includes seven additions relative to the original baseline: silent
+set includes eight additions relative to the original baseline: silent
 `rslave` on `/`, a `devpts` mount on `/newroot/dev/pts/`, one exact read-only
 remount on `/newroot/`, three exact-flag read-only remount rules on
-`/newroot/**`, and silent `rprivate` on `/oldroot/`. The three subtree rules
+`/newroot/**`, silent `rprivate` on `/oldroot/`, and one writable `nosuid,nodev`
+remount on a direct child of `/newroot/var/lib/aibroker/executor-workspaces/`.
+That last one is the only writable remount; bubblewrap needs it for the
+disk-backed executor project directory (ordinary runs use a tmpfs and do not
+need it). The three subtree rules
 also match other descendants with the same flags; they are wider in path than
 the ten child paths in the earlier audit, so do not describe them as the
 strict minimum path scope. The reviewed file's SHA-256 is
-`63389ed14e3e9cb0e7c3a610f7625474dc34ee836537099b8c6f98fe94931052`.
+`8381e7eb6e48d778b16f1ad4b0f10f4e79715aa6b6682af63a328254f6040f1f`.
 The fake-data canary exited 0 with `claude:ABSENT`, `auth:DENIED`, and
-`parent:DENIED`; no new `aibroker-codex` AppArmor denial appeared in the
-following audit window. This does not verify real login, model billing, text
+`parent:DENIED`, using the previous file (SHA-256
+`63389ed14e3e9cb0e7c3a610f7625474dc34ee836537099b8c6f98fe94931052`), not the
+file above. No new `aibroker-codex` AppArmor denial appeared in that audit
+window. The new file is not yet loaded on the server, and no executor run has
+been verified with it. This does not verify real login, model billing, text
 completion, or decodable PNG output. The profile file retains historical
-pre-canary comments so its tested bytes remain unchanged.
+pre-canary comments; the tested bytes were the previous file's.
 
 The standard application deploy updates the repository file but does not
 install AppArmor profiles. On this host `apparmor.service` is enabled, but the
