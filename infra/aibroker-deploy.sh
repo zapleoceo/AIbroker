@@ -60,29 +60,55 @@ fi
 # migration is an operator step. So check first, while the checkout and all containers are still the
 # old ones, and fail closed when the database cannot answer. This script never applies a migration.
 SCHEMA_FILE=infra/sql/required-schema.txt
+ask_db() {   # $1 = SQL; sets FOUND. Call it plainly, not in $(...): it ends the deploy.
+    FOUND="$(docker exec aibroker-postgres psql -v ON_ERROR_STOP=1 -U aibroker -d aibroker -Atc "$1" </dev/null)" || {
+        echo "::error:: cannot read the database schema; nothing was changed"
+        echo "Is aibroker-postgres running? On a new server start it first, then re-run the deploy:"
+        echo "  cd $REMOTE_DIR && docker compose up -d --wait postgres"
+        exit 16
+    }
+}
 echo "--- schema check ---"
-if git cat-file -e "$TARGET:$SCHEMA_FILE" 2>/dev/null; then
-    REQUIRED="$(git show "$TARGET:$SCHEMA_FILE")"
+# ls-tree tells "no such file" (empty, status 0) from "git failed": only the first one skips the gate.
+SCHEMA_ENTRY="$(git ls-tree --name-only "$TARGET" -- "$SCHEMA_FILE")" || {
+    echo "::error:: cannot look up $SCHEMA_FILE in $TARGET; nothing was changed"
+    exit 16
+}
+if [ -n "$SCHEMA_ENTRY" ]; then
+    REQUIRED="$(git show "$TARGET:$SCHEMA_FILE")" || {
+        echo "::error:: cannot read $SCHEMA_FILE of $TARGET; nothing was changed"
+        exit 16
+    }
     MISSING=""
+    NO_TABLE=""
     while read -r kind name migration; do
         case "$kind" in ""|\#*) continue ;; esac
-        if [[ "$kind" = column && "$name" =~ ^[a-z0-9_]+\.[a-z0-9_]+$ ]]; then
-            SQL="SELECT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = 'public' AND table_name = '${name%%.*}' AND column_name = '${name#*.}')"
-        elif [[ "$kind" = index && "$name" =~ ^[a-z0-9_]+$ ]]; then
-            SQL="SELECT EXISTS (SELECT 1 FROM pg_index WHERE indexrelid = to_regclass('$name') AND indisvalid)"
-        else
-            echo "::error:: $SCHEMA_FILE has an unreadable line: $kind $name"
-            exit 16
-        fi
-        FOUND="$(docker exec aibroker-postgres psql -v ON_ERROR_STOP=1 -U aibroker -d aibroker -Atc "$SQL" </dev/null)" || {
-            echo "::error:: cannot read the database schema; nothing was changed"
-            exit 16
-        }
+        if [[ ! "$name" =~ ^[a-z0-9_]+\.[a-z0-9_]+$ ]]; then kind="unreadable:$kind"; fi
+        case "$kind" in
+            column)
+                SQL="SELECT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = 'public' AND table_name = '${name%%.*}' AND column_name = '${name#*.}')" ;;
+            index|unique_index)
+                SQL="SELECT EXISTS (SELECT 1 FROM pg_index i JOIN pg_class t ON t.oid = i.indrelid WHERE i.indexrelid = to_regclass('${name#*.}') AND t.relname = '${name%%.*}' AND i.indisvalid"
+                if [ "$kind" = unique_index ]; then SQL="$SQL AND i.indisunique"; fi
+                SQL="$SQL)" ;;
+            *)
+                echo "::error:: $SCHEMA_FILE has an unreadable line: $kind $name"
+                exit 16 ;;
+        esac
+        ask_db "$SQL"
         if [ "$FOUND" != "t" ]; then
             echo "::error:: the database has no valid $kind $name (migration $migration)"
             MISSING="$MISSING $migration"
+            ask_db "SELECT to_regclass('public.${name%%.*}') IS NOT NULL"
+            if [ "$FOUND" != "t" ]; then NO_TABLE="$NO_TABLE ${name%%.*}"; fi
         fi
     done <<< "$REQUIRED"
+    if [ -n "$NO_TABLE" ]; then
+        echo "Nothing was changed. These tables do not exist at all:$(printf ' %s\n' $NO_TABLE | sort -u | tr -d '\n')"
+        echo "Older migrations are missing too, and the ones above fail without them. Apply $REMOTE_DIR/infra/sql/migrations"
+        echo "in number order from the first one this database lacks, then re-run the deploy (docs/deploy-ops.md, Schema gate)."
+        exit 16
+    fi
     if [ -n "$MISSING" ]; then
         echo "Nothing was changed. Read the migration's header, apply it on the server, then re-run the deploy:"
         for migration in $(printf '%s\n' $MISSING | sort -u); do

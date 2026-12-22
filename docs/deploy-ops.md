@@ -874,9 +874,20 @@ without, each with its migration. The script reads the file from the commit it i
 asks the database BEFORE `git reset`, the build and any `up`. A missing entry, an INVALID index, an
 unreadable line or a database error ends the deploy with exit 16: the checkout and all containers
 stay as they were. It prints the command that applies the migration and never runs it. After the
-operator applied it, re-run the failed deploy job. A commit without the file is not checked. Add a
+operator applied it, re-run the failed deploy job. A commit without the file is not checked; a git
+error while looking for it ends the deploy with exit 16 too. Add a
 line to the file with every migration that must land before its code. The list starts at migration 035
 and is not a complete schema; its header says what is left out.
+
+Limits:
+- An index is checked by name, table, validity and (kind `unique_index`) uniqueness. Its columns and
+  its `WHERE` are not compared: a wrong index made by hand under the right name passes.
+- A column is checked by name only, not by type or default.
+- If a listed table does not exist at all, the script names the table and prints no command: migration
+  036 needs `agent_runs` from 017, so the older migrations go first, in number order.
+- New server: the gate needs a running database, and `up` comes after it. Start Postgres first with
+  `docker compose up -d --wait postgres` in the checkout. An empty volume gets its schema from
+  `infra/sql/init.sql` of that checkout; what a newer target needs on top, the gate then names.
 
 Like every change of the script, the gate works only after `infra/install-deploy.sh` ran on the
 server. Until then the old copy deploys without this check.

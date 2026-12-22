@@ -1535,9 +1535,39 @@ container:
   Claude workspace, and the publish ignores those two paths, so their absence is not published as a
   deletion. `settings_guard.py` stays exactly as strict.
 
-Order: (1) `agent-git` with Codex as its first client, which also takes the key out of the Codex
-container; (2) the Claude mount and the settings rule; (3) add `agent:claude` to
-`EXECUTOR_CAPABILITIES`. Before (3), prove on the server with canary files that a Claude run cannot
+**Blocked on an owner decision: which Claude login the executor uses.** The design assumes a Claude
+container that holds one project and nothing else, but both existing ones also serve the ordinary
+`agent:claude` runs of every broker project, and one login must not run in two containers (see
+[Multiple Claude subscription accounts](#multiple-claude-subscription-accounts)). The choice decides the
+compose services, the account routing and the memory, so none of it is built yet:
+- *A. Dedicate `claude-2` to the executor.* No new login, and only `agent-git` is added to memory.
+  Ordinary Claude runs keep one login (`owner`), with no second one to take over while it is paused.
+- *B. A third Claude login in a third container.* Ordinary traffic is untouched. It costs another
+  subscription seat and another worker (the existing ones have `mem_limit: 1g`) next to `agent-git`.
+- *C. Mount the workspace into a worker that keeps its ordinary traffic.* Not recommended: runs of other
+  broker projects would share a uid with the project's code, so only the CLI's own tool permissions
+  would separate them. That is the gap this design exists to close.
+
+Also for the owner:
+- *Which project.* A Claude container holds exactly one project key.
+- *Both executors on one project.* `ux_agent_runs_executor_project` allows one unfinished run per
+  project, whatever the capability. Codex and Claude can take turns on a project or work on different
+  ones; the second submit gets 409 `project_workspace_busy`. Working on one project at the same time
+  needs a different index, i.e. a new migration.
+
+Constraints for the build, once decided:
+- `agent-git` also serves the workspace check. It accepts a call only for a run row that is running, is
+  an agent-executor run of `agent:claude` and belongs to the project of that mount, because a
+  process of the Claude container can reach the socket too.
+- The store lock and the busy flag are in-process (`run_workspace.py`), so they must live in `agent-git`.
+- Sync replaces the workspace by a rename and publish hard-links out of it. So the volume holds the
+  workspace as a child directory, and the publish snapshot must sit on that volume, which the Claude
+  container can see, or be a copy checked again after copying.
+- Codex keeps its current layout until a separate setting switches it.
+
+Order: (1) `agent-git`; (2) the Claude mount and the settings rule; (3) `agent:claude` behind an explicit
+setting that takes effect only when the isolation checks pass; (4) optionally Codex as a client, which takes
+the key out of its container. Before (3), prove on the server with canary files that a Claude run cannot
 read a key, a store or another project, and that a repo with `.claude/settings.json` completes.
 
 **Readiness.** Not verified against a real CLI or GitHub. Only tested on a local bare repo
