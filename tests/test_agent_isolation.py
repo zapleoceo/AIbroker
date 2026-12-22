@@ -155,6 +155,23 @@ def test_codex_container_claims_only_codex_and_never_mounts_a_claude_volume():
     assert "container_name: aibroker-agent-worker-codex" in svc
 
 
+def test_executor_repos_default_has_no_brace_that_compose_would_close_early():
+    """`${X:-{}}` ends at the FIRST `}`: a set value would get a stray `}` and turn the profile off."""
+    for name in ("api", "agent-worker-codex"):
+        assert re.search(r"^\s+AGENT_EXECUTOR_REPOS: \$\{AGENT_EXECUTOR_REPOS:-\}(\s+#.*)?$",
+                         _service(name), re.M), name
+    assert not re.search(r"\$\{\w+:-[^}$]*\{", COMPOSE)
+
+
+def test_the_image_owns_the_executor_workspace_mount_point():
+    """A new named volume copies owner and mode of the image directory; without one it is root's."""
+    dockerfile = (ROOT / "infra" / "agent-worker" / "Dockerfile").read_text(encoding="utf-8")
+    made = dockerfile.index("/var/lib/aibroker/executor-workspaces")
+    assert made < dockerfile.index("chown -R app:app /home/app /var/lib/aibroker")
+    default = type(get_settings()).model_fields["AGENT_EXECUTOR_WORKSPACE_ROOT"].default
+    assert default == "/var/lib/aibroker/executor-workspaces"
+
+
 def test_each_auth_volume_is_declared_once():
     for vol in ("agent_claude_auth", "agent_claude2_auth", "agent_codex_auth"):
         assert len(re.findall(rf"^  {vol}:\n", COMPOSE, re.M)) == 1

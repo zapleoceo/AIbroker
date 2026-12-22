@@ -19,6 +19,10 @@ log = logging.getLogger(__name__)
 
 PROFILE_EPHEMERAL = "ephemeral"
 PROFILE_EXECUTOR = "agent-executor"
+# Only Codex: its sandbox denies the deploy keys, the git stores and the other workspaces to the run.
+# Claude Code has no such boundary, and its workers have no executor volume or key. A constant, not a
+# setting: turning it on needs the isolation of docs/agent-runs.md ("Claude support"), not a flag.
+EXECUTOR_CAPABILITIES = frozenset({"agent:codex"})
 PROJECT_KEY_PATTERN = r"^[a-z0-9][a-z0-9_-]{0,62}$"
 _KEY = re.compile(PROJECT_KEY_PATTERN)
 _NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,62}$")
@@ -63,6 +67,9 @@ class ExecutorProfileConfig:
     def enabled(self) -> bool:
         """Off while no repo is bound to any project (all project_ids empty) or no slots."""
         return bool(self.project_ids) and self.slots > 0
+
+    def enabled_for(self, capability: str) -> bool:
+        return self.enabled and capability in EXECUTOR_CAPABILITIES
 
     def repo_for(self, project_id: int, project_key: str | None) -> ExecutorRepo | None:
         """The repo only if THIS project is bound to it; read again at submit and at worker
@@ -132,6 +139,8 @@ def check_executor_submit(cfg: ExecutorProfileConfig, project_id: int, capabilit
     workspace by its own profile, so it gets no tool list (as on the ephemeral path)."""
     if not cfg.enabled:
         raise ExecutorProfileRefused(503, "agent-executor profile is not enabled")
+    if not cfg.enabled_for(capability):
+        raise ExecutorProfileRefused(503, f"agent-executor is not enabled for {capability}")
     if project_id not in cfg.project_ids:
         raise ExecutorProfileRefused(403, "project is not allowed to use the agent-executor profile")
     if not project_key or project_key not in cfg.repos:

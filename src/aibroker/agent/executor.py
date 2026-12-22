@@ -506,7 +506,8 @@ async def _drive_held_gate(run: AgentRunRow, job: DeepJobRow, adapter: AgentCLI,
         if run.resume_session_id and not adapter.supports_resume:
             return await _finish(run_id, ev.RunFailed(error_class="resume_unsupported"), totals,
                                  "unverified", lease)
-        prepared = await prepare_run_workspace(ws, project_id=job.project_id)
+        prepared = await prepare_run_workspace(ws, project_id=job.project_id,
+                                               capability=run.capability)
         if isinstance(prepared, ev.RunFailed):
             return await _finish(run_id, prepared, totals, "unverified", lease)
         if prepared is not None:

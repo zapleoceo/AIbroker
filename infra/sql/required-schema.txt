@@ -1,0 +1,6 @@
+# Schema the code of THIS commit cannot run without. infra/aibroker-deploy.sh reads this file from the
+# commit it is about to deploy and stops, before it changes anything, when an entry is missing in the
+# database. It never applies a migration. Add a line together with a migration that must land first.
+# <column|index> <table.column|index name> <migration file>
+column agent_runs.executor_project_key 036_agent_runs_executor_project.sql
+index ux_agent_runs_executor_project 036_agent_runs_executor_project.sql

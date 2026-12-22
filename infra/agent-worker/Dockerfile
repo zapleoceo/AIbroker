@@ -35,6 +35,7 @@ ENV CLAUDE_CONFIG_DIR=/home/app/claude-state \
 # Marker the agent lane checks before it starts (refuses to run outside this image).
 RUN echo agent-worker > /etc/aibroker-agent-worker \
     && mkdir -p /home/app/claude-state /home/app/codex-state /var/lib/aibroker/agent-workspaces \
+        /var/lib/aibroker/executor-workspaces \
     && chown -R app:app /home/app /var/lib/aibroker
 USER app
 # The base image's HEALTHCHECK curls :8000, which this worker never binds.

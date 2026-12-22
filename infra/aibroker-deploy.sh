@@ -54,6 +54,44 @@ if ! git merge-base --is-ancestor HEAD "$TARGET"; then
     echo "::error:: refusing to deploy $TARGET: the server is at $(git rev-parse HEAD), which it does not contain"
     exit 14
 fi
+
+# ── Schema gate ─────────────────────────────────────────────────────────────
+# Code that selects a column the database lacks fails every request that reads the table, and a
+# migration is an operator step. So check first, while the checkout and all containers are still the
+# old ones, and fail closed when the database cannot answer. This script never applies a migration.
+SCHEMA_FILE=infra/sql/required-schema.txt
+echo "--- schema check ---"
+if git cat-file -e "$TARGET:$SCHEMA_FILE" 2>/dev/null; then
+    REQUIRED="$(git show "$TARGET:$SCHEMA_FILE")"
+    MISSING=""
+    while read -r kind name migration; do
+        case "$kind" in ""|\#*) continue ;; esac
+        if [[ "$kind" = column && "$name" =~ ^[a-z0-9_]+\.[a-z0-9_]+$ ]]; then
+            SQL="SELECT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = 'public' AND table_name = '${name%%.*}' AND column_name = '${name#*.}')"
+        elif [[ "$kind" = index && "$name" =~ ^[a-z0-9_]+$ ]]; then
+            SQL="SELECT EXISTS (SELECT 1 FROM pg_index WHERE indexrelid = to_regclass('$name') AND indisvalid)"
+        else
+            echo "::error:: $SCHEMA_FILE has an unreadable line: $kind $name"
+            exit 16
+        fi
+        FOUND="$(docker exec aibroker-postgres psql -v ON_ERROR_STOP=1 -U aibroker -d aibroker -Atc "$SQL" </dev/null)" || {
+            echo "::error:: cannot read the database schema; nothing was changed"
+            exit 16
+        }
+        if [ "$FOUND" != "t" ]; then
+            echo "::error:: the database has no valid $kind $name (migration $migration)"
+            MISSING="$MISSING $migration"
+        fi
+    done <<< "$REQUIRED"
+    if [ -n "$MISSING" ]; then
+        echo "Nothing was changed. Read the migration's header, apply it on the server, then re-run the deploy:"
+        for migration in $(printf '%s\n' $MISSING | sort -u); do
+            echo "  git -C $REMOTE_DIR show $TARGET:infra/sql/migrations/$migration | docker exec -i aibroker-postgres psql -v ON_ERROR_STOP=1 -U aibroker aibroker"
+        done
+        exit 16
+    fi
+fi
+
 git reset --hard --quiet "$TARGET"
 git log --oneline -1
 

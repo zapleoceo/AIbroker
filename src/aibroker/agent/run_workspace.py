@@ -9,12 +9,13 @@ from typing import Any
 
 from aibroker.agent import events as ev
 from aibroker.agent.executor_profile import (
+    EXECUTOR_CAPABILITIES,
     PROFILE_EXECUTOR,
     ExecutorProfileConfig,
     executor_profile_config,
     project_workspace_path,
 )
-from aibroker.agent.executor_publish import publish_project_changes, repo_config
+from aibroker.agent.executor_publish import ExecutorPathRefused, publish_project_changes
 from aibroker.agent.executor_repo import ExecutorRepoError, sync_project_repo
 from aibroker.agent.workspace import cleanup_workspace, create_workspace
 
@@ -30,7 +31,6 @@ class RunWorkspace:
     path: str
     project_key: str | None = None
     held: bool = False
-    synced_config: bytes | None = None
 
     @property
     def ephemeral(self) -> bool:
@@ -52,7 +52,7 @@ def open_run_workspace(root: str, run_id: int, request: dict[str, Any],
 
 
 async def prepare_run_workspace(ws: RunWorkspace, cfg: ExecutorProfileConfig | None = None, *,
-                                project_id: int | None = None,
+                                project_id: int | None = None, capability: str,
                                 ) -> ev.WorkspaceReady | ev.RunFailed | None:
     """None for an ephemeral run; else the repo sync outcome as an event to record."""
     if ws.ephemeral:
@@ -60,6 +60,9 @@ async def prepare_run_workspace(ws: RunWorkspace, cfg: ExecutorProfileConfig | N
     if not ws.held:
         return ev.RunFailed(error_class="workspace_busy",
                             message="another run holds this project's workspace")
+    if capability not in EXECUTOR_CAPABILITIES:     # a row written around the submit check
+        return ev.RunFailed(error_class="workspace_not_allowed",
+                            message=f"agent-executor is not enabled for {capability}")
     cfg = cfg or executor_profile_config()
     if ws.project_key not in cfg.repos:
         return ev.RunFailed(error_class="workspace_unconfigured",
@@ -75,7 +78,11 @@ async def prepare_run_workspace(ws: RunWorkspace, cfg: ExecutorProfileConfig | N
     except ExecutorRepoError as exc:
         log.warning("executor workspace sync failed for %s: %s", ws.project_key, exc)
         return ev.RunFailed(error_class="workspace_sync_failed", message=str(exc)[:300])
-    ws.synced_config = repo_config(Path(ws.path))
+    except OSError as exc:       # e.g. a volume the worker user cannot write; no path in the event
+        log.exception("executor workspace of %s is not usable", ws.project_key)
+        reason = exc.strerror or type(exc).__name__
+        return ev.RunFailed(error_class="workspace_sync_failed",
+                            message=f"workspace filesystem error: {reason}")
     return ev.WorkspaceReady(project_key=repo.project_key, head_sha=synced.head_sha,
                              branch=synced.branch, fresh_clone=synced.fresh_clone)
 
@@ -93,9 +100,13 @@ async def publish_run_workspace(ws: RunWorkspace, ready: ev.WorkspaceReady, run_
                                      error_class="workspace_not_allowed")
     try:
         pushed = await publish_project_changes(Path(ws.path), repo, cfg.credentials_dir,
-                                               cfg.git_timeout_s, run_id=run_id, message=message,
-                                               synced_config=ws.synced_config)
-    except ExecutorRepoError as exc:
+                                               cfg.git_timeout_s, run_id=run_id,
+                                               base_sha=ready.head_sha, message=message)
+    except ExecutorPathRefused as exc:
+        log.warning("executor publish refused for %s: %s", ws.project_key, exc)
+        return ev.WorkspacePublished(project_key=ready.project_key, base_sha=ready.head_sha,
+                                     error_class="workspace_path_refused")
+    except (ExecutorRepoError, OSError) as exc:
         log.warning("executor publish failed for %s: %s", ws.project_key, exc)
         return ev.WorkspacePublished(project_key=ready.project_key, base_sha=ready.head_sha,
                                      error_class="workspace_publish_failed")

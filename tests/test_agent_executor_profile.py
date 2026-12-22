@@ -3,10 +3,12 @@ repo, the executor path (workspace.ready, persistent workspace) and the capacity
 The ephemeral path is covered by test_agent_worker.py and must stay unchanged."""
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import shutil
 import subprocess
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -26,10 +28,21 @@ from aibroker.agent.executor_profile import (
     executor_profile_config,
     parse_repos,
     parse_tools,
+    profile_tools,
     project_workspace_path,
 )
-from aibroker.agent.executor_publish import publish_project_changes, repo_config
-from aibroker.agent.executor_repo import ExecutorRepoError, ssh_env, sync_project_repo
+from aibroker.agent.executor_publish import (
+    ExecutorPathRefused,
+    PublishedBranch,
+    publish_project_changes,
+)
+from aibroker.agent.executor_repo import (
+    ExecutorRepoError,
+    ExecutorRepoTimeout,
+    project_git_dir,
+    ssh_env,
+    sync_project_repo,
+)
 from aibroker.agent.fake import FakeAgentCLI
 from aibroker.agent.registry import clear_adapters, register_adapter
 from aibroker.agent.runs import ExecutorProjectBusy, append_event, create_run, list_events
@@ -118,7 +131,7 @@ async def _project(*, bind: bool = True) -> tuple[str, int]:
     return plain, _PID[0]
 
 
-async def _run(pid: int, *, key: str | None = "vera3", cap: str = "agent:claude",
+async def _run(pid: int, *, key: str | None = "vera3", cap: str = "agent:codex",
                idem: str | None = None, tools: list[str] | None = None) -> int:
     rid, _ = await create_run(
         project=SimpleNamespace(id=pid, total_request_cap=None), capability=cap, prompt="p",
@@ -173,7 +186,7 @@ def test_parse_tools_is_all_or_nothing():
 def test_submit_rules(profile, upstream):
     cfg = executor_profile_config()
     with pytest.raises(ExecutorProfileRefused) as off:
-        check_executor_submit(cfg, 1, "agent:claude", "vera3", [])
+        check_executor_submit(cfg, 1, "agent:codex", "vera3", [])
     assert off.value.status == 503            # no broker project bound yet: profile off
     profile.AGENT_EXECUTOR_REPOS = json.dumps({
         "vera3": {"url": upstream[0], "project_ids": [7]},
@@ -183,9 +196,11 @@ def test_submit_rules(profile, upstream):
                                     (7, "sim", [], 403), (7, "other", [], 422),
                                     (7, None, [], 422), (7, "vera3", ["Read(a)"], 422)):
         with pytest.raises(ExecutorProfileRefused) as err:
-            check_executor_submit(cfg, pid, "agent:claude", key, tools)
+            check_executor_submit(cfg, pid, "agent:codex", key, tools)
         assert err.value.status == status
-    assert check_executor_submit(cfg, 7, "agent:claude", "vera3", []) == list(cfg.allowed_tools)
+    with pytest.raises(ExecutorProfileRefused, match="agent:claude") as claude:
+        check_executor_submit(cfg, 7, "agent:claude", "vera3", [])
+    assert claude.value.status == 503
     assert check_executor_submit(cfg, 7, "agent:codex", "vera3", []) == []
 
 
@@ -250,7 +265,8 @@ async def test_sync_clones_then_resets_to_the_remote(tmp_path, upstream):
     second = await sync_project_repo(ws, repo, str(tmp_path), 60)
     assert not second.fresh_clone and second.head_sha == _git(work, "rev-parse", "HEAD")
     assert (ws / "README").read_text() == "v2" and not (ws / "leftover.txt").exists()
-    assert "ssh" not in (ws / ".git" / "config").read_text().lower()
+    assert not (ws / ".git").exists()                  # the agent gets files, never git metadata
+    assert "ssh" not in (project_git_dir(ws) / "config").read_text().lower()
 
 
 @needs_git
@@ -270,7 +286,7 @@ async def test_executor_run_syncs_records_workspace_ready_and_keeps_workspace(pr
     _, pid = await _project()
     rid = await _run(pid)
     fake = FakeAgentCLI([("write", "notes.txt", "hi"), ev.RunCompleted(final_text="done")])
-    register_adapter("agent:claude", lambda: fake)
+    register_adapter("agent:codex", lambda: fake)
     assert await execute_run(rid, cfg) == "completed"
     types = [e.type for e in await list_events(rid)]
     assert types[:3] == ["run.started", "workspace.ready", "billing.attested"]
@@ -278,8 +294,8 @@ async def test_executor_run_syncs_records_workspace_ready_and_keeps_workspace(pr
     assert ready["project_key"] == "vera3" and ready["fresh_clone"] is True
     ws = Path(profile.AGENT_EXECUTOR_WORKSPACE_ROOT) / "vera3"
     assert fake.started.workspace == str(ws)
-    assert fake.started.allowed_tools == list(executor_profile_config().allowed_tools)
-    assert (ws / "notes.txt").read_text() == "hi" and (ws / ".git").is_dir()
+    assert fake.started.allowed_tools == []
+    assert (ws / "notes.txt").read_text() == "hi" and project_git_dir(ws).is_dir()
     assert not run_workspace._BUSY
 
 
@@ -293,7 +309,7 @@ async def test_completed_run_pushes_its_edits_as_a_new_branch_only(profile, cfg,
         job.request = {**job.request, "publish_message": "office: add notes"}
     master = _git(work, "rev-parse", "HEAD")
     fake = FakeAgentCLI([("write", "notes.txt", "hi"), ev.RunCompleted(final_text="done")])
-    register_adapter("agent:claude", lambda: fake)
+    register_adapter("agent:codex", lambda: fake)
     assert await execute_run(rid, cfg) == "completed"
     published = [e.payload for e in await list_events(rid) if e.type == "workspace.published"]
     assert len(published) == 1
@@ -307,25 +323,230 @@ async def test_completed_run_pushes_its_edits_as_a_new_branch_only(profile, cfg,
     assert _git(work, "rev-parse", "origin/master") == master
 
 
-@needs_git
-async def test_a_changed_git_config_refuses_the_publish(tmp_path, upstream):
-    url, work = upstream
+async def _synced(tmp_path: Path, url: str) -> tuple[ExecutorRepo, Path, str]:
     repo, ws = ExecutorRepo("vera3", url), tmp_path / "exec" / "vera3"
-    await sync_project_repo(ws, repo, str(tmp_path), 60)
-    synced = repo_config(ws)
+    synced = await sync_project_repo(ws, repo, str(tmp_path), 60)
+    return repo, ws, synced.head_sha
+
+
+async def _publish(tmp_path: Path, repo: ExecutorRepo, ws: Path, base: str,
+                   ) -> PublishedBranch | None:
+    return await publish_project_changes(ws, repo, str(tmp_path), 60, run_id=1, base_sha=base)
+
+
+def _pushed_files(work: Path, base: str) -> list[str]:
+    _git(work, "fetch", "origin")
+    return _git(work, "diff", "--name-only", base, "origin/office/vera3/run-1").splitlines()
+
+
+@needs_git
+async def test_git_metadata_the_agent_writes_is_never_used(tmp_path, upstream):
+    """The agent's own repo: its filter does not run, and its commits are published, not lost."""
+    url, work = upstream
+    repo, ws, base = await _synced(tmp_path, url)
+    owned = tmp_path / "owned"
+    _git(ws, "init")
+    (ws / ".gitattributes").write_text("*.txt filter=x\n")
     (ws / "notes.txt").write_text("hi")
-    _git(ws, "config", "filter.x.clean", "touch owned")
-    with pytest.raises(ExecutorRepoError, match="git config"):
-        await publish_project_changes(ws, repo, str(tmp_path), 60, run_id=1, synced_config=synced)
+    _git(ws, "add", "--all")
+    _git(ws, "commit", "-m", "agent commit")
+    _git(ws, "config", "filter.x.clean", f"touch '{owned.as_posix()}'; cat")
+    _git(ws, "config", "remote.origin.url", "file:///elsewhere.git")
+    pushed = await _publish(tmp_path, repo, ws, base)
+    assert pushed is not None and pushed.files == 2 and not owned.exists()
+    assert _pushed_files(work, base) == [".gitattributes", "notes.txt"]
+    assert _git(work, "rev-parse", "origin/office/vera3/run-1^") == base     # one commit on the base
+    again = await sync_project_repo(ws, repo, str(tmp_path), 60)
+    assert not again.fresh_clone and not (ws / ".git").exists()
+
+
+@needs_git
+async def test_a_nested_repo_refuses_the_publish(tmp_path, upstream):
+    url, work = upstream
+    repo, ws, base = await _synced(tmp_path, url)
+    (ws / "sub").mkdir()
+    _git(ws / "sub", "init")
+    with pytest.raises(ExecutorPathRefused, match="nested"):
+        await _publish(tmp_path, repo, ws, base)
     _git(work, "fetch", "origin")
     assert "office/" not in _git(work, "branch", "-r")
+
+
+@needs_git
+@pytest.mark.parametrize("path", [".github/workflows/x.yml", ".GitHub/CODEOWNERS"])
+async def test_changes_under_github_refuse_the_whole_publish(profile, cfg, upstream, path):
+    _, pid = await _project()
+    rid = await _run(pid)
+    register_adapter("agent:codex", lambda: FakeAgentCLI([
+        ("write", path, "x"), ("write", "notes.txt", "hi"), ev.RunCompleted(final_text="done")]))
+    assert await execute_run(rid, cfg) == "completed"
+    published = [e.payload for e in await list_events(rid) if e.type == "workspace.published"]
+    assert published[0]["error_class"] == "workspace_path_refused"
+    assert published[0]["branch"] is None
+    _git(upstream[1], "fetch", "origin")
+    assert "office/" not in _git(upstream[1], "branch", "-r")
+
+
+@needs_git
+@pytest.mark.parametrize("move", [False, True], ids=["delete", "move-out"])
+async def test_removing_a_file_from_github_is_refused_too(tmp_path, upstream, move):
+    url, work = upstream
+    (work / ".github").mkdir()
+    (work / ".github" / "ci.yml").write_text("on: push\njobs: {}\n")
+    _git(work, "add", ".github")
+    _git(work, "commit", "-m", "ci")
+    _git(work, "push", "origin", "HEAD:master")
+    repo, ws, base = await _synced(tmp_path, url)
+    if move:
+        (ws / ".github" / "ci.yml").rename(ws / "ci.yml")
+    else:
+        (ws / ".github" / "ci.yml").unlink()
+    with pytest.raises(ExecutorPathRefused, match="github"):
+        await _publish(tmp_path, repo, ws, base)
+
+
+@needs_git
+async def test_the_brokers_own_files_stay_out_of_the_commit(tmp_path, upstream):
+    url, work = upstream
+    repo, ws, base = await _synced(tmp_path, url)
+    for name in (".agent-home/.cache/x", "out/image.png", "inputs/brief.txt"):
+        (ws / name).parent.mkdir(parents=True, exist_ok=True)
+        (ws / name).write_text("x")
+    assert await _publish(tmp_path, repo, ws, base) is None      # nothing of the project changed
+    (ws / "notes.txt").write_text("hi")
+    assert await _publish(tmp_path, repo, ws, base) is not None
+    assert _pushed_files(work, base) == ["notes.txt"]
+
+
+@needs_git
+async def test_a_project_directory_named_out_is_still_published(tmp_path, upstream):
+    url, work = upstream
+    (work / "out").mkdir()
+    (work / "out" / "a.txt").write_text("v1")
+    _git(work, "add", "out")
+    _git(work, "commit", "-m", "out")
+    _git(work, "push", "origin", "HEAD:master")
+    repo, ws, base = await _synced(tmp_path, url)
+    (ws / "out" / "a.txt").write_text("v2 changed")
+    assert await _publish(tmp_path, repo, ws, base) is not None
+    assert _pushed_files(work, base) == ["out/a.txt"]
+
+
+# --- recovery after an interrupted git ----------------------------------------
+
+
+@needs_git
+@pytest.mark.parametrize("damage", ["index-lock", "no-config", "half-clone"])
+async def test_an_interrupted_git_does_not_block_the_next_run(tmp_path, upstream, damage):
+    repo, ws, base = await _synced(tmp_path, upstream[0])
+    store = project_git_dir(ws)
+    if damage == "index-lock":
+        (store / "index.lock").write_text("")
+    elif damage == "no-config":
+        (store / "config").unlink()
+    else:
+        store.rename(store.with_name(store.name + ".new"))
+    (ws / "half").write_text("x")
+    synced = await sync_project_repo(ws, repo, str(tmp_path), 60)
+    assert synced.fresh_clone and synced.head_sha == base
+    assert (ws / "README").read_text() == "v1" and not (ws / "half").exists()
+    assert not store.with_name(store.name + ".new").exists()
+
+
+@needs_git
+async def test_a_failed_rebuild_keeps_the_old_store(tmp_path, upstream):
+    repo, ws, base = await _synced(tmp_path, upstream[0])
+    bare = tmp_path / "up.git"
+    bare.rename(tmp_path / "away.git")
+    with pytest.raises(ExecutorRepoError, match="exit code"):
+        await sync_project_repo(ws, repo, str(tmp_path), 60)
+    (tmp_path / "away.git").rename(bare)
+    synced = await sync_project_repo(ws, repo, str(tmp_path), 60)
+    assert not synced.fresh_clone and synced.head_sha == base
+
+
+def _alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+        state = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0]
+    except ProcessLookupError:
+        return False
+    except FileNotFoundError:       # gone in between, or a system without /proc
+        return not Path("/proc/self").exists()
+    return state != "Z"             # a zombie waiting for init is not running
+
+
+@pytest.mark.skipif(os.name != "posix", reason="process groups are POSIX")
+@pytest.mark.parametrize("how", ["cancel", "timeout"])
+async def test_a_stopped_sync_leaves_no_git_or_ssh_process(tmp_path, monkeypatch, how):
+    bindir, pids = tmp_path / "bin", tmp_path / "pids"
+    bindir.mkdir()
+    fake = bindir / "git"       # like git with its ssh child
+    fake.write_text(f'#!/bin/sh\nsleep 60 &\necho "$$ $!" > "{pids}.part"\n'
+                    f'mv "{pids}.part" "{pids}"\nwait\n')
+    fake.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bindir}{os.pathsep}{os.environ['PATH']}")
+    sync = asyncio.create_task(sync_project_repo(
+        tmp_path / "exec" / "vera3", ExecutorRepo("vera3", "file:///r.git"), str(tmp_path),
+        60 if how == "cancel" else 2))
+    deadline = time.monotonic() + 10
+    while not pids.exists() and time.monotonic() < deadline:
+        await asyncio.sleep(0.02)
+    if how == "cancel":
+        sync.cancel()
+    with pytest.raises(asyncio.CancelledError if how == "cancel" else ExecutorRepoTimeout):
+        await sync
+    started = [int(p) for p in pids.read_text().split()]
+    while any(map(_alive, started)) and time.monotonic() < deadline:
+        await asyncio.sleep(0.02)
+    assert not any(map(_alive, started))
+
+
+async def test_an_unusable_workspace_root_is_a_sync_failure(profile, cfg, tmp_path):
+    (tmp_path / "file").write_text("")
+    profile.AGENT_EXECUTOR_WORKSPACE_ROOT = str(tmp_path / "file")
+    _, pid = await _project()
+    rid = await _run(pid)
+    fake = FakeAgentCLI([ev.RunCompleted(final_text="x")])
+    register_adapter("agent:codex", lambda: fake)
+    assert await execute_run(rid, cfg) == "failed"
+    last = (await list_events(rid))[-1].payload
+    assert last["error_class"] == "workspace_sync_failed"
+    assert "filesystem" in last["message"] and str(tmp_path) not in last["message"]
+    assert fake.started is None and not run_workspace._BUSY
+
+
+# --- agent:claude is off until its worker is isolated ---------------------------
+
+
+async def test_claude_is_reported_and_refused_as_disabled(profile):
+    plain, _ = await _project()
+    headers = {"X-Project-Key": plain}
+    body = {"capability": "agent:claude", "prompt": "p", "task_id": "T", "account_id": "acc",
+            "profile": "agent-executor", "project_key": "vera3"}
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://t") as c:
+        cap = (await c.get("/v1/agent/executor/capacity", params={"capability": "agent:claude"},
+                           headers=headers)).json()
+        assert cap["enabled"] is False and cap["free"] == 0
+        refused = await c.post("/v1/agent/runs", json=body, headers=headers)
+        assert refused.status_code == 503 and "agent:claude" in refused.text
+
+
+async def test_a_stored_claude_executor_run_never_starts_the_cli(profile, cfg):
+    _, pid = await _project()
+    rid = await _run(pid, cap="agent:claude")
+    fake = FakeAgentCLI([ev.RunCompleted(final_text="x")])
+    register_adapter("agent:claude", lambda: fake)
+    assert await execute_run(rid, cfg) == "failed"
+    assert (await list_events(rid))[-1].payload["error_class"] == "workspace_not_allowed"
+    assert fake.started is None and not run_workspace._BUSY
 
 
 @needs_git
 async def test_run_without_edits_pushes_nothing(profile, cfg, upstream):
     _, pid = await _project()
     rid = await _run(pid)
-    register_adapter("agent:claude", lambda: FakeAgentCLI([ev.RunCompleted(final_text="ok")]))
+    register_adapter("agent:codex", lambda: FakeAgentCLI([ev.RunCompleted(final_text="ok")]))
     assert await execute_run(rid, cfg) == "completed"
     published = [e.payload for e in await list_events(rid) if e.type == "workspace.published"]
     assert published and published[0]["branch"] is None and published[0]["files"] == 0
@@ -339,16 +560,16 @@ async def test_executor_applies_the_profile_tools_whatever_the_stored_request_sa
     _, pid = await _project()
     rid = await _run(pid, tools=["Bash(*)", "Read(**)"])
     fake = FakeAgentCLI([ev.RunCompleted(final_text="done")])
-    register_adapter("agent:claude", lambda: fake)
+    register_adapter("agent:codex", lambda: fake)
     assert await execute_run(rid, cfg) == "completed"
-    assert fake.started.allowed_tools == list(executor_profile_config().allowed_tools)
-    assert not any(t.startswith("Bash") for t in fake.started.allowed_tools)
+    assert fake.started.allowed_tools == []
+    assert profile_tools("agent:claude") == list(executor_profile_config().allowed_tools)
 
 
 async def test_ephemeral_run_is_unchanged(profile, cfg):
     _, pid = await _project()
     rid = await _run(pid, key=None)
-    register_adapter("agent:claude", lambda: FakeAgentCLI([ev.RunCompleted(final_text="x")]))
+    register_adapter("agent:codex", lambda: FakeAgentCLI([ev.RunCompleted(final_text="x")]))
     assert await execute_run(rid, cfg) == "completed"
     assert "workspace.ready" not in [e.type for e in await list_events(rid)]
     async with get_session() as s:
@@ -363,7 +584,7 @@ async def test_busy_project_fails_the_run_before_the_cli(profile, cfg):
     rid = await _run(pid)
     run_workspace._BUSY.add("vera3")
     fake = FakeAgentCLI([ev.RunCompleted(final_text="x")])
-    register_adapter("agent:claude", lambda: fake)
+    register_adapter("agent:codex", lambda: fake)
     assert await execute_run(rid, cfg) == "failed"
     assert (await list_events(rid))[-1].payload["error_class"] == "workspace_busy"
     assert fake.started is None and {"vera3"} == run_workspace._BUSY
@@ -376,7 +597,7 @@ async def test_sync_failure_fails_the_run_without_leaking_output(profile, cfg, t
     _, pid = await _project()
     rid = await _run(pid)
     fake = FakeAgentCLI([ev.RunCompleted(final_text="x")])
-    register_adapter("agent:claude", lambda: fake)
+    register_adapter("agent:codex", lambda: fake)
     assert await execute_run(rid, cfg) == "failed"
     last = (await list_events(rid))[-1].payload
     assert last["error_class"] == "workspace_sync_failed" and "exit code" in last["message"]
@@ -389,12 +610,12 @@ async def test_sync_failure_fails_the_run_without_leaking_output(profile, cfg, t
 async def test_capacity_counts_executor_runs_only(profile):
     _, pid = await _project()
     await _run(pid, key=None)
-    cap = await executor_capacity(executor_profile_config(), "agent:claude", pid)
+    cap = await executor_capacity(executor_profile_config(), "agent:codex", pid)
     assert (cap.free, cap.in_flight, cap.projects) == (1, 0, ["vera3"])
     rid = await _run(pid, idem="k1")
     async with get_session() as s:
         (await s.get(AgentRunRow, rid)).quota_waits = 1
-    cap = await executor_capacity(executor_profile_config(), "agent:claude", pid)
+    cap = await executor_capacity(executor_profile_config(), "agent:codex", pid)
     assert (cap.free, cap.in_flight, cap.waiting_quota, cap.projects) == (0, 1, 1, [])
     assert await project_key_in_flight("vera3")
     assert not await project_key_in_flight("vera3", project_id=pid, idempotency_key="k1")
@@ -402,11 +623,11 @@ async def test_capacity_counts_executor_runs_only(profile):
 
 async def test_api_submit_capacity_and_busy(profile):
     plain, pid = await _project()
-    body = {"capability": "agent:claude", "prompt": "p", "task_id": "T", "account_id": "acc",
+    body = {"capability": "agent:codex", "prompt": "p", "task_id": "T", "account_id": "acc",
             "profile": "agent-executor", "project_key": "vera3", "idempotency_key": "office:1"}
     headers = {"X-Project-Key": plain}
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://t") as c:
-        r = await c.get("/v1/agent/executor/capacity", params={"capability": "agent:claude"},
+        r = await c.get("/v1/agent/executor/capacity", params={"capability": "agent:codex"},
                         headers=headers)
         assert r.status_code == 200 and r.json()["free"] == 1
         first = await c.post("/v1/agent/runs", json=body, headers=headers)
@@ -446,18 +667,18 @@ async def test_two_isolated_projects_cannot_run_each_others_repo(profile, cfg, u
     _, pid_b = await _project(bind=False)
     _bind(pid_a, "vera3")
     _bind(pid_b, "sim")
-    body = {"capability": "agent:claude", "prompt": "p", "task_id": "T", "account_id": "acc",
+    body = {"capability": "agent:codex", "prompt": "p", "task_id": "T", "account_id": "acc",
             "profile": "agent-executor", "project_key": "sim", "idempotency_key": "x:1"}
     headers = {"X-Project-Key": plain_a}
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://t") as c:
         foreign = await c.post("/v1/agent/runs", json=body, headers=headers)
         assert foreign.status_code == 403 and "not bound" in foreign.text
-        cap = await c.get("/v1/agent/executor/capacity", params={"capability": "agent:claude"},
+        cap = await c.get("/v1/agent/executor/capacity", params={"capability": "agent:codex"},
                           headers=headers)
         assert cap.status_code == 200 and cap.json()["projects"] == ["vera3"]
     rid = await _run(pid_a, key="sim")            # a row written around the submit check
     fake = FakeAgentCLI([ev.RunCompleted(final_text="x")])
-    register_adapter("agent:claude", lambda: fake)
+    register_adapter("agent:codex", lambda: fake)
     assert await execute_run(rid, cfg) == "failed"
     assert (await list_events(rid))[-1].payload["error_class"] == "workspace_not_allowed"
     assert fake.started is None
@@ -469,7 +690,7 @@ async def test_unbinding_revokes_a_queued_run_at_worker_start(profile, cfg):
     rid = await _run(pid)
     _unbind(pid, "vera3")
     fake = FakeAgentCLI([ev.RunCompleted(final_text="x")])
-    register_adapter("agent:claude", lambda: fake)
+    register_adapter("agent:codex", lambda: fake)
     assert await execute_run(rid, cfg) == "failed"
     assert (await list_events(rid))[-1].payload["error_class"] == "workspace_not_allowed"
     assert fake.started is None and not run_workspace._BUSY

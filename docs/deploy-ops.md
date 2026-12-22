@@ -344,7 +344,7 @@ the real spend of the current UTC month from `usage_log` (`created_at` is naive 
 capped key keeps its month-to-date spend. Keys without a monthly cap keep a NULL stamp and
 read as 0. `infra/sql/init.sql` mirrors the DDL of 019 only (the backfill is data, not schema).
 
-Migration 036 (`036_agent_runs_executor_project.sql`) adds the nullable `agent_runs.executor_project_key VARCHAR(63)` and the partial unique index `ux_agent_runs_executor_project` (`WHERE executor_project_key IS NOT NULL AND outcome IS NULL`) that lets the database allow only one unfinished agent-executor run per project. The ORM selects every `agent_runs` column, so it MUST be applied BEFORE this code is deployed. Run it with `psql -v ON_ERROR_STOP=1 -f` and NOT inside a transaction (`psql -1`): the index is built `CONCURRENTLY`, which cannot run in a transaction. Post-check that the index is valid (`indisvalid = t`); if a failed build left it invalid, `DROP INDEX CONCURRENTLY IF EXISTS ux_agent_runs_executor_project;` and re-run. The column add is metadata-only, and all existing rows are NULL, so the index build is tiny. `infra/sql/init.sql` mirrors it. Migration 036 is independent of migration 035 of PR #214 (`035_deep_jobs_worker_deaths.sql`, a different table) and applies on top of it.
+Migration 036 (`036_agent_runs_executor_project.sql`) adds the nullable `agent_runs.executor_project_key VARCHAR(63)` and the partial unique index `ux_agent_runs_executor_project` (`WHERE executor_project_key IS NOT NULL AND outcome IS NULL`) that lets the database allow only one unfinished agent-executor run per project. The ORM selects every `agent_runs` column, so it MUST be applied BEFORE this code is deployed. Run it with `psql -v ON_ERROR_STOP=1 -f` and NOT inside a transaction (`psql -1`): the index is built `CONCURRENTLY`, which cannot run in a transaction. Post-check that the index is valid (`indisvalid = t`); if a failed build left it invalid, `DROP INDEX CONCURRENTLY IF EXISTS ux_agent_runs_executor_project;` and re-run. The column add is metadata-only, and all existing rows are NULL, so the index build is tiny. `infra/sql/init.sql` mirrors it. The deploy script stops with exit 16 while the column or the valid index is missing (see [schema gate](#schema-gate)). Migration 036 is independent of migration 035 of PR #214 (`035_deep_jobs_worker_deaths.sql`, a different table) and applies on top of it.
 
 Migration 018 (agent session leases) adds `agent_session_leases`. Apply it BEFORE deploying
 code that takes session leases (the agent worker lane); the agent worker itself connects only
@@ -838,6 +838,7 @@ Exit codes (existing 11 and 12 are unchanged):
 | 13 | commit is not on `origin/master` |
 | 14 | server HEAD is not contained in the requested commit (refuses to go backwards) |
 | 15 | another deploy still holds the lock after 300 s |
+| 16 | schema gate: a required column or index is missing, or the database did not answer |
 
 Out-of-order deploys, and manual re-runs of an old workflow run, cannot roll the
 server back: they fail red and the `notify-failure` alert fires. Re-deploying the
@@ -865,6 +866,19 @@ forward. Moving the server backwards is a deliberate manual action on the server
 the automated deploy never does it. If someone runs `git pull` or commits by hand in
 the server checkout, deploys of older or diverged commits are refused (exit 14) until
 the deployed commit contains that HEAD. Do not leave hand-made commits in the checkout.
+
+### Schema gate
+
+`infra/sql/required-schema.txt` lists the columns and indexes the code of that commit cannot run
+without, each with its migration. The script reads the file from the commit it is about to deploy and
+asks the database BEFORE `git reset`, the build and any `up`. A missing entry, an INVALID index, an
+unreadable line or a database error ends the deploy with exit 16: the checkout and all containers
+stay as they were. It prints the command that applies the migration and never runs it. After the
+operator applied it, re-run the failed deploy job. A commit without the file is not checked. Add a
+line to the file with every migration that must land before its code.
+
+Like every change of the script, the gate works only after `infra/install-deploy.sh` ran on the
+server. Until then the old copy deploys without this check.
 
 ### Agent workers in every deploy (since 2026-10-13)
 
@@ -1390,10 +1404,10 @@ Obsolete `SIGNUP_*` variables (settings of the removed public registration) may 
 | `AGENT_CLAUDE_EXCLUDED_ACCOUNTS` | api (comma-separated account ids, default empty): Claude accounts never picked for new `/v1/jobs` runs; when it leaves a project no candidate the submit gets 503. Owner decision, empty in prod (`excluded_accounts`, [account selection](agent-runs.md)) |
 | `AGENT_SUBSCRIPTION_TOOLS_ATTESTED_MODELS` | api (JSON list, default `["claude-sub/claude-sonnet-5-5"]`): canary routes with a recorded live client-tool round-trip; the catalog shows `supports_tools: true` for them to the canary projects. Add an id only with the job id of its live round-trip |
 | `AGENT_TOOL_REQUIRED_REMINDERS` | follow-up turns per run that tell the model to call the required client tool after it finished with plain text (default 1, range 0..3) |
-| `AGENT_EXECUTOR_REPOS` | api and agent workers (JSON `{"<project_key>": {"url", "credential", "branch", "project_ids"}}`, default `{}` = profile off): one repo per project key; `url` is `git@github.com:owner/repo.git` (SSH; an SSH url needs a `credential`); `project_ids` (required list of broker project ids, may be `[]` = nobody; remove an id to revoke that binding) binds the repo to the projects that may submit it; an entry without it, or any other malformed value, turns the whole profile off |
-| `AGENT_EXECUTOR_WORKSPACE_ROOT` | agent workers (default `/var/lib/aibroker/executor-workspaces`): parent of one persistent directory per project key; one volume per worker container |
+| `AGENT_EXECUTOR_REPOS` | api and agent workers (JSON `{"<project_key>": {"url", "credential", "branch", "project_ids"}}`, default empty = profile off; compose must not use a `{}` default, its brace corrupts a set value): one repo per project key; `url` is `git@github.com:owner/repo.git` (SSH; an SSH url needs a `credential`); `project_ids` (required list of broker project ids, may be `[]` = nobody; remove an id to revoke that binding) binds the repo to the projects that may submit it; an entry without it, or any other malformed value, turns the whole profile off |
+| `AGENT_EXECUTOR_WORKSPACE_ROOT` | agent workers (default `/var/lib/aibroker/executor-workspaces`): parent of one persistent directory per project key and of `.git-store/` (the git directories, never visible to the agent); one volume per worker container, owned by uid 10001 |
 | `AGENT_EXECUTOR_CREDENTIALS_DIR` | agent workers (default `/run/secrets/aibroker-executor`): directory of named 0400/0600 deploy-key files `<credential>` (one write key per repo) plus a pinned `known_hosts`; never a token, never an env value |
-| `AGENT_EXECUTOR_ALLOWED_TOOLS` | api, read at submit and stored in the run (default `Read(**),Glob(**),Grep(**),Edit(**),Write(**)`): the fixed tool list of every claude run in the profile; one refused entry empties it |
+| `AGENT_EXECUTOR_ALLOWED_TOOLS` | api, read at submit and stored in the run (default `Read(**),Glob(**),Grep(**),Edit(**),Write(**)`): the fixed tool list of every claude run in the profile (`agent:claude` is off there today); one refused entry empties it |
 | `AGENT_EXECUTOR_SLOTS` | api (default `1`, range 0-16, `0` = profile off): the profile's own concurrent-run budget, separate from ephemeral runs |
 | `AGENT_EXECUTOR_GIT_TIMEOUT_S` | agent workers (default 300, range 10-1800): timeout of each git call in the workspace sync and in the publish push (`workspace.published`) |
 | `AGENT_EXECUTOR_ALLOW_FILE_REMOTES` | api and agent workers (bool, default `false`): accepts `file://` remotes in `AGENT_EXECUTOR_REPOS`; `true` only in tests, production keeps `false` |

@@ -272,7 +272,7 @@ services:
       # Per-project model/account policy (JSON, fail-closed); the agent-worker re-checks it.
       AGENT_PROJECT_POLICY: ${AGENT_PROJECT_POLICY:-}
       # Profile agent-executor (docs/agent-runs.md#profile-agent-executor): off while REPOS binds no project.
-      AGENT_EXECUTOR_REPOS: ${AGENT_EXECUTOR_REPOS:-{}}
+      AGENT_EXECUTOR_REPOS: ${AGENT_EXECUTOR_REPOS:-}   # empty = off; a {} default breaks a set value
       AGENT_EXECUTOR_SLOTS: ${AGENT_EXECUTOR_SLOTS:-1}
       AGENT_EXECUTOR_ALLOWED_TOOLS: ${AGENT_EXECUTOR_ALLOWED_TOOLS:-Read(**),Glob(**),Grep(**),Edit(**),Write(**)}
       # "default" retains the Settings default without nesting JSON in Compose interpolation.
@@ -565,7 +565,7 @@ services:
       AGENT_FILES_IN_TABLE: ${AGENT_FILES_IN_TABLE:-false}   # migration 025 rollout flag (docs/deploy-ops.md)
       AGENT_IMAGES_TOTAL_BYTES: ${AGENT_IMAGES_TOTAL_BYTES:-25165824}
       AGENT_PROJECT_POLICY: ${AGENT_PROJECT_POLICY:-}
-      AGENT_EXECUTOR_REPOS: ${AGENT_EXECUTOR_REPOS:-{}}
+      AGENT_EXECUTOR_REPOS: ${AGENT_EXECUTOR_REPOS:-}   # empty = off; a {} default breaks a set value
       AGENT_EXECUTOR_WORKSPACE_ROOT: /var/lib/aibroker/executor-workspaces
       AGENT_EXECUTOR_CREDENTIALS_DIR: /run/secrets/aibroker-executor
       AGENT_EXECUTOR_GIT_TIMEOUT_S: ${AGENT_EXECUTOR_GIT_TIMEOUT_S:-300}
