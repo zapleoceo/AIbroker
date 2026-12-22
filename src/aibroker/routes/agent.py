@@ -10,6 +10,7 @@ from pydantic import BaseModel, Field
 from aibroker.agent.attachments import MAX_FILES, NAME_PATTERN, validate_attachments
 from aibroker.agent.codex_cli import UUID_RE
 from aibroker.agent.constants import AGENT_SCOPE, AgentProjectNotAllowed, project_allowed
+from aibroker.agent.executor_account import executor_account
 from aibroker.agent.executor_capacity import executor_capacity, project_key_in_flight
 from aibroker.agent.executor_profile import (
     PROFILE_EPHEMERAL,
@@ -287,7 +288,8 @@ async def agent_executor_capacity(
     capability: Literal["agent:codex", "agent:claude"] = Query(...),
     ctx: ProjectCtx = Depends(require_project),
 ) -> dict[str, Any]:
-    """Free agent-executor slots of one capability, for the caller's accept/decline decision."""
+    """Free agent-executor slots of one capability, for the caller's accept/decline decision, and
+    the subscription account behind them."""
     _require_agent_scope(ctx)
     cfg = executor_profile_config()
     if ctx.project.id not in cfg.project_ids:
@@ -295,7 +297,8 @@ async def agent_executor_capacity(
     load = await executor_capacity(cfg, capability, ctx.project.id)
     if capability == "agent:claude" and load.enabled and not await claude_executor_ready():
         load = replace(load, enabled=False, free=0)
-    return load.as_dict()
+    account = await executor_account(cfg, capability, ctx.project.id)
+    return load.as_dict() | {"account": account.as_dict() if account else None}
 
 
 @router.post("/executor/workspace-check", response_model=WorkspaceCheckResponse)

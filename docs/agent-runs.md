@@ -263,7 +263,7 @@ row to `done` / `error`), `cancel_run`. Errors: `RunRejected` (400), `RunConflic
 | `GET` | `/v1/agent/runs/{id}` | - | `AgentRunResponse` |
 | `GET` | `/v1/agent/runs/{id}/events?after_seq=` | - | `AgentEventsResponse` (poll; pass `next_after_seq` back until `finished`) |
 | `POST` | `/v1/agent/runs/{id}/cancel` | - | `AgentRunResponse` |
-| `GET` | `/v1/agent/executor/capacity?capability=` | - | `ExecutorCapacity` (see [Profile agent-executor](#profile-agent-executor)) |
+| `GET` | `/v1/agent/executor/capacity?capability=` | - | `ExecutorCapacity` plus `account` (see [Profile agent-executor](#profile-agent-executor)) |
 
 Handlers: `agent_run_submit`, `agent_run_get`, `agent_run_events`, `agent_run_cancel`, `agent_executor_capacity`.
 `AgentRunRequest`: `capability`, `prompt`, `task_id`, `account_id` (required), optional
@@ -1505,13 +1505,32 @@ Failures before the CLI starts end the run with `run.failed` and
 `AgentRunResponse` carries `profile` and `project_key` (`ephemeral` and `null` for older runs).
 
 **Capacity.** `GET /v1/agent/executor/capacity?capability=agent:claude|agent:codex` returns
-`ExecutorCapacity`: `{profile, capability, enabled, slots, in_flight, waiting_quota, free, projects}`.
+`ExecutorCapacity`: `{profile, capability, enabled, slots, in_flight, waiting_quota, free, projects}`, plus `account`.
 - `slots` = `AGENT_EXECUTOR_SLOTS` (default 1), the profile's own budget.
 - `in_flight`: unfinished executor runs of this capability. A run waiting on quota still holds
   its slot and is counted in `waiting_quota` as well. `free` = `slots - in_flight` (0 when off).
 - `agent:claude` reads `enabled: false`, `free: 0` while the Claude executor is off or not ready (`claude_executor_ready`).
 - `projects`: the caller project's keys (`keys_of`) that no unfinished executor run of any capability holds.
 - Needs `llm:agent`, and the caller's project in some repo's `project_ids` (else 403).
+- `account`: the subscription login behind this capability (`executor_account`), or null when the executor
+  is off for the capability, serves no repo of the caller's project, or has no single login
+  (`executor_account_id`). A Claude executor that is only not ready still has it. Shape: `{account_id, plan, quota_windows}`, each window
+  `{window: "5h"|"week", percent_used, resets_at, measured_at}` with ISO UTC times.
+  - `account_id` is the broker's worker id: `claude-2` for `agent:claude`, `owner` for `agent:codex`
+    (`executor_account_id`). The mailbox is stored in `agent_login_status` and is never returned.
+  - `plan` comes from the login probe (`agent_login_status.plan`). `public_plan` keeps only the plan word: it
+    drops the organization name that Claude's stored plan carries (it can contain the mailbox), and a value
+    containing `@`. `plan` is null when the login row is missing, not confirmed within `STALE_AFTER` (20 min),
+    or logged out; `quota_windows` is then empty too. The `account` object itself stays.
+  - `quota_windows` is empty when nothing is known: that means unknown, not 0 % used. The broker does not
+    measure usage below a limit. The only evidence is a Claude Code limit message with a confirmed reset
+    that is still ahead (`confirmed_limits`), shown as `percent_used: 100` with `measured_at` = the time of
+    the message. `limit_window` accepts only wording that names an account window (weekly; session or
+    5-hour), so a limit of one model is not shown. `spent_windows` keeps the newest message per window and drops one older than the current
+    login or than the last completed run on it, and does not count a pause adopted from another run as a
+    new measurement.
+  - For Codex `quota_windows` is always empty: its limit message does not say which window is spent. The
+    pause itself still works (`reported_pause`).
 
 **Workspace check.** `POST /v1/agent/executor/workspace-check` (`WorkspaceCheckRequest`:
 `{capability, project_key, nonce}`) answers whether the executor worker can fetch the project's repo
@@ -1551,7 +1570,10 @@ the CLI login works. The route is `agent_executor_workspace_check`.
 `ExecutorRepoError`, `ExecutorRepoTimeout`, `SyncedRepo`, `ssh_env`, `project_git_dir`, `sync_project_repo`, `noted_base` (the
 base in the run note). `agent/run_workspace.py`: `RunWorkspace`,
 `open_run_workspace`, `prepare_run_workspace`, `close_run_workspace`. `agent/executor_capacity.py`:
-`ExecutorCapacity`, `project_key_in_flight`, `executor_capacity`. `agent/runs.py`:
+`ExecutorCapacity`, `project_key_in_flight`, `executor_capacity`. `agent/executor_account.py`:
+`ExecutorAccount`, `QuotaWindow`, `executor_account`, `executor_account_id`, `public_plan`, `limit_window`,
+`spent_windows`. `agent/accounts.py`: `ConfirmedLimit`, `confirmed_limits` (read by `reported_pause` too),
+`ADOPTED_CLI`. `agent/runs.py`:
 `ExecutorProjectBusy` (raised by `create_run` on the migration 036 index violation). `agent/events.py`:
 `WorkspaceReady`, `WorkspacePublished`. `agent/executor_publish.py`: `publish_project_changes`,
 `run_branch`, `commit_message`, `refused_change`, `link_leaves_project`, `PublishedBranch`, `AUTHOR_NAME`, `AUTHOR_EMAIL`. `agent/run_workspace.py`:
