@@ -271,10 +271,7 @@ services:
       ROUTE_QUEUES_ENABLED: ${ROUTE_QUEUES_ENABLED:-false}   # route queues (B1): off until the owner turns it on, docs/deploy-ops.md
       # Per-project model/account policy (JSON, fail-closed); the agent-worker re-checks it.
       AGENT_PROJECT_POLICY: ${AGENT_PROJECT_POLICY:-}
-      # Profile agent-executor (docs/agent-runs.md#profile-agent-executor): off while REPOS binds no project.
-      AGENT_EXECUTOR_REPOS: ${AGENT_EXECUTOR_REPOS:-{}}
-      AGENT_EXECUTOR_SLOTS: ${AGENT_EXECUTOR_SLOTS:-1}
-      AGENT_EXECUTOR_ALLOWED_TOOLS: ${AGENT_EXECUTOR_ALLOWED_TOOLS:-Read(**),Glob(**),Grep(**),Edit(**),Write(**)}
+      # Profile agent-executor: off here. Its settings, volume and keys are in docker-compose.executor.yml.
       # "default" retains the Settings default without nesting JSON in Compose interpolation.
       AGENT_SUBSCRIPTION_MODELS: ${AGENT_SUBSCRIPTION_MODELS:-default}
       AGENT_SUBSCRIPTION_VERIFIED_MODELS: ${AGENT_SUBSCRIPTION_VERIFIED_MODELS:-default}
@@ -565,19 +562,12 @@ services:
       AGENT_FILES_IN_TABLE: ${AGENT_FILES_IN_TABLE:-false}   # migration 025 rollout flag (docs/deploy-ops.md)
       AGENT_IMAGES_TOTAL_BYTES: ${AGENT_IMAGES_TOTAL_BYTES:-25165824}
       AGENT_PROJECT_POLICY: ${AGENT_PROJECT_POLICY:-}
-      AGENT_EXECUTOR_REPOS: ${AGENT_EXECUTOR_REPOS:-{}}
-      AGENT_EXECUTOR_WORKSPACE_ROOT: /var/lib/aibroker/executor-workspaces
-      AGENT_EXECUTOR_CREDENTIALS_DIR: /run/secrets/aibroker-executor
-      AGENT_EXECUTOR_GIT_TIMEOUT_S: ${AGENT_EXECUTOR_GIT_TIMEOUT_S:-300}
       AGENT_SUBSCRIPTION_MODELS: ${AGENT_SUBSCRIPTION_MODELS:-default}
       AGENT_SUBSCRIPTION_VERIFIED_MODELS: ${AGENT_SUBSCRIPTION_VERIFIED_MODELS:-default}
     volumes:
       - agent_codex_auth:/home/app/codex-state
+      # Nothing of the agent-executor profile is mounted here: see docker-compose.executor.yml.
       - agent_codex_rpc:/run/aibroker-agent-rpc/codex
-      # agent-executor: persistent per-project workspaces (own volume, never shared with Claude)
-      - agent_codex_executor:/var/lib/aibroker/executor-workspaces
-      # deploy keys <credential> (0400, uid 10001) + pinned known_hosts; read-only, never an env value
-      - ${AGENT_EXECUTOR_CREDENTIALS_HOST_DIR:-/var/www/aibroker-secrets/agent-executor}:/run/secrets/aibroker-executor:ro
     tmpfs:
       - /var/lib/aibroker/agent-workspaces:size=1024m,uid=10001,gid=10001,mode=0700
       - /tmp:size=64m,uid=10001,gid=10001,mode=1777
@@ -625,9 +615,6 @@ volumes:
     driver: local
   # Codex CLI ChatGPT login (CODEX_HOME; Codex refreshes auth.json, so it must stay writable).
   agent_codex_auth:
-    driver: local
-  # agent-executor workspaces of the Codex worker (one directory per project key, kept between runs).
-  agent_codex_executor:
     driver: local
   # Internal Unix sockets only. No CLI auth material or host ports in these volumes.
   agent_claude_rpc:

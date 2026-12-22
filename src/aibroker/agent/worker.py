@@ -9,16 +9,20 @@ import os
 import time
 from collections.abc import Iterable, Mapping
 from datetime import UTC, datetime, timedelta
+from functools import partial
 from pathlib import Path
+from typing import Any
 
 from sqlalchemy import select, update
 
 from aibroker.agent import events as ev
 from aibroker.agent.constants import AGENT_CAPABILITIES
 from aibroker.agent.executor import ExecConfig, exec_config_from_settings, execute_run
+from aibroker.agent.executor_profile import executor_profile_config
 from aibroker.agent.lock import expired_owner_leases, owner_key
 from aibroker.agent.login_gate import login_pending
 from aibroker.agent.real_cli import register_real_adapters
+from aibroker.agent.run_workspace import confirm_lost_publish, workspace_in_use
 from aibroker.agent.runs import RunConflict, append_event
 from aibroker.config import get_settings
 from aibroker.db import get_session
@@ -28,6 +32,10 @@ from aibroker.services.deep_jobs import PRIORITY_INTERACTIVE
 log = logging.getLogger(__name__)
 
 STALE_GRACE_S = 300.0
+# How long another worker leaves a run with an unknown push to the one that has the deploy keys.
+LOST_PUBLISH_WAIT_S = 900.0
+# Questions to the remote about a lost push, by run id: they can take a minute, the claim loop cannot.
+_CONFIRMING: dict[int, asyncio.Task[None]] = {}
 # Housekeeping (stale / overdue-waiting / unclaimed sweeps) deals in minutes-to-hours
 # deadlines, so it runs on this cadence; only the claim runs on every tick.
 HOUSEKEEPING_EVERY_S = 30.0
@@ -169,7 +177,57 @@ async def fail_abandoned_runs() -> int:
     return failed
 
 
+async def _record_lost_publish(publishing: Mapping[str, Any], project_id: int, account_id: str,
+                               key: str, run_id: int) -> None:
+    published = await confirm_lost_publish(publishing, project_id)
+    await append_event(run_id, published, only_if_unowned=(account_id, key))
+
+
+def _confirmed(run_id: int, task: asyncio.Task[None]) -> None:
+    _CONFIRMING.pop(run_id, None)
+    if not task.cancelled() and (exc := task.exception()) is not None:
+        log.error("could not record the lost push of run %d, the next sweep tries again: %s",
+                  run_id, type(exc).__name__)
+
+
+async def stop_confirmations() -> None:
+    """Worker shutdown: end the questions in flight; the next worker asks again."""
+    tasks = list(_CONFIRMING.values())
+    for task in tasks:
+        task.cancel()
+    await asyncio.gather(*tasks, return_exceptions=True)
+
+
+async def _settle_lost_publish(account_id: str, key: str, run_id: int) -> bool:
+    """An executor run that stopped around its push gets the real result before it is failed.
+    False = not yet: only the worker with the deploy keys can ask the remote, and it does so in the
+    background; a later sweep finds the stored result."""
+    async with get_session() as s:
+        run = await s.get(AgentRunRow, run_id)
+        last = (await s.execute(
+            select(AgentRunEventRow).where(
+                AgentRunEventRow.run_id == run_id,
+                AgentRunEventRow.type.in_(("workspace.publishing", "workspace.published")))
+            .order_by(AgentRunEventRow.seq.desc()).limit(1))).scalar_one_or_none()
+    if (run is None or run.outcome is not None or last is None
+            or last.type != "workspace.publishing"):
+        return True
+    if (run.capability not in worker_capabilities()
+            or not executor_profile_config().enabled_for(run.capability)):
+        return _now() - last.ts > timedelta(seconds=LOST_PUBLISH_WAIT_S)
+    # This process lost the lease but may still be ending its own push: an answer now could say "not
+    # there" and the branch would appear a moment later.
+    if not workspace_in_use(str(last.payload.get("project_key"))) and run_id not in _CONFIRMING:
+        task = asyncio.create_task(_record_lost_publish(last.payload, run.project_id, account_id, key,
+                                                        run_id))
+        _CONFIRMING[run_id] = task
+        task.add_done_callback(partial(_confirmed, run_id))
+    return False
+
+
 async def _fail_unowned(account_id: str, key: str, run_id: int, message: str) -> int:
+    if not await _settle_lost_publish(account_id, key, run_id):
+        return 0
     seq = await append_event(run_id, ev.RunFailed(error_class="worker_lost", message=message),
                              only_if_unowned=(account_id, key))
     return int(seq > 0)
@@ -342,4 +400,5 @@ async def agent_worker_loop(stop: asyncio.Event, wake: asyncio.Event | None = No
             log.exception("agent worker tick failed")
         await _wait_stop_or_wake(stop if wake is None else None, refill, 1.0)
     await _drain(runs, drain_s)
+    await stop_confirmations()
     log.info("agent worker stopped")

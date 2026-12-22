@@ -43,17 +43,31 @@ class RunStarted(_Event):
 
 
 class WorkspaceReady(_Event):
-    """agent-executor profile only: the project repo is synced; no URL, path or credential."""
+    """agent-executor profile only: the project repo is synced; no URL, path or credential.
+    `repo` is owner/name from the worker's own config (None on events stored before it existed)."""
     type: Literal["workspace.ready"] = "workspace.ready"
     project_key: str = Field(min_length=1, max_length=63)
+    repo: str | None = Field(default=None, max_length=300)
     head_sha: str = Field(min_length=7, max_length=64)
     branch: str = Field(min_length=1, max_length=100)
     fresh_clone: bool
 
 
+class WorkspacePublishing(_Event):
+    """agent-executor profile only: written right before the push, so the exact branch and commit are
+    on record even if the worker dies before it learns the result."""
+    type: Literal["workspace.publishing"] = "workspace.publishing"
+    project_key: str = Field(min_length=1, max_length=63)
+    branch: str = Field(max_length=200)
+    base_sha: str = Field(min_length=7, max_length=64)
+    head_sha: str = Field(min_length=7, max_length=64)
+    files: int = Field(ge=0)
+
+
 class WorkspacePublished(_Event):
     """agent-executor profile only: the run's edits pushed as a new branch, or why not.
-    `branch` is None with `files` 0 when nothing changed; `error_class` is set when the push failed."""
+    `branch` is None with `files` 0 when nothing changed; `error_class` is set when the push failed.
+    With `workspace_publish_unconfirmed` branch and head_sha name what may be on the remote."""
     type: Literal["workspace.published"] = "workspace.published"
     project_key: str = Field(min_length=1, max_length=63)
     branch: str | None = Field(default=None, max_length=200)
@@ -190,7 +204,7 @@ class RunTimedOut(_Event):
     limit: Literal["wall", "idle", "deadline"] = "wall"
 
 
-AnyEvent = (RunStarted | WorkspaceReady | WorkspacePublished | SessionAssigned | ModelRerouted | ModelObserved | MessageDelta | ToolCall | ToolResult
+AnyEvent = (RunStarted | WorkspaceReady | WorkspacePublishing | WorkspacePublished | SessionAssigned | ModelRerouted | ModelObserved | MessageDelta | ToolCall | ToolResult
             | FileChanged | Usage | RunCompleted | RunFailed | RunCancelled | RunTimedOut | RunWaitingQuota
             | BillingAttested | RunFailover)
 AgentEvent = Annotated[AnyEvent, Field(discriminator="type")]

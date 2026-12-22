@@ -1,8 +1,15 @@
 """Agent capabilities and the owner-only scope (docs/agent-runs.md)."""
 from __future__ import annotations
 
+from pathlib import Path
+
 AGENT_CAPABILITIES = ("agent:codex", "agent:claude")
 AGENT_SCOPE = "llm:agent"
+# Private sockets between the API and the workers (agent/rpc.py); the Codex sandbox denies its own.
+RPC_SOCKETS = {
+    "agent:claude": Path("/run/aibroker-agent-rpc/claude/worker.sock"),
+    "agent:codex": Path("/run/aibroker-agent-rpc/codex/worker.sock"),
+}
 
 
 class AgentProjectNotAllowed(Exception):

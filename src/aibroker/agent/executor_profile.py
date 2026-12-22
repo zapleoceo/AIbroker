@@ -19,6 +19,10 @@ log = logging.getLogger(__name__)
 
 PROFILE_EPHEMERAL = "ephemeral"
 PROFILE_EXECUTOR = "agent-executor"
+# Only Codex: its sandbox denies the deploy keys, the git stores and the other workspaces to the run.
+# Claude Code has no such boundary, and its workers have no executor volume or key. A constant, not a
+# setting: turning it on needs the isolation of docs/agent-runs.md ("Claude support"), not a flag.
+EXECUTOR_CAPABILITIES = frozenset({"agent:codex"})
 PROJECT_KEY_PATTERN = r"^[a-z0-9][a-z0-9_-]{0,62}$"
 _KEY = re.compile(PROJECT_KEY_PATTERN)
 _NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,62}$")
@@ -44,6 +48,11 @@ class ExecutorRepo:
     # the broker projects bound to THIS repo (Dot #9027): a project may submit only its own repos
     project_ids: frozenset[int] = frozenset()
 
+    @property
+    def slug(self) -> str:
+        """owner/name of the remote (its last two path parts)."""
+        return "/".join(re.split(r"[:/]", self.url.removesuffix(".git"))[-2:])
+
 
 @dataclass(frozen=True)
 class ExecutorProfileConfig:
@@ -53,6 +62,8 @@ class ExecutorProfileConfig:
     allowed_tools: tuple[str, ...]
     slots: int
     git_timeout_s: float
+    min_free_mb: int = 0
+    max_workspace_mb: int = 2048
 
     @property
     def project_ids(self) -> frozenset[int]:
@@ -63,6 +74,9 @@ class ExecutorProfileConfig:
     def enabled(self) -> bool:
         """Off while no repo is bound to any project (all project_ids empty) or no slots."""
         return bool(self.project_ids) and self.slots > 0
+
+    def enabled_for(self, capability: str) -> bool:
+        return self.enabled and capability in EXECUTOR_CAPABILITIES
 
     def repo_for(self, project_id: int, project_key: str | None) -> ExecutorRepo | None:
         """The repo only if THIS project is bound to it; read again at submit and at worker
@@ -123,7 +137,8 @@ def executor_profile_config() -> ExecutorProfileConfig:
                           allow_file_remotes=s.AGENT_EXECUTOR_ALLOW_FILE_REMOTES),
         credentials_dir=s.AGENT_EXECUTOR_CREDENTIALS_DIR,
         allowed_tools=parse_tools(s.AGENT_EXECUTOR_ALLOWED_TOOLS), slots=s.AGENT_EXECUTOR_SLOTS,
-        git_timeout_s=s.AGENT_EXECUTOR_GIT_TIMEOUT_S)
+        git_timeout_s=s.AGENT_EXECUTOR_GIT_TIMEOUT_S, min_free_mb=s.AGENT_EXECUTOR_MIN_FREE_MB,
+        max_workspace_mb=s.AGENT_EXECUTOR_MAX_WORKSPACE_MB)
 
 
 def check_executor_submit(cfg: ExecutorProfileConfig, project_id: int, capability: str,
@@ -132,6 +147,8 @@ def check_executor_submit(cfg: ExecutorProfileConfig, project_id: int, capabilit
     workspace by its own profile, so it gets no tool list (as on the ephemeral path)."""
     if not cfg.enabled:
         raise ExecutorProfileRefused(503, "agent-executor profile is not enabled")
+    if not cfg.enabled_for(capability):
+        raise ExecutorProfileRefused(503, f"agent-executor is not enabled for {capability}")
     if project_id not in cfg.project_ids:
         raise ExecutorProfileRefused(403, "project is not allowed to use the agent-executor profile")
     if not project_key or project_key not in cfg.repos:

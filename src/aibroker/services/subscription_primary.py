@@ -549,6 +549,9 @@ def revert_to_api(job: DeepJobRow, client_job: dict[str, Any], outcome: str,
             client_job.get("model") != VIDEO_MODEL or lane != "vision"
             or not video_fallback(outcome, error)):
         return False
+    if job.result_meta:     # the next leg must not answer under the failed attempt's model
+        job.result_meta = {k: v for k, v in job.result_meta.items()
+                           if k not in ("model_observations", "observations_truncated")}
     if client_job.get("route"):
         job.result_meta = {**(job.result_meta or {}), "route": subscription_route(client_job, outcome, now)}
     job.capability = lane

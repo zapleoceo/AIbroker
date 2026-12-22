@@ -54,6 +54,82 @@ if ! git merge-base --is-ancestor HEAD "$TARGET"; then
     echo "::error:: refusing to deploy $TARGET: the server is at $(git rev-parse HEAD), which it does not contain"
     exit 14
 fi
+
+# ── Schema gate ─────────────────────────────────────────────────────────────
+# Code that selects a column the database lacks fails every request that reads the table, and a
+# migration is an operator step. So check first, while the checkout and all containers are still the
+# old ones, and fail closed when the database cannot answer. This script never applies a migration.
+SCHEMA_FILE=infra/sql/required-schema.txt
+ask_db() {   # $1 = SQL; sets FOUND. Call it plainly, not in $(...): it ends the deploy.
+    FOUND="$(docker exec aibroker-postgres psql -v ON_ERROR_STOP=1 -U aibroker -d aibroker -Atc "$1" </dev/null)" || {
+        echo "::error:: cannot read the database schema; nothing was changed"
+        echo "Is aibroker-postgres running? On a new server start it first, then re-run the deploy:"
+        echo "  cd $REMOTE_DIR && docker compose up -d --wait postgres"
+        exit 16
+    }
+}
+echo "--- schema check ---"
+# ls-tree tells "no such file" (empty, status 0) from "git failed": only the first one skips the gate.
+SCHEMA_ENTRY="$(git ls-tree --name-only "$TARGET" -- "$SCHEMA_FILE")" || {
+    echo "::error:: cannot look up $SCHEMA_FILE in $TARGET; nothing was changed"
+    exit 16
+}
+if [ -n "$SCHEMA_ENTRY" ]; then
+    REQUIRED="$(git show "$TARGET:$SCHEMA_FILE")" || {
+        echo "::error:: cannot read $SCHEMA_FILE of $TARGET; nothing was changed"
+        exit 16
+    }
+    MISSING=""
+    INVALID=""
+    NO_TABLE=""
+    while read -r kind name migration; do
+        case "$kind" in ""|\#*) continue ;; esac
+        if [[ ! "$name" =~ ^[a-z0-9_]+\.[a-z0-9_]+$ ]]; then kind="unreadable:$kind"; fi
+        case "$kind" in
+            column)
+                SQL="SELECT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = 'public' AND table_name = '${name%%.*}' AND column_name = '${name#*.}')" ;;
+            index|unique_index)
+                SQL="SELECT EXISTS (SELECT 1 FROM pg_index i JOIN pg_class t ON t.oid = i.indrelid WHERE i.indexrelid = to_regclass('${name#*.}') AND t.relname = '${name%%.*}' AND i.indisvalid"
+                if [ "$kind" = unique_index ]; then SQL="$SQL AND i.indisunique"; fi
+                SQL="$SQL)" ;;
+            *)
+                echo "::error:: $SCHEMA_FILE has an unreadable line: $kind $name"
+                exit 16 ;;
+        esac
+        ask_db "$SQL"
+        if [ "$FOUND" != "t" ]; then
+            echo "::error:: the database has no valid $kind $name (migration $migration)"
+            MISSING="$MISSING $migration"
+            ask_db "SELECT to_regclass('public.${name%%.*}') IS NOT NULL"
+            if [ "$FOUND" != "t" ]; then NO_TABLE="$NO_TABLE ${name%%.*}"; fi
+            if [ "$kind" != column ]; then
+                # a failed CONCURRENTLY build leaves an index that IF NOT EXISTS in the migration skips
+                ask_db "SELECT EXISTS (SELECT 1 FROM pg_index WHERE NOT indisvalid AND indexrelid = to_regclass('${name#*.}'))"
+                if [ "$FOUND" = "t" ]; then INVALID="$INVALID ${name#*.}"; fi
+            fi
+        fi
+    done <<< "$REQUIRED"
+    if [ -n "$NO_TABLE" ]; then
+        echo "Nothing was changed. These tables do not exist at all:$(printf ' %s\n' $NO_TABLE | sort -u | tr -d '\n')"
+        echo "Older migrations are missing too, and the ones above fail without them. Apply $REMOTE_DIR/infra/sql/migrations"
+        echo "in number order from the first one this database lacks, then re-run the deploy (docs/deploy-ops.md, Schema gate)."
+        exit 16
+    fi
+    if [ -n "$MISSING" ]; then
+        echo "Nothing was changed. Read the migration's header, apply it on the server, then re-run the deploy:"
+        if [ -n "$INVALID" ]; then
+            echo "An index is INVALID and the migration would skip it. If no index build is running, drop it first:"
+            for index in $INVALID; do
+                echo "  docker exec aibroker-postgres psql -v ON_ERROR_STOP=1 -U aibroker aibroker -c 'DROP INDEX CONCURRENTLY IF EXISTS $index;'"
+            done
+        fi
+        for migration in $(printf '%s\n' $MISSING | sort -u); do
+            echo "  git -C $REMOTE_DIR show $TARGET:infra/sql/migrations/$migration | docker exec -i aibroker-postgres psql -v ON_ERROR_STOP=1 -U aibroker aibroker"
+        done
+        exit 16
+    fi
+fi
+
 git reset --hard --quiet "$TARGET"
 git log --oneline -1
 

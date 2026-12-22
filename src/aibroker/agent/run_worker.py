@@ -9,6 +9,7 @@ import logging
 import os
 import signal
 
+from aibroker.agent.executor_check import stop_checks
 from aibroker.agent.login_install import recover
 from aibroker.agent.login_worker import login_loop
 from aibroker.agent.project_access import access_refresh_loop, refresh_access
@@ -74,6 +75,7 @@ async def run_worker() -> None:
     finally:
         access.cancel()
         login.cancel()
+        await stop_checks()          # before the RPC server: closing it waits for open requests
         if len(caps) == 1:
             await stop_worker_rpc(rpc, caps[0])
         await close_engine()

@@ -14,6 +14,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+import yaml
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy import insert
 
@@ -24,9 +25,10 @@ from aibroker.agent.codex_cli import (
     AGENT_HOME_DIR,
     PERMISSION_PROFILE,
     CodexCLI,
+    executor_private_dirs,
     permission_overrides,
 )
-from aibroker.agent.constants import AGENT_SCOPE
+from aibroker.agent.constants import AGENT_SCOPE, RPC_SOCKETS
 from aibroker.agent.executor import ExecConfig, execute_run
 from aibroker.agent.fake import FakeAgentCLI
 from aibroker.agent.parsers import CodexParser, sandbox_failure
@@ -43,6 +45,7 @@ from aibroker.main import app
 
 ROOT = Path(__file__).resolve().parent.parent
 COMPOSE = (ROOT / "docker-compose.yml").read_text(encoding="utf-8").replace("\r\n", "\n")
+EXECUTOR_COMPOSE = yaml.safe_load((ROOT / "docker-compose.executor.yml").read_text(encoding="utf-8"))
 DOCS = (ROOT / "docs" / "agent-runs.md").read_text(encoding="utf-8")
 JWT = "eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiIxMjM0NTYifQ.c2lnbmF0dXJlLXZhbHVl"
 SK = "sk-proj-AbCdEf0123456789"
@@ -145,14 +148,43 @@ def test_codex_container_claims_only_codex_and_never_mounts_a_claude_volume():
     assert "agent_claude_auth" not in svc and "claude-state" not in svc.replace(
         "never the Claude state dir", "")
     vols = re.findall(r"^\s+- (agent_\w+):", svc, re.M)
-    # auth, private RPC and the agent-executor workspaces; the deploy keys are a read-only host mount
-    assert vols == ["agent_codex_auth", "agent_codex_rpc", "agent_codex_executor"]
-    assert re.search(r"^\s+- \$\{AGENT_EXECUTOR_CREDENTIALS_HOST_DIR:-[^}]+\}:/run/secrets/aibroker-executor:ro$",
-                     svc, re.M)
+    assert vols == ["agent_codex_auth", "agent_codex_rpc"]
     home = re.search(r"^\s+HOME: (\S+)", svc, re.M).group(1)
     assert "claude" not in home and "codex-state" not in home    # HOME is neither auth dir
     assert re.search(r'^\s+CLAUDE_CONFIG_DIR: ""', svc, re.M)    # the image default is blanked
     assert "container_name: aibroker-agent-worker-codex" in svc
+
+
+def test_executor_repos_default_has_no_brace_that_compose_would_close_early():
+    """`${X:-{}}` ends at the FIRST `}`: a set value would get a stray `}` and turn the profile off."""
+    for name in ("api", "agent-worker-codex"):
+        env = EXECUTOR_COMPOSE["services"][name]["environment"]
+        assert env["AGENT_EXECUTOR_REPOS"] == "${AGENT_EXECUTOR_REPOS:-}", name
+    for text in (COMPOSE, (ROOT / "docker-compose.executor.yml").read_text(encoding="utf-8")):
+        assert not re.search(r"\$\{\w+:-[^}$]*\{", text)
+
+
+def test_the_executor_profile_reaches_a_container_only_through_its_own_compose_file():
+    """Off = the ordinary Codex runs do not depend on the executor's mounts or settings."""
+    base = "\n".join(line for line in COMPOSE.splitlines() if not line.strip().startswith("#"))
+    assert "AGENT_EXECUTOR_" not in base and "executor" not in base
+    assert set(EXECUTOR_COMPOSE["services"]) == {"api", "agent-worker-codex"}
+    assert set(EXECUTOR_COMPOSE["services"]["api"]) == {"environment"}        # no key, no volume
+    codex = EXECUTOR_COMPOSE["services"]["agent-worker-codex"]
+    assert set(codex) == {"environment", "volumes"}                           # hardening stays the base's
+    volume, keys = codex["volumes"]
+    assert volume == "agent_codex_executor:/var/lib/aibroker/executor-workspaces"
+    assert re.fullmatch(r"\$\{AGENT_EXECUTOR_CREDENTIALS_HOST_DIR:-[^}]+\}:/run/secrets/aibroker-executor:ro", keys)
+    assert "agent_codex_executor" in EXECUTOR_COMPOSE["volumes"]
+
+
+def test_the_image_owns_the_executor_workspace_mount_point():
+    """A new named volume copies owner and mode of the image directory; without one it is root's."""
+    dockerfile = (ROOT / "infra" / "agent-worker" / "Dockerfile").read_text(encoding="utf-8")
+    made = dockerfile.index("/var/lib/aibroker/executor-workspaces")
+    assert made < dockerfile.index("chown -R app:app /home/app /var/lib/aibroker")
+    default = type(get_settings()).model_fields["AGENT_EXECUTOR_WORKSPACE_ROOT"].default
+    assert default == "/var/lib/aibroker/executor-workspaces"
 
 
 def test_each_auth_volume_is_declared_once():
@@ -273,6 +305,42 @@ def test_the_profile_hides_executor_keys_and_repos_from_every_run(monkeypatch):
     assert '"/run/keys"="deny"' in own and '"/srv/exec/vera"="write"' in own
     monkeypatch.setattr("aibroker.agent.codex_cli.os.path.isdir", lambda d: False)
     assert "/run/keys" not in permission_overrides("/home/app/codex-state", "/srv/ws/run-1")[1]
+
+
+@pytest.mark.skipif(os.name != "posix", reason="the sandbox profile takes POSIX paths")
+def test_with_the_profile_off_only_an_empty_mount_point_is_left_out(monkeypatch, tmp_path):
+    """Fails open for nothing: anything mounted, filled or unlistable is denied without the setting."""
+    root = tmp_path / "exec"
+    root.mkdir()
+    s = get_settings()
+    monkeypatch.setattr(s, "AGENT_EXECUTOR_REPOS", "")
+    monkeypatch.setattr(s, "AGENT_EXECUTOR_WORKSPACE_ROOT", str(root))
+    monkeypatch.setattr(s, "AGENT_EXECUTOR_CREDENTIALS_DIR", str(tmp_path / "missing"))
+    assert str(root) not in executor_private_dirs()
+    with monkeypatch.context() as mounted:
+        mounted.setattr("aibroker.agent.codex_cli.os.path.ismount", lambda d: True)
+        assert str(root) in executor_private_dirs()
+    with monkeypatch.context() as closed:
+        def refuse(_d):
+            raise PermissionError
+
+        closed.setattr("aibroker.agent.codex_cli.os.listdir", refuse)
+        assert str(root) in executor_private_dirs()
+    with monkeypatch.context() as on:
+        on.setattr(s, "AGENT_EXECUTOR_REPOS", '{"v": {"url": "git@github.com:o/r.git", '
+                                              '"credential": "k", "project_ids": [7]}}')
+        assert str(root) in executor_private_dirs()
+    (root / "left").write_text("x")
+    assert str(root) in executor_private_dirs()
+
+
+@pytest.mark.skipif(os.name != "posix", reason="the sandbox profile takes POSIX paths")
+def test_the_profile_hides_the_workers_own_socket(monkeypatch, tmp_path):
+    monkeypatch.setitem(RPC_SOCKETS, "agent:codex", tmp_path / "rpc" / "worker.sock")
+    assert str(tmp_path / "rpc") not in executor_private_dirs()        # not mounted here
+    (tmp_path / "rpc").mkdir()
+    _default, profile = permission_overrides("/home/app/codex-state", "/srv/ws/run-1")
+    assert f'"{tmp_path / "rpc"}"="deny"' in profile
 
 
 @pytest.mark.parametrize("bad", [None, "", "run-1", "/run-1", '/srv/ws/a"b', "/srv/ws/a b"])

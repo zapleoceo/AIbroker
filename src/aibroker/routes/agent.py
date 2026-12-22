@@ -20,7 +20,7 @@ from aibroker.agent.executor_profile import (
 )
 from aibroker.agent.job_files import live_files
 from aibroker.agent.policy import AgentPolicyViolation, policy_violation
-from aibroker.agent.rpc import wake_worker
+from aibroker.agent.rpc import request_workspace_check, wake_worker
 from aibroker.agent.runs import (
     RunConflict,
     RunRejected,
@@ -77,6 +77,22 @@ class AgentRunRequest(BaseModel):
     publish_message: str | None = Field(
         None, min_length=1, max_length=200,
         description="agent-executor only: commit message of the pushed run branch")
+
+
+class WorkspaceCheckRequest(BaseModel):
+    capability: Literal["agent:codex", "agent:claude"]
+    project_key: str = Field(pattern=PROJECT_KEY_PATTERN)
+    nonce: str = Field(min_length=16, max_length=200, pattern=r"^[A-Za-z0-9_-]+$",
+                       description="opaque to the broker: returned as sent, never logged or stored")
+
+
+class WorkspaceCheckResponse(BaseModel):
+    project_key: str
+    repo: str = Field(description="owner/name")
+    branch: str
+    local_head: str = Field(description="the commit a run would start from, after a fresh fetch")
+    remote_head: str = Field(description="the branch head the remote itself answered")
+    nonce: str
 
 
 class AgentRunSubmitResponse(BaseModel):
@@ -185,8 +201,7 @@ async def agent_run_submit(
     if violation:
         raise AgentPolicyViolation(violation)
     if body.capability == "agent:codex":
-        if not get_settings().AGENT_SUBSCRIPTION_CODEX_ENABLED:
-            raise HTTPException(503, "codex subscription route is not enabled")
+        _require_codex_route()
         if body.allowed_tools:
             raise HTTPException(422, "agent:codex is sandboxed to the workspace; allowed_tools must be empty")
         if body.session_id and not UUID_RE.match(body.session_id):
@@ -223,6 +238,11 @@ async def agent_run_submit(
                                   poll_url=f"/v1/agent/runs/{run_id}")
 
 
+def _require_codex_route() -> None:
+    if not get_settings().AGENT_SUBSCRIPTION_CODEX_ENABLED:
+        raise HTTPException(503, "codex subscription route is not enabled")
+
+
 async def _executor_tools(body: AgentRunRequest, project_id: int) -> list[str] | None:
     """None on the ephemeral path; the profile's fixed tool list for agent-executor."""
     if body.profile != PROFILE_EXECUTOR:
@@ -230,13 +250,20 @@ async def _executor_tools(body: AgentRunRequest, project_id: int) -> list[str] |
             raise HTTPException(422, "project_key and publish_message are only for profile "
                                      "agent-executor")
         return None
+    return await _executor_admission(project_id, body.capability, body.project_key,
+                                     body.allowed_tools, body.idempotency_key)
+
+
+async def _executor_admission(project_id: int, capability: str, project_key: str | None,
+                              allowed_tools: list[str], idempotency_key: str | None) -> list[str]:
+    """The agent-executor refusals, one place for submit and workspace-check -> the run's tools."""
     try:
-        tools = check_executor_submit(executor_profile_config(), project_id, body.capability,
-                                      body.project_key, body.allowed_tools)
+        tools = check_executor_submit(executor_profile_config(), project_id, capability,
+                                      project_key, allowed_tools)
     except ExecutorProfileRefused as e:
         raise HTTPException(e.status, str(e)) from e
-    if await project_key_in_flight(body.project_key or "", project_id=project_id,
-                                   idempotency_key=body.idempotency_key):
+    if await project_key_in_flight(project_key or "", project_id=project_id,
+                                   idempotency_key=idempotency_key):
         raise HTTPException(409, "project_workspace_busy: an unfinished agent-executor run "
                                  "holds this project")
     return tools
@@ -253,6 +280,25 @@ async def agent_executor_capacity(
     if ctx.project.id not in cfg.project_ids:
         raise HTTPException(403, "project is not allowed to use the agent-executor profile")
     return (await executor_capacity(cfg, capability, ctx.project.id)).as_dict()
+
+
+@router.post("/executor/workspace-check", response_model=WorkspaceCheckResponse)
+async def agent_executor_workspace_check(
+    body: WorkspaceCheckRequest, ctx: ProjectCtx = Depends(require_project),
+) -> WorkspaceCheckResponse:
+    """Prove that the executor worker can fetch this project's repo now. The worker does it: this
+    process has no deploy key. No run is created and no model or subscription is used."""
+    _require_agent_scope(ctx)
+    if body.capability == "agent:codex":
+        _require_codex_route()
+    await _executor_admission(ctx.project.id, body.capability, body.project_key, [], None)
+    code, reply = await request_workspace_check(body.capability, ctx.project.id, body.project_key)
+    if code != status.HTTP_200_OK:
+        retry = reply.get("retry_after_s")
+        raise HTTPException(code, str(reply.get("error") or "workspace check failed"),
+                            headers={"Retry-After": str(retry)} if retry else None)
+    return WorkspaceCheckResponse(project_key=body.project_key, nonce=body.nonce, **{
+        k: str(reply[k]) for k in ("repo", "branch", "local_head", "remote_head")})
 
 
 async def _owned_run(run_id: int, ctx: ProjectCtx) -> Any:
