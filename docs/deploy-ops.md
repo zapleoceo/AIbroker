@@ -344,7 +344,7 @@ the real spend of the current UTC month from `usage_log` (`created_at` is naive 
 capped key keeps its month-to-date spend. Keys without a monthly cap keep a NULL stamp and
 read as 0. `infra/sql/init.sql` mirrors the DDL of 019 only (the backfill is data, not schema).
 
-Migration 036 (`036_agent_runs_executor_project.sql`) adds the nullable `agent_runs.executor_project_key VARCHAR(63)` and the partial unique index `ux_agent_runs_executor_project` (`WHERE executor_project_key IS NOT NULL AND outcome IS NULL`) that lets the database allow only one unfinished agent-executor run per project. The ORM selects every `agent_runs` column, so it MUST be applied BEFORE this code is deployed. Run it with `psql -v ON_ERROR_STOP=1 -f` and NOT inside a transaction (`psql -1`): the index is built `CONCURRENTLY`, which cannot run in a transaction. Post-check that the index is valid (`indisvalid = t`); if a failed build left it invalid, `DROP INDEX CONCURRENTLY IF EXISTS ux_agent_runs_executor_project;` and re-run. The column add is metadata-only, and all existing rows are NULL, so the index build is tiny. `infra/sql/init.sql` mirrors it. The deploy script stops with exit 16 while the column or the valid index is missing (see [schema gate](#schema-gate)). Migration 036 is independent of migration 035 of PR #214 (`035_deep_jobs_worker_deaths.sql`, a different table) and applies on top of it.
+Migration 036 (`036_agent_runs_executor_project.sql`) adds the nullable `agent_runs.executor_project_key VARCHAR(63)` and the partial unique index `ux_agent_runs_executor_project` (`WHERE executor_project_key IS NOT NULL AND outcome IS NULL`) that lets the database allow only one unfinished agent-executor run per project. The ORM selects every `agent_runs` column, so it MUST be applied BEFORE this code is deployed. Run it with `psql -v ON_ERROR_STOP=1 -f` and NOT inside a transaction (`psql -1`): the index is built `CONCURRENTLY`, which cannot run in a transaction. Post-check that the index is valid (`indisvalid = t`); if a failed build left it invalid, `DROP INDEX CONCURRENTLY IF EXISTS ux_agent_runs_executor_project;` and re-run. The column add is metadata-only, and all existing rows are NULL, so the index build is tiny. `infra/sql/init.sql` mirrors it. Once `infra/install-deploy.sh` has installed the script that brings the gate, a deploy stops with exit 16 while the column or the valid index is missing (see [schema gate](#schema-gate)). Until then the server runs the old script, which checks nothing: the first release of this code depends on the operator alone. Migration 036 is independent of migration 035 of PR #214 (`035_deep_jobs_worker_deaths.sql`, a different table) and applies on top of it.
 
 Migration 018 (agent session leases) adds `agent_session_leases`. Apply it BEFORE deploying
 code that takes session leases (the agent worker lane); the agent worker itself connects only
@@ -838,7 +838,8 @@ Exit codes (existing 11 and 12 are unchanged):
 | 13 | commit is not on `origin/master` |
 | 14 | server HEAD is not contained in the requested commit (refuses to go backwards) |
 | 15 | another deploy still holds the lock after 300 s |
-| 16 | schema gate: a required column or index is missing, or the database did not answer |
+| 16 | schema gate (only once `install-deploy.sh` installed it): a required column or index is missing or invalid, or the database did not answer |
+| 17 | compose gate: the target's compose files do not work with the server's `.env` (a required variable or a file is missing) |
 
 Out-of-order deploys, and manual re-runs of an old workflow run, cannot roll the
 server back: they fail red and the `notify-failure` alert fires. Re-deploying the
@@ -873,8 +874,9 @@ the deployed commit contains that HEAD. Do not leave hand-made commits in the ch
 without, each with its migration. The script reads the file from the commit it is about to deploy and
 asks the database BEFORE `git reset`, the build and any `up`. A missing entry, an INVALID index, an
 unreadable line or a database error ends the deploy with exit 16: the checkout and all containers
-stay as they were. It prints the command that applies the migration and never runs it. After the
-operator applied it, re-run the failed deploy job. A commit without the file is not checked; a git
+stay as they were. It prints the command that applies the migration and never runs it. For an INVALID
+index it first prints the `DROP INDEX CONCURRENTLY` for it, because `IF NOT EXISTS` in the migration
+skips an index that exists. After the operator applied it, re-run the failed deploy job. A commit without the file is not checked; a git
 error while looking for it ends the deploy with exit 16 too. Add a
 line to the file with every migration that must land before its code. The list starts at migration 035
 and is not a complete schema; its header says what is left out.
@@ -891,6 +893,12 @@ Limits:
 
 Like every change of the script, the gate works only after `infra/install-deploy.sh` ran on the
 server. Until then the old copy deploys without this check.
+
+**Compose gate.** Before `git reset` the script also lets `docker compose config --quiet` read the TARGET's compose files, the
+ones `COMPOSE_FILE` in the server's `.env` names, with that `.env`. A variable written as `${NAME:?...}` that is not set ends
+the deploy with exit 17 while the checkout and all containers are still the old ones; without the gate the first
+`docker compose` call would fail after the checkout moved. The output names the variable, never a value. The gate starts nothing and works
+only after `infra/install-deploy.sh` installed it.
 
 **Release order for the change that brings this gate (migration 036).** The merge deploys at once, and the
 script installed on the server at that moment is the old one. So the migration goes first:
@@ -949,7 +957,7 @@ was at #62.
   default 10s stop grace applies, and the interrupted run is later marked
   `worker_lost` by the reaper. Deploy only when no agent runs are active.
 - **Gates:** the drift gate and the health gate cover the active workers. The workers
-  have no compose healthcheck, so an active worker must only be `running`.
+  have no compose healthcheck, so an active worker must only be `running`. `agent-git` has one and must be `healthy`.
 - **Fail closed:** the running-workers probe and the health-gate `ps` output are
   captured before use. A failing docker/compose query aborts the deploy instead of
   being read as "no workers".
@@ -989,7 +997,7 @@ command does not see them. Exit 12.
 not just `api`, so an exited container fails it. An owner-stopped agent worker is
 skipped. Only `monitor` has its healthcheck disabled, so it only has to be
 `running`; postgres, pgbouncer, redis, vision-local and api
-must be `healthy`. An active agent worker has no healthcheck and must be
+must be `healthy`, and so must `agent-git` where it runs. An active agent worker has no healthcheck and must be
 `running`. On failure it dumps `compose ps` plus
 the last 30 log lines of each offending service. Exit 11.
 

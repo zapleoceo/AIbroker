@@ -391,8 +391,10 @@ async def test_a_nested_repo_refuses_the_publish(tmp_path, upstream):
 
 
 @needs_git
-@pytest.mark.parametrize("path", [".github/workflows/x.yml", ".GitHub/CODEOWNERS"])
-async def test_changes_under_github_refuse_the_whole_publish(profile, cfg, upstream, path):
+@pytest.mark.parametrize("path", [
+    ".github/workflows/x.yml", ".GitHub/CODEOWNERS", ".claude/hooks/start.sh", "sub/.VSCode/tasks.json",
+    ".mcp.json", "sub/.envrc", ".husky/pre-commit"])
+async def test_changes_that_run_elsewhere_refuse_the_whole_publish(profile, cfg, upstream, path):
     _, pid = await _project()
     rid = await _run(pid)
     register_adapter("agent:codex", lambda: FakeAgentCLI([
@@ -825,6 +827,24 @@ async def test_executor_applies_the_profile_tools_whatever_the_stored_request_sa
     assert profile_tools("agent:claude") == list(executor_profile_config().allowed_tools)
 
 
+@needs_git
+@pytest.mark.parametrize("key, forged", [
+    ("vera3", {"profile": "ephemeral", "project_key": None}),
+    ("vera3", {"profile": "agent-executor", "project_key": "other"}),
+    (None, {"profile": "agent-executor", "project_key": "vera3"})])
+async def test_a_rewritten_request_changes_neither_profile_nor_project(profile, cfg, key, forged):
+    """The workers' database role may update deep_jobs.request, but not the run's executor_project_key."""
+    _, pid = await _project()
+    rid = await _run(pid, key=key)
+    async with get_session() as s:
+        job = await s.get(DeepJobRow, rid)
+        job.request = {**job.request, **forged}
+    register_adapter("agent:codex", lambda: FakeAgentCLI([ev.RunCompleted(final_text="x")]))
+    assert await execute_run(rid, cfg) == "completed"
+    ready = [e.payload["project_key"] for e in await list_events(rid) if e.type == "workspace.ready"]
+    assert ready == ([] if key is None else [key])
+
+
 async def test_ephemeral_run_is_unchanged(profile, cfg):
     _, pid = await _project()
     rid = await _run(pid, key=None)
@@ -1144,7 +1164,7 @@ async def test_pruning_without_the_remote_keeps_everything(tmp_path, upstream):
 @needs_git
 @pytest.mark.parametrize("state, kept", [
     ("published", False), ("unpublished", True), ("bad-ref", True), ("empty-packed-refs", True),
-    ("no-heads", True), ("packed", False)])
+    ("no-heads", True), ("no-run-refs", True), ("packed", False)])
 async def test_a_damaged_store_goes_only_when_the_remote_has_its_branches(tmp_path, upstream, state, kept):
     repo, ws, base = await _synced(tmp_path, upstream[0])
     store = project_git_dir(ws)
@@ -1161,7 +1181,10 @@ async def test_a_damaged_store_goes_only_when_the_remote_has_its_branches(tmp_pa
         (aside / "packed-refs").write_text("")
     elif state == "no-heads":
         shutil.rmtree(aside / "refs")
-    assert (run_refs_in_files(aside) is None) is (state in ("bad-ref", "empty-packed-refs", "no-heads"))
+    elif state == "no-run-refs":                     # nothing says that a run branch was ever there
+        shutil.rmtree(aside / "refs/heads/office")
+    unknown = ("bad-ref", "empty-packed-refs", "no-heads", "no-run-refs")
+    assert (run_refs_in_files(aside) is None) is (state in unknown)
     await prune_project_store(ws, repo, str(tmp_path), 60)
     assert aside.exists() is kept
 

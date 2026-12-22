@@ -31,7 +31,7 @@ _PACKED = re.compile(r"([0-9a-f]{40,64}) (refs/\S+)")
 
 def run_refs_in_files(store: Path) -> dict[str, str] | None:
     """The run branches of a store git may not be able to open, read from its files. None when the
-    files do not say for certain."""
+    files do not say for certain, and also when they name none: the damage may have taken the refs."""
     heads, packed = store / "refs" / "heads", store / "packed-refs"
     if not heads.is_dir():
         return None
@@ -59,7 +59,7 @@ def run_refs_in_files(store: Path) -> dict[str, str] | None:
             found[ref] = sha
     except (OSError, UnicodeError):
         return None
-    return found
+    return found or None
 
 
 def _pairs(text: str) -> dict[str, str]:

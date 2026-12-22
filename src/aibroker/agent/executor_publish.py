@@ -44,6 +44,10 @@ AUTHOR_NAME = "Vera Office executor"
 AUTHOR_EMAIL = "office-executor@users.noreply.github.com"
 MESSAGE_CHARS = 200
 REFUSED_TOP_DIR = ".github"      # workflows run with the repository's own secrets and token
+# Read by an agent CLI, an editor, a shell or a git hook on the machine of whoever checks the branch out,
+# before anybody reviewed it: refused in every directory.
+REFUSED_DIRS = frozenset({".claude", ".codex", ".cursor", ".devcontainer", ".githooks", ".husky", ".vscode"})
+REFUSED_FILES = frozenset({".envrc", ".lefthook.yml", ".mcp.json", ".pre-commit-config.yaml", "lefthook.yml"})
 MAX_DEPTH = 100                  # directories inside each other; bounds the recursion and the open files
 CONFIRM_TIMEOUT_S = 30.0         # asking the remote what became of a push
 
@@ -69,6 +73,16 @@ class ExecutorPublishUnconfirmed(ExecutorRepoError):
 
 def run_branch(project_key: str, run_id: int) -> str:
     return f"office/{project_key}/run-{run_id}"
+
+
+def refused_change(path: str) -> str | None:
+    """Why an executor may not publish a change of this repo path; None when it may."""
+    parts = path.casefold().split("/")
+    if parts[0] == REFUSED_TOP_DIR:
+        return "the run changed files under .github/"
+    if REFUSED_DIRS.intersection(parts) or parts[-1] in REFUSED_FILES:
+        return f"the run changed a file that runs on a developer's machine: {path[:160]!r}"
+    return None
 
 
 def commit_message(message: object, run_id: int) -> str:
@@ -194,8 +208,8 @@ async def _commit_changes(workspace: Path, copy: Path, store: Path, timeout_s: f
     paths = [p for p in diff.split("\0") if p]
     if not paths:
         return None
-    if any(p.split("/", 1)[0].casefold() == REFUSED_TOP_DIR for p in paths):
-        raise ExecutorPathRefused("the run changed files under .github/")
+    if (refused := next(filter(None, map(refused_change, paths)), None)) is not None:
+        raise ExecutorPathRefused(refused)
     tree = await git("write-tree")
     head = await git("commit-tree", tree, "-p", base_sha, "-m", commit_message(message, run_id))
     await git("update-ref", f"refs/heads/{branch}", head)       # kept if the push fails

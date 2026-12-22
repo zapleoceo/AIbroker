@@ -30,10 +30,19 @@ def is_claude_settings(parts: tuple[str, ...]) -> bool:
     return name.startswith("settings") and name.endswith(".json")
 
 
+def link_leaves_project(target: str, depth: int) -> bool:
+    """Whether a link `depth` directories below the root may lead out of the project. `..` counts only at
+    the start: after a name it could follow another link, so such a target is refused as well."""
+    parts = [p for p in target.split("/") if p not in ("", ".")]
+    up = next((i for i, part in enumerate(parts) if part != ".."), len(parts))
+    return target.startswith("/") or up > depth or ".." in parts[up:]
+
+
 class _Copy:
-    def __init__(self, limit_bytes: int, leave_out: LeaveOut) -> None:
+    def __init__(self, limit_bytes: int, leave_out: LeaveOut, links_inside: bool) -> None:
         self.left = limit_bytes
         self.leave_out = leave_out
+        self.links_inside = links_inside
 
     def _spend(self, size: int) -> None:
         self.left -= size
@@ -64,7 +73,11 @@ class _Copy:
             if stat.S_ISREG(mode):
                 self._file(name, source, target)
             elif stat.S_ISLNK(mode):
-                os.symlink(os.readlink(name, dir_fd=source), name, dir_fd=target)
+                leads_to = os.readlink(name, dir_fd=source)
+                if self.links_inside and link_leaves_project(leads_to, len(above)):
+                    raise ExecutorRepoError(
+                        f"the repo has a link that leads out of the project: {'/'.join(parts)[:160]!r}")
+                os.symlink(leads_to, name, dir_fd=target)
             elif stat.S_ISDIR(mode):               # sockets and pipes are left out, as git does
                 os.mkdir(name, 0o700, dir_fd=target)
                 child = os.open(name, _DIR, dir_fd=source)
@@ -78,8 +91,10 @@ class _Copy:
                     os.close(child)
 
 
-def copy_project_tree(source: Path, target: Path, limit_bytes: int, leave_out: LeaveOut) -> None:
-    """Make `target` as a copy of `source`. FileExistsError when something is already there."""
+def copy_project_tree(source: Path, target: Path, limit_bytes: int, leave_out: LeaveOut,
+                      links_inside: bool = False) -> None:
+    """Make `target` as a copy of `source`. FileExistsError when something is already there.
+    `links_inside`: refuse a link that could lead out of the tree, for a reader that follows links."""
     parent = os.open(target.parent, _DIR)
     try:
         os.mkdir(target.name, 0o700, dir_fd=parent)
@@ -89,7 +104,7 @@ def copy_project_tree(source: Path, target: Path, limit_bytes: int, leave_out: L
     try:
         start = os.open(source, _DIR)
         try:
-            _Copy(limit_bytes, leave_out).tree(start, into)
+            _Copy(limit_bytes, leave_out, links_inside).tree(start, into)
         finally:
             os.close(start)
     except PermissionError as exc:

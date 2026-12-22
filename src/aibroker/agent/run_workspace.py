@@ -12,7 +12,6 @@ from typing import Any
 from aibroker.agent import events as ev
 from aibroker.agent.executor_disk import free_space_problem
 from aibroker.agent.executor_profile import (
-    PROFILE_EXECUTOR,
     ExecutorProfileConfig,
     ExecutorRepo,
     executor_profile_config,
@@ -75,13 +74,15 @@ class RunWorkspace:
         return self.project_key is None
 
 
-def open_run_workspace(root: str, run_id: int, request: dict[str, Any],
+def open_run_workspace(root: str, run_id: int, project_key: str | None,
                        cfg: ExecutorProfileConfig | None = None) -> RunWorkspace:
-    """Never raises for a busy project: `prepare_run_workspace` turns that into run.failed."""
-    if request.get("profile") != PROFILE_EXECUTOR:
+    """Never raises for a busy project: `prepare_run_workspace` turns that into run.failed.
+    `project_key` is agent_runs.executor_project_key (None = an ephemeral run). The stored request also
+    names it, but the workers' database role may rewrite requests and cannot write that column."""
+    if project_key is None:
         return RunWorkspace(path=create_workspace(root, run_id))
     cfg = cfg or executor_profile_config()
-    key = str(request.get("project_key") or "")
+    key = project_key
     path = str(project_workspace_path(cfg.workspace_root, key))
     if key in _BUSY:
         return RunWorkspace(path=path, project_key=key, run_id=run_id)

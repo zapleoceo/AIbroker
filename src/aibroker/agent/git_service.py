@@ -10,6 +10,7 @@ import asyncio
 import contextlib
 import json
 import logging
+import re
 import signal
 import time
 from collections.abc import Awaitable, Callable
@@ -22,6 +23,7 @@ from sqlalchemy import select
 
 from aibroker.agent.codex_cli import AGENT_HOME_DIR
 from aibroker.agent.constants import AGENT_CAPABILITIES, GIT_API_SOCKET, GIT_WORKER_SOCKET
+from aibroker.agent.db_role import database_role_problem
 from aibroker.agent.executor_capacity import project_key_in_flight
 from aibroker.agent.executor_check import CheckReply, check_workspace, stop_checks
 from aibroker.agent.executor_disk import MIB, free_space_problem
@@ -44,6 +46,8 @@ from aibroker.agent.executor_publish import (
 from aibroker.agent.executor_repo import (
     ExecutorRepoError,
     _discard,
+    _git,
+    _git_env,
     _in_thread,
     empty_project_trash,
     has_commit,
@@ -67,6 +71,9 @@ READY_FOR_S = 60.0           # how long a report of the Claude worker counts
 STOP_WAIT_S = 45.0
 CLAUDE_SETTINGS_SPEC = ":(top,exclude,glob,icase).claude/settings*.json"
 _CLAUDE_SEEN = {"at": float("-inf")}
+_COMMIT_ID = re.compile(r"[0-9a-f]{40,64}")
+_COPIED: set[int] = set()    # runs whose edits this process has copied for their one commit
+_NOT_SERVED: dict[str, str] = {}      # project key -> the reason in the log, so it is written once
 
 
 class _Refused(Exception):
@@ -128,11 +135,37 @@ async def _event(run_id: int, event_type: str) -> dict[str, Any] | None:
     return None if payload is None else dict(payload)
 
 
+def _commit_id(value: object) -> str:
+    """Events are written with the workers' database role, so what git gets from one is checked."""
+    if not isinstance(value, str) or not _COMMIT_ID.fullmatch(value):
+        raise _Refused("an event of the run names no commit id")
+    return value
+
+
 async def _base_of(run_id: int) -> str:
     ready = await _event(run_id, "workspace.ready")
     if ready is None:
         raise _Refused("the run has no synced workspace")
-    return str(ready["head_sha"])
+    return _commit_id(ready["head_sha"])
+
+
+async def _announced(run: _Run) -> dict[str, Any]:
+    """The run's workspace.publishing event: its own project and branch, and real commit ids."""
+    event = await _event(run.run_id, "workspace.publishing")
+    key = run.repo.project_key
+    if event is None or (event["project_key"], event["branch"]) != (key, run_branch(key, run.run_id)):
+        raise _Refused("the run announced no push")
+    _commit_id(event["base_sha"])
+    _commit_id(event["head_sha"])
+    return event
+
+
+async def _stored_head(run: _Run) -> str | None:
+    """The commit of the run's own branch in the store; None when the store has no such branch."""
+    ref = f"refs/heads/{run_branch(run.repo.project_key, run.run_id)}"
+    store = project_git_dir(run.staging)
+    return await _git(["for-each-ref", "--format=%(objectname)", ref], store, _git_env({}),
+                      run.cfg.git_timeout_s, store=store) or None
 
 
 async def _drop_staging(run: _Run) -> None:
@@ -150,7 +183,8 @@ async def _sync(run: _Run) -> dict[str, Any]:
     synced = await sync_project_repo(run.staging, run.repo, cfg.credentials_dir, cfg.git_timeout_s)
     leave_out = is_claude_settings if run.for_claude else (lambda _parts: False)
     try:
-        await _in_thread(copy_project_tree, run.staging, run.shared, run.limit_bytes, leave_out)
+        # the CLI's file tools follow links, so none in the workspace may lead out of the project
+        await _in_thread(copy_project_tree, run.staging, run.shared, run.limit_bytes, leave_out, True)
     finally:
         await _drop_staging(run)
     await prune_project_store(run.staging, run.repo, cfg.credentials_dir, cfg.git_timeout_s)
@@ -163,9 +197,18 @@ async def _keep(run: _Run) -> dict[str, Any]:
 
 
 async def _commit(run: _Run) -> dict[str, Any]:
+    """One commit per run. The worker calls it once, after the CLI ended; a second copy of the files would
+    only cost disk and time, and a second commit could replace the one that is about to be pushed."""
     base = await _base_of(run.run_id)
     if await _event(run.run_id, "workspace.publishing") is not None:
         raise _Refused("the run already announced its push")
+    if run.run_id in _COPIED or await _stored_head(run) is not None:
+        raise _Refused("the run already had its commit")
+    # half of the start-up reserve, as while the CLI works: a run that was allowed to start can publish
+    problem = free_space_problem(Path(run.cfg.workspace_root), run.cfg.min_free_mb / 2)
+    if problem is not None:
+        raise ExecutorRepoError(problem)
+    _COPIED.add(run.run_id)
 
     def leave_out(parts: tuple[str, ...]) -> bool:
         return parts in ((".git",), (AGENT_HOME_DIR,)) or (run.for_claude and is_claude_settings(parts))
@@ -184,9 +227,11 @@ async def _commit(run: _Run) -> dict[str, Any]:
 
 
 async def _push(run: _Run) -> dict[str, Any]:
-    announced = await _event(run.run_id, "workspace.publishing")
-    if announced is None or announced["branch"] != run_branch(run.repo.project_key, run.run_id):
-        raise _Refused("the run announced no push")
+    announced = await _announced(run)
+    if announced["base_sha"] != await _base_of(run.run_id):
+        raise _Refused("the announced push starts from another commit than the run")
+    if announced["head_sha"] != await _stored_head(run):
+        raise _Refused("the announced commit is not the one agent-git made for the run")
     made = PublishedBranch(branch=str(announced["branch"]), head_sha=str(announced["head_sha"]),
                            files=int(announced["files"]))
     await push_run_branch(project_git_dir(run.staging), run.repo, run.cfg.credentials_dir,
@@ -195,10 +240,7 @@ async def _push(run: _Run) -> dict[str, Any]:
 
 
 async def _confirm(run: _Run) -> dict[str, Any]:
-    announced = await _event(run.run_id, "workspace.publishing")
-    if announced is None:
-        raise _Refused("the run announced no push")
-    return (await confirm_lost_publish(announced, run.project_id)).model_dump(mode="json")
+    return (await confirm_lost_publish(await _announced(run), run.project_id)).model_dump(mode="json")
 
 
 _RUN_CALLS: dict[str, Callable[[_Run], Awaitable[dict[str, Any]]]] = {
@@ -229,7 +271,8 @@ async def _answer_run_call(name: str, run_id: int) -> CheckReply:
 
 
 def served_projects() -> list[str]:
-    """The bound projects whose deploy key and pinned host keys are usable now."""
+    """The bound projects whose deploy key and pinned host keys are usable now. Asked every few seconds,
+    so a reason is logged when it appears or changes. A project of Codex has no key here: that is normal."""
     cfg = executor_profile_config()
     served = []
     for key, repo in sorted(cfg.repos.items()):
@@ -237,8 +280,11 @@ def served_projects() -> list[str]:
             if repo.project_ids:
                 ssh_env(cfg.credentials_dir, repo)
                 served.append(key)
+                _NOT_SERVED.pop(key, None)
         except ExecutorRepoError as exc:
-            log.warning("agent-git cannot serve %s: %s", key, exc)
+            if _NOT_SERVED.get(key) != str(exc):
+                _NOT_SERVED[key] = str(exc)
+                log.warning("agent-git cannot serve %s: %s", key, exc)
     return served
 
 
@@ -268,6 +314,8 @@ async def respond(method: str, path: str, body: bytes, *, for_workers: bool) -> 
         key = value.get("project_key")
         if not key or key != executor_profile_config().claude_project or key not in served_projects():
             return json_reply(503, {"error": "agent-git does not serve the Claude executor project"})
+        if (problem := await database_role_problem()) is not None:
+            return json_reply(503, {"error": f"agent-git: {problem}"})
         _CLAUDE_SEEN["at"] = time.monotonic()
         return json_reply(200, {"accepted": True})
     if for_workers and method == "POST" and name in _RUN_CALLS:
@@ -303,6 +351,8 @@ async def main() -> None:  # pragma: no cover - process entry point
         with contextlib.suppress(NotImplementedError):
             asyncio.get_running_loop().add_signal_handler(sig, stop.set)
     try:
+        if (problem := await database_role_problem()) is not None:
+            raise RuntimeError(f"agent-git refused to start: {problem}")
         await serve_git(stop)
     finally:
         await close_engine()

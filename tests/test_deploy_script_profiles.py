@@ -87,8 +87,12 @@ case "$args" in
         *) echo "$s||exited|aibroker-$s" ;;
       esac
     done ;;
+  *" config --quiet "*) [ -n "${STUB_CONFIG_FAIL:-}" ] && exit 1 ;;
   *" exec aibroker-postgres psql "*)
     [ -n "${STUB_DB_FAIL:-}" ] && exit 1
+    for name in ${STUB_DB_INVALID:-}; do
+      case "$args" in *"NOT indisvalid"*"'$name'"*) echo t; exit 0 ;; esac
+    done
     for name in ${STUB_DB_HAS:-}; do
       case "$args" in *"'$name'"*) echo t; exit 0 ;; esac
     done
@@ -377,6 +381,23 @@ def test_a_missing_migration_stops_the_deploy_before_any_change(tmp_path, env):
 
 @needs_bash
 @needs_git
+@pytest.mark.parametrize("invalid", [True, False], ids=["invalid", "absent"])
+def test_an_invalid_index_is_dropped_before_the_migration_is_applied(tmp_path, invalid):
+    """The migration has IF NOT EXISTS: alone it would leave the INVALID index as it is."""
+    server = _Server(tmp_path)
+    target = _commit_schema_file(server, (ROOT / SCHEMA_FILE).read_text(encoding="utf-8"))
+    proc = server.deploy(target, STUB_DB_HAS=f"{TABLES} {COLUMN}",
+                         STUB_DB_INVALID=INDEX if invalid else "")
+    assert proc.returncode == 16, proc.stdout + proc.stderr
+    drop = f"DROP INDEX CONCURRENTLY IF EXISTS {INDEX};"
+    assert (drop in proc.stdout) is invalid
+    if invalid:
+        assert proc.stdout.index(drop) < proc.stdout.index("036_agent_runs_executor_project.sql |")
+    assert "DROP" not in server.log.read_text()          # printed for the operator, never run
+
+
+@needs_bash
+@needs_git
 def test_a_missing_table_is_not_answered_with_a_migration_that_needs_it(tmp_path):
     server = _Server(tmp_path)
     target = _commit_schema_file(server, (ROOT / SCHEMA_FILE).read_text(encoding="utf-8"))
@@ -422,6 +443,42 @@ def test_an_unreadable_schema_line_never_reaches_the_database(tmp_path):
     proc = server.deploy(target)
     assert proc.returncode == 16, proc.stdout + proc.stderr
     assert server.head() == server.old and server.log.read_text() == ""
+
+
+# --- compose gate: a variable the new compose files need is asked for before anything changes ---
+
+CLAUDE_COMPOSE = "docker-compose.executor-claude.yml"
+
+
+def _commit_compose(server: _Server, *names: str) -> str:
+    for name in names:
+        (server.origin / name).write_text("services: {}\n")
+        _git(server.origin, "add", name)
+    return server.commit("compose")
+
+
+@needs_bash
+@needs_git
+@pytest.mark.parametrize("compose_file, fail, code", [
+    (None, "", 0), (f'"docker-compose.yml:{CLAUDE_COMPOSE}"', "", 0),
+    (f"docker-compose.yml:{CLAUDE_COMPOSE}", "1", 17),
+    ("docker-compose.yml:docker-compose.gone.yml", "", 17), ("docker-compose.yml:../other.yml", "", 17)],
+    ids=["no-setting", "two-files", "variable-missing", "file-missing", "outside"])
+def test_the_target_compose_files_are_read_before_the_checkout_moves(tmp_path, compose_file, fail, code):
+    server = _Server(tmp_path)
+    target = _commit_compose(server, "docker-compose.yml", CLAUDE_COMPOSE)
+    (server.checkout / ".env").write_text("" if compose_file is None else f"COMPOSE_FILE={compose_file}\n")
+    proc = server.deploy(target, STUB_CONFIG_FAIL=fail)
+    assert proc.returncode == code, proc.stdout + proc.stderr
+    assert server.head() == (target if code == 0 else server.old)
+    log = server.log.read_text().splitlines()
+    checks = [ln for ln in log if " config --quiet" in ln]
+    if code:
+        assert log == checks                                 # no build, no up
+        assert "nothing was changed" in proc.stdout
+    else:
+        assert log[0] == checks[0] and "/docker-compose.yml" in checks[0]
+        assert (f"/{CLAUDE_COMPOSE}" in checks[0]) is (compose_file is not None)
 
 
 def test_the_schema_file_names_real_migrations_and_objects():

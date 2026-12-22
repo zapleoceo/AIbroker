@@ -172,6 +172,10 @@ sync_bouncer() {
 
 rollback() {
     [ -f "$ENV_FILE" ] || die "$ENV_FILE not found"
+    # that file has no fallback URL: every `docker compose` call would fail without the variable
+    if grep -q '^COMPOSE_FILE=.*executor-claude' "$ENV_FILE"; then
+        die "the Claude executor needs this role: turn it off first (docs/agent-runs.md, Claude executor, Rollback)"
+    fi
     write_env unset
     next_step
 }

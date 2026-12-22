@@ -6,6 +6,8 @@
 # AGENT_EXECUTOR_CLAUDE_PROJECT has no default on purpose: with this file and an empty value claude-2 would
 # take ordinary runs next to the project's files, so compose refuses instead. Rollback = remove this file from
 # COMPOSE_FILE, not an empty value.
+# AGENT_DATABASE_URL has no default here either: the fallback of the base file is the database superuser. Both
+# containers also check at run time that they are connected as aibroker_agent (agent/db_role.py).
 services:
   api:
     environment:
@@ -28,6 +30,7 @@ services:
 
   agent-worker-claude2:
     environment:
+      DATABASE_URL: ${AGENT_DATABASE_URL:?run infra/agent-db-role/apply.sh first}
       AGENT_EXECUTOR_REPOS: ${AGENT_EXECUTOR_REPOS:-}   # empty = off; a {} default breaks a set value
       AGENT_EXECUTOR_SLOTS: ${AGENT_EXECUTOR_SLOTS:-1}
       AGENT_EXECUTOR_ALLOWED_TOOLS: ${AGENT_EXECUTOR_ALLOWED_TOOLS:-Read(**),Glob(**),Grep(**),Edit(**),Write(**)}
@@ -57,7 +60,7 @@ services:
         condition: service_started
     environment:
       # Reads run rows and events, writes nothing (same role as the workers).
-      DATABASE_URL: ${AGENT_DATABASE_URL:-postgresql+asyncpg://aibroker:${POSTGRES_PASSWORD}@pgbouncer:6432/aibroker}
+      DATABASE_URL: ${AGENT_DATABASE_URL:?run infra/agent-db-role/apply.sh first}
       DB_POOL_SIZE: "1"
       DB_MAX_OVERFLOW: "2"
       # Required by the settings model, unused here: placeholders, NOT the broker secrets.
@@ -94,6 +97,24 @@ services:
     mem_limit: ${AGENT_GIT_MEM_LIMIT:-384m}
     pids_limit: 64
     stop_grace_period: 60s       # longer than STOP_WAIT_S in git_service.py
+    # The process answers on its socket. A missing key or project does not make it unhealthy: that closes the
+    # executor (claude_ready) and must not fail a deploy of everything else.
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - |
+          import socket
+          s = socket.socket(socket.AF_UNIX)
+          s.settimeout(4)
+          s.connect("/run/aibroker-agent-git/api/git.sock")
+          s.sendall(b"GET /internal/v1/health HTTP/1.1\r\n\r\n")
+          assert s.recv(64).startswith(b"HTTP/1.1 200 ")
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
     restart: unless-stopped
     logging: {driver: json-file, options: {max-size: 10m, max-file: 3}}
 

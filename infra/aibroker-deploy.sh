@@ -81,6 +81,7 @@ if [ -n "$SCHEMA_ENTRY" ]; then
         exit 16
     }
     MISSING=""
+    INVALID=""
     NO_TABLE=""
     while read -r kind name migration; do
         case "$kind" in ""|\#*) continue ;; esac
@@ -102,6 +103,11 @@ if [ -n "$SCHEMA_ENTRY" ]; then
             MISSING="$MISSING $migration"
             ask_db "SELECT to_regclass('public.${name%%.*}') IS NOT NULL"
             if [ "$FOUND" != "t" ]; then NO_TABLE="$NO_TABLE ${name%%.*}"; fi
+            if [ "$kind" != column ]; then
+                # a failed CONCURRENTLY build leaves an index that IF NOT EXISTS in the migration skips
+                ask_db "SELECT EXISTS (SELECT 1 FROM pg_index WHERE NOT indisvalid AND indexrelid = to_regclass('${name#*.}'))"
+                if [ "$FOUND" = "t" ]; then INVALID="$INVALID ${name#*.}"; fi
+            fi
         fi
     done <<< "$REQUIRED"
     if [ -n "$NO_TABLE" ]; then
@@ -112,11 +118,51 @@ if [ -n "$SCHEMA_ENTRY" ]; then
     fi
     if [ -n "$MISSING" ]; then
         echo "Nothing was changed. Read the migration's header, apply it on the server, then re-run the deploy:"
+        if [ -n "$INVALID" ]; then
+            echo "An index is INVALID and the migration would skip it. If no index build is running, drop it first:"
+            for index in $INVALID; do
+                echo "  docker exec aibroker-postgres psql -v ON_ERROR_STOP=1 -U aibroker aibroker -c 'DROP INDEX CONCURRENTLY IF EXISTS $index;'"
+            done
+        fi
         for migration in $(printf '%s\n' $MISSING | sort -u); do
             echo "  git -C $REMOTE_DIR show $TARGET:infra/sql/migrations/$migration | docker exec -i aibroker-postgres psql -v ON_ERROR_STOP=1 -U aibroker aibroker"
         done
         exit 16
     fi
+fi
+
+# ── Compose gate ────────────────────────────────────────────────────────────
+# A variable the target's compose files require (${X:?}) and the server's .env lacks would stop the first
+# `docker compose` call below, after the checkout moved. So let compose read the target's own files with
+# this .env first. `config --quiet` starts nothing and prints no values.
+echo "--- compose check ---"
+COMPOSE_ENTRY="$(git ls-tree --name-only "$TARGET" -- docker-compose.yml)" || {
+    echo "::error:: cannot look up docker-compose.yml in $TARGET; nothing was changed"
+    exit 17
+}
+if [ -n "$COMPOSE_ENTRY" ]; then
+    COMPOSE_NAMES=""
+    CHECK_ARGS=(--project-directory "$REMOTE_DIR")
+    if [ -f .env ]; then
+        COMPOSE_NAMES="$(sed -n 's/^COMPOSE_FILE=//p' .env | tail -n 1 | tr -d "\"' \r")"
+        CHECK_ARGS+=(--env-file "$REMOTE_DIR/.env")
+    fi
+    CHECK_DIR="$(mktemp -d)"
+    trap 'rm -rf "$CHECK_DIR"' EXIT
+    for name in $(printf '%s' "${COMPOSE_NAMES:-docker-compose.yml}" | tr ':' ' '); do
+        name="${name#./}"
+        if [[ ! "$name" =~ ^docker-compose[a-z0-9.-]*\.yml$ ]] \
+                || ! git show "$TARGET:$name" > "$CHECK_DIR/$name"; then
+            echo "::error:: COMPOSE_FILE in .env names $name, which $TARGET does not have; nothing was changed"
+            exit 17
+        fi
+        CHECK_ARGS+=(-f "$CHECK_DIR/$name")
+    done
+    docker compose "${CHECK_ARGS[@]}" --profile agent config --quiet </dev/null || {
+        echo "::error:: the compose files of $TARGET do not work with this server's .env; nothing was changed"
+        echo "Set the variable named above in $REMOTE_DIR/.env, then re-run the deploy."
+        exit 17
+    }
 fi
 
 git reset --hard --quiet "$TARGET"

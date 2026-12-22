@@ -36,7 +36,7 @@ from aibroker.agent.fake import FakeAgentCLI
 from aibroker.agent.lock import owner_key
 from aibroker.agent.registry import clear_adapters, register_adapter
 from aibroker.agent.runs import append_event, create_run, list_events
-from aibroker.agent.workspace_copy import copy_project_tree, is_claude_settings
+from aibroker.agent.workspace_copy import copy_project_tree, is_claude_settings, link_leaves_project
 from aibroker.config import get_settings
 from aibroker.db import get_session
 from aibroker.db.models import DeepJobRow, ProjectRow
@@ -96,6 +96,10 @@ async def agent_git(monkeypatch, tmp_path, work):
 
     monkeypatch.setattr(git_service, "executor_profile_config", own_config)
     monkeypatch.setattr(executor_check, "executor_profile_config", own_config)
+    async def worker_role():
+        """agent-git is connected as the worker role."""
+
+    monkeypatch.setattr(git_service, "database_role_problem", worker_role)
     monkeypatch.setattr(git_service, "RUN_WORKSPACES", tmp_path / "volume")
     monkeypatch.setattr(git_client, "CONNECT_PAUSE_S", 0.01)
     monkeypatch.setitem(git_service._CLAUDE_SEEN, "at", float("-inf"))
@@ -109,7 +113,8 @@ async def agent_git(monkeypatch, tmp_path, work):
     own_locks: dict[str, asyncio.Lock] = {}
     monkeypatch.setattr(git_service, "store_lock", lambda key: own_locks.setdefault(key, asyncio.Lock()))
     state = (run_workspace._BUSY, run_workspace._STORE_LOCKS, executor_check._RUNNING,
-             executor_check._LAST_START, worker._CONFIRMING, worker._UNANSWERED)
+             executor_check._LAST_START, worker._CONFIRMING, worker._UNANSWERED,
+             git_service._COPIED, git_service._NOT_SERVED)
     for one in state:
         one.clear()
     clear_adapters()
@@ -267,6 +272,76 @@ async def test_the_calls_have_one_order(agent_git):
         await git_client._run_call("commit", rid)
 
 
+async def _committed(tmp_path: Path) -> tuple[int, str, str]:
+    """A run whose edit agent-git has committed: run id, base, commit."""
+    rid = await _run()
+    synced = await git_client.sync_run(rid)
+    await append_event(rid, ev.WorkspaceReady(project_key="muai", head_sha=synced.head_sha,
+                                              branch="master", fresh_clone=True))
+    (tmp_path / "volume" / "claude" / "muai" / "notes.txt").write_text("hi")
+    made = await git_client._run_call("commit", rid)
+    return rid, synced.head_sha, made["head_sha"]
+
+
+@pytest.mark.parametrize("forged, text", [
+    ({"head_sha": "refs/heads/master"}, "no commit id"), ({"head_sha": "A" * 40}, "no commit id"),
+    ({"base_sha": "HEAD~1^{commit}"}, "no commit id"), ({"head_sha": "base"}, "not the one"),
+    ({"base_sha": "b" * 40}, "another commit"), ({"project_key": "other"}, "announced no push")])
+async def test_only_the_commit_agent_git_made_is_pushed(agent_git, tmp_path, work, forged, text):
+    rid, base, head = await _committed(tmp_path)
+    event = {"project_key": "muai", "branch": f"office/muai/run-{rid}", "base_sha": base, "head_sha": head,
+             "files": 1}
+    changed = {k: base if v == "base" else v for k, v in forged.items()}
+    await append_event(rid, ev.WorkspacePublishing(**(event | changed)))
+    with pytest.raises(ExecutorRepoError, match=text):
+        await git_client._run_call("push", rid)
+    _git(work, "fetch", "origin")
+    assert "office/" not in _git(work, "branch", "-r")
+    await append_event(rid, ev.WorkspacePublishing(**event))
+    assert await git_client._run_call("push", rid) == {"pushed": True}
+
+
+async def test_a_run_gets_one_commit_and_only_with_free_disk(agent_git, monkeypatch, tmp_path):
+    asked: list[float] = []
+
+    def full(_root, need):
+        asked.append(need)
+        return "only 1 MB of disk are free"
+
+    real = git_service.free_space_problem
+    rid = await _run()
+    synced = await git_client.sync_run(rid)
+    await append_event(rid, ev.WorkspaceReady(project_key="muai", head_sha=synced.head_sha,
+                                              branch="master", fresh_clone=True))
+    monkeypatch.setattr(git_service, "free_space_problem", full)
+    with pytest.raises(ExecutorRepoError, match="only 1 MB"):
+        await git_client._run_call("commit", rid)
+    assert asked == [0] and not (agent_git / "muai").exists()        # nothing was copied
+    monkeypatch.setattr(git_service, "free_space_problem", real)
+    (tmp_path / "volume" / "claude" / "muai" / "notes.txt").write_text("hi")
+    assert (await git_client._run_call("commit", rid))["files"] == 1
+    for restarted in (False, True):
+        if restarted:
+            git_service._COPIED.clear()                              # the branch in the store still says so
+        with pytest.raises(ExecutorRepoError, match="already had its commit"):
+            await git_client._run_call("commit", rid)
+
+
+async def test_a_repo_link_that_leads_out_of_the_project_stops_the_sync(agent_git, cfg, work):
+    (work / "sub").mkdir()
+    (work / "sub" / "out").symlink_to("../../other")
+    _git(work, "add", "--all")
+    _git(work, "commit", "-m", "link")
+    _git(work, "push", "origin", "HEAD:master")
+    rid = await _run()
+    fake = FakeAgentCLI([ev.RunCompleted(final_text="x")])
+    register_adapter("agent:claude", lambda: fake)
+    assert await execute_run(rid, cfg) == "failed"
+    last = (await list_events(rid))[-1].payload
+    assert last["error_class"] == "workspace_sync_failed" and "sub/out" in last["message"]
+    assert fake.started is None
+
+
 async def test_the_api_socket_answers_questions_only(agent_git, tmp_path):
     rid = await _run(running=False)
     api = tmp_path / "api" / "git.sock"
@@ -294,6 +369,35 @@ async def test_ready_needs_a_served_project_and_a_recent_report(agent_git, monke
     monkeypatch.setattr(git_service, "READY_FOR_S", 0.0)
     git_client._READY["until"] = float("-inf")
     assert not await git_client.claude_executor_ready()
+
+
+async def test_agent_git_with_the_owners_database_url_is_never_ready(agent_git, monkeypatch):
+    async def owner():
+        return "the database user is not aibroker_agent (AGENT_DATABASE_URL)"
+
+    monkeypatch.setattr(git_service, "database_role_problem", owner)
+    with pytest.raises(ExecutorRepoError, match="AGENT_DATABASE_URL"):
+        await git_client.announce_claude_worker("muai")
+    assert not await git_client.claude_executor_ready()
+
+
+async def test_a_missing_key_is_logged_once(agent_git, monkeypatch):
+    said: list[tuple] = []
+    reason = ["the deploy key is missing"]
+
+    def no_key(*_a):
+        if reason[0]:
+            raise ExecutorRepoError(reason[0])
+        return {}
+
+    monkeypatch.setattr(git_service, "ssh_env", no_key)
+    monkeypatch.setattr(git_service.log, "warning", lambda *a: said.append(a))
+    assert [git_service.served_projects() for _ in range(3)] == [[], [], []] and len(said) == 1
+    reason[0] = "the deploy key is readable by others"
+    git_service.served_projects()
+    assert len(said) == 2                                            # another reason is news
+    reason[0] = ""
+    assert git_service.served_projects() == ["muai"] and not git_service._NOT_SERVED
 
 
 # --- a push nobody reported -------------------------------------------------------
@@ -418,6 +522,14 @@ def test_an_unreadable_file_is_refused(tmp_path):
     (source / "closed").chmod(0)
     with pytest.raises(ExecutorPathRefused, match="cannot be read"):
         copy_project_tree(source, tmp_path / "copy", EVERYTHING, _keep_all)
+
+
+@pytest.mark.parametrize("target, depth, leaves", [
+    ("run.sh", 0, False), ("./a/b", 0, False), ("../a", 1, False), ("../../a/b", 2, False),
+    ("/etc/passwd", 3, True), ("..", 0, True), ("../../a", 1, True), ("a/../../b", 1, True),
+    ("a/../b", 0, True)])
+def test_which_links_may_lead_out_of_the_project(target, depth, leaves):
+    assert link_leaves_project(target, depth) is leaves
 
 
 @pytest.mark.parametrize("path, hit", [

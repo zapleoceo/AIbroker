@@ -2,6 +2,7 @@
 Everything here is off by default; tests/test_agent_executor_profile.py covers that state."""
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import re
@@ -13,7 +14,7 @@ import yaml
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy import insert
 
-from aibroker.agent import claude_executor, worker
+from aibroker.agent import claude_executor, db_role, worker
 from aibroker.agent import events as ev
 from aibroker.agent.accounts import excluded_accounts, pick_account
 from aibroker.agent.constants import AGENT_SCOPE
@@ -89,10 +90,11 @@ async def _project() -> tuple[dict[str, str], int]:
 
 
 async def _queued(pid: int, account: str, key: str | None = None, status: str = "pending") -> int:
-    rid, _ = await create_run(
+    rid, created = await create_run(
         project=SimpleNamespace(id=pid, total_request_cap=None), capability="agent:claude",
-        prompt=f"{account} {key}", task_id="T", account_id=account, session_id=None, idempotency_key=None,
-        wall_timeout_s=30, idle_timeout_s=30, allowed_tools=[], executor_project_key=key)
+        prompt=f"{account} {key} {status}", task_id="T", account_id=account, session_id=None,
+        idempotency_key=None, wall_timeout_s=30, idle_timeout_s=30, allowed_tools=[], executor_project_key=key)
+    assert created            # an identical unfinished run would be returned instead of a second one
     async with get_session() as s:
         (await s.get(DeepJobRow, rid)).status = status
     return rid
@@ -221,8 +223,13 @@ async def test_an_ordinary_run_never_starts_a_cli_on_the_reserved_login(switched
 # --- the isolation checks -----------------------------------------------------------------
 
 
+async def _no_problem():
+    """The container is connected as the worker role."""
+
+
 @pytest.fixture
 def isolated(claude2, monkeypatch, tmp_path):
+    monkeypatch.setattr(claude_executor, "database_role_problem", _no_problem)    # not the test database's user
     (tmp_path / "exec").mkdir()
     status = tmp_path / "status"
     status.write_text("Name:\tpython\nCapBnd:\t0000000000000000\nNoNewPrivs:\t1\n")
@@ -296,6 +303,37 @@ async def test_the_claim_opens_and_closes_with_the_checks(isolated, monkeypatch)
     assert told == ["muai"] and not claude_executor.claude_executor_open()   # a faulty container reports nothing
 
 
+async def test_the_database_owner_never_claims_an_executor_run(isolated, monkeypatch):
+    async def announce(_key):
+        raise AssertionError("a container with the owner's database URL must not report itself ready")
+
+    async def owner():
+        return "the database user is not aibroker_agent (AGENT_DATABASE_URL)"
+
+    monkeypatch.setattr(claude_executor, "announce_claude_worker", announce)
+    monkeypatch.setattr(claude_executor, "database_role_problem", owner)
+    assert "AGENT_DATABASE_URL" in await claude_executor.refresh_isolation()
+    assert not claude_executor.claude_executor_open()
+
+
+@pytest.mark.parametrize("user, text", [("aibroker_agent", None), ("aibroker", "AGENT_DATABASE_URL"),
+                                        (None, "cannot be checked")])
+async def test_only_the_worker_role_passes_the_database_check(monkeypatch, user, text):
+    class Session:
+        async def execute(self, _sql):
+            if user is None:
+                raise OSError("no route")
+            return SimpleNamespace(scalar_one=lambda: user)
+
+    @contextlib.asynccontextmanager
+    async def session():
+        yield Session()
+
+    monkeypatch.setattr(db_role, "get_session", session)
+    problem = await db_role.database_role_problem()
+    assert problem is None if text is None else text in problem
+
+
 # --- compose -------------------------------------------------------------------------------
 
 
@@ -340,6 +378,21 @@ def test_the_claude_file_weakens_nothing_and_cannot_be_half_enabled():
         assert service["environment"]["AGENT_EXECUTOR_CLAUDE_PROJECT"].startswith(
             "${AGENT_EXECUTOR_CLAUDE_PROJECT:?")
     assert not re.search(r"\$\{\w+:-[^}$]*\{", CLAUDE_TEXT)
+
+
+def test_both_executor_containers_need_the_worker_role_url():
+    """The base file falls back to the owner of the database, a superuser."""
+    for name in ("agent-git", "agent-worker-claude2"):
+        url = CLAUDE_FILE["services"][name]["environment"]["DATABASE_URL"]
+        assert url.startswith("${AGENT_DATABASE_URL:?"), name
+    assert "POSTGRES_PASSWORD" not in CLAUDE_TEXT
+
+
+def test_the_agent_git_healthcheck_is_a_program_that_asks_its_api_socket():
+    check = CLAUDE_FILE["services"]["agent-git"]["healthcheck"]["test"]
+    assert check[:3] == ["CMD", "python", "-c"] and "$" not in check[3]
+    compile(check[3], "healthcheck", "exec")
+    assert '"/run/aibroker-agent-git/api/git.sock"' in check[3] and "GET /internal/v1/health " in check[3]
 
 
 @pytest.mark.parametrize("path", ["/run/aibroker-agent-git/worker", "/run/aibroker-agent-git/api"])

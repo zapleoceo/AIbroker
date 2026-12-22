@@ -16,6 +16,7 @@ from sqlalchemy import or_, select
 from aibroker.agent import events as ev
 from aibroker.agent.codex_cli import _empty_image_dir
 from aibroker.agent.constants import GIT_STORES_ROOT
+from aibroker.agent.db_role import database_role_problem
 from aibroker.agent.executor_profile import (
     CLAUDE_EXECUTOR_ACCOUNT,
     claude_executor_project,
@@ -88,7 +89,7 @@ def container_problem() -> str | None:
 async def refresh_isolation() -> str | None:
     """Check this container and agent-git now -> the problem, or None: then runs may be claimed."""
     try:
-        problem = await asyncio.to_thread(container_problem)
+        problem = await asyncio.to_thread(container_problem) or await database_role_problem()
         if problem is None:
             await announce_claude_worker(claude_executor_project())
     except (ExecutorRepoError, OSError, ValueError) as exc:
