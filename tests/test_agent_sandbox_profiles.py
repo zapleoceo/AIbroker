@@ -164,6 +164,13 @@ def test_apparmor_additions_are_the_expected_bwrap_set():
     assert "apparmor_parser -r" in prof and "UNVERIFIED" in prof
 
 
+def test_apparmor_writable_remount_is_only_for_one_executor_project_directory():
+    prof = _rules((INFRA / "apparmor-codex").read_text(encoding="utf-8"))
+    writable = [r.strip() for r in prof if "remount" in r and "(rw" in r]
+    assert writable == ["mount options=(rw, nosuid, nodev, remount, bind, silent, relatime) -> "
+                        "/newroot/var/lib/aibroker/executor-workspaces/*/,"]
+
+
 # --- compose wiring -------------------------------------------------------------------------------------------
 
 
