@@ -93,7 +93,9 @@ or wrong key: 401. Scope missing: 403. Management not configured: 503.
 | `PUT /management/models/providers/{name}` | `{"base_url": "...", "key_id": 1}` | 200: the provider view |
 
 - **`ModelIn`**: `provider` (required); `model` (3 to 160 characters, the name as the provider
-  writes it; the routing prefix is added); optional `price` (`input_usd_per_mtok`,
+  writes it; the routing prefix is added. If the provider's own model name starts with the same
+  prefix (for example Groq's `groq/compound`), send the full routing id `groq/groq/compound`,
+  because one leading prefix is removed.); optional `price` (`input_usd_per_mtok`,
   `output_usd_per_mtok`, `cache_read_usd_per_mtok`, each 0 to 100000); `abilities` (`text` true by
   default, `vision`, `tools`, `embeddings`, `context_tokens`; vision needs text, and text or
   embeddings must be ticked); `note` (max 500). Unknown fields are refused.
