@@ -1368,8 +1368,8 @@ A store made for a different URL is refused (`workspace_sync_failed`), not repla
   cannot be proven published is kept and named in the log: an operator pushes or deletes it. If the remote cannot
   be asked, everything is kept.
 - The files of a run that failed before its publish are not in any branch. They stay in the workspace until the
-  next run of the project replaces them, also after `workspace_too_large`. The edits of a Claude run that finished are set
-  aside instead (see "Edits of a run that was not published"). If such files leave too little free space
+  next run of the project replaces them, also after `workspace_too_large`. The edits of a Claude run that finished without a
+  commit are set aside instead: `mark_unsaved` (called by `note_finished_run` when the CLI completes on a held agent-git workspace) leaves a mark beside the store, `drop_unsaved_mark` (called by `publish_run_workspace` once agent-git has the commit, or when there is nothing to commit) removes it, and the next sync moves a still-marked workspace aside (see "Edits of a run that was not published"). If such files leave too little free space
   for the next run, it is refused too: an operator looks at the directory and removes it.
 
 **Quota wait.** A run parked for quota keeps its workspace: no other run can take the project meanwhile, and the
