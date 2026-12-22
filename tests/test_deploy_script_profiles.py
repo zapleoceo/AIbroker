@@ -430,7 +430,7 @@ def test_an_applied_migration_lets_the_deploy_through(tmp_path):
     assert proc.returncode == 0, proc.stdout + proc.stderr
     assert server.head() == target
     asked = [ln for ln in server.log.read_text().splitlines() if "psql" in ln]
-    assert len(asked) == 5 and not any(re.search(r"\b(ALTER|CREATE|INSERT)\b", ln) for ln in asked)
+    assert len(asked) == 6 and not any(re.search(r"\b(ALTER|CREATE|INSERT)\b", ln) for ln in asked)
     index = next(ln for ln in asked if INDEX in ln)       # not just any index of that name
     assert "t.relname = 'agent_runs'" in index and "indisvalid AND i.indisunique" in index
 
