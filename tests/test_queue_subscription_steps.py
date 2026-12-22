@@ -148,8 +148,18 @@ def test_sniffer_named_subscription_grant_is_exact(monkeypatch, override):
         PID, "chat:sales", _sniffer_request(**override), MODELS)
 
 
-async def test_the_first_subscription_step_runs_within_its_own_budget(subscriptions):
+async def test_the_first_subscription_step_runs_within_its_own_budget(subscriptions, monkeypatch):
     row, project = await _job(990951)
+    # deadline_s counts from created_at, which the DB truncates to whole seconds: freeze both ends
+    frozen = datetime(2026, 12, 19, 13, 0)
+
+    class _Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return frozen.replace(tzinfo=tz)
+
+    monkeypatch.setattr(subscription_primary, "datetime", _Clock)
+    row.created_at = frozen
     assert await subscription_primary.hand_off(row, project, dict(REQ), models=MODELS, budgets=BUDGETS)
     async with get_session() as s:
         job = await s.get(DeepJobRow, 990951)
