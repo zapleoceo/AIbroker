@@ -1397,7 +1397,7 @@ Obsolete `SIGNUP_*` variables (settings of the removed public registration) may 
 | `AGENT_EXECUTOR_SLOTS` | api (default `1`, range 0-16, `0` = profile off): the profile's own concurrent-run budget, separate from ephemeral runs |
 | `AGENT_EXECUTOR_GIT_TIMEOUT_S` | agent workers (default 300, range 10-1800): timeout of each git call in the workspace sync and in the publish push (`workspace.published`) |
 | `AGENT_EXECUTOR_ALLOW_FILE_REMOTES` | api and agent workers (bool, default `false`): accepts `file://` remotes in `AGENT_EXECUTOR_REPOS`; `true` only in tests, production keeps `false` |
-| `AGENT_EXECUTOR_CREDENTIALS_HOST_DIR` | compose host path (default `./secrets/agent-executor`), bind-mounted read-only at `/run/secrets/aibroker-executor` in `agent-worker-codex` (the agent-executor credentials dir): holds the per-repo deploy-key files `<credential>` (0400, owned by uid 10001, one write key per repo; used by the sync and by the publish push) plus a pinned `known_hosts`. Never committed, never an env value. Set on the server only; the repo keeps no keys |
+| `AGENT_EXECUTOR_CREDENTIALS_HOST_DIR` | compose host path (default `/var/www/aibroker-secrets/agent-executor`), bind-mounted read-only at `/run/secrets/aibroker-executor` in `agent-worker-codex` (the agent-executor credentials dir): holds the per-repo deploy-key files `<credential>` (0400, owned by uid 10001, one write key per repo; used by the sync and by the publish push) plus a pinned `known_hosts`. Never committed, never an env value. Set on the server only; the repo keeps no keys |
 
 ### GitHub Actions secrets (`zapleoceo/AIbroker`)
 

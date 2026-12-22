@@ -14,7 +14,7 @@ from aibroker.agent.executor_profile import (
     executor_profile_config,
     project_workspace_path,
 )
-from aibroker.agent.executor_publish import publish_project_changes
+from aibroker.agent.executor_publish import publish_project_changes, repo_config
 from aibroker.agent.executor_repo import ExecutorRepoError, sync_project_repo
 from aibroker.agent.workspace import cleanup_workspace, create_workspace
 
@@ -30,6 +30,7 @@ class RunWorkspace:
     path: str
     project_key: str | None = None
     held: bool = False
+    synced_config: bytes | None = None
 
     @property
     def ephemeral(self) -> bool:
@@ -74,6 +75,7 @@ async def prepare_run_workspace(ws: RunWorkspace, cfg: ExecutorProfileConfig | N
     except ExecutorRepoError as exc:
         log.warning("executor workspace sync failed for %s: %s", ws.project_key, exc)
         return ev.RunFailed(error_class="workspace_sync_failed", message=str(exc)[:300])
+    ws.synced_config = repo_config(Path(ws.path))
     return ev.WorkspaceReady(project_key=repo.project_key, head_sha=synced.head_sha,
                              branch=synced.branch, fresh_clone=synced.fresh_clone)
 
@@ -91,7 +93,8 @@ async def publish_run_workspace(ws: RunWorkspace, ready: ev.WorkspaceReady, run_
                                      error_class="workspace_not_allowed")
     try:
         pushed = await publish_project_changes(Path(ws.path), repo, cfg.credentials_dir,
-                                               cfg.git_timeout_s, run_id=run_id, message=message)
+                                               cfg.git_timeout_s, run_id=run_id, message=message,
+                                               synced_config=ws.synced_config)
     except ExecutorRepoError as exc:
         log.warning("executor publish failed for %s: %s", ws.project_key, exc)
         return ev.WorkspacePublished(project_key=ready.project_key, base_sha=ready.head_sha,

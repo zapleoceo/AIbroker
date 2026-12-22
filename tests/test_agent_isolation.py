@@ -145,7 +145,10 @@ def test_codex_container_claims_only_codex_and_never_mounts_a_claude_volume():
     assert "agent_claude_auth" not in svc and "claude-state" not in svc.replace(
         "never the Claude state dir", "")
     vols = re.findall(r"^\s+- (agent_\w+):", svc, re.M)
-    assert vols == ["agent_codex_auth", "agent_codex_rpc"]       # auth and private RPC only
+    # auth, private RPC and the agent-executor workspaces; the deploy keys are a read-only host mount
+    assert vols == ["agent_codex_auth", "agent_codex_rpc", "agent_codex_executor"]
+    assert re.search(r"^\s+- \$\{AGENT_EXECUTOR_CREDENTIALS_HOST_DIR:-[^}]+\}:/run/secrets/aibroker-executor:ro$",
+                     svc, re.M)
     home = re.search(r"^\s+HOME: (\S+)", svc, re.M).group(1)
     assert "claude" not in home and "codex-state" not in home    # HOME is neither auth dir
     assert re.search(r'^\s+CLAUDE_CONFIG_DIR: ""', svc, re.M)    # the image default is blanked
@@ -256,6 +259,20 @@ def test_the_profile_hides_other_runs_and_opens_only_its_own_workspace():
     _default, profile = permission_overrides("/home/app/codex-state", "/srv/ws/run-42")
     assert '"/srv/ws"="deny"' in profile
     assert '"/srv/ws/run-42"="write"' in profile
+
+
+def test_the_profile_hides_executor_keys_and_repos_from_every_run(monkeypatch):
+    s = get_settings()
+    monkeypatch.setattr(s, "AGENT_EXECUTOR_CREDENTIALS_DIR", "/run/keys")
+    monkeypatch.setattr(s, "AGENT_EXECUTOR_WORKSPACE_ROOT", "/srv/exec")
+    monkeypatch.setattr("aibroker.agent.codex_cli.os.path.isdir", lambda d: True)
+    _default, ephemeral = permission_overrides("/home/app/codex-state", "/srv/ws/run-1")
+    assert '"/run/keys"="deny"' in ephemeral and '"/srv/exec"="deny"' in ephemeral
+    _default, own = permission_overrides("/home/app/codex-state", "/srv/exec/vera")
+    assert own.count('"/srv/exec"=') == 1                         # a repeated TOML key is an error
+    assert '"/run/keys"="deny"' in own and '"/srv/exec/vera"="write"' in own
+    monkeypatch.setattr("aibroker.agent.codex_cli.os.path.isdir", lambda d: False)
+    assert "/run/keys" not in permission_overrides("/home/app/codex-state", "/srv/ws/run-1")[1]
 
 
 @pytest.mark.parametrize("bad", [None, "", "run-1", "/run-1", '/srv/ws/a"b', "/srv/ws/a b"])

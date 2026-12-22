@@ -34,10 +34,23 @@ def commit_message(message: object, run_id: int) -> str:
     return text or f"office: agent-executor run {run_id}"
 
 
+def repo_config(workspace: Path) -> bytes | None:
+    """`.git/config` as the sync left it; None when it cannot be read."""
+    try:
+        return (workspace / ".git" / "config").read_bytes()
+    except OSError:
+        return None
+
+
 async def publish_project_changes(workspace: Path, repo: ExecutorRepo, credentials_dir: str,
-                                  timeout_s: float, *, run_id: int,
-                                  message: object = None) -> PublishedBranch | None:
-    """None when the run left the tree unchanged; raises ExecutorRepoError (exit code only)."""
+                                  timeout_s: float, *, run_id: int, message: object = None,
+                                  synced_config: bytes | None = None) -> PublishedBranch | None:
+    """None when the run left the tree unchanged; raises ExecutorRepoError (exit code only).
+
+    The worker's git runs outside the agent's sandbox and holds the deploy key, so a `.git/config`
+    that differs from the synced one (filters, a changed remote) refuses the publish."""
+    if synced_config is None or repo_config(workspace) != synced_config:
+        raise ExecutorRepoError("the run changed the repo's git config")
     env = _git_env(ssh_env(credentials_dir, repo))
     status = await _git(["status", "--porcelain", "--untracked-files=all"], workspace, env,
                         timeout_s)
@@ -51,7 +64,7 @@ async def publish_project_changes(workspace: Path, repo: ExecutorRepo, credentia
     await _git(["-c", f"user.name={AUTHOR_NAME}", "-c", f"user.email={AUTHOR_EMAIL}",
                 "commit", "--no-verify", "--no-gpg-sign", "-m", commit_message(message, run_id)],
                workspace, env, timeout_s)
-    await _git(["push", "--no-verify", "origin", f"HEAD:refs/heads/{branch}"], workspace, env,
+    await _git(["push", "--no-verify", repo.url, f"HEAD:refs/heads/{branch}"], workspace, env,
                timeout_s)
     head = await _git(["rev-parse", "HEAD"], workspace, env, timeout_s)
     return PublishedBranch(branch=branch, head_sha=head, files=len(status.splitlines()))

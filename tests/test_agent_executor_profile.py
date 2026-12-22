@@ -28,6 +28,7 @@ from aibroker.agent.executor_profile import (
     parse_tools,
     project_workspace_path,
 )
+from aibroker.agent.executor_publish import publish_project_changes, repo_config
 from aibroker.agent.executor_repo import ExecutorRepoError, ssh_env, sync_project_repo
 from aibroker.agent.fake import FakeAgentCLI
 from aibroker.agent.registry import clear_adapters, register_adapter
@@ -304,6 +305,20 @@ async def test_completed_run_pushes_its_edits_as_a_new_branch_only(profile, cfg,
     assert _git(work, "show", f"origin/{branch}:notes.txt") == "hi"
     assert _git(work, "log", "-1", "--format=%s", f"origin/{branch}") == "office: add notes"
     assert _git(work, "rev-parse", "origin/master") == master
+
+
+@needs_git
+async def test_a_changed_git_config_refuses_the_publish(tmp_path, upstream):
+    url, work = upstream
+    repo, ws = ExecutorRepo("vera3", url), tmp_path / "exec" / "vera3"
+    await sync_project_repo(ws, repo, str(tmp_path), 60)
+    synced = repo_config(ws)
+    (ws / "notes.txt").write_text("hi")
+    _git(ws, "config", "filter.x.clean", "touch owned")
+    with pytest.raises(ExecutorRepoError, match="git config"):
+        await publish_project_changes(ws, repo, str(tmp_path), 60, run_id=1, synced_config=synced)
+    _git(work, "fetch", "origin")
+    assert "office/" not in _git(work, "branch", "-r")
 
 
 @needs_git

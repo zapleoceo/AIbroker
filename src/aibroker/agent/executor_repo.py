@@ -66,14 +66,17 @@ def ssh_env(credentials_dir: str, repo: ExecutorRepo) -> dict[str, str]:
 def _git_env(extra: dict[str, str]) -> dict[str, str]:
     env = {k: os.environ[k] for k in ("PATH", "SYSTEMROOT", "HOME", "TMPDIR", "TEMP")
            if k in os.environ}
+    # HOME is writable by the agent's sandbox, so no global config may reach the worker's git
     env.update({"GIT_TERMINAL_PROMPT": "0", "GIT_CONFIG_NOSYSTEM": "1", "GIT_ASKPASS": "",
+                "GIT_CONFIG_GLOBAL": os.devnull,
                 "GCM_INTERACTIVE": "never", **extra})
     return env
 
 
 async def _git(args: list[str], cwd: Path, env: dict[str, str], timeout_s: float) -> str:
     proc = await asyncio.create_subprocess_exec(
-        "git", *args, cwd=str(cwd), env=env,
+        "git", "-c", f"core.hooksPath={os.devnull}", "-c", "core.fsmonitor=false", *args,
+        cwd=str(cwd), env=env,
         stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
     try:
         out, _err = await asyncio.wait_for(proc.communicate(), timeout_s)

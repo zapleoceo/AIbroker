@@ -1334,6 +1334,9 @@ with the repo's deploy key (same key as the sync). Author "Vera Office executor
 Rules: no force push, the default branch is never pushed (a run branch equal to it is refused),
 the agent CLI has no git access, and the worker does the push. Review and merge stay with the
 caller (Office opens the pull request).
+The worker's git runs outside the agent's sandbox and holds the deploy key. It therefore ignores
+global config (`GIT_CONFIG_GLOBAL`), hooks and fsmonitor, pushes to the configured URL rather than
+to `origin`, and refuses to publish when `.git/config` differs from the synced one (`repo_config`).
 - No edits (`git status` empty): no branch; `branch` and `head_sha` null, `files` 0.
 - Edits pushed: `branch`, `head_sha` and `files` (changed paths) set.
 - Failure: the run outcome stays `completed`. `error_class` is `workspace_publish_failed` (git
@@ -1356,6 +1359,9 @@ repository by the owner or coordinator: one key per repo, never shared between r
 private part lives only in that worker's own volume (one volume per worker x project). A URL
 outside the two forms above, or a bad key, branch or credential name, turns the profile off at
 load (logged as an error). Git failures expose only the exit code.
+Every Codex run in the container, ephemeral ones included, is denied reads of the credentials
+directory and of the executor workspaces (`executor_private_dirs` in the read-deny profile); an
+executor run gets only its own project directory back.
 `AGENT_EXECUTOR_GIT_TIMEOUT_S` bounds each git call. The same key is used by the sync and by the
 publish push; the worker image (`infra/agent-worker/Dockerfile`) installs `git` and `openssh-client` for both.
 

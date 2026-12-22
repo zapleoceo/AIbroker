@@ -34,6 +34,7 @@ from aibroker.agent.events import FileRef, SessionAssigned
 from aibroker.agent.images import export_generated_pngs, snapshot_generated_paths
 from aibroker.agent.parsers import CodexParser, parse_codex_login_status, sandbox_failure
 from aibroker.agent.real_cli import Probe, SubprocessCLI
+from aibroker.config import get_settings
 
 CODEX_ENV_KEYS = ("PATH", "HOME", "CODEX_HOME", "LANG", "TMPDIR")
 UUID_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\Z")
@@ -54,6 +55,14 @@ _ABS_PATH = re.compile(r"^/[A-Za-z0-9_./-]+\Z")
 _WORKSPACE_PATH = re.compile(r"^(?:[A-Za-z]:)?/[A-Za-z0-9_./-]+\Z")   # a drive only on a dev box
 
 
+def executor_private_dirs() -> list[str]:
+    """Deploy keys and persistent repos of the agent-executor profile, where this container has them.
+    Only existing directories: the sandbox cannot mask a missing path on a read-only root."""
+    s = get_settings()
+    return [d.rstrip("/") for d in (s.AGENT_EXECUTOR_CREDENTIALS_DIR, s.AGENT_EXECUTOR_WORKSPACE_ROOT)
+            if _ABS_PATH.match(d) and os.path.isdir(d)]
+
+
 def permission_overrides(codex_home: str | None, workspace: str | None) -> list[str]:
     """`-c` values for the READ-isolation profile (Codex permission profiles, 0.162.1): the profile
     extends `:workspace` (writes only in the workspace) and DENIES reads+writes of CODEX_HOME (the
@@ -64,6 +73,7 @@ def permission_overrides(codex_home: str | None, workspace: str | None) -> list[
 
     Runs share one worker and their directories are siblings under the workspace root, so the root
     is denied too and only the run's own `workspace` is opened again (the most specific path wins).
+    `executor_private_dirs` are denied to EVERY run: a write deploy key must not reach a prompt.
     ValueError for an unusable CODEX_HOME or workspace."""
     if not codex_home or not _ABS_PATH.match(codex_home) or ".." in codex_home.split("/"):
         raise ValueError("CODEX_HOME must be an absolute plain path to build the read-deny profile")
@@ -72,8 +82,9 @@ def permission_overrides(codex_home: str | None, workspace: str | None) -> list[
     if (not _WORKSPACE_PATH.match(own) or ".." in own.split("/")
             or not root or root.endswith(":")):
         raise ValueError("workspace must be an absolute plain path below a workspace root")
-    deny = (f'{{"{codex_home.rstrip("/")}"="deny","/proc"="deny",'
-            f'"{root}"="deny","{own}"="write"}}')
+    rules = dict.fromkeys([codex_home.rstrip("/"), "/proc", *executor_private_dirs(), root], "deny")
+    rules[own] = "write"
+    deny = "{" + ",".join(f'"{path}"="{access}"' for path, access in rules.items()) + "}"
     return [f'default_permissions="{PERMISSION_PROFILE}"',
             f'permissions={{{PERMISSION_PROFILE}={{extends=":workspace",filesystem={deny}}}}}']
 _LOGIN_OVERRIDES = ('forced_login_method="chatgpt"', 'cli_auth_credentials_store="file"')
