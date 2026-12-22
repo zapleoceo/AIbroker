@@ -1409,10 +1409,10 @@ worker's git, reach the key, or change the next run's files.
 - Refused the same way (`refused_change`), in every directory, because these files run or
   configure programs on the machine of whoever checks the branch out: anything in `.claude/`, `.codex/`, `.cursor/`,
   `.devcontainer/`, `.gemini/`, `.githooks/`, `.husky/`, `.idea/`, `.mise/`, `.config/mise/`, `.vscode/`, `.windsurf/`,
-  `.yarn/`, `.zed/`, and the files `.devcontainer.json`, `.envrc`, `.mcp.json`, `.npmrc`, `.yarnrc`, `.yarnrc.yml`,
+  `.yarn/`, `.zed/`, `.agents/`, `.clinerules` (file or directory), `.continue/`, `.kiro/`, `.opencode/`, `.roo/`, and the files `.devcontainer.json`, `.envrc`, `.mcp.json`, `.npmrc`, `.yarnrc`, `.yarnrc.yml`,
   `.tool-versions`, `.pre-commit-config.yaml` and `.yml`, `lefthook` and `lefthook-local` in every format (also with a leading dot),
   `mise.toml` and its variants, `*.code-workspace`, `.cursorrules`, `.windsurfrules`, `.exrc`, `.vimrc`, `.nvimrc`,
-  `.nvim.lua`. A person makes such a change. It is not a complete
+  `.nvim.lua`, `opencode.json` and `.jsonc`, `.aider.conf.yml` and `.yaml`, `.pnpmfile.cjs`, `.mjs` and `.js`, `bunfig.toml`. A person makes such a change. It is not a complete
   list: `package.json` scripts, a `Makefile` or a test can run code too, so read the pull request before
   running the branch.
 - Refused too: the instructions of coding agents at any level (`REFUSED_AGENT_NOTES`: `CLAUDE.md`, `CLAUDE.local.md`,

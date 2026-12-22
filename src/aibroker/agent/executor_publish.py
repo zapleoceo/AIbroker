@@ -50,12 +50,14 @@ REFUSED_TOP_DIR = ".github"      # workflows run with the repository's own secre
 # Read by an agent CLI, an editor, a shell or a git hook on the machine of whoever checks the branch out,
 # before anybody reviewed it: refused in every directory.
 REFUSED_DIRS = frozenset({
-    ".claude", ".codex", ".cursor", ".devcontainer", ".gemini", ".githooks", ".husky", ".idea", ".mise",
-    ".vscode", ".windsurf", ".yarn", ".zed"})
+    ".agents", ".claude", ".clinerules", ".codex", ".continue", ".cursor", ".devcontainer", ".gemini",
+    ".githooks", ".husky", ".idea", ".kiro", ".mise", ".opencode", ".roo", ".vscode", ".windsurf", ".yarn",
+    ".zed"})
 REFUSED_FILES = re.compile(
     r"\.devcontainer\.json|\.envrc|\.mcp\.json|\.npmrc|\.yarnrc(\.yml)?|\.tool-versions"
     r"|\.pre-commit-config\.ya?ml|\.?lefthook(-local)?\.(ya?ml|toml|jsonc?)|\.?mise(\..+)?\.toml"
-    r"|.*\.code-workspace|\.cursorrules|\.windsurfrules|[._]exrc|[._]vimrc|\.nvimrc|\.nvim\.lua", re.DOTALL)
+    r"|.*\.code-workspace|\.cursorrules|\.windsurfrules|[._]exrc|[._]vimrc|\.nvimrc|\.nvim\.lua"
+    r"|opencode\.jsonc?|\.aider\.conf\.ya?ml|\.pnpmfile\.[cm]?js|bunfig\.toml", re.DOTALL)
 REFUSED_MISE = re.compile(r"(^|/)(\.config/mise(/|$)|mise/(config[^/]*\.toml$|conf\.d(/|$)))")
 # Instructions the next agent in the checkout follows. The owner may relax this (docs/agent-runs.md).
 REFUSED_AGENT_NOTES = frozenset({"agents.md", "agents.override.md", "claude.md", "claude.local.md", "gemini.md"})

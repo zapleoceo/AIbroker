@@ -421,6 +421,9 @@ async def test_changes_that_run_elsewhere_refuse_the_whole_publish(profile, cfg,
     ".mise.local.toml", "mise.dev.toml", ".mise/config.toml", ".config/mise/config.toml", "mise/config.toml",
     "mise/conf.d/x.toml", ".tool-versions", ".idea/workspace.xml", "x.code-workspace", ".zed/tasks.json",
     ".gemini/settings.json", ".windsurf/hooks.json", ".exrc", ".nvim.lua", ".cursorrules",
+    ".agents/skills/x/SKILL.md", "sub/.Agents/x", ".opencode/plugin/x.ts", "opencode.json", "web/opencode.jsonc",
+    ".clinerules", ".clinerules/x.md", ".roo/mcp.json", ".kiro/hooks/x", ".continue/config.yaml",
+    ".aider.conf.yml", ".pnpmfile.cjs", "web/.pnpmfile.mjs", "bunfig.toml",
     # instructions of coding agents
     "CLAUDE.md", "docs/claude.md", "AGENTS.md", "a/b/Agents.md", "CLAUDE.local.md", "AGENTS.override.md"])
 def test_a_refused_path_is_refused_in_every_spelling(path):
@@ -430,7 +433,8 @@ def test_a_refused_path_is_refused_in_every_spelling(path):
 @pytest.mark.parametrize("path", [
     "src/app.py", "README.md", "docs/agents.txt", "docs/about-claude.md", "notes~.txt", "a ~b/c", "src/mise.py",
     "mise/plan.md", ".gitignore", ".gitattributes", "github/x.yml", "sub/.github/x.yml", "package.json",
-    "idea/x.md", "src/code-workspace.ts", "lefthook.md"])
+    "idea/x.md", "src/code-workspace.ts", "lefthook.md",
+    "src/agents/run.py", "docs/opencode.md", "src/bunfig.py", "continue/x.md"])
 def test_an_ordinary_path_is_published(path):
     assert refused_change(path) is None
 
