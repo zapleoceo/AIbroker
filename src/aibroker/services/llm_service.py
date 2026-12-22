@@ -39,9 +39,9 @@ from aibroker.providers.decisions import (
     estimate_tokens,
 )
 from aibroker.providers.media_inputs import media_kinds
+from aibroker.providers.model_table import key_slot
 from aibroker.providers.observations import learned_ceilings
 from aibroker.providers.peak_pricing import peak_multiplier
-from aibroker.providers.model_table import key_slot
 from aibroker.providers.prompt_cache import cache_key_for
 
 # Re-exported: tests and services/__init__ import classify_provider_error from here.

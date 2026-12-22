@@ -21,7 +21,13 @@ from aibroker.db.models import AgentLoginStatusRow, ApiKeyRow, AuditLogRow, Usag
 from aibroker.main import app
 from aibroker.providers import catalog, cost, model_table
 from aibroker.providers.adapters import adapter_for
-from aibroker.providers.registry import REGISTRY, exceeds_context, model_for, model_spec, refuses_tools
+from aibroker.providers.registry import (
+    REGISTRY,
+    exceeds_context,
+    model_for,
+    model_spec,
+    refuses_tools,
+)
 from aibroker.providers.subscriptions import (
     configured_catalog,
     subscription_model,
