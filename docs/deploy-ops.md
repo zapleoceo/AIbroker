@@ -344,7 +344,7 @@ the real spend of the current UTC month from `usage_log` (`created_at` is naive 
 capped key keeps its month-to-date spend. Keys without a monthly cap keep a NULL stamp and
 read as 0. `infra/sql/init.sql` mirrors the DDL of 019 only (the backfill is data, not schema).
 
-Migration 036 (`036_agent_runs_executor_project.sql`) adds the nullable `agent_runs.executor_project_key VARCHAR(63)` and the partial unique index `ux_agent_runs_executor_project` (`WHERE executor_project_key IS NOT NULL AND outcome IS NULL`) that lets the database allow only one unfinished agent-executor run per project. The ORM selects every `agent_runs` column, so it MUST be applied BEFORE this code is deployed. Run it with `psql -v ON_ERROR_STOP=1 -f` and NOT inside a transaction (`psql -1`): the index is built `CONCURRENTLY`, which cannot run in a transaction. Post-check that the index is valid (`indisvalid = t`); if a failed build left it invalid, `DROP INDEX CONCURRENTLY IF EXISTS ux_agent_runs_executor_project;` and re-run. The column add is metadata-only, and all existing rows are NULL, so the index build is tiny. `infra/sql/init.sql` mirrors it. The deploy script stops with exit 16 while the column or the valid index is missing (see [schema gate](#schema-gate)). Migration 036 is independent of migration 035 of PR #214 (`035_deep_jobs_worker_deaths.sql`, a different table) and applies on top of it.
+Migration 036 (`036_agent_runs_executor_project.sql`) adds the nullable `agent_runs.executor_project_key VARCHAR(63)` and the partial unique index `ux_agent_runs_executor_project` (`WHERE executor_project_key IS NOT NULL AND outcome IS NULL`) that lets the database allow only one unfinished agent-executor run per project. The ORM selects every `agent_runs` column, so it MUST be applied BEFORE this code is deployed. Run it with `psql -v ON_ERROR_STOP=1 -f` and NOT inside a transaction (`psql -1`): the index is built `CONCURRENTLY`, which cannot run in a transaction. Post-check that the index is valid (`indisvalid = t`); if a failed build left it invalid, `DROP INDEX CONCURRENTLY IF EXISTS ux_agent_runs_executor_project;` and re-run. The column add is metadata-only, and all existing rows are NULL, so the index build is tiny. `infra/sql/init.sql` mirrors it. Once `infra/install-deploy.sh` has installed the script that brings the gate, a deploy stops with exit 16 while the column or the valid index is missing (see [schema gate](#schema-gate)). Until then the server runs the old script, which checks nothing: the first release of this code depends on the operator alone. Migration 036 is independent of migration 035 of PR #214 (`035_deep_jobs_worker_deaths.sql`, a different table) and applies on top of it.
 
 Migration 018 (agent session leases) adds `agent_session_leases`. Apply it BEFORE deploying
 code that takes session leases (the agent worker lane); the agent worker itself connects only
@@ -838,7 +838,7 @@ Exit codes (existing 11 and 12 are unchanged):
 | 13 | commit is not on `origin/master` |
 | 14 | server HEAD is not contained in the requested commit (refuses to go backwards) |
 | 15 | another deploy still holds the lock after 300 s |
-| 16 | schema gate: a required column or index is missing, or the database did not answer |
+| 16 | schema gate (only once `install-deploy.sh` installed it): a required column or index is missing or invalid, or the database did not answer |
 
 Out-of-order deploys, and manual re-runs of an old workflow run, cannot roll the
 server back: they fail red and the `notify-failure` alert fires. Re-deploying the
@@ -873,8 +873,9 @@ the deployed commit contains that HEAD. Do not leave hand-made commits in the ch
 without, each with its migration. The script reads the file from the commit it is about to deploy and
 asks the database BEFORE `git reset`, the build and any `up`. A missing entry, an INVALID index, an
 unreadable line or a database error ends the deploy with exit 16: the checkout and all containers
-stay as they were. It prints the command that applies the migration and never runs it. After the
-operator applied it, re-run the failed deploy job. A commit without the file is not checked; a git
+stay as they were. It prints the command that applies the migration and never runs it. For an INVALID
+index it first prints the `DROP INDEX CONCURRENTLY` for it, because `IF NOT EXISTS` in the migration
+skips an index that exists. After the operator applied it, re-run the failed deploy job. A commit without the file is not checked; a git
 error while looking for it ends the deploy with exit 16 too. Add a
 line to the file with every migration that must land before its code. The list starts at migration 035
 and is not a complete schema; its header says what is left out.

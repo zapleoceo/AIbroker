@@ -80,6 +80,7 @@ if [ -n "$SCHEMA_ENTRY" ]; then
         exit 16
     }
     MISSING=""
+    INVALID=""
     NO_TABLE=""
     while read -r kind name migration; do
         case "$kind" in ""|\#*) continue ;; esac
@@ -101,6 +102,11 @@ if [ -n "$SCHEMA_ENTRY" ]; then
             MISSING="$MISSING $migration"
             ask_db "SELECT to_regclass('public.${name%%.*}') IS NOT NULL"
             if [ "$FOUND" != "t" ]; then NO_TABLE="$NO_TABLE ${name%%.*}"; fi
+            if [ "$kind" != column ]; then
+                # a failed CONCURRENTLY build leaves an index that IF NOT EXISTS in the migration skips
+                ask_db "SELECT EXISTS (SELECT 1 FROM pg_index WHERE NOT indisvalid AND indexrelid = to_regclass('${name#*.}'))"
+                if [ "$FOUND" = "t" ]; then INVALID="$INVALID ${name#*.}"; fi
+            fi
         fi
     done <<< "$REQUIRED"
     if [ -n "$NO_TABLE" ]; then
@@ -111,6 +117,12 @@ if [ -n "$SCHEMA_ENTRY" ]; then
     fi
     if [ -n "$MISSING" ]; then
         echo "Nothing was changed. Read the migration's header, apply it on the server, then re-run the deploy:"
+        if [ -n "$INVALID" ]; then
+            echo "An index is INVALID and the migration would skip it. If no index build is running, drop it first:"
+            for index in $INVALID; do
+                echo "  docker exec aibroker-postgres psql -v ON_ERROR_STOP=1 -U aibroker aibroker -c 'DROP INDEX CONCURRENTLY IF EXISTS $index;'"
+            done
+        fi
         for migration in $(printf '%s\n' $MISSING | sort -u); do
             echo "  git -C $REMOTE_DIR show $TARGET:infra/sql/migrations/$migration | docker exec -i aibroker-postgres psql -v ON_ERROR_STOP=1 -U aibroker aibroker"
         done

@@ -1144,7 +1144,7 @@ async def test_pruning_without_the_remote_keeps_everything(tmp_path, upstream):
 @needs_git
 @pytest.mark.parametrize("state, kept", [
     ("published", False), ("unpublished", True), ("bad-ref", True), ("empty-packed-refs", True),
-    ("no-heads", True), ("packed", False)])
+    ("no-heads", True), ("no-run-refs", True), ("packed", False)])
 async def test_a_damaged_store_goes_only_when_the_remote_has_its_branches(tmp_path, upstream, state, kept):
     repo, ws, base = await _synced(tmp_path, upstream[0])
     store = project_git_dir(ws)
@@ -1161,7 +1161,10 @@ async def test_a_damaged_store_goes_only_when_the_remote_has_its_branches(tmp_pa
         (aside / "packed-refs").write_text("")
     elif state == "no-heads":
         shutil.rmtree(aside / "refs")
-    assert (run_refs_in_files(aside) is None) is (state in ("bad-ref", "empty-packed-refs", "no-heads"))
+    elif state == "no-run-refs":                     # nothing says that a run branch was ever there
+        shutil.rmtree(aside / "refs/heads/office")
+    unknown = ("bad-ref", "empty-packed-refs", "no-heads", "no-run-refs")
+    assert (run_refs_in_files(aside) is None) is (state in unknown)
     await prune_project_store(ws, repo, str(tmp_path), 60)
     assert aside.exists() is kept
 

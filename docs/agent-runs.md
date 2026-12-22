@@ -1361,7 +1361,7 @@ A store made for a different URL is refused (`workspace_sync_failed`), not repla
   can still write more than the limit, so this is a guard, not a quota.
 - After each sync `prune_project_store` (`agent/executor_prune.py`) deletes run branches from the store when
   the remote has the same commit or the default branch contains it, and damaged stores when the remote has
-  every run branch they name (`run_refs_in_files`). A successful publish drops its branch from the store at once. What
+  every run branch they name (`run_refs_in_files`; one that names none is kept). A successful publish drops its branch from the store at once. What
   cannot be proven published is kept and named in the log: an operator pushes or deletes it. If the remote cannot
   be asked, everything is kept.
 - The files of a run that failed before its publish are not in any branch. They stay in the workspace until the
