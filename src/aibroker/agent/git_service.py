@@ -2,8 +2,9 @@
 it is switched). `python -m aibroker.agent.git_service`; see docs/agent-runs.md, "Claude executor".
 
 It has no model login and takes no prompt. A process of an agent container may reach its socket, so a
-call only names a run. Project, repo, base commit and message come from the database, whose URL the CLI
-does not get; a push needs the workspace.publishing event of the worker and pushes the commit it names."""
+call only names a run. Project, repo and message come from the database, whose URL the CLI does not get;
+the base commit is the one agent-git synced and noted itself. A push needs the workspace.publishing event
+of the worker and pushes the commit it names."""
 from __future__ import annotations
 
 import asyncio
@@ -51,6 +52,8 @@ from aibroker.agent.executor_repo import (
     _in_thread,
     empty_project_trash,
     has_commit,
+    note_workspace_run,
+    noted_base,
     project_git_dir,
     ssh_env,
     sync_project_repo,
@@ -142,11 +145,16 @@ def _commit_id(value: object) -> str:
     return value
 
 
-async def _base_of(run_id: int) -> str:
-    ready = await _event(run_id, "workspace.ready")
+async def _base_of(run: _Run) -> str:
+    """The commit agent-git synced for the run, from its own note beside the store. The event must name the
+    same one: the workers' role can write events, and a false base would hide changes from the checks."""
+    ready = await _event(run.run_id, "workspace.ready")
     if ready is None:
         raise _Refused("the run has no synced workspace")
-    return _commit_id(ready["head_sha"])
+    base = _commit_id(ready["head_sha"])
+    if base != noted_base(run.staging, run.run_id):
+        raise _Refused("agent-git did not sync the run from the commit its event names")
+    return base
 
 
 async def _announced(run: _Run) -> dict[str, Any]:
@@ -185,6 +193,7 @@ async def _sync(run: _Run) -> dict[str, Any]:
     try:
         # the CLI's file tools follow links, so none in the workspace may lead out of the project
         await _in_thread(copy_project_tree, run.staging, run.shared, run.limit_bytes, leave_out, True)
+        note_workspace_run(run.staging, run.run_id, synced.head_sha)
     finally:
         await _drop_staging(run)
     await prune_project_store(run.staging, run.repo, cfg.credentials_dir, cfg.git_timeout_s)
@@ -192,14 +201,17 @@ async def _sync(run: _Run) -> dict[str, Any]:
 
 
 async def _keep(run: _Run) -> dict[str, Any]:
-    base = await _base_of(run.run_id)
+    if (await _event(run.run_id, "workspace.ready") is not None
+            and noted_base(run.staging, run.run_id) is None):
+        return {"kept": False}           # the volume of the stores was replaced meanwhile
+    base = await _base_of(run)
     return {"kept": await has_commit(project_git_dir(run.staging), base, run.cfg.git_timeout_s)}
 
 
 async def _commit(run: _Run) -> dict[str, Any]:
     """One commit per run. The worker calls it once, after the CLI ended; a second copy of the files would
     only cost disk and time, and a second commit could replace the one that is about to be pushed."""
-    base = await _base_of(run.run_id)
+    base = await _base_of(run)
     if await _event(run.run_id, "workspace.publishing") is not None:
         raise _Refused("the run already announced its push")
     if run.run_id in _COPIED or await _stored_head(run) is not None:
@@ -228,7 +240,7 @@ async def _commit(run: _Run) -> dict[str, Any]:
 
 async def _push(run: _Run) -> dict[str, Any]:
     announced = await _announced(run)
-    if announced["base_sha"] != await _base_of(run.run_id):
+    if announced["base_sha"] != await _base_of(run):
         raise _Refused("the announced push starts from another commit than the run")
     if announced["head_sha"] != await _stored_head(run):
         raise _Refused("the announced commit is not the one agent-git made for the run")
@@ -240,7 +252,9 @@ async def _push(run: _Run) -> dict[str, Any]:
 
 
 async def _confirm(run: _Run) -> dict[str, Any]:
-    return (await confirm_lost_publish(await _announced(run), run.project_id)).model_dump(mode="json")
+    result = await confirm_lost_publish(await _announced(run), run.project_id)
+    # without empty fields: during a deploy the worker may be older and refuse a field it does not know
+    return result.model_dump(mode="json", exclude_none=True)
 
 
 _RUN_CALLS: dict[str, Callable[[_Run], Awaitable[dict[str, Any]]]] = {

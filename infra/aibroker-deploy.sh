@@ -135,29 +135,67 @@ fi
 # A variable the target's compose files require (${X:?}) and the server's .env lacks would stop the first
 # `docker compose` call below, after the checkout moved. So let compose read the target's own files with
 # this .env first. `config --quiet` starts nothing and prints no values.
-echo "--- compose check ---"
-COMPOSE_ENTRY="$(git ls-tree --name-only "$TARGET" -- docker-compose.yml)" || {
-    echo "::error:: cannot look up docker-compose.yml in $TARGET; nothing was changed"
-    exit 17
+in_target() {   # $1 = file at the top of the repository. Call it plainly, not in $(...): a git error ends the deploy.
+    local entry
+    entry="$(git ls-tree --name-only "$TARGET" -- "$1")" || {
+        echo "::error:: cannot look up $1 in $TARGET; nothing was changed"
+        exit 17
+    }
+    [ -n "$entry" ]
 }
-if [ -n "$COMPOSE_ENTRY" ]; then
+only_on_server() {   # an untracked file: `git reset --hard` leaves it where it is
+    [ -f "$1" ] && ! git ls-files --error-unmatch -- "$1" >/dev/null 2>&1
+}
+echo "--- compose check ---"
+if in_target docker-compose.yml; then
     COMPOSE_NAMES=""
+    SERVER_FILE=""
     CHECK_ARGS=(--project-directory "$REMOTE_DIR")
     if [ -f .env ]; then
         COMPOSE_NAMES="$(sed -n 's/^COMPOSE_FILE=//p' .env | tail -n 1 | tr -d "\"' \r")"
         CHECK_ARGS+=(--env-file "$REMOTE_DIR/.env")
     fi
+    if [ -z "$COMPOSE_NAMES" ]; then
+        COMPOSE_NAMES=docker-compose.yml
+        # Without COMPOSE_FILE compose also loads an override file: the target's own, or one kept only on the server.
+        for name in docker-compose.override.yml docker-compose.override.yaml; do
+            if in_target "$name"; then
+                COMPOSE_NAMES="$COMPOSE_NAMES:$name"
+                break
+            elif only_on_server "$name"; then
+                SERVER_FILE="$REMOTE_DIR/$name"
+                break
+            fi
+        done
+    fi
     CHECK_DIR="$(mktemp -d)"
     trap 'rm -rf "$CHECK_DIR"' EXIT
-    for name in $(printf '%s' "${COMPOSE_NAMES:-docker-compose.yml}" | tr ':' ' '); do
+    for name in $(printf '%s' "$COMPOSE_NAMES" | tr ':' ' '); do
         name="${name#./}"
-        if [[ ! "$name" =~ ^docker-compose[a-z0-9.-]*\.yml$ ]] \
-                || ! git show "$TARGET:$name" > "$CHECK_DIR/$name"; then
-            echo "::error:: COMPOSE_FILE in .env names $name, which $TARGET does not have; nothing was changed"
+        PROBLEM=""
+        if [[ "$name" == */* ]]; then
+            PROBLEM="which is not at the top of the checkout: this check reads compose files only there"
+        elif [[ ! "$name" =~ ^docker-compose[a-z0-9.-]*\.ya?ml$ ]]; then
+            PROBLEM="but this check reads only files named docker-compose*.yml or docker-compose*.yaml"
+        elif ! in_target "$name"; then
+            if only_on_server "$name"; then
+                PROBLEM="which exists only on this server: commit it, or take it out of COMPOSE_FILE"
+            else
+                PROBLEM="which $TARGET does not have"
+            fi
+        elif ! git show "$TARGET:$name" > "$CHECK_DIR/$name"; then
+            PROBLEM="which git cannot read from $TARGET"
+        fi
+        if [ -n "$PROBLEM" ]; then
+            echo "::error:: COMPOSE_FILE in .env names $name, $PROBLEM; nothing was changed"
             exit 17
         fi
         CHECK_ARGS+=(-f "$CHECK_DIR/$name")
     done
+    if [ -n "$SERVER_FILE" ]; then
+        echo "with the server's own $SERVER_FILE"
+        CHECK_ARGS+=(-f "$SERVER_FILE")
+    fi
     docker compose "${CHECK_ARGS[@]}" --profile agent config --quiet </dev/null || {
         echo "::error:: the compose files of $TARGET do not work with this server's .env; nothing was changed"
         echo "Set the variable named above in $REMOTE_DIR/.env, then re-run the deploy."

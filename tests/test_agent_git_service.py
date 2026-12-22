@@ -30,13 +30,18 @@ from aibroker.agent import (
 from aibroker.agent.constants import AGENT_SCOPE
 from aibroker.agent.executor import ExecConfig, execute_run
 from aibroker.agent.executor_profile import executor_profile_config
-from aibroker.agent.executor_publish import ExecutorPathRefused, ExecutorPublishUnconfirmed, PublishedBranch
+from aibroker.agent.executor_publish import (
+    ExecutorPathRefused,
+    ExecutorPublishUnconfirmed,
+    PublishedBranch,
+    link_leaves_project,
+)
 from aibroker.agent.executor_repo import ExecutorRepoError
 from aibroker.agent.fake import FakeAgentCLI
 from aibroker.agent.lock import owner_key
 from aibroker.agent.registry import clear_adapters, register_adapter
 from aibroker.agent.runs import append_event, create_run, list_events
-from aibroker.agent.workspace_copy import copy_project_tree, is_claude_settings, link_leaves_project
+from aibroker.agent.workspace_copy import copy_project_tree, is_claude_settings
 from aibroker.config import get_settings
 from aibroker.db import get_session
 from aibroker.db.models import DeepJobRow, ProjectRow
@@ -218,6 +223,16 @@ async def test_a_nested_repository_is_refused(agent_git, cfg):
     assert _published(await list_events(rid))["error_class"] == "workspace_path_refused"
 
 
+async def test_the_refused_path_reaches_the_event_through_agent_git(agent_git, cfg):
+    rid = await _run()
+    register_adapter("agent:claude", lambda: FakeAgentCLI([
+        ("write", "CLAUDE~1/settings.json", "{}"), ev.RunCompleted(final_text="done")]))
+    assert await execute_run(rid, cfg) == "completed"
+    result = _published(await list_events(rid))
+    assert result["error_class"] == "workspace_path_refused" and result["branch"] is None
+    assert "CLAUDE~1/settings.json" in result["message"]
+
+
 async def test_a_run_fails_clearly_without_agent_git(agent_git, cfg, monkeypatch, tmp_path):
     monkeypatch.setattr(git_client, "GIT_WORKER_SOCKET", tmp_path / "nobody.sock")
     rid = await _run()
@@ -299,6 +314,32 @@ async def test_only_the_commit_agent_git_made_is_pushed(agent_git, tmp_path, wor
     assert "office/" not in _git(work, "branch", "-r")
     await append_event(rid, ev.WorkspacePublishing(**event))
     assert await git_client._run_call("push", rid) == {"pushed": True}
+
+
+async def test_the_base_is_the_commit_agent_git_synced(agent_git, work):
+    """The workers' role can write events: another real commit named there is refused."""
+    first = _git(work, "rev-parse", "HEAD")
+    (work / "more.txt").write_text("v2")
+    _git(work, "add", "--all")
+    _git(work, "commit", "-m", "v2")
+    _git(work, "push", "origin", "HEAD:master")
+    rid = await _run()
+    synced = await git_client.sync_run(rid)
+    assert synced.head_sha != first
+    await append_event(rid, ev.WorkspaceReady(project_key="muai", head_sha=first, branch="master",
+                                              fresh_clone=True))
+    for call in ("keep", "commit"):
+        with pytest.raises(ExecutorRepoError, match="did not sync"):
+            await git_client._run_call(call, rid)
+    await append_event(rid, ev.WorkspaceReady(project_key="muai", head_sha=synced.head_sha,
+                                              branch="master", fresh_clone=True))
+    assert await git_client.base_kept(rid)
+    note = agent_git / ".git-store" / "muai.run"                     # a file, so a restart keeps it
+    assert note.read_text() == f"{rid} {synced.head_sha}"
+    note.unlink()                                                    # the stores' volume was replaced
+    assert not await git_client.base_kept(rid)
+    with pytest.raises(ExecutorRepoError, match="did not sync"):
+        await git_client._run_call("commit", rid)
 
 
 async def test_a_run_gets_one_commit_and_only_with_free_disk(agent_git, monkeypatch, tmp_path):

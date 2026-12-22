@@ -16,7 +16,9 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 import stat
+import unicodedata
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -37,6 +39,7 @@ from aibroker.agent.executor_repo import (
     ssh_env,
 )
 from aibroker.agent.images import OUT_DIR
+from aibroker.agent.redact import redact
 
 log = logging.getLogger(__name__)
 
@@ -46,8 +49,18 @@ MESSAGE_CHARS = 200
 REFUSED_TOP_DIR = ".github"      # workflows run with the repository's own secrets and token
 # Read by an agent CLI, an editor, a shell or a git hook on the machine of whoever checks the branch out,
 # before anybody reviewed it: refused in every directory.
-REFUSED_DIRS = frozenset({".claude", ".codex", ".cursor", ".devcontainer", ".githooks", ".husky", ".vscode"})
-REFUSED_FILES = frozenset({".envrc", ".lefthook.yml", ".mcp.json", ".pre-commit-config.yaml", "lefthook.yml"})
+REFUSED_DIRS = frozenset({
+    ".claude", ".codex", ".cursor", ".devcontainer", ".gemini", ".githooks", ".husky", ".idea", ".mise",
+    ".vscode", ".windsurf", ".yarn", ".zed"})
+REFUSED_FILES = re.compile(
+    r"\.devcontainer\.json|\.envrc|\.mcp\.json|\.npmrc|\.yarnrc(\.yml)?|\.tool-versions"
+    r"|\.pre-commit-config\.ya?ml|\.?lefthook(-local)?\.(ya?ml|toml|jsonc?)|\.?mise(\..+)?\.toml"
+    r"|.*\.code-workspace|\.cursorrules|\.windsurfrules|[._]exrc|[._]vimrc|\.nvimrc|\.nvim\.lua", re.DOTALL)
+REFUSED_MISE = re.compile(r"(^|/)(\.config/mise(/|$)|mise/(config[^/]*\.toml$|conf\.d(/|$)))")
+# Instructions the next agent in the checkout follows. The owner may relax this (docs/agent-runs.md).
+REFUSED_AGENT_NOTES = frozenset({"agents.md", "agents.override.md", "claude.md", "claude.local.md", "gemini.md"})
+_SHORT_NAME = re.compile(r"~[0-9]")      # CLAUDE~1: how Windows also names .claude
+PATH_CHARS = 160                         # of a path in a refusal
 MAX_DEPTH = 100                  # directories inside each other; bounds the recursion and the open files
 CONFIRM_TIMEOUT_S = 30.0         # asking the remote what became of a push
 
@@ -75,14 +88,42 @@ def run_branch(project_key: str, run_id: int) -> str:
     return f"office/{project_key}/run-{run_id}"
 
 
+def _plain(name: str) -> str:
+    """One path component as Windows or macOS may open it: any letter case, without invisible characters,
+    an NTFS stream name (`:...`) and trailing dots or spaces."""
+    seen = "".join(c for c in name if unicodedata.category(c) != "Cf")
+    return seen.partition(":")[0].rstrip(". ").casefold()
+
+
+def _shown(path: str) -> str:
+    """The path for a refusal: no secret, bounded, and repr makes invisible characters visible."""
+    return repr(redact(path)[:PATH_CHARS])
+
+
 def refused_change(path: str) -> str | None:
     """Why an executor may not publish a change of this repo path; None when it may."""
-    parts = path.casefold().split("/")
+    parts = [_plain(part) for part in re.split(r"[/\\]", path)]
+    if any(_SHORT_NAME.search(part) for part in parts):
+        return f"the run changed a path that Windows can take for another file (a short name): {_shown(path)}"
     if parts[0] == REFUSED_TOP_DIR:
-        return "the run changed files under .github/"
-    if REFUSED_DIRS.intersection(parts) or parts[-1] in REFUSED_FILES:
-        return f"the run changed a file that runs on a developer's machine: {path[:160]!r}"
+        return f"the run changed files under .github/: {_shown(path)}"
+    if (REFUSED_DIRS.intersection(parts) or REFUSED_FILES.fullmatch(parts[-1])
+            or REFUSED_MISE.search("/".join(parts))):
+        return f"the run changed a file that runs on a developer's machine: {_shown(path)}"
+    if parts[-1] in REFUSED_AGENT_NOTES:
+        return f"the run changed the instructions of coding agents: {_shown(path)}"
     return None
+
+
+def link_leaves_project(target: str, depth: int) -> bool:
+    """Whether a link `depth` directories below the root may lead out of the project. `..` counts only at
+    the start: after a name it could follow another link, so such a target is refused as well. Read as
+    Windows would too: a backslash separates, `C:` is a drive."""
+    target = target.replace("\\", "/")
+    parts = [p for p in target.split("/") if p not in ("", ".")]
+    up = next((i for i, part in enumerate(parts) if part != ".."), len(parts))
+    return (target.startswith("/") or re.match(r"[A-Za-z]:", target) is not None
+            or up > depth or ".." in parts[up:])
 
 
 def commit_message(message: object, run_id: int) -> str:
@@ -90,39 +131,57 @@ def commit_message(message: object, run_id: int) -> str:
     return text or f"office: agent-executor run {run_id}"
 
 
-def _link_files(source: int, target: Path, skipped: list[str], depth: int = 0) -> None:
+def _link_files(source: int, target: Path, skipped: list[str], outside: list[str],
+                above: tuple[str, ...] = ()) -> None:
     """Hard-link every file below the open directory `source` into `target`. Directories are opened by
     descriptor and links are never followed, so a swap during the walk cannot lead outside. Anything
-    that cannot be listed is refused: git would still have looked inside it."""
+    that cannot be listed is refused: git would still have looked inside it. `outside` collects the
+    links that may lead out of the project, read from the copy, which is what git will commit."""
+    depth = len(above)
     for name in os.listdir(source):
         if depth == 0 and (name == ".git" or name in skipped):
             continue             # git never looks at a top-level .git when --git-dir names another
-        if name.casefold() == ".git":
+        if _plain(name) in (".git", "git~1"):
             raise ExecutorPathRefused("the workspace holds a nested git repository")
         mode = os.stat(name, dir_fd=source, follow_symlinks=False).st_mode
         if stat.S_ISREG(mode) or stat.S_ISLNK(mode):
             os.link(name, target / name, src_dir_fd=source, follow_symlinks=False)
+            linked = target / name
+            if linked.is_symlink() and link_leaves_project(os.readlink(linked), depth):
+                outside.append("/".join((*above, name)))
         elif stat.S_ISDIR(mode):       # sockets and pipes are left out, as git does
             if depth >= MAX_DEPTH:
                 raise ExecutorPathRefused("the workspace directories are nested too deeply")
             (target / name).mkdir(mode=0o700)
             child = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=source)
             try:
-                _link_files(child, target / name, skipped, depth + 1)
+                _link_files(child, target / name, skipped, outside, (*above, name))
             finally:
                 os.close(child)
 
 
-def _copy_workspace(workspace: Path, copy: Path, store: Path, skipped: list[str]) -> None:
+def _copy_workspace(workspace: Path, copy: Path, store: Path, skipped: list[str],
+                    outside: list[str]) -> None:
     _new_dir(copy, store)
     try:
         source = os.open(workspace, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
         try:
-            _link_files(source, copy, skipped)
+            _link_files(source, copy, skipped, outside)
         finally:
             os.close(source)
     except PermissionError as exc:
         raise ExecutorPathRefused("the workspace has a directory that cannot be read") from exc
+
+
+def _refused_link(outside: list[str], paths: list[str]) -> str | None:
+    """A link among the changed `paths` that may lead out of the project. One the base already has is not
+    this run's doing. Both sides as `_git` decodes and strips its output."""
+    changed = {path.strip() for path in paths}
+    for link in outside:
+        path = os.fsencode(link).decode("utf-8", "replace").strip()
+        if path in changed:
+            return f"the run made a link that leads out of the project: {_shown(path)}"
+    return None
 
 
 async def commit_run_changes(workspace: Path, repo: ExecutorRepo, timeout_s: float, *, run_id: int,
@@ -193,7 +252,8 @@ async def _commit_changes(workspace: Path, copy: Path, store: Path, timeout_s: f
     tracked = (await _git(["ls-tree", "--name-only", "-z", base_sha, "--", OUT_DIR, INPUT_DIR], store,
                           env, timeout_s, store=store)).split("\0")
     skipped = [AGENT_HOME_DIR, *(d for d in (OUT_DIR, INPUT_DIR) if d not in tracked)]
-    await _in_thread(_copy_workspace, workspace, copy, store, skipped)
+    outside: list[str] = []
+    await _in_thread(_copy_workspace, workspace, copy, store, skipped, outside)
 
     async def git(*args: str) -> str:
         return await _git(list(args), copy, env, timeout_s, store=store, work_tree=copy)
@@ -208,7 +268,8 @@ async def _commit_changes(workspace: Path, copy: Path, store: Path, timeout_s: f
     paths = [p for p in diff.split("\0") if p]
     if not paths:
         return None
-    if (refused := next(filter(None, map(refused_change, paths)), None)) is not None:
+    refused = next(filter(None, map(refused_change, paths)), None) or _refused_link(outside, paths)
+    if refused is not None:
         raise ExecutorPathRefused(refused)
     tree = await git("write-tree")
     head = await git("commit-tree", tree, "-p", base_sha, "-m", commit_message(message, run_id))

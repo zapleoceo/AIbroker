@@ -839,7 +839,7 @@ Exit codes (existing 11 and 12 are unchanged):
 | 14 | server HEAD is not contained in the requested commit (refuses to go backwards) |
 | 15 | another deploy still holds the lock after 300 s |
 | 16 | schema gate (only once `install-deploy.sh` installed it): a required column or index is missing or invalid, or the database did not answer |
-| 17 | compose gate: the target's compose files do not work with the server's `.env` (a required variable or a file is missing) |
+| 17 | compose gate: the target's compose files do not work with the server's `.env` (a required variable or a file is missing), or `COMPOSE_FILE` names a file the gate cannot read; the message says which and why |
 
 Out-of-order deploys, and manual re-runs of an old workflow run, cannot roll the
 server back: they fail red and the `notify-failure` alert fires. Re-deploying the
@@ -899,6 +899,12 @@ ones `COMPOSE_FILE` in the server's `.env` names, with that `.env`. A variable w
 the deploy with exit 17 while the checkout and all containers are still the old ones; without the gate the first
 `docker compose` call would fail after the checkout moved. The output names the variable, never a value. The gate starts nothing and works
 only after `infra/install-deploy.sh` installed it.
+
+- Every file in `COMPOSE_FILE` must be in the target commit, at the top of the repository, and be named `docker-compose*.yml` or
+  `docker-compose*.yaml`. A file in a subdirectory, with another name, or one that exists only on the server (untracked) ends
+  the deploy with exit 17 and its own message: commit the file or take it out of `COMPOSE_FILE`.
+- With `COMPOSE_FILE` unset or empty, compose also loads `docker-compose.override.yml` (or `.yaml`), so the gate reads it too: the
+  target's own, or an untracked one on the server.
 
 **Release order for the change that brings this gate (migration 036).** The merge deploys at once, and the
 script installed on the server at that moment is the old one. So the migration goes first:
@@ -1468,7 +1474,7 @@ Obsolete `SIGNUP_*` variables (settings of the removed public registration) may 
 | `AGENT_EXECUTOR_GIT_TIMEOUT_S` | agent workers (default 300, range 10-1800): timeout of each git call in the workspace sync and in the publish push (`workspace.published`) |
 | `AGENT_EXECUTOR_MIN_FREE_MB` | executor worker (default 4096, `0` = no check): free disk an agent-executor run or workspace check needs before it fetches; half of it must stay free while the run works, otherwise `workspace_disk_full` |
 | `AGENT_EXECUTOR_MAX_WORKSPACE_MB` | executor worker (default 2048): most one executor workspace may hold; over it the run ends `workspace_too_large` and publishes nothing |
-| `COMPOSE_FILE` | server `.env`, read by docker compose itself: unset = `docker-compose.yml` only; `docker-compose.yml:docker-compose.executor.yml` adds the agent-executor profile for Codex (settings, volume, deploy-key mount); adding `:docker-compose.executor-claude.yml` turns the Claude executor on (see [agent-runs.md](agent-runs.md#profile-agent-executor)) |
+| `COMPOSE_FILE` | server `.env`, read by docker compose itself: unset = `docker-compose.yml` plus `docker-compose.override.yml` if there is one; `docker-compose.yml:docker-compose.executor.yml` adds the agent-executor profile for Codex (settings, volume, deploy-key mount); adding `:docker-compose.executor-claude.yml` turns the Claude executor on (see [agent-runs.md](agent-runs.md#profile-agent-executor)) |
 | `AGENT_EXECUTOR_CLAUDE_PROJECT` | api, agent workers, agent-git (default empty = off): the one project key of the Claude executor. Set = login `claude-2` serves only agent-executor runs of it and ordinary Claude runs use `owner`. Reaches containers only through `docker-compose.executor-claude.yml`, which refuses an empty value |
 | `AGENT_EXECUTOR_GIT` | Codex worker (`local` default, or `agent-git`): where the git of its executor runs happens; compose does not set it yet |
 | `AGENT_GIT_CREDENTIALS_HOST_DIR` | compose host path (default `/var/www/aibroker-secrets/agent-git`), mounted read-only in `agent-git` only: deploy key of the Claude executor project and `known_hosts`. Keep it apart from `AGENT_EXECUTOR_CREDENTIALS_HOST_DIR` |

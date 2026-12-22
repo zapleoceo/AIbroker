@@ -380,14 +380,19 @@ def drop_run_note(workspace: Path) -> None:
     _run_note(workspace).unlink(missing_ok=True)
 
 
+def noted_base(workspace: Path, run_id: int) -> str | None:
+    """The base commit in the note, when the note is about this run."""
+    try:
+        noted, _, base_sha = _run_note(workspace).read_text("utf-8").partition(" ")
+    except OSError:
+        return None
+    return base_sha if noted == str(run_id) else None
+
+
 def run_files_kept(workspace: Path, run_id: int, base_sha: str) -> bool:
     """Whether the workspace still holds the files this run left when it was parked."""
-    try:
-        if _run_note(workspace).read_text("utf-8") != f"{run_id} {base_sha}":
-            return False
-    except OSError:
-        return False
-    return not workspace.is_symlink() and workspace.is_dir()
+    return (noted_base(workspace, run_id) == base_sha
+            and not workspace.is_symlink() and workspace.is_dir())
 
 
 async def has_commit(store: Path, base_sha: str, timeout_s: float) -> bool:

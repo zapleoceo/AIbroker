@@ -41,6 +41,7 @@ from aibroker.agent.executor_repo import (
     workspace_kept,
 )
 from aibroker.agent.git_client import WorkspaceInTheWay, base_kept, publish_run, sync_run
+from aibroker.agent.redact import redact
 from aibroker.agent.workspace import cleanup_workspace, create_workspace
 
 log = logging.getLogger(__name__)
@@ -216,7 +217,8 @@ async def publish_run_workspace(ws: RunWorkspace, ready: ev.WorkspaceReady, run_
     except ExecutorPathRefused as exc:
         log.warning("executor publish refused for %s: %s", ws.project_key, exc)
         return ev.WorkspacePublished(project_key=ready.project_key, base_sha=ready.head_sha,
-                                     error_class="workspace_path_refused")
+                                     error_class="workspace_path_refused",
+                                     message=redact(str(exc))[:300])
     except (ExecutorRepoError, OSError, RecursionError) as exc:
         log.warning("executor publish failed for %s: %s", ws.project_key, exc)
         return ev.WorkspacePublished(project_key=ready.project_key, base_sha=ready.head_sha,

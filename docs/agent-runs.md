@@ -302,7 +302,7 @@ reported - never dollars. Text is clipped to `MAX_TEXT_CHARS` on store.
 | `run.started` | `RunStarted` | capability, account_id, resumed_session_id |
 | `workspace.ready` | `WorkspaceReady` | project_key, head_sha, branch, fresh_clone (agent-executor only, after `run.started`) |
 | `workspace.publishing` | `WorkspacePublishing` | project_key, branch, base_sha, head_sha, files (agent-executor only, right before the push; not a result) |
-| `workspace.published` | `WorkspacePublished` | project_key, branch, base_sha, head_sha, files, error_class (agent-executor only, after the CLI's completion, before the terminal event) |
+| `workspace.published` | `WorkspacePublished` | project_key, branch, base_sha, head_sha, files, error_class, message (agent-executor only, after the CLI's completion, before the terminal event) |
 | `session.assigned` | `SessionAssigned` | session_id (first one wins) |
 | `message.delta` | `MessageDelta` | text |
 | `tool.call` / `tool.result` | `ToolCall` / `ToolResult` | call_id, name, input / ok, output |
@@ -1403,14 +1403,28 @@ worker's git, reach the key, or change the next run's files.
   change under `.github/` (any letter case; additions, edits, deletions and moves), a git
   repository nested below the top of the workspace, a directory the worker cannot list, or more than 100
   directories inside each other. The other edits of that run are not published
-  either, and the next run of the project discards them. This check protects only the broker's path:
+  either, and the next run of the project discards them (see "Edits of a run that was not published" below).
+  This check protects only the broker's path:
   the deploy key itself can still push such a change, so the GitHub ruleset stays an owner step.
-- Refused the same way (`refused_change`), in every directory and any letter case, because these files run or
+- Refused the same way (`refused_change`), in every directory, because these files run or
   configure programs on the machine of whoever checks the branch out: anything in `.claude/`, `.codex/`, `.cursor/`,
-  `.devcontainer/`, `.githooks/`, `.husky/`, `.vscode/`, and the files `.envrc`, `.mcp.json`, `.pre-commit-config.yaml`,
-  `lefthook.yml`, `.lefthook.yml`. The log names the file. A person makes such a change. It is not a complete
+  `.devcontainer/`, `.gemini/`, `.githooks/`, `.husky/`, `.idea/`, `.mise/`, `.config/mise/`, `.vscode/`, `.windsurf/`,
+  `.yarn/`, `.zed/`, and the files `.devcontainer.json`, `.envrc`, `.mcp.json`, `.npmrc`, `.yarnrc`, `.yarnrc.yml`,
+  `.tool-versions`, `.pre-commit-config.yaml` and `.yml`, `lefthook` and `lefthook-local` in every format (also with a leading dot),
+  `mise.toml` and its variants, `*.code-workspace`, `.cursorrules`, `.windsurfrules`, `.exrc`, `.vimrc`, `.nvimrc`,
+  `.nvim.lua`. A person makes such a change. It is not a complete
   list: `package.json` scripts, a `Makefile` or a test can run code too, so read the pull request before
   running the branch.
+- Refused too: the instructions of coding agents at any level (`REFUSED_AGENT_NOTES`: `CLAUDE.md`, `CLAUDE.local.md`,
+  `AGENTS.md`, `AGENTS.override.md`, `GEMINI.md`), because the next agent in the checkout follows them. This is the safe default.
+  The owner may relax it: a reviewed change takes the name out of `REFUSED_AGENT_NOTES`. One such file stops the whole
+  publish, so the caller's prompt should tell the agent to leave these files alone.
+- Names are compared as Windows and macOS open them: any letter case, without invisible characters, trailing dots or
+  spaces, and an NTFS stream name. Any changed path with `~` and a digit in it (`CLAUDE~1`) is refused, because
+  Windows can take it for the short name of another file. That also stops a harmless name such as `notes~1.txt`.
+- A symbolic link the run made or changed is refused when it is absolute, names a drive or could lead out of the project
+  (`link_leaves_project`). A link the base already has does not stop a publish.
+- The `message` of `workspace.published` says which rule and which path, at most 300 characters, with secrets redacted.
 - No edits: no branch; `branch` and `head_sha` null, `files` 0.
 - Edits pushed: `branch`, `head_sha` and `files` (changed paths) set.
 - Failure: the run outcome stays `completed`. `error_class` is `workspace_publish_failed` (git
@@ -1463,8 +1477,10 @@ mismatch; it is null on events stored before the field existed. The event carrie
 
 `workspace.published` (`WorkspacePublished`: `project_key`, `branch` (null when nothing changed),
 `base_sha` (the `head_sha` of `workspace.ready`), `head_sha` (null when nothing pushed), `files`,
-`error_class`) is written after the CLI's terminal completion and before the terminal event is
-stored. It is not terminal and carries no URL, path, credential or git output.
+`error_class`, `message`) is written after the CLI's terminal completion and before the terminal event is
+stored. It is not terminal and carries no URL, credential or git output. `message` is set only with
+`workspace_path_refused`: why, and the path inside the repo (at most 300 characters). Otherwise it is null; events
+stored before the field existed do not have it.
 
 Failures before the CLI starts end the run with `run.failed` and
 `error_class`:
@@ -1528,12 +1544,13 @@ the CLI login works. The route is `agent_executor_workspace_check`.
 **Code map.** `agent/executor_profile.py`: `ExecutorProfileRefused`, `ExecutorRepo`,
 `ExecutorProfileConfig` (`repo_for`, `keys_of`), `executor_profile_config`, `parse_repos`, `parse_tools`,
 `check_executor_submit`, `profile_tools`, `project_workspace_path`. `agent/executor_repo.py`:
-`ExecutorRepoError`, `ExecutorRepoTimeout`, `SyncedRepo`, `ssh_env`, `project_git_dir`, `sync_project_repo`. `agent/run_workspace.py`: `RunWorkspace`,
+`ExecutorRepoError`, `ExecutorRepoTimeout`, `SyncedRepo`, `ssh_env`, `project_git_dir`, `sync_project_repo`, `noted_base` (the
+base in the run note). `agent/run_workspace.py`: `RunWorkspace`,
 `open_run_workspace`, `prepare_run_workspace`, `close_run_workspace`. `agent/executor_capacity.py`:
 `ExecutorCapacity`, `project_key_in_flight`, `executor_capacity`. `agent/runs.py`:
 `ExecutorProjectBusy` (raised by `create_run` on the migration 036 index violation). `agent/events.py`:
 `WorkspaceReady`, `WorkspacePublished`. `agent/executor_publish.py`: `publish_project_changes`,
-`run_branch`, `commit_message`, `PublishedBranch`, `AUTHOR_NAME`, `AUTHOR_EMAIL`. `agent/run_workspace.py`:
+`run_branch`, `commit_message`, `refused_change`, `link_leaves_project`, `PublishedBranch`, `AUTHOR_NAME`, `AUTHOR_EMAIL`. `agent/run_workspace.py`:
 `publish_run_workspace` (the worker's publish step). `agent/rpc.py`: `listen_private`, `close_private`, `json_reply` (the private
 sockets, shared by the workers and agent-git). `routes/agent.py`: `_executor_tools` (submit,
 also checks `publish_message`) and `agent_executor_capacity` (capacity route). `agent/executor.py` opens,
@@ -1592,8 +1609,11 @@ the copy for it half of `AGENT_EXECUTOR_MIN_FREE_MB` must be free, as while the 
 publish fails and the files stay in the workspace until the next run.
 
 *What a process of the Claude container can do with the socket.* The CLI has no shell and no network tool, but the socket has the same uid. A
-call names only a run id. agent-git takes the project, repo, base commit and message from the database and refuses
-a run that is not running, is not an executor run of this project, or already has its workspace. It pushes only
+call names only a run id. agent-git takes the project, repo and message from the database and refuses
+a run that is not running, is not an executor run of this project, or already has its workspace. The base commit comes
+from its own note beside the store (`noted_base`), written at the sync and kept over a restart: the workers' role can write events, and
+a false base would hide changes from the checks. If the `workspace.ready` event names another commit, or the note is gone, commit
+and push are refused (`workspace_publish_failed`); a parked run whose note is gone ends as `workspace_lost`. It pushes only
 to the run's own branch, and only the commit it made for that run: the `workspace.publishing` event must name full
 commit ids, the base the run started from, and the head of that branch in the store. The CLI gets no database URL.
 
@@ -1697,6 +1717,30 @@ git fetch ./run-<id>.bundle refs/heads/office/muai/run-<id>:refs/heads/recovered
 With agent-git gone, use `docker compose --profile agent run --rm --no-deps -T --entrypoint git agent-git --git-dir=...` before the compose file is
 removed. A store set aside as `<key>.git.damaged-<time>` is read the same way, as far as git still can. These
 commands were not run against a real store.
+
+*Edits of a run that was not published* (`workspace_path_refused`, or a `workspace_publish_failed` before the commit) are only in
+the project's workspace, and only until its next run, which starts from the remote again. To save them:
+1. Turn off new work for this project in Office first, and check that no run of it is unfinished.
+2. On the server (for Codex: `agent-worker-codex`):
+```
+docker compose --profile agent exec -T agent-worker-claude2 tar -C /var/lib/aibroker/executor-workspaces \
+  --exclude=.git --exclude=.agent-home -cf - muai > run-<id>.tar
+```
+3. In a normal clone, with `<base_sha>` from the run's `workspace.ready` event (`head_sha`):
+```
+mkdir ../run-<id> && tar -xf ../run-<id>.tar -C ../run-<id>
+export GIT_INDEX_FILE="$PWD/.git/recover-index"          # the clone's own index and files stay as they are
+git read-tree <base_sha>
+git --work-tree=../run-<id>/muai add --all
+git diff --cached --name-status <base_sha>
+git diff --cached --binary <base_sha> -- <reviewed paths> > ../run-<id>.patch
+unset GIT_INDEX_FILE
+git switch -c recovered/run-<id> <base_sha> && git apply --index ../run-<id>.patch
+```
+Read the diff before opening the unpacked directory in an editor or an agent CLI: the refused file may be one that
+runs there. Name only the paths you reviewed. `.claude/settings*.json` shows as deleted after a Claude run, because it is never copied
+into the workspace: leave it out. `out/` and `inputs/` may hold the broker's own files. A person commits and pushes the rest. Then delete
+the archive and turn the work on again. The git part was tried on a small local repo, the `docker` command was not run.
 
 *Codex through agent-git.* Its present layout stays. The code supports the switch (`AGENT_EXECUTOR_GIT=agent-git` in the Codex
 worker, `uses_agent_git`), compose does not wire it yet: agent-git would need the Codex workspace volume at

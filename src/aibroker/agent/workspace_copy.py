@@ -11,7 +11,7 @@ from collections.abc import Callable
 from pathlib import Path
 
 from aibroker.agent.executor_disk import ENTRY_BYTES, MIB
-from aibroker.agent.executor_publish import MAX_DEPTH, ExecutorPathRefused
+from aibroker.agent.executor_publish import MAX_DEPTH, ExecutorPathRefused, link_leaves_project
 from aibroker.agent.executor_repo import ExecutorRepoError
 
 LeaveOut = Callable[[tuple[str, ...]], bool]      # path parts below the root -> not copied
@@ -29,13 +29,6 @@ def is_claude_settings(parts: tuple[str, ...]) -> bool:
     name = parts[1].casefold()
     return name.startswith("settings") and name.endswith(".json")
 
-
-def link_leaves_project(target: str, depth: int) -> bool:
-    """Whether a link `depth` directories below the root may lead out of the project. `..` counts only at
-    the start: after a name it could follow another link, so such a target is refused as well."""
-    parts = [p for p in target.split("/") if p not in ("", ".")]
-    up = next((i for i, part in enumerate(parts) if part != ".."), len(parts))
-    return target.startswith("/") or up > depth or ".." in parts[up:]
 
 
 class _Copy:

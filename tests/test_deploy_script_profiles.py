@@ -452,6 +452,7 @@ CLAUDE_COMPOSE = "docker-compose.executor-claude.yml"
 
 def _commit_compose(server: _Server, *names: str) -> str:
     for name in names:
+        (server.origin / name).parent.mkdir(exist_ok=True)
         (server.origin / name).write_text("services: {}\n")
         _git(server.origin, "add", name)
     return server.commit("compose")
@@ -479,6 +480,50 @@ def test_the_target_compose_files_are_read_before_the_checkout_moves(tmp_path, c
     else:
         assert log[0] == checks[0] and "/docker-compose.yml" in checks[0]
         assert (f"/{CLAUDE_COMPOSE}" in checks[0]) is (compose_file is not None)
+
+
+@needs_bash
+@needs_git
+@pytest.mark.parametrize("name, where, said", [
+    ("docker-compose.local.yml", "server", "exists only on this server"),
+    ("docker-compose.gone.yml", "nowhere", "does not have"),
+    ("infra/docker-compose.x.yml", "target", "not at the top of the checkout"),
+    ("compose.yml", "target", "reads only files named docker-compose"),
+    ("docker-compose.x.yaml", "target", None),
+], ids=["untracked", "gone", "subdirectory", "other-name", "yaml"])
+def test_the_compose_gate_says_why_it_cannot_read_a_file(tmp_path, name, where, said):
+    server = _Server(tmp_path)
+    target = _commit_compose(server, "docker-compose.yml", *([name] if where == "target" else []))
+    if where == "server":
+        (server.checkout / name).write_text("services: {}\n")
+    (server.checkout / ".env").write_text(f"COMPOSE_FILE=docker-compose.yml:{name}\n")
+    proc = server.deploy(target)
+    assert proc.returncode == (17 if said else 0), proc.stdout + proc.stderr
+    assert server.head() == (server.old if said else target)
+    if said:
+        line = next(ln for ln in proc.stdout.splitlines() if f"names {name}, " in ln)
+        assert said in line and "nothing was changed" in line
+
+
+@needs_bash
+@needs_git
+@pytest.mark.parametrize("setting", ["", "COMPOSE_FILE=\n", "COMPOSE_FILE=docker-compose.yml\n"],
+                         ids=["unset", "empty", "named"])
+@pytest.mark.parametrize("where", ["target", "server"])
+def test_the_compose_gate_reads_the_override_file_compose_would_load(tmp_path, where, setting):
+    override = "docker-compose.override.yml"
+    server = _Server(tmp_path)
+    target = _commit_compose(server, "docker-compose.yml", *([override] if where == "target" else []))
+    if where == "server":
+        (server.checkout / override).write_text("services: {}\n")
+    (server.checkout / ".env").write_text(setting)
+    proc = server.deploy(target, STUB_CONFIG_FAIL="1")
+    assert proc.returncode == 17, proc.stdout + proc.stderr
+    assert server.head() == server.old
+    check = server.log.read_text().splitlines()[0]
+    loaded = "docker-compose.yml" not in setting             # compose adds it only without COMPOSE_FILE
+    assert " config --quiet" in check and (override in check) is loaded
+    assert (f"{server.checkout}/{override}" in check) is (loaded and where == "server")
 
 
 def test_the_schema_file_names_real_migrations_and_objects():

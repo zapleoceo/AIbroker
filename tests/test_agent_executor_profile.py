@@ -44,7 +44,9 @@ from aibroker.agent.executor_publish import (
     ExecutorPathRefused,
     ExecutorPublishUnconfirmed,
     PublishedBranch,
+    link_leaves_project,
     publish_project_changes,
+    refused_change,
 )
 from aibroker.agent.executor_repo import (
     ExecutorRepoError,
@@ -393,7 +395,7 @@ async def test_a_nested_repo_refuses_the_publish(tmp_path, upstream):
 @needs_git
 @pytest.mark.parametrize("path", [
     ".github/workflows/x.yml", ".GitHub/CODEOWNERS", ".claude/hooks/start.sh", "sub/.VSCode/tasks.json",
-    ".mcp.json", "sub/.envrc", ".husky/pre-commit"])
+    ".mcp.json", "sub/.envrc", ".husky/pre-commit", "CLAUDE~1/settings.json", "docs/AGENTS.md"])
 async def test_changes_that_run_elsewhere_refuse_the_whole_publish(profile, cfg, upstream, path):
     _, pid = await _project()
     rid = await _run(pid)
@@ -403,8 +405,94 @@ async def test_changes_that_run_elsewhere_refuse_the_whole_publish(profile, cfg,
     published = [e.payload for e in await list_events(rid) if e.type == "workspace.published"]
     assert published[0]["error_class"] == "workspace_path_refused"
     assert published[0]["branch"] is None
+    assert repr(path) in published[0]["message"]
     _git(upstream[1], "fetch", "origin")
     assert "office/" not in _git(upstream[1], "branch", "-r")
+
+
+@pytest.mark.parametrize("path", [
+    # other spellings of a refused name
+    "CLAUDE~1/settings.json", "sub/PRE-CO~1.YAM", ".claude./x", ".claude /x", ".mcp.json. .", ".cla\u200bude/x",
+    ".mcp.json\ufeff", ".claude::$INDEX_ALLOCATION/x", "sub\\.vscode\\tasks.json", ".github./workflows/x.yml",
+    ".git\u200dhub/workflows/x.yml", ".v\u017fcode/tasks.json",
+    # files of editors, package managers and tool managers
+    ".devcontainer.json", "lefthook.toml", ".lefthook-local.yaml", "lefthook-local.json", ".config/lefthook.yml",
+    ".pre-commit-config.yml", "web/.npmrc", ".yarnrc.yml", ".yarn/releases/yarn.cjs", "mise.toml",
+    ".mise.local.toml", "mise.dev.toml", ".mise/config.toml", ".config/mise/config.toml", "mise/config.toml",
+    "mise/conf.d/x.toml", ".tool-versions", ".idea/workspace.xml", "x.code-workspace", ".zed/tasks.json",
+    ".gemini/settings.json", ".windsurf/hooks.json", ".exrc", ".nvim.lua", ".cursorrules",
+    # instructions of coding agents
+    "CLAUDE.md", "docs/claude.md", "AGENTS.md", "a/b/Agents.md", "CLAUDE.local.md", "AGENTS.override.md"])
+def test_a_refused_path_is_refused_in_every_spelling(path):
+    assert repr(path) in (refused_change(path) or "")
+
+
+@pytest.mark.parametrize("path", [
+    "src/app.py", "README.md", "docs/agents.txt", "docs/about-claude.md", "notes~.txt", "a ~b/c", "src/mise.py",
+    "mise/plan.md", ".gitignore", ".gitattributes", "github/x.yml", "sub/.github/x.yml", "package.json",
+    "idea/x.md", "src/code-workspace.ts", "lefthook.md"])
+def test_an_ordinary_path_is_published(path):
+    assert refused_change(path) is None
+
+
+def test_a_refusal_is_bounded_and_hides_secrets():
+    said = refused_change(f".claude/sk-{'a1' * 20}/{'x' * 5000}")
+    assert said is not None and "a1a1" not in said and "[REDACTED]" in said and len(said) < 300
+
+
+def test_an_event_from_before_the_message_field_is_still_read():
+    old = {"type": "workspace.published", "schema_version": 1, "project_key": "vera3", "branch": None,
+           "base_sha": "a" * 40, "head_sha": None, "files": 0, "error_class": "workspace_path_refused"}
+    assert ev.parse_event(old).message is None
+    with pytest.raises(ValueError):
+        ev.WorkspacePublished(project_key="vera3", base_sha="a" * 40, message="x" * 301)
+
+
+@pytest.mark.parametrize("target, leaves", [
+    ("..\\x", True), ("C:/Users", True), ("c:x", True), ("\\\\server\\share", True), ("dir\\x", False)])
+def test_a_link_is_also_read_as_windows_would(target, leaves):
+    assert link_leaves_project(target, 0) is leaves
+
+
+@needs_git
+@pytest.mark.parametrize("name, target, leaves", [
+    ("out-link", "/etc/passwd", True), ("sub/up", "../../other", True), (" lead", "/etc", True),
+    ("inside", "README", False), ("sub/inside", "../README", False)])
+async def test_a_new_link_out_of_the_project_refuses_the_publish(tmp_path, upstream, name, target, leaves):
+    url, work = upstream
+    repo, ws, base = await _synced(tmp_path, url)
+    (ws / name).parent.mkdir(exist_ok=True)
+    (ws / name).symlink_to(target)
+    if not leaves:
+        assert await _publish(tmp_path, repo, ws, base) is not None
+        assert _pushed_files(work, base) == [name]
+        return
+    with pytest.raises(ExecutorPathRefused, match="link that leads out"):
+        await _publish(tmp_path, repo, ws, base)
+    _git(work, "fetch", "origin")
+    assert "office/" not in _git(work, "branch", "-r")
+
+
+@needs_git
+async def test_a_link_the_base_already_has_does_not_block_other_edits(tmp_path, upstream):
+    url, work = upstream
+    (work / "old-link").symlink_to("/etc/hostname")
+    _git(work, "add", "--all")
+    _git(work, "commit", "-m", "link")
+    _git(work, "push", "origin", "HEAD:master")
+    repo, ws, base = await _synced(tmp_path, url)
+    (ws / "notes.txt").write_text("hi")
+    assert await _publish(tmp_path, repo, ws, base) is not None
+    assert _pushed_files(work, base) == ["notes.txt"]
+
+
+@needs_git
+@pytest.mark.parametrize("name", [".Git", ".git.", "GIT~1"])
+async def test_a_nested_repo_under_another_spelling_is_refused(tmp_path, upstream, name):
+    repo, ws, base = await _synced(tmp_path, upstream[0])
+    (ws / "sub" / name).mkdir(parents=True)
+    with pytest.raises(ExecutorPathRefused, match="nested"):
+        await _publish(tmp_path, repo, ws, base)
 
 
 @needs_git
