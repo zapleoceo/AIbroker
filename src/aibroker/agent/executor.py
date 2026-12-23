@@ -31,7 +31,6 @@ from aibroker.agent.codex_cli import CODEX_REFRESH_DUE_AFTER_S, CodexCLI, refres
 from aibroker.agent.codex_refresh_proof import PROOF as REFRESH_PROOF
 from aibroker.agent.codex_refresh_proof import RefreshProof
 from aibroker.agent.constants import project_allowed
-from aibroker.agent.db_role import has_scopes, scopes_masked
 from aibroker.agent.executor_disk import watch_workspace, workspace_problem
 from aibroker.agent.executor_profile import (
     executor_profile_config,
@@ -45,6 +44,7 @@ from aibroker.agent.login_status import current_model_proof
 from aibroker.agent.policy import policy_violation, worker_model_allowed
 from aibroker.agent.project_access import refresh_access
 from aibroker.agent.registry import make_adapter
+from aibroker.agent.run_scopes import run_has_queue_scopes
 from aibroker.agent.run_workspace import (
     close_run_workspace,
     note_finished_run,
@@ -68,6 +68,7 @@ from aibroker.db.models import AgentLoginStatusRow, AgentRunRow, DeepJobRow, Pro
 from aibroker.providers.subscriptions import (
     NIGHTLY_QUEUE,
     PROVIDERS,
+    QUEUE_SCOPES,
     VIDEO_MODEL,
     VIDEO_QUEUE,
     subscription_tools_accepted,
@@ -177,10 +178,19 @@ async def _worker_model_problem(run: AgentRunRow, req: dict[str, Any]) -> tuple[
     return None if login is not None and current_model_proof(login, _now()) == model else reason
 
 
+async def _scope_problem(run: AgentRunRow, project: ProjectRow, queue: str, error: str,
+                         revoked: str) -> tuple[str, str] | None:
+    """Only a clear yes lets the run start."""
+    answer = await run_has_queue_scopes(run.run_id, project, queue)
+    if answer is True:
+        return None
+    return error, revoked if answer is False else "scope check unavailable"
+
+
 async def _request_access_problem(run: AgentRunRow, req: dict[str, Any]) -> tuple[str, str] | None:
     client = req.get("client_job") or {}
     if (client.get("route") or {}).get("queue") == NIGHTLY_QUEUE:
-        from aibroker.services.subscription_chain import nightly_allowed
+        from aibroker.services.subscription_chain import nightly_route_open
 
         model = client.get("model")
         provider = client.get("provider")
@@ -194,9 +204,10 @@ async def _request_access_problem(run: AgentRunRow, req: dict[str, Any]) -> tupl
             return "nightly_not_allowed", "invalid nightly handoff"
         async with get_session() as db:
             project = await db.get(ProjectRow, run.project_id)
-        if not project or not nightly_allowed(project, model, scopes_masked=await scopes_masked(project)):
+        if not project or not nightly_route_open(project, model):
             return "nightly_not_allowed", "nightly access revoked"
-        return None
+        return await _scope_problem(run, project, NIGHTLY_QUEUE, "nightly_not_allowed",
+                                    "nightly access revoked")
     if client.get("confirm_video_model") or (client.get("route") or {}).get("queue") == VIDEO_QUEUE:
         if (client.get("confirm_video_model") is not True or client.get("provider") != "codex-sub"
                 or client.get("model") != VIDEO_MODEL or client.get("capability") != "vision"
@@ -208,9 +219,11 @@ async def _request_access_problem(run: AgentRunRow, req: dict[str, Any]) -> tupl
             return "video_not_allowed", "invalid video handoff"
         async with get_session() as db:
             project = await db.get(ProjectRow, run.project_id)
-        if not project or not has_scopes(project, {"llm:agent", "llm:vision"},
-                                         masked=await scopes_masked(project)):
+        if not project:
             return "video_not_allowed", "video scopes revoked"
+        if problem := await _scope_problem(run, project, VIDEO_QUEUE, "video_not_allowed",
+                                           "video scopes revoked"):
+            return problem
         denial = policy_violation(run.project_id, run.model, run.account_id, run.capability,
                                   queue=VIDEO_QUEUE)
         return (denial, "video policy refused") if denial else None
@@ -547,8 +560,10 @@ async def _drive_held_gate(run: AgentRunRow, job: DeepJobRow, adapter: AgentCLI,
         # again: the auth-gate wait may have outlived the check in execute_run
         if is_disabled(project):
             return await _end_disabled(run, job, lease)
-        if ((req.get("client_job") or {}).get("worker_verified_model") is True
-                and (problem := await _worker_model_problem(run, req))):
+        client = req.get("client_job") or {}
+        if ((client.get("worker_verified_model") is True
+             or (client.get("route") or {}).get("queue") in QUEUE_SCOPES)
+                and (problem := await _request_access_problem(run, req))):
             return await _finish(run_id, ev.RunFailed(error_class=problem[0], message=problem[1]),
                                  totals, mode, lease)
         await append_event(run_id, ev.BillingAttested(
@@ -568,7 +583,6 @@ async def _drive_held_gate(run: AgentRunRow, job: DeepJobRow, adapter: AgentCLI,
         except ValueError as exc:
             return await _finish(run_id, ev.RunFailed(error_class="attachment_invalid",
                                                       message=str(exc)[:500]), totals, mode, lease)
-        client = req.get("client_job") or {}
         spec = AgentRunSpec(
             run_id=run_id, capability=run.capability, prompt=req["prompt"],
             workspace=workspace, account_id=run.account_id, session_id=run.resume_session_id,

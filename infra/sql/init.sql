@@ -457,3 +457,26 @@ CREATE TABLE IF NOT EXISTS broker_models (
   CONSTRAINT ck_broker_models_source CHECK (source IN ('code', 'owner')),
   CONSTRAINT ck_broker_models_probe CHECK (probe_status IN ('never', 'queued', 'running', 'ok', 'failed'))
 );
+
+-- 044 scope check of the subscription workers; see migrations/044_agent_run_has_scopes.sql
+CREATE OR REPLACE FUNCTION public.agent_run_has_scopes(p_run_id bigint, p_needed text[]) RETURNS boolean
+LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $fn$
+  SELECT coalesce((
+    SELECT p.is_active
+       AND cardinality(p_needed) > 0
+       AND array_position(p_needed, NULL) IS NULL
+       AND jsonb_typeof(p.allowed_scopes) = 'array'
+       AND p.allowed_scopes ?& p_needed
+      FROM public.agent_runs r
+      JOIN public.deep_jobs j ON j.id = r.run_id AND j.project_id = r.project_id
+      JOIN public.projects p ON p.id = r.project_id
+     WHERE r.run_id = p_run_id AND r.outcome IS NULL AND j.status = 'running'), false)
+$fn$;
+REVOKE ALL ON FUNCTION public.agent_run_has_scopes(bigint, text[]) FROM PUBLIC;
+DO $grants$
+BEGIN
+  IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'aibroker_agent') THEN
+    GRANT EXECUTE ON FUNCTION public.agent_run_has_scopes(bigint, text[]) TO aibroker_agent;
+  END IF;
+END
+$grants$;

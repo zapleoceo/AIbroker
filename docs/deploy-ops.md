@@ -838,7 +838,7 @@ Exit codes (existing 11 and 12 are unchanged):
 | 13 | commit is not on `origin/master` |
 | 14 | server HEAD is not contained in the requested commit (refuses to go backwards) |
 | 15 | another deploy still holds the lock after 300 s |
-| 16 | schema gate (only once `install-deploy.sh` installed it): a required column or index is missing or invalid, or the database did not answer |
+| 16 | schema gate (only once `install-deploy.sh` installed it): a required column, index or function is missing or invalid, or the database did not answer |
 | 17 | compose gate: the target's compose files do not work with the server's `.env` (a required variable or a file is missing), or `COMPOSE_FILE` names a file the gate cannot read; the message says which and why |
 
 Out-of-order deploys, and manual re-runs of an old workflow run, cannot roll the
@@ -870,7 +870,7 @@ the deployed commit contains that HEAD. Do not leave hand-made commits in the ch
 
 ### Schema gate
 
-`infra/sql/required-schema.txt` lists the columns and indexes the code of that commit cannot run
+`infra/sql/required-schema.txt` lists the columns, indexes and functions the code of that commit cannot run
 without, each with its migration. The script reads the file from the commit it is about to deploy and
 asks the database BEFORE `git reset`, the build and any `up`. A missing entry, an INVALID index, an
 unreadable line or a database error ends the deploy with exit 16: the checkout and all containers
@@ -885,6 +885,8 @@ Limits:
 - An index is checked by name, table, validity and (kind `unique_index`) uniqueness. Its columns and
   its `WHERE` are not compared: a wrong index made by hand under the right name passes.
 - A column is checked by name only, not by type or default.
+- A function is checked by name, `SECURITY DEFINER` and, where the role `aibroker_agent` exists, its right to run it.
+  Its body is not compared.
 - If a listed table does not exist at all, the script names the table and prints no command: migration
   036 needs `agent_runs` from 017, so the older migrations go first, in number order.
 - New server: the gate needs a running database, and `up` comes after it. Start Postgres first with
@@ -941,6 +943,44 @@ script installed on the server at that moment is the old one. So the migration g
 6. The Codex sandbox now also hides the worker's RPC socket directory from every run. Run one ordinary Codex run
    right after the deploy: `sandbox_unavailable` there means the sandbox cannot mask that path, and every Codex run
    fails the same way until the release is reverted.
+
+**Release order of the workers' scope check (migration 044).** The merge deploys at once, so the first two steps
+come before it. `SHA` is the full commit id of the reviewed pull request head.
+
+1. Apply the migration. The running code ignores the function.
+
+   ```
+   git -C /var/www/aibroker fetch origin "$SHA"
+   git -C /var/www/aibroker show "$SHA":infra/sql/migrations/044_agent_run_has_scopes.sql \
+     | docker exec -i aibroker-postgres psql -v ON_ERROR_STOP=1 -U aibroker aibroker
+   ```
+
+   Verify; both values must be `t`:
+
+   ```
+   docker exec -i aibroker-postgres psql -v ON_ERROR_STOP=1 -U aibroker aibroker <<'SQL'
+   SELECT prosecdef, has_function_privilege('aibroker_agent', oid, 'EXECUTE')
+     FROM pg_proc WHERE oid = 'public.agent_run_has_scopes(bigint,text[])'::regprocedure;
+   SQL
+   ```
+2. Install the deploy script of that commit. The installed one does not know the kind `function` and would end
+   the deploy with exit 16 ("unreadable line"), with nothing changed.
+
+   ```
+   d=$(mktemp -d)
+   for f in aibroker-deploy.sh install-deploy.sh; do git -C /var/www/aibroker show "$SHA":infra/$f > "$d/$f"; done
+   bash "$d/install-deploy.sh"
+   ```
+3. Merge. The deploy checks the function, then recreates the running workers. If step 1 or 2 was missed, it stops
+   with exit 16 before any change: do the step, then re-run the failed deploy job.
+
+`role.sql` holds the same grant, for a later re-run of `apply.sh`; it need not run now. If workers of this code
+start without the function, they refuse every nightly and video run with `scope check unavailable`. Other runs are
+not affected.
+
+Rollback: a revert commit on `master`. The function and the new deploy script can stay. Drop the function only
+after the old code runs, because the new code refuses without it. With the old code nightly and video runs are
+refused again for workers on the restricted role.
 
 ### Agent workers in every deploy (since 2026-10-13)
 

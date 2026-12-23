@@ -61,6 +61,15 @@ BEGIN
   END IF;
 END
 $models$;
+-- Yes/no scope check of the run being executed (migration 044 creates it and grants the same).
+DO $scopes$
+BEGIN
+  IF to_regprocedure('public.agent_run_has_scopes(bigint,text[])') IS NOT NULL THEN
+    REVOKE ALL ON FUNCTION public.agent_run_has_scopes(bigint, text[]) FROM PUBLIC;
+    GRANT EXECUTE ON FUNCTION public.agent_run_has_scopes(bigint, text[]) TO aibroker_agent;
+  END IF;
+END
+$scopes$;
 -- No sequence: the worker never inserts into a table with a generated id.
 
 -- deep_jobs also holds every LLM job of every project (prompts and answers). The agent role

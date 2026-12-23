@@ -67,3 +67,10 @@ def test_init_sql_does_not_recreate_dropped_tables():
 
 def test_init_sql_usage_log_has_model_served():
     assert ("usage_log", "model_served") in _init_columns()
+
+
+def test_init_sql_has_the_same_scope_check_as_migration_044():
+    migration = (SQL_DIR / "migrations" / "044_agent_run_has_scopes.sql").read_text(encoding="utf-8")
+    body = migration[migration.index("CREATE OR REPLACE FUNCTION"):migration.index("COMMIT;")]
+    assert "SECURITY DEFINER SET search_path = pg_catalog, pg_temp" in body
+    assert body in (SQL_DIR / "init.sql").read_text(encoding="utf-8")

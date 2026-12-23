@@ -93,6 +93,8 @@ if [ -n "$SCHEMA_ENTRY" ]; then
                 SQL="SELECT EXISTS (SELECT 1 FROM pg_index i JOIN pg_class t ON t.oid = i.indrelid WHERE i.indexrelid = to_regclass('${name#*.}') AND t.relname = '${name%%.*}' AND i.indisvalid"
                 if [ "$kind" = unique_index ]; then SQL="$SQL AND i.indisunique"; fi
                 SQL="$SQL)" ;;
+            function)   # SECURITY DEFINER, and runnable by the worker role where that role exists
+                SQL="SELECT EXISTS (SELECT 1 FROM pg_proc f JOIN pg_namespace n ON n.oid = f.pronamespace WHERE n.nspname = '${name%%.*}' AND f.proname = '${name#*.}' AND f.prosecdef AND NOT EXISTS (SELECT 1 FROM pg_roles r WHERE r.rolname = 'aibroker_agent' AND NOT has_function_privilege(r.oid, f.oid, 'EXECUTE')))" ;;
             *)
                 echo "::error:: $SCHEMA_FILE has an unreadable line: $kind $name"
                 exit 16 ;;
@@ -101,6 +103,7 @@ if [ -n "$SCHEMA_ENTRY" ]; then
         if [ "$FOUND" != "t" ]; then
             echo "::error:: the database has no valid $kind $name (migration $migration)"
             MISSING="$MISSING $migration"
+            if [ "$kind" = function ]; then continue; fi
             ask_db "SELECT to_regclass('public.${name%%.*}') IS NOT NULL"
             if [ "$FOUND" != "t" ]; then NO_TABLE="$NO_TABLE ${name%%.*}"; fi
             if [ "$kind" != column ]; then

@@ -10,6 +10,7 @@ import contextlib
 import hashlib
 import hmac
 import importlib.util
+import json
 import os
 import re
 import secrets
@@ -17,7 +18,7 @@ import shutil
 import stat
 import subprocess
 import sys
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
@@ -32,8 +33,8 @@ from sqlalchemy.ext.asyncio import AsyncEngine, async_sessionmaker, create_async
 from sqlalchemy.pool import NullPool
 
 import aibroker.db.engine as engine_mod
-from aibroker.agent import db_role, policy, project_access, worker
 from aibroker.agent import events as ev
+from aibroker.agent import executor, policy, project_access, run_scopes, worker
 from aibroker.agent import login_sessions as ls
 from aibroker.agent.client_tools import clear_pending_call, publish_call, submit_result, take_result
 from aibroker.agent.constants import AGENT_SCOPE
@@ -74,6 +75,7 @@ from aibroker.services.project_gate import project_enabled
 
 ROOT = Path(__file__).resolve().parent.parent
 DIR = ROOT / "infra" / "agent-db-role"
+MIGRATION_044 = ROOT / "infra" / "sql" / "migrations" / "044_agent_run_has_scopes.sql"
 ROLE = "aibroker_agent"
 PID = 9970
 CAP = "agent:claude"
@@ -262,6 +264,7 @@ def test_rollback_waits_until_the_claude_executor_is_off(tmp_path):
 class _Role:
     name: str
     engine: AsyncEngine
+    migration: str            # 044, written for this role name
 
     @contextlib.asynccontextmanager
     async def worker(self):
@@ -306,23 +309,27 @@ async def role(db, monkeypatch):
     def sql(file: str) -> str:
         return (DIR / file).read_text(encoding="utf-8").replace(ROLE, name)
 
+    migration = MIGRATION_044.read_text(encoding="utf-8").replace(ROLE, name)
+
     monkeypatch.setattr(project_access, "_snapshot", None)
     monkeypatch.setattr(get_settings(), "AGENT_ACCOUNT_ID", "owner")
     monkeypatch.setattr(get_settings(), "AGENT_FILES_IN_TABLE", True)
     clear_adapters()
     try:
+        await _script(migration)                                # before the role exists
         await _script(sql("role.sql"))
         await _script(sql("role.sql"))                          # idempotent
         await _script(f"ALTER ROLE {name} PASSWORD '{_scram_module().scram_verifier(password)}'")
         url = make_url(os.environ["DATABASE_URL"]).set(username=name, password=password)
         engine = create_async_engine(url, poolclass=NullPool)
         try:
-            yield _Role(name, engine)
+            yield _Role(name, engine, migration)
         finally:
             await engine.dispose()
     finally:
         clear_adapters()
         await _script(sql("drop.sql"))
+        await _script("DROP FUNCTION IF EXISTS public.agent_run_has_scopes(bigint, text[])")
 
 
 async def _project(pid: int = PID) -> None:
@@ -427,9 +434,28 @@ async def test_the_masked_view_hides_is_active_so_the_worker_refuses_nothing(rol
     assert not await project_enabled(PID)                    # the dispatcher's role sees it
 
 
-@pg_only
-async def test_masked_scopes_do_not_refuse_nightly_and_video_runs(role, monkeypatch):
-    """allowed_scopes is NULL through the view: only the worker role may read that as "unknown"."""
+def _queue_case(model: str, queue: str, **client) -> dict:
+    """create_run() arguments of a run as services/subscription_primary.py hands it off."""
+    provider, _, cli_model = model.partition("/")
+    return {"capability": PROVIDERS[provider], "model": cli_model, "client_job": {
+        "provider": provider, "model": model, "subscription_first": True, "no_shell": True,
+        "route": {"queue": queue, "steps": []}, "fallback_request": {"queue": queue}, **client}}
+
+
+QUEUE_CASES = {
+    **{m: _queue_case(m, NIGHTLY_QUEUE, capability="chat:smart", workflow="office.nightly")
+       for m in NIGHTLY_MODELS},
+    VIDEO_QUEUE: _queue_case(VIDEO_MODEL, VIDEO_QUEUE, capability="vision", confirm_video_model=True) | {
+        "attachments": [{"name": "frame.png", "media_type": "image/png",
+                         "data_b64": base64.b64encode(b"\x89PNG\r\n\x1a\nx").decode()}]},
+}
+FULL = {NIGHTLY_QUEUE: ["llm:agent", "llm:chat"], VIDEO_QUEUE: ["llm:agent", "llm:vision"]}
+SCOPE_FUNCTION = "public.agent_run_has_scopes(bigint, text[])"
+every_queue = pytest.mark.parametrize("case", list(QUEUE_CASES.values()), ids=list(QUEUE_CASES))
+
+
+@pytest.fixture
+def queues(monkeypatch):
     settings = get_settings()
     for flag in ("AGENT_SUBSCRIPTION_CODEX_ENABLED", "AGENT_CODEX_PAID_CONTINUATION_VERIFIED_OFF",
                  "AGENT_PAID_CONTINUATION_VERIFIED_OFF"):
@@ -439,37 +465,179 @@ async def test_masked_scopes_do_not_refuse_nightly_and_video_runs(role, monkeypa
     monkeypatch.setattr(policy, "policy_for", lambda _pid: policy.ProjectPolicy(
         frozenset({"other"}), frozenset({"owner"})))
     assert NIGHTLY_PROJECT == VIDEO_PROJECT
-    await _project(NIGHTLY_PROJECT)
+    return settings
 
-    def case(model: str, queue: str, **client) -> tuple[SimpleNamespace, dict]:
-        provider, _, cli_model = model.partition("/")
-        run = SimpleNamespace(run_id=1, project_id=NIGHTLY_PROJECT, capability=PROVIDERS[provider],
-                              account_id="owner", model=cli_model, resume_session_id=None)
-        return run, {"run_mode": "autonomous", "accept_paid_continuation_risk": False,
-                     "model": cli_model, "account_id": "owner", "client_job": {
-                         "provider": provider, "model": model, "subscription_first": True,
-                         "no_shell": True, "route": {"queue": queue},
-                         "fallback_request": {"queue": queue}, **client}}
 
-    cases = [case(m, NIGHTLY_QUEUE, capability="chat:smart", workflow="office.nightly")
-             for m in NIGHTLY_MODELS]
-    video_run, video_req = case(VIDEO_MODEL, VIDEO_QUEUE, capability="vision", confirm_video_model=True)
-    cases.append((video_run, video_req | {"attachments": [{"name": "frame.png"}]}))
+def _full(case: dict) -> list[str]:
+    return FULL[case["client_job"]["route"]["queue"]]
 
+
+async def _set_scopes(scopes: list[str] | None, active: bool = True) -> None:
+    value = "null" if scopes is None else json.dumps(scopes)
+    await _script(f"UPDATE public.projects SET allowed_scopes = '{value}'::jsonb, is_active = {active} "
+                  f"WHERE id = {NIGHTLY_PROJECT}")
+
+
+async def _enqueue(case: dict, **changes) -> int:
+    rid, _ = await create_run(**({
+        "project": SimpleNamespace(id=NIGHTLY_PROJECT), "prompt": "x", "task_id": "jobs",
+        "account_id": "owner", "session_id": None, "idempotency_key": None, "wall_timeout_s": 30,
+        "idle_timeout_s": 30, "allowed_tools": []} | case | changes))
+    return rid
+
+
+async def _claim(role: _Role, rid: int, case: dict) -> tuple[AgentRunRow, dict]:
+    async with role.worker():
+        assert await worker.claim_for_lane(case["capability"], 1, 1) == [rid]
+        async with get_session() as s:
+            return await s.get(AgentRunRow, rid), dict((await s.get(DeepJobRow, rid)).request)
+
+
+async def _execute(role: _Role, rid: int, case: dict, tmp_path: Path, **cfg) -> tuple[str | None, bool]:
+    """One worker tick as the restricted role -> the outcome, and whether the CLI was started."""
+    cli = FakeAgentCLI([ev.RunCompleted(final_text="done")])
+    register_adapter(case["capability"], lambda: cli)
+    await _claim(role, rid, case)
     async with role.worker():
         await project_access.refresh_access()
-        async with get_session() as s:
-            assert (await s.get(ProjectRow, NIGHTLY_PROJECT)).allowed_scopes is None
-        for run, req in cases:                                  # connected as some other role
-            assert "revoked" in (await _request_access_problem(run, req))[1]
-        monkeypatch.setattr(db_role, "AGENT_DB_ROLE", role.name)    # the test role's own name
-        for run, req in cases:
-            assert await _request_access_problem(run, req) is None
-        with monkeypatch.context() as m:
-            m.setattr(settings, "AGENT_CODEX_PAID_CONTINUATION_VERIFIED_OFF", False)
-            assert await _request_access_problem(*cases[0])
-    for run, req in cases:              # the owner role reads the real list: llm:agent alone is not enough
-        assert "revoked" in (await _request_access_problem(run, req))[1]
+        config = replace(_cfg(tmp_path), codex_paid_continuation_verified_off=True, **cfg)
+        return await execute_run(rid, config), cli.started is not None
+
+
+@pg_only
+@every_queue
+async def test_scopes_are_checked_when_the_worker_starts_the_run(role, queues, tmp_path, case):
+    await _project(NIGHTLY_PROJECT)
+    for scopes, active, passes in (
+            (_full(case), True, True), ([*_full(case), "llm:embed"], True, True),
+            (["llm:agent"], True, False), ([s for s in _full(case) if s != "llm:agent"], True, False),
+            ([], True, False), (None, True, False), (_full(case), False, False)):
+        await _set_scopes(_full(case))                      # admitted with every scope ...
+        rid = await _enqueue(case)
+        await _set_scopes(scopes, active)                   # ... and changed while the run waits
+        outcome, started = await _execute(role, rid, case, tmp_path)
+        assert (outcome, started) == (("completed", True) if passes else ("failed", False)), scopes
+        job, _ = await _job(rid)
+        assert job.status == ("done" if passes else "error")
+        if not passes:
+            assert "revoked" in job.error_message
+
+
+@pg_only
+@every_queue
+async def test_scopes_are_checked_again_after_the_start_up_wait(role, queues, tmp_path, case, monkeypatch):
+    await _project(NIGHTLY_PROJECT)
+    await _set_scopes(_full(case))
+    billing = executor.check_billing_mode
+
+    async def revoked_meanwhile(*args, **kwargs):
+        await _set_scopes(["llm:agent"])
+        return await billing(*args, **kwargs)
+
+    monkeypatch.setattr(executor, "check_billing_mode", revoked_meanwhile)
+    rid = await _enqueue(case)
+    assert await _execute(role, rid, case, tmp_path) == ("failed", False)
+    assert "revoked" in (await _job(rid))[0].error_message
+
+
+@pg_only
+@every_queue
+async def test_no_answer_to_the_scope_check_is_a_refusal(role, queues, tmp_path, case, monkeypatch):
+    """The same refusal when a worker starts before migration 044."""
+    await _project(NIGHTLY_PROJECT)
+    await _set_scopes(_full(case))
+    head = ("CREATE OR REPLACE FUNCTION public.agent_run_has_scopes(p_run_id bigint, p_needed text[]) "
+            "RETURNS boolean SECURITY DEFINER ")
+    monkeypatch.setattr(run_scopes, "CHECK_TIMEOUT_S", 1.0)
+    for broken in (f"REVOKE EXECUTE ON FUNCTION {SCOPE_FUNCTION} FROM {role.name}",
+                   f"DROP FUNCTION {SCOPE_FUNCTION}",
+                   head + "LANGUAGE sql AS 'SELECT NULL::boolean'",
+                   head + "LANGUAGE sql AS 'SELECT 1 / (p_run_id - p_run_id) = 1'",
+                   head + "LANGUAGE sql AS 'SELECT pg_sleep(30) IS NOT NULL'"):
+        await _script(broken)
+        rid = await _enqueue(case)
+        assert await _execute(role, rid, case, tmp_path) == ("failed", False), broken
+        assert "scope check unavailable" in (await _job(rid))[0].error_message, broken
+        await _script(f"DROP FUNCTION IF EXISTS {SCOPE_FUNCTION}")
+        await _script(role.migration)                       # the role exists: the migration grants it
+    rid = await _enqueue(case)
+    assert await _execute(role, rid, case, tmp_path) == ("completed", True)
+
+
+@pg_only
+@every_queue
+async def test_scopes_do_not_replace_any_other_check(role, queues, tmp_path, case, monkeypatch):
+    await _project(NIGHTLY_PROJECT)
+    await _set_scopes(_full(case))
+    rid = await _enqueue(case)
+    run, req = await _claim(role, rid, case)
+    client = req["client_job"]
+    async with role.worker():
+        await project_access.refresh_access()
+        assert await _request_access_problem(run, req) is None
+        for field, value in (("project_id", PID), ("model", "other"), ("account_id", "claude-2")):
+            wrong = SimpleNamespace(**{k: getattr(run, k) for k in (
+                "run_id", "project_id", "capability", "account_id", "model", "resume_session_id")})
+            setattr(wrong, field, value)
+            assert await _request_access_problem(wrong, req), field
+        for changes in ({"client_job": client | {"model": "codex-sub/other"}},
+                        {"client_job": client | {"subscription_first": False}},
+                        {"allowed_tools": ["shell"]}):
+            assert await _request_access_problem(run, req | changes), changes
+        if client["route"]["queue"] == NIGHTLY_QUEUE:
+            assert await _request_access_problem(run, req | {"accept_paid_continuation_risk": True})
+            with monkeypatch.context() as m:
+                for flag in ("AGENT_CODEX_PAID_CONTINUATION_VERIFIED_OFF",
+                             "AGENT_PAID_CONTINUATION_VERIFIED_OFF"):
+                    m.setattr(queues, flag, False)
+                assert await _request_access_problem(run, req)
+    await _script(f"UPDATE deep_jobs SET status = 'error' WHERE id = {rid}")
+    rid = await _enqueue(case)                              # the billing gate of the start itself
+    outcome = await _execute(role, rid, case, tmp_path, codex_paid_continuation_verified_off=False,
+                             paid_continuation_verified_off=False)
+    assert outcome == ("failed", False)
+
+
+@pg_only
+async def test_the_scope_function_answers_only_for_a_running_run(role, queues):
+    case = QUEUE_CASES[NIGHTLY_MODELS[0]]
+    await _project(NIGHTLY_PROJECT)
+    await _set_scopes(_full(case))
+    rid = await _enqueue(case)
+
+    async def ask(needed: str = "ARRAY['llm:agent', 'llm:chat']", run_id: int = rid) -> bool:
+        return (await role.rows(f"SELECT public.agent_run_has_scopes({run_id}, {needed})"))[0][0]
+
+    assert await ask() is False                             # still waiting
+    await _claim(role, rid, case)
+    assert await ask() is True
+    assert await ask(run_id=rid + 1000) is False
+    for needed in ("ARRAY['llm:agent', 'llm:vision']", "ARRAY['llm:agent', NULL]", "ARRAY[]::text[]",
+                   "NULL"):
+        assert await ask(needed) is False, needed
+    await _set_scopes(_full(case), active=False)
+    assert await ask() is False
+    await _set_scopes(_full(case))
+    await _script(f"UPDATE agent_runs SET outcome = 'completed' WHERE run_id = {rid}")
+    assert await ask() is False
+
+    assert await role.rows("SELECT allowed_scopes FROM projects") == [(None,)]
+    for sql in ("SELECT allowed_scopes FROM public.projects",
+                "UPDATE projects SET allowed_scopes = '[]'",
+                "UPDATE public.projects SET allowed_scopes = '[]'",
+                f"DROP FUNCTION {SCOPE_FUNCTION}"):
+        await role.refused(sql)
+    gate = re.search(r'function\).*?\n\s+SQL="(.+)" ;;', (ROOT / "infra" / "aibroker-deploy.sh").read_text(
+        encoding="utf-8")).group(1)                         # what the deploy asks before it starts workers
+    gate = gate.replace("${name%%.*}", "public").replace("${name#*.}", "agent_run_has_scopes").replace(
+        f"'{ROLE}'", f"'{role.name}'")
+    async with engine_mod._engine.connect() as conn:        # PUBLIC may not run it
+        assert await conn.scalar(text(gate)) is True
+        assert await conn.scalar(text(
+            "SELECT proacl IS NOT NULL AND NOT EXISTS (SELECT 1 FROM aclexplode(proacl) WHERE grantee = 0) "
+            f"FROM pg_proc WHERE oid = '{SCOPE_FUNCTION}'::regprocedure"))
+        await conn.execute(text(f"REVOKE EXECUTE ON FUNCTION {SCOPE_FUNCTION} FROM {role.name}"))
+        assert await conn.scalar(text(gate)) is False       # rolled back with the connection
 
 
 @pg_only

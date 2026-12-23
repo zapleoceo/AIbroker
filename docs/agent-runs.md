@@ -101,13 +101,19 @@ projects every few seconds (`fail_disabled_project_runs` in `agent/runs.py`, thr
 restricted-role worker can still claim a run in the window between the switch-off and the next sweep (about
 5 s). Workers on the owner URL check the flag directly at claim and before the CLI starts. Compose passes the legacy env settings to API and workers.
 
-**Masked scopes.** The same view hides `projects.allowed_scopes`. The nightly and video re-checks in the worker
-(`_request_access_problem` in `agent/executor.py`) treat it as unknown only when the value is NULL and the
-process is connected as `aibroker_agent` (`scopes_masked` and `has_scopes` in `agent/db_role.py`). They then rely on the API,
-which checked the scopes before it queued the run. A scope removed after that is not seen by such a worker;
-a project that `project_allowed` no longer admits is still refused. NULL under any other database user, an empty list
-and a missing scope are refused. The API never passes the "masked" flag, so NULL there is always a refusal.
-Project id, `project_allowed`, model, account, billing and handoff-shape checks are unchanged.
+**Scopes at the start of a nightly or video run.** The same view hides `projects.allowed_scopes`. So right before
+the CLI starts, `run_has_queue_scopes` (`agent/run_scopes.py`) asks the database function
+`public.agent_run_has_scopes(run_id, needed)` (migration 044): yes or no, for one run that is being executed. The
+needed scopes are `QUEUE_SCOPES` in `providers/subscriptions.py`: `llm:agent` with `llm:chat` for
+`agent.office.nightly`, `llm:agent` with `llm:vision` for `video.recognize`. The API admission uses the same list.
+The worker asks when it picks the run up and again after the auth-gate wait. Only a clear yes starts the run:
+
+- no: `nightly access revoked` or `video scopes revoked`. A scope is missing, or the project is inactive;
+- no answer: `scope check unavailable`. The function is missing or not allowed, an error, NULL, or no answer in 5 s.
+
+A database user that sees the column (the owner URL) compares the list itself. Every other check stays:
+`nightly_route_open` covers project, model proof, billing confirmation, account and policy without the scopes.
+`nightly_allowed` (the API) adds the scopes.
 
 **Dashboard account selection (migration 026).** The Settings tab's "Agent runs" card
 (`agent_view` in `routes/dashboard_agent_access.py`) now offers subscription accounts, not model

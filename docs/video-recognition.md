@@ -46,7 +46,8 @@ queue editor with kind `request_type`, capability `vision`, policy
 | gemini | gemini/gemini-3.5-flash-lite | free | 30000 ms |
 
 The service binds this queue to project 2. `video_problem()` checks
-access and the paid-continuation guard. The subscription model is
+access and the paid-continuation guard. The worker checks the scopes
+(`llm:agent`, `llm:vision`) again before it starts the run. The subscription model is
 registered only for this route. General model access and other queues
 are unchanged. The App Server must confirm the pin before receiving
 the sampled frames. No shell, client tools or resumed threads are used.

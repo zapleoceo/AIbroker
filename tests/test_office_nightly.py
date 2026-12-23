@@ -6,7 +6,7 @@ from unittest.mock import AsyncMock
 import pytest
 from fastapi.testclient import TestClient
 
-from aibroker.agent import db_role, executor, policy
+from aibroker.agent import executor, policy
 from aibroker.agent.events import RunCompleted, RunTimedOut
 from aibroker.agent.runs import append_event
 from aibroker.auth import generate_project_key, hash_project_key
@@ -116,49 +116,39 @@ async def _scopes(value):
         (await db.get(ProjectRow, NIGHTLY_PROJECT)).allowed_scopes = value     # None: a JSON null
 
 
-async def test_worker_accepts_scopes_hidden_by_its_database_role(setup, monkeypatch):
-    """The restricted role reads allowed_scopes as None. Only that role may treat None as unknown."""
+async def test_worker_needs_a_clear_yes_about_the_scopes(setup, monkeypatch):
+    """The restricted role reads allowed_scopes as None. That is a question to the database, never a pass
+    (the answers of the real function: tests/test_agent_db_role.py)."""
     client, headers = TestClient(app), await project_key()
     job_id = client.post(POST, json=BODY, headers=headers).json()["job_id"]
     flags = ("AGENT_CODEX_PAID_CONTINUATION_VERIFIED_OFF", "AGENT_PAID_CONTINUATION_VERIFIED_OFF")
+    revoked = ("nightly_not_allowed", "nightly access revoked")
     for model, flag in zip(NIGHTLY_MODELS, flags, strict=True):
         job, run = await execute(job_id)
         assert job.request["client_job"]["model"] == model
-
-        async def problem(run=run, request=job.request, **changes):
-            return await executor._request_access_problem(run, request | changes)
-
-        await _scopes(None)
-        assert await problem() == ("nightly_not_allowed", "nightly access revoked")   # not the worker role
-        with monkeypatch.context() as m:
-            m.setattr(db_role, "database_role_problem", AsyncMock(return_value=None))
-            assert await problem() is None
-            for revoked in ([], ["llm:chat"], ["llm:agent"]):
-                await _scopes(revoked)
-                assert await problem() == ("nightly_not_allowed", "nightly access revoked")
-            await _scopes(None)
-            for changes in ({"model": "other"}, {"account_id": "claude-2"}, {"allowed_tools": ["shell"]},
-                            {"client_job": job.request["client_job"] | {"workflow": "other"}}):
-                assert await problem(**changes)
-            for target, name, value in (
-                    (setup, flag, False),
-                    (subscription_chain, "project_allowed", lambda _pid: False),
-                    (subscription_chain, "subscription_model_verified", lambda _model: False),
-                    (policy, "policy_for", lambda _pid: None)):
-                with monkeypatch.context() as denied:
-                    denied.setattr(target, name, value)
-                    assert await problem() == ("nightly_not_allowed", "nightly access revoked"), name
-            assert await problem() is None
+        for scopes in ([], ["llm:chat"], ["llm:agent"]):
+            await _scopes(scopes)
+            assert await executor._request_access_problem(run, job.request) == revoked
+        await _scopes(None)                              # no such function in this database
+        assert await executor._request_access_problem(run, job.request) == (
+            "nightly_not_allowed", "scope check unavailable")
         await _scopes(["llm:chat", "llm:agent"])
+        assert await executor._request_access_problem(run, job.request) is None
+        for target, name, value in (
+                (setup, flag, False),
+                (subscription_chain, "project_allowed", lambda _pid: False),
+                (subscription_chain, "subscription_model_verified", lambda _model: False),
+                (policy, "policy_for", lambda _pid: None)):
+            with monkeypatch.context() as denied:
+                denied.setattr(target, name, value)
+                assert await executor._request_access_problem(run, job.request) == revoked, name
         await append_event(job_id, RunTimedOut())
 
 
-def test_masked_scopes_never_open_the_api_side(setup):
+def test_hidden_scopes_never_open_the_api_side(setup):
     row = ProjectRow(id=NIGHTLY_PROJECT, allowed_scopes=None)
     for model in NIGHTLY_MODELS:
         assert not subscription_chain.nightly_allowed(row, model)
         assert subscription_chain._route_problem(row, model) == "project may not use agent runs"
-        assert subscription_chain.nightly_allowed(row, model, scopes_masked=True)
-        assert not subscription_chain.nightly_allowed(
-            ProjectRow(id=NIGHTLY_PROJECT + 1, allowed_scopes=None), model, scopes_masked=True)
-    assert not subscription_chain.nightly_allowed(row, "claude-sub/other", scopes_masked=True)
+    row.allowed_scopes = ["llm:agent", "llm:chat"]
+    assert all(subscription_chain.nightly_allowed(row, model) for model in NIGHTLY_MODELS)

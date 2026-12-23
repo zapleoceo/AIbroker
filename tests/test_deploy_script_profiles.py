@@ -346,6 +346,7 @@ def test_anything_but_a_full_commit_id_is_refused_before_any_work(tmp_path, comm
 SCHEMA_FILE = "infra/sql/required-schema.txt"
 COLUMN = "worker_deaths executor_project_key model_discovery_at model_discovery quota_reading"  # all of them
 INDEX = "ux_agent_runs_executor_project"
+FUNCTION = "agent_run_has_scopes"
 TABLES = "public.deep_jobs public.agent_runs public.agent_login_status"
 
 
@@ -426,13 +427,28 @@ def test_a_git_error_does_not_skip_the_schema_gate(tmp_path, broken):
 def test_an_applied_migration_lets_the_deploy_through(tmp_path):
     server = _Server(tmp_path)
     target = _commit_schema_file(server, (ROOT / SCHEMA_FILE).read_text(encoding="utf-8"))
-    proc = server.deploy(target, STUB_DB_HAS=f"{COLUMN} {INDEX}")
+    proc = server.deploy(target, STUB_DB_HAS=f"{COLUMN} {INDEX} {FUNCTION}")
     assert proc.returncode == 0, proc.stdout + proc.stderr
     assert server.head() == target
     asked = [ln for ln in server.log.read_text().splitlines() if "psql" in ln]
-    assert len(asked) == 6 and not any(re.search(r"\b(ALTER|CREATE|INSERT)\b", ln) for ln in asked)
+    assert len(asked) == 7 and not any(re.search(r"\b(ALTER|CREATE|INSERT)\b", ln) for ln in asked)
     index = next(ln for ln in asked if INDEX in ln)       # not just any index of that name
     assert "t.relname = 'agent_runs'" in index and "indisvalid AND i.indisunique" in index
+    function = next(ln for ln in asked if FUNCTION in ln)
+    assert "n.nspname = 'public'" in function and "f.prosecdef" in function
+    assert "has_function_privilege(r.oid, f.oid, 'EXECUTE')" in function
+
+
+@needs_bash
+@needs_git
+def test_a_missing_function_stops_the_deploy_before_any_change(tmp_path):
+    server = _Server(tmp_path)
+    target = _commit_schema_file(server, (ROOT / SCHEMA_FILE).read_text(encoding="utf-8"))
+    proc = server.deploy(target, STUB_DB_HAS=f"{COLUMN} {INDEX}")
+    assert proc.returncode == 16, proc.stdout + proc.stderr
+    assert server.head() == server.old
+    assert f"{target}:infra/sql/migrations/044_agent_run_has_scopes.sql" in proc.stdout
+    assert "do not exist at all" not in proc.stdout
 
 
 @needs_bash
@@ -531,7 +547,7 @@ def test_the_schema_file_names_real_migrations_and_objects():
              if ln.strip() and not ln.startswith("#")]
     assert lines
     for kind, name, migration in lines:
-        assert kind in ("column", "index", "unique_index")
+        assert kind in ("column", "index", "unique_index", "function")
         body = (ROOT / "infra/sql/migrations" / migration).read_text(encoding="utf-8")
         table, _, item = name.partition(".")
         assert item and table in body and item in body
