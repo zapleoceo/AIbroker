@@ -834,7 +834,8 @@ async def _execute(row: DeepJobRow) -> None:  # pragma: no cover
         if not permitted:
             trace.append({"provider": "codex-sub", "model": VIDEO_MODEL, "ms": 0,
                           "outcome": "quota" if skipped == ["quota_exhausted"] else "unavailable"})
-    key_tier = "free" if video else normalize_key_tier(req.get("key_tier"))
+    no_paid = req.get("no_paid") is True
+    key_tier = "free" if video or no_paid else normalize_key_tier(req.get("key_tier"))
     # key_tier "paid" is paid-only from the first attempt (run_chat), "free" never escalates.
     paid_only = (not custom_queue and key_tier == "auto" and row.retry_count >= _MAX_RETRIES - 1
                  and has_paid_tail(row.capability))
@@ -862,6 +863,7 @@ async def _execute(row: DeepJobRow) -> None:  # pragma: no cover
                     "tools": req.get("tools"), "tool_choice": req.get("tool_choice"),
                     "should_stop": lambda: cancel_flag(row.id),
                     "key_tier": key_tier,
+                    **({"no_paid": True} if no_paid else {}),
                 }
                 if ordered:
                     outcome = await _walk_ordered(row, queue, req, trace, skipped, deadline_at, **chat)

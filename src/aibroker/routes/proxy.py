@@ -211,6 +211,9 @@ class ChatRequest(BaseModel):
     # "paid" uses only paid keys from the first attempt, "free" only free keys. Ignored by
     # subscription models.
     key_tier: KeyTier = "auto"
+    # Nothing billed may answer (docs/api.md "Key tier"): subscription steps of the lane or queue
+    # run as usual, everything after them only on free or trial keys. Not with a subscription pin.
+    no_paid: bool = False
     # Client correlation (docs/api.md): stored on the job, echoed on submit and every poll, never
     # part of the payload hash. `trace_id` may also arrive as the X-Trace-Id header (body wins).
     trace_id: str | None = None
@@ -228,6 +231,12 @@ class ChatRequest(BaseModel):
     @classmethod
     def valid_labels(_cls, value: dict[str, str] | None) -> dict[str, str] | None:
         return check_labels(value)
+
+    @model_validator(mode="after")
+    def valid_no_paid(self) -> ChatRequest:
+        if self.no_paid and self.key_tier == "paid":
+            raise ValueError("no_paid excludes key_tier 'paid'")
+        return self
 
     @model_validator(mode="after")
     def valid_tools(self) -> ChatRequest:
@@ -1040,6 +1049,7 @@ def _client_request(body: ChatRequest, queue: str | None = None) -> dict[str, An
         | ({"strict_provider": True} if body.strict_provider else {})
         # only when not "auto", so payload hashes of existing clients do not change
         | ({"key_tier": body.key_tier} if body.key_tier != "auto" else {})
+        | ({"no_paid": True} if body.no_paid else {})
         # only for `?queue=` jobs, so payload hashes of capability jobs do not change
         | ({"queue": queue} if queue else {}))
 
@@ -1201,6 +1211,7 @@ class QueueReadiness(BaseModel):
     reason: str
     queue: str
     version: int | None = None
+    no_paid: bool = False
 
 
 @router.get("/queues/{name}/readiness")
@@ -1208,8 +1219,18 @@ async def queue_readiness(
     name: Annotated[str, Path(pattern=NAME_RE.pattern)],
     require_subscription: bool = False,
     ctx: ProjectCtx = Depends(require_project),
+    no_paid: bool = False,
 ) -> QueueReadiness:
-    """Read the current queue and project policy without starting jobs or provider calls."""
+    """Read the current queue and project policy without starting jobs or provider calls.
+    `no_paid=true` is echoed: the proof that this Broker enforces the field of the same name
+    on POST /v1/jobs (an older one ignores both)."""
+    result = await _queue_readiness(name, require_subscription, ctx)
+    result.no_paid = no_paid
+    return result
+
+
+async def _queue_readiness(name: str, require_subscription: bool,
+                           ctx: ProjectCtx) -> QueueReadiness:
     if not get_settings().ROUTE_QUEUES_ENABLED:
         return QueueReadiness(queue=name, reason="queues_off")
     try:
@@ -1313,6 +1334,8 @@ async def jobs_submit(
                    if idempotency_key or subscription else None)
     if body.no_shell and subscription is None:
         raise HTTPException(400, "unsupported_for_subscription_model: no_shell")
+    if body.no_paid and subscription is not None:
+        raise HTTPException(400, "unsupported_for_subscription_model: no_paid")
     if body.strict_provider and subscription is None:
         raise HTTPException(400, "unsupported_for_api_model: strict_provider")
     # Subscription jobs validate their own attachments in subscription_messages.
@@ -1423,6 +1446,7 @@ async def jobs_submit(
                      "tool_choice": body.tool_choice} if body.tools else {})
                    # only when not "auto": the payload hash of existing clients is unchanged
                    | ({"key_tier": body.key_tier} if body.key_tier != "auto" else {})
+                   | ({"no_paid": True} if body.no_paid else {})
                    | ({"queue": queue} if queue else {})) or None,
             trace_id=trace_id, labels=body.labels, idempotency_key=idempotency_key,
             priority=priority, charge_request=True, **video_extra,

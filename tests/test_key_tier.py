@@ -177,3 +177,78 @@ def test_live_start_accepts_paid_and_auto():
 
     assert LiveStart.model_validate({"type": "start", "key_tier": "paid"}).key_tier == "paid"
     assert LiveStart.model_validate({"type": "start"}).key_tier == "auto"
+
+
+# --- no_paid -----------------------------------------------------------------
+
+
+async def test_no_paid_skips_paid_providers_and_never_asks_for_a_paid_key(monkeypatch):
+    svc, picks = _walk_env(monkeypatch, ["gemini", "deepseek"])
+    monkeypatch.setattr(svc, "paid_providers", lambda: frozenset({"deepseek"}))
+    trace: list[dict] = []
+    assert await _walk(svc, no_paid=True, paid_only=True, trace=trace) is None
+    assert picks and set(picks) == {("gemini", "free")}
+    assert {"provider": "deepseek", "model": None, "ms": 0, "outcome": "skipped:tier"} in trace
+
+
+async def test_no_paid_skips_a_model_that_bills_on_a_free_key(monkeypatch):
+    svc, picks = _walk_env(monkeypatch, ["openrouter"])
+    monkeypatch.setattr(svc, "model_for", lambda p, c: "openrouter/openai/gpt-6.2-sol")
+    monkeypatch.setattr(svc, "rotation_for", lambda p, c: [])
+    trace: list[dict] = []
+    assert await _walk(svc, no_paid=True, trace=trace) is None
+    assert picks == [] and trace[-1]["outcome"] == "skipped:tier"
+    assert await _walk(svc, key_tier="free") is None
+    assert picks    # plain "free" keeps its old behaviour
+
+
+@pytest.mark.parametrize("retry", [0, job_queue._MAX_RETRIES - 1])
+async def test_dispatcher_keeps_no_paid_on_every_retry(retry):
+    pid = 990900 + retry
+    async with get_session() as s:
+        s.add(ProjectRow(id=pid, name=f"np-{pid}", project_key_hash="h",
+                         project_key_prefix="pk_x", allowed_scopes=["llm:chat"]))
+    seen: list[tuple] = []
+
+    async def fake_run_chat(**kw):
+        seen.append((kw["key_tier"], kw["paid_only"], kw["no_paid"]))
+
+    row = _row(pid, retry, None)
+    row.request = {**row.request, "no_paid": True}
+    with patch.object(job_queue, "run_chat", fake_run_chat), \
+         patch.object(job_queue, "_requeue_or_fail", AsyncMock()):
+        await job_queue._execute(row)
+    assert seen == [("free", False, True)]
+
+
+def test_no_paid_still_goes_to_a_subscription_first():
+    from aibroker.services import subscription_primary
+
+    models = ("claude-sub/claude-sonnet-5-5",)
+    req = {"messages": _MSGS, "no_paid": True}
+    assert subscription_primary.wants_subscription(1, "chat:smart", req, models)
+    assert not subscription_primary.wants_subscription(1, "chat:smart", {**req, "key_tier": "free"}, models)
+
+
+async def test_submit_stores_no_paid_and_hashes_it():
+    plain, _ = await _make_project(["llm:chat"])
+    headers = {"X-Project-Key": plain, "Idempotency-Key": "np-1"}
+    body = {"messages": _MSGS, "workflow": "np"}
+    url = "/v1/jobs?capability=structured"
+    first = client.post(url, headers=headers, json={**body, "no_paid": True})
+    assert first.status_code == 202, first.text
+    assert client.post(url, headers=headers, json={**body, "no_paid": True}).status_code == 200
+    assert client.post(url, headers=headers, json=body).status_code == 409
+    async with get_session() as s:
+        row = await s.get(DeepJobRow, first.json()["job_id"])
+    assert row.request["no_paid"] is True
+
+
+async def test_submit_refuses_no_paid_with_a_paid_tier_or_a_subscription_pin():
+    plain, _ = await _make_project(["llm:chat", "llm:agent"])
+    headers = {"X-Project-Key": plain}
+    body = {"messages": _MSGS, "no_paid": True}
+    assert client.post("/v1/jobs", headers=headers, json={**body, "key_tier": "paid"}).status_code == 422
+    pinned = client.post("/v1/jobs?capability=chat:smart", headers=headers,
+                         json={**body, "model": "claude-sub/claude-sonnet-5-5"})
+    assert pinned.status_code == 400 and "no_paid" in pinned.text

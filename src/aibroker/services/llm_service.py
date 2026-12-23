@@ -534,6 +534,7 @@ async def run_chat(
     queue: QueueVersion | None = None,
     trace: list[dict[str, Any]] | None = None,
     deadline_at: float | None = None,
+    no_paid: bool = False,
 ) -> ChatOutcome | _BudgetExhausted | _ContentFailed | _Cancelled | None:
     """Walk the capability chain; return the first provider that succeeds, else None.
 
@@ -551,6 +552,8 @@ async def run_chat(
     `should_stop` is polled before every attempt (the job queue's cancel flag); True -> `CANCELLED`.
     `key_tier` (routing/key_tier.py): "paid" walks paid keys only from the first attempt
     (same shape as `paid_only`), "free" walks free-tier keys only and never escalates.
+    `no_paid` is the strict form of "free": it also skips paid providers and every model that
+    debits a balance on a free key (`bills_on_free_key`).
     `queue` (routing/queues.py): a route queue's version. A built-in (legacy) version changes
     nothing — the capability walk runs as before. Any other version walks ITS steps in order,
     each within its own `timeout_ms` (a timed-out step moves on to the next one at once), the
@@ -564,7 +567,7 @@ async def run_chat(
     if custom:
         capability = queue.capability
         model = None
-    free_only = key_tier == "free"
+    free_only = no_paid or key_tier == "free"
     paid_only = (paid_only and not free_only) or key_tier == "paid"
     pinned_tool_provider = tool_model_provider(model) if tools else None
     scope = scope_for(capability)
@@ -632,6 +635,8 @@ async def run_chat(
     if free_only:
         # A pinned walk's paid pass is dropped; every other leg must land on a free key.
         steps = [s for s in steps if s.tier != "paid"]
+    if no_paid:
+        steps = _unbilled_steps(steps, trace)
     attempt_cap = _attempt_budget(
         [s.provider for s in steps],
         extra=sum(s.attempts - _max_keys(s.provider) for s in steps if s.attempts))
@@ -694,6 +699,11 @@ async def run_chat(
             primary = model_for(provider, capability)
             pool = (_media_pool(provider, capability, step.model, media) if media
                     else _model_pool(provider, capability, primary, step.model))
+            if no_paid:
+                pool = [m for m in pool if not bills_on_free_key(m)]
+                if not pool:
+                    _trace_tier_skip(trace, step)
+                    break
             if media and not pool:
                 break   # no model of this provider reads the attachment
             key = await pick_and_reserve(provider, scope=scope,
@@ -812,6 +822,22 @@ async def run_chat(
     if content_failures and not other_failures:
         return CONTENT_FAILED
     return None
+
+
+def _trace_tier_skip(trace: list[dict[str, Any]] | None, step: _Step) -> None:
+    if trace is not None:
+        trace.append({"provider": step.provider, "model": step.model, "ms": 0,
+                      "outcome": "skipped:tier"})
+
+
+def _unbilled_steps(steps: list[_Step], trace: list[dict[str, Any]] | None) -> list[_Step]:
+    """Steps of providers that can answer for free: a paid provider bills whatever tier its
+    key was registered with."""
+    paid = paid_providers()
+    for step in steps:
+        if step.provider in paid:
+            _trace_tier_skip(trace, step)
+    return [s for s in steps if s.provider not in paid]
 
 
 def _model_pool(provider: str, capability: str, primary: str | None,
