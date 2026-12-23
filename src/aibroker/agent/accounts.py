@@ -17,6 +17,7 @@ from sqlalchemy import and_, case, func, or_, select
 
 from aibroker.agent.executor_profile import reserved_accounts
 from aibroker.agent.job_status import STATUS_ERROR, error_code
+from aibroker.agent.quota_recovery import current_readings
 from aibroker.config import get_settings
 from aibroker.db import get_session
 from aibroker.db.models import AgentRunEventRow, AgentRunRow, DeepJobRow
@@ -93,7 +94,8 @@ async def quota_resets(accounts: list[str], capability: str,
     is still in the future counts; the account stays paused until the latest of those resets.
     A signal stamped with its pool (pool_account_id, pool_capability) counts for exactly that
     pool, whatever the run row says now (a run that failed over keeps its old pool's pause
-    there); an unstamped (older) one is judged by the run row. Every run.failed is stamped
+    there); an unstamped (older) one is judged by the run row. A usage limit that a later quota
+    measurement disproves (quota_recovery) pauses nothing. Every run.failed is stamped
     (runs.append_event), account-down failures included."""
     now = now or _now()
     stamped_account = AgentRunEventRow.payload["pool_account_id"].as_string()
@@ -112,7 +114,7 @@ async def quota_resets(accounts: list[str], capability: str,
         query = (
             select(stamped_account, AgentRunRow.account_id, AgentRunEventRow.type,
                    AgentRunEventRow.ts, field("not_before"), field("reset_at"),
-                   field("error_class"), field("message"))
+                   field("error_class"), field("message"), field("reason"))
             .join(AgentRunEventRow, AgentRunEventRow.run_id == AgentRunRow.run_id)
             .where(or_(and_(stamped_account.in_(accounts), stamped_capability == capability),
                        and_(stamped_account.is_(None), AgentRunRow.account_id.in_(accounts),
@@ -121,12 +123,16 @@ async def quota_resets(accounts: list[str], capability: str,
                    AgentRunEventRow.type.in_(("run.waiting_quota", "run.failed")))
             .execution_options(yield_per=256)
         )
+        readings = await current_readings(s, accounts, capability, now)
         result = await s.stream(query)
         async for batch in result.partitions(256):
-            for stamped, row_account, event_type, ts, before, at, failure, message in batch:
+            for stamped, row_account, event_type, ts, before, at, failure, message, reason in batch:
                 account = stamped or row_account
                 reset = _reset_of(event_type, {"not_before": before, "reset_at": at,
                                                "error_class": failure, "message": message}, ts)
+                limit = event_type == "run.waiting_quota" or failure == "quota_exhausted"
+                if limit and readings.disprove(account, reason or message, ts):
+                    continue
                 if (down is not None and reset is not None and reset > now
                         and event_type == "run.failed" and failure != "quota_exhausted"):
                     down.add(account)
@@ -173,8 +179,15 @@ async def reported_reset(account: str, capability: str,
 
 async def reported_pause(account: str, capability: str,
                          now: datetime | None = None) -> tuple[datetime, str] | None:
-    """(reset, the CLI's limit wording) of the `confirmed_limits` entry that resets last, or None."""
+    """(reset, the CLI's limit wording) of the `confirmed_limits` entry that resets last, or None.
+    A limit that a later quota measurement disproves (quota_recovery) is left out."""
+    now = now or _now()
     limits = await confirmed_limits(account, capability, now)
+    if limits:
+        async with get_session() as s:
+            readings = await current_readings(s, [account], capability, now)
+        limits = [limit for limit in limits
+                  if not readings.disprove(account, limit.wording, limit.reported_at)]
     if not limits:
         return None
     last = max(limits, key=lambda limit: limit.resets_at)

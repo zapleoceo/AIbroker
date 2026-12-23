@@ -3,7 +3,6 @@ id, plan and the quota windows its worker measured or a limit message proved. Ne
 credential."""
 from __future__ import annotations
 
-import re
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 from typing import Any, Literal
@@ -15,17 +14,12 @@ from aibroker.agent.accounts import ConfirmedLimit, confirmed_limits
 from aibroker.agent.executor_profile import CLAUDE_EXECUTOR_ACCOUNT, ExecutorProfileConfig
 from aibroker.agent.login_status import STALE_AFTER
 from aibroker.agent.quota_reading import QuotaReading, current_reading
+from aibroker.agent.quota_recovery import Window, limit_window
 from aibroker.db import get_session
 from aibroker.db.models import AgentLoginStatusRow, AgentRunEventRow, AgentRunRow
 
-Window = Literal["5h", "week"]
 # Why quota_windows is empty; shown to the owner by Office.
 QuotaUnknown = Literal["login_unconfirmed", "not_measured", "provider_no_data"]
-
-# Claude Code's wording for the two account-wide windows. A limit of one model ("hit your opus
-# limit", "Opus weekly limit reached") is not an account window, so it names none.
-_WINDOW = re.compile(r"\bhit your (weekly|session|5-hour) limit\b(?!\s+for\b)|"
-                     r"(?:^|[.:]\s*)(weekly|5-hour) limit reached\b", re.I)
 
 
 @dataclass(frozen=True)
@@ -61,14 +55,6 @@ def public_plan(plan: str | None) -> str | None:
     organization is named after the mailbox."""
     word = (plan or "").split("·", 1)[0].strip()
     return word if word and "@" not in word else None
-
-
-def limit_window(wording: str) -> Window | None:
-    """The account window a CLI limit message names, or None when it names none."""
-    found = _WINDOW.search(wording)
-    if found is None:
-        return None
-    return "week" if (found[1] or found[2]).lower() == "weekly" else "5h"
 
 
 def _iso(at: datetime) -> str:
