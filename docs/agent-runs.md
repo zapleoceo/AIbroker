@@ -103,7 +103,7 @@ restricted-role worker can still claim a run in the window between the switch-of
 
 **Masked scopes.** The same view hides `projects.allowed_scopes`. The nightly and video re-checks in the worker
 (`_request_access_problem` in `agent/executor.py`) treat it as unknown only when the value is NULL and the
-process is connected as `aibroker_agent` (`scopes_masked` in `agent/db_role.py`). They then rely on the API,
+process is connected as `aibroker_agent` (`scopes_masked` and `has_scopes` in `agent/db_role.py`). They then rely on the API,
 which checked the scopes before it queued the run. A scope removed after that is not seen by such a worker;
 a project that `project_allowed` no longer admits is still refused. NULL under any other database user, an empty list
 and a missing scope are refused. The API never passes the "masked" flag, so NULL there is always a refusal.
