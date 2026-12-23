@@ -141,8 +141,8 @@ the previous list and its date.
 The list is stored under the key `listing` (`LISTING_KEY`) of `agent_login_status.model_discovery`,
 as `{checked_at, models}`. It is kept apart from `candidates` and `proof`, so it never changes
 selection, queues or the model table. No migration is needed. It is not controlled by
-`AGENT_SUBSCRIPTION_DISCOVERY_ENABLED`, because no generation runs. A list read before the
-current sign-in is dropped.
+`AGENT_SUBSCRIPTION_DISCOVERY_ENABLED`, because no generation runs. `stored_listing`
+returns it as a `ModelListing` and drops a list read before the current sign-in.
 
 `GET /management/subscriptions` shows it as `account_models` (`AccountModels`). It holds three
 separate facts. Do not merge them.
@@ -184,7 +184,7 @@ because the list is cleared with the login.
 Known limit: if the CLI login is changed to another mailbox outside the console, and no sign-out
 is seen, `changed_at` does not move. Earlier runs may then still count for up to 7 days.
 
-Performance: the proof query took about 100 ms on production on 2026-12-23 (67k events, 7k runs).
+Performance: the proof query took 100 to 160 ms on production on 2026-12-23 (67k events, 7k runs).
 
 Being offered is not proof that a run completes. The list depends on the CLI version as well as
 on the login, so a model released after the pinned CLI is missing until the pin moves.
