@@ -9,7 +9,6 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
-import re
 from collections.abc import AsyncIterator
 from contextlib import aclosing
 from datetime import UTC, datetime, timedelta
@@ -30,6 +29,7 @@ from aibroker.config import get_settings
 from aibroker.db import get_session
 from aibroker.db.model_models import BrokerModelRow
 from aibroker.db.models import AgentLoginStatusRow
+from aibroker.providers.subscription_families import served_as
 from aibroker.providers.subscriptions import PROVIDERS
 
 log = logging.getLogger(__name__)
@@ -40,11 +40,6 @@ _PROMPT = "Reply with exactly OK."
 
 def _now() -> datetime:
     return datetime.now(UTC).replace(tzinfo=None)
-
-
-def _served_as(requested: str, served: str) -> bool:
-    """The exact model, or its dated release (`claude-x-1-20270101` for `claude-x-1`)."""
-    return served == requested or re.fullmatch(re.escape(requested) + r"-\d{8}", served) is not None
 
 
 async def _judge(provider: str, model: str, stream: AsyncIterator[StreamEvent]) -> str | None:
@@ -59,7 +54,7 @@ async def _judge(provider: str, model: str, stream: AsyncIterator[StreamEvent]) 
         elif isinstance(event, ev.RunFailed):
             return f"{event.error_class}: {event.message}" if event.message else event.error_class
         elif isinstance(event, ev.RunCompleted):
-            if served and all(_served_as(model, name) for name in served):
+            if served and all(served_as(model, name) for name in served):
                 return None
             return ("the subscription answered with another model" if served
                     else "the subscription did not say which model answered")

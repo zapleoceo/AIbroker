@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import sys
-from datetime import timedelta
+from datetime import datetime, timedelta
 from typing import Any
 
 import pytest
@@ -651,6 +651,29 @@ def test_success_with_unconfirmed_probe_still_counts_as_signed_in(monkeypatch, t
     assert row.state == ls.DONE and "could not confirm" in (row.message or "")
 
 
+@pytest.mark.parametrize(("code", "state", "moves"), [
+    ("good-code", ls.DONE, True), ("bad-code", ls.FAILED, False)])
+def test_only_a_completed_sign_in_starts_a_new_identity(monkeypatch, code, state, moves) -> None:
+    _fake_exec(monkeypatch, login_flow, _CLAUDE_LOGIN)
+    monkeypatch.setattr(login_flow, "POLL_S", 0.05)
+
+    async def same_mailbox(provider: str) -> LoginReport:
+        return LoginReport(True, "a@b.c", "max")
+
+    async def changed_at() -> datetime:
+        async with get_session() as s:
+            row = await s.get(AgentLoginStatusRow, ("claude-sub", "claude-2"))
+            assert row is not None
+            return row.changed_at
+
+    monkeypatch.setattr(login_flow, "probe", same_mailbox)
+    before = ds.now() - timedelta(hours=1)
+    ds.run(st.record_status("claude-sub", "claude-2", LoginReport(True, "a@b.c", "max"), before))
+    _, row = ds.run(_drive("claude-sub", "claude-2", code, LoginReport(True)))
+    assert row.state == state
+    assert (ds.run(changed_at()) > before) is moves
+
+
 def test_login_flow_without_link_fails_and_cancel_wins(monkeypatch) -> None:
     _fake_exec(monkeypatch, login_flow, "print('no link here')")
     monkeypatch.setattr(login_flow, "LINK_WAIT_S", 2.0)
@@ -716,14 +739,19 @@ def test_worker_identity_and_login_step(monkeypatch) -> None:
     async def fake_quota(provider: str, account: str) -> None:
         calls.append(f"quota:{provider}/{account}")
 
+    async def fake_listing(provider: str, account: str) -> None:
+        calls.append(f"models:{provider}/{account}")
+
     monkeypatch.setattr(login_worker, "probe", fake_probe)
     monkeypatch.setattr(login_worker, "run_login", fake_run)
     monkeypatch.setattr(login_worker, "refresh_quota", fake_quota)
+    monkeypatch.setattr(login_worker, "refresh_listing", fake_listing)
     assert ds.run(login_worker.login_step("codex-sub", "owner", False)) is False
     assert ds.run(login_worker.login_step("codex-sub", "owner", True)) is True
     sid = ds.run(ls.start_session("codex-sub", "owner"))
     assert ds.run(login_worker.login_step("codex-sub", "owner", False)) is True
-    assert calls == ["probe", "quota:codex-sub/owner", f"login:{sid}:g@p.t"]
+    assert calls == ["probe", "quota:codex-sub/owner", "models:codex-sub/owner",
+                     f"login:{sid}:g@p.t"]
 
 
 def test_login_loop_probes_then_stops(monkeypatch) -> None:

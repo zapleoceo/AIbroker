@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
-from typing import Annotated
+from typing import Annotated, Literal
 
 from fastapi import APIRouter, HTTPException, Path, Request
 from pydantic import BaseModel, ConfigDict, Field, SecretStr
@@ -10,10 +10,20 @@ from pydantic import BaseModel, ConfigDict, Field, SecretStr
 from aibroker.agent import login_sessions as ls
 from aibroker.agent.account_choices import ACCOUNT_CHOICES
 from aibroker.agent.login_identity import parse_login_url
-from aibroker.agent.login_status import LOGGED_OUT, ModelEvidence, account_logins
+from aibroker.agent.login_status import (
+    LOGGED_OUT,
+    OK,
+    AccountLogin,
+    ModelEvidence,
+    account_logins,
+)
+from aibroker.agent.model_listing import LISTING_CURRENT_FOR
+from aibroker.agent.model_runs import account_run_proofs
 from aibroker.auth import client_ip
 from aibroker.config import get_settings
 from aibroker.db.models import AgentLoginSessionRow
+from aibroker.providers.subscription_families import served_as
+from aibroker.providers.subscriptions import subscription_models, verified_subscription_ids
 from aibroker.routes.management import _require
 from aibroker.routes.management_secret import SecretManagementRoute
 from aibroker.telemetry import audit
@@ -46,6 +56,21 @@ class LoginPanel(BaseModel):
     updated_at: datetime
 
 
+class ListedModel(BaseModel):
+    """A model this account's CLI offers. `catalog` is the Broker-wide status; only `proven_at`
+    says that this very account has answered with the model."""
+    id: str
+    catalog: Literal["verified", "unverified", "absent"]
+    proven_at: datetime | None
+
+
+class AccountModels(BaseModel):
+    checked_at: datetime
+    current: bool               # false: only the last known list, not what is available now
+    models: list[ListedModel]
+    missing: list[str]          # catalog models this account's CLI does not offer
+
+
 class SubscriptionAccount(BaseModel):
     provider: str
     account_id: str
@@ -58,6 +83,7 @@ class SubscriptionAccount(BaseModel):
     checked_at: datetime | None
     login: LoginPanel | None
     model_evidence: ModelEvidence | None = None
+    account_models: AccountModels | None = None
 
 
 class Subscriptions(BaseModel):
@@ -95,6 +121,37 @@ def _panel(row: AgentLoginSessionRow | None, now: datetime) -> LoginPanel | None
                       expires_at=expires_at, message=message, updated_at=updated_at)
 
 
+def _account_models(account: AccountLogin, runs: dict[str, datetime],
+                    now: datetime) -> AccountModels | None:
+    """What the account offers, compared with the catalog, and what it has itself answered with."""
+    listing, evidence = account.model_listing, account.model_evidence
+    if listing is None:
+        return None
+    provider = account.provider
+    catalog = {m.id for m in subscription_models() if m.provider == provider}
+    verified = verified_subscription_ids()
+
+    def proven_at(model: str) -> datetime | None:
+        times = [at.replace(tzinfo=UTC) for served, at in runs.items() if served_as(model, served)]
+        if (evidence and evidence.model_id == f"{provider}/{model}" and account.identity_since
+                and evidence.verified_at >= account.identity_since.replace(tzinfo=UTC)):
+            times.append(evidence.verified_at)
+        return max(times, default=None)
+
+    offered = {f"{provider}/{model}": model for model in listing.models}
+    return AccountModels(
+        checked_at=listing.checked_at.replace(tzinfo=UTC),
+        # a list read while the mailbox was unknown may be another subscription's
+        current=(account.state == OK and now - listing.checked_at <= LISTING_CURRENT_FOR
+                 and account.identity_since is not None
+                 and listing.checked_at >= account.identity_since),
+        models=[ListedModel(id=mid, proven_at=proven_at(model),
+                            catalog="verified" if mid in verified else
+                            "unverified" if mid in catalog else "absent")
+                for mid, model in offered.items()],
+        missing=sorted(catalog - offered.keys()))
+
+
 def _now() -> datetime:
     return datetime.now(UTC).replace(tzinfo=None)
 
@@ -111,14 +168,19 @@ async def _existing_session(session_id: int) -> AgentLoginSessionRow:
 async def console_subscriptions() -> Subscriptions:
     now = _now()
     accounts = []
-    for account in await account_logins(now):
+    logins = await account_logins(now)
+    proofs = await account_run_proofs(
+        {(login.provider, login.account_id): login.identity_since for login in logins}, now)
+    for account in logins:
         row = await ls.latest_session(account.provider, account.account_id)
         accounts.append(SubscriptionAccount(
             provider=account.provider, account_id=account.account_id, name=account.name,
             app=account.app, email=account.email, plan=account.plan, state=account.state,
             reason="Not signed in" if account.state == LOGGED_OUT else account.reason,
             checked_at=account.checked_at.replace(tzinfo=UTC) if account.checked_at else None,
-            login=_panel(row, now), model_evidence=account.model_evidence))
+            login=_panel(row, now), model_evidence=account.model_evidence,
+            account_models=_account_models(
+                account, proofs.get((account.provider, account.account_id), {}), now)))
     return Subscriptions(accounts=accounts)
 
 

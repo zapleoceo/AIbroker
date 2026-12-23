@@ -2102,6 +2102,13 @@ Video generation remains gated on the provider quote and receipt integration.
   account. It has the exact `model_id`, evidence `kind` (`configured_and_completed`
   for Codex or `response` for Claude), and UTC `verified_at`. Unverified candidates
   and expired evidence are omitted. The endpoint retains its existing scope.
+  The nullable `account_models` field uses `AccountModels`: the last model list the worker read
+  from its own CLI, with `checked_at` (UTC) and `current`. `models` are `ListedModel` entries
+  `{id, catalog, proven_at}`. `catalog` is the Broker-wide `verified`, `unverified` or `absent`;
+  `proven_at` is when this account last answered with the model. `missing` lists the catalog ids
+  this account does not offer. The field is null when there is no list, including after a
+  sign-out. See
+  [subscription-models.md](subscription-models.md#models-an-account-offers).
 - `console_subscription_login` serves `GET /management/subscriptions/{provider}/{account_id}/login`
   for polling one account. The `LoginPanel` is null if no sign-in is visible. It provides
   the state, activity flags and, while awaiting owner input, the vendor `auth_url` and
