@@ -188,6 +188,19 @@ async def test_a_claude_run_edits_and_publishes_without_ever_seeing_a_store(agen
     assert not (agent_git / "muai").exists()                          # the staging copy is gone
 
 
+@pytest.mark.parametrize("enabled", [False, True])
+async def test_the_quick_checks_setting_alone_decides_about_the_tool(agent_git, cfg, monkeypatch, enabled):
+    monkeypatch.setattr(get_settings(), "AGENT_QUICK_CHECKS_ENABLED", enabled)
+    rid = await _run()
+    fake = FakeAgentCLI([ev.CheckFinished(base_sha="a" * 40, profile="unit", outcome="refused", reason="r",
+                                          started_at="t", finished_at="t"), ev.RunCompleted(final_text="done")])
+    register_adapter("agent:claude", lambda: fake)
+    assert await execute_run(rid, cfg) == "completed"
+    events = await list_events(rid)
+    assert fake.started.checks_base_sha == (events[1].payload["head_sha"] if enabled else None)
+    assert next(e for e in events if e.type == "check.finished").payload["reason"] == "r"
+
+
 async def test_the_next_run_starts_from_the_remote_again(agent_git, cfg, tmp_path):
     for name in ("first.txt", "second.txt"):
         rid = await _run()

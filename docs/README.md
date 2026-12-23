@@ -13,6 +13,7 @@ CI fails otherwise. Opt-out: `docs-not-needed` in the commit message
 | [auth.md](./auth.md) | X-Admin-Key / X-Project-Key / Telegram login flow, scopes |
 | [video-mcp.md](./video-mcp.md) | Private project token, video jobs and protected downloads over MCP |
 | [subscription-logins.md](./subscription-logins.md) | Subscription login health, one-shot Telegram alerts, dashboard re-login (CLD_/GPT_ names) |
+| [quick-checks.md](./quick-checks.md) | run_checks for the Claude executor: fixed quick checks (syntax, lint, unit) in a separate one-shot container, off by default |
 | [routing.md](./routing.md) | Capability → provider chains, LRU + cap-aware selector, cost guard |
 | [providers.md](./providers.md) | Per-provider mapping (model defaults, LiteLLM behavior, health probes) |
 | [model-table.md](./model-table.md) | Owner model table in the database (`broker_models`): seed, refresh, switch on/off, prices, probes, `/management/models` console API |

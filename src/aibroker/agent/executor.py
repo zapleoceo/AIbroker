@@ -26,6 +26,7 @@ from aibroker.agent.accounts import ADOPTED_CLI, QUOTA_RESET_MARGIN_S, reported_
 from aibroker.agent.adapter import AgentCLI, AgentRunSpec
 from aibroker.agent.attachments import kept_attachments, write_attachments
 from aibroker.agent.billing import check_billing_mode
+from aibroker.agent.checks_runner import CALL_LIMIT_S
 from aibroker.agent.client_tools import clear_pending_call
 from aibroker.agent.codex_cli import CODEX_REFRESH_DUE_AFTER_S, CodexCLI, refresh_due
 from aibroker.agent.codex_refresh_proof import PROOF as REFRESH_PROOF
@@ -594,7 +595,10 @@ async def _drive_held_gate(run: AgentRunRow, job: DeepJobRow, adapter: AgentCLI,
             fence_leases=(lease,) if lease is not None else (),
             no_shell=bool(client.get("no_shell")),
             confirm_video_model=client.get("confirm_video_model") is True,
-            sniffer_direct_tools=client.get("sniffer_direct_tools") is True)
+            sniffer_direct_tools=client.get("sniffer_direct_tools") is True,
+            checks_base_sha=(prepared.head_sha if isinstance(prepared, ev.WorkspaceReady)
+                             and run.capability == "agent:claude"
+                             and get_settings().AGENT_QUICK_CHECKS_ENABLED else None))
         if isinstance(adapter, CodexCLI):
             adapter.snapshot_artifacts()
         # 1 s of slack: file mtimes come from the kernel's coarse clock and can lag time.time()
@@ -602,10 +606,13 @@ async def _drive_held_gate(run: AgentRunRow, job: DeepJobRow, adapter: AgentCLI,
         if gate is not None and gate.lease.lost.is_set():
             # run.started is already written, so a requeue would repeat it: end the run instead.
             return await _finish(run_id, _AUTH_LEASE_LOST, totals, mode, lease)
+        idle_s = float(req.get("wall_timeout_s", 1800) if spec.client_tools else
+                       req.get("idle_timeout_s", 300))
+        if spec.checks_base_sha is not None:      # the CLI is silent while a check runs
+            idle_s = max(idle_s, CALL_LIMIT_S)
         terminal, changed = await _stream(
             run_id, adapter, spec, totals, float(req.get("wall_timeout_s", 1800)),
-            float(req.get("wall_timeout_s", 1800) if spec.client_tools else
-                  req.get("idle_timeout_s", 300)), cfg, lease, gate, limited=not ws.ephemeral)
+            idle_s, cfg, lease, gate, limited=not ws.ephemeral)
         if isinstance(terminal, ev.RunCompleted) and not ws.ephemeral:
             # the last measurement may be older than the last files
             over = await asyncio.to_thread(workspace_problem, workspace, executor_profile_config())

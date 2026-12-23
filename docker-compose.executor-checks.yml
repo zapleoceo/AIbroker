@@ -1,0 +1,46 @@
+# Quick checks for the Claude executor (docs/quick-checks.md). Used on top of docker-compose.executor-claude.yml:
+#   COMPOSE_FILE=docker-compose.yml:docker-compose.executor.yml:docker-compose.executor-claude.yml:docker-compose.executor-checks.yml
+# The tool stays off until AGENT_QUICK_CHECKS_ENABLED=true. NEEDS OWNER OK before the first start.
+services:
+  agent-worker-claude2:
+    environment:
+      AGENT_QUICK_CHECKS_ENABLED: ${AGENT_QUICK_CHECKS_ENABLED:-false}
+    volumes:
+      # the worker listens here; the runner calls it
+      - agent_checks:/run/aibroker-agent-checks
+
+  # Runs code an agent wrote. It has its own profile: the deploy script does not build, start or update it.
+  # One check per container life: the process ends after the answer and Docker starts it again, empty.
+  # No environment, no secret, no database, no docker.sock, no workspace: the files come over the socket.
+  agent-checks:
+    profiles: ["agent-checks"]
+    build:
+      context: .
+      dockerfile: infra/agent-checks/Dockerfile
+      args:
+        BASE_IMAGE: ${AGENT_CHECKS_BASE_IMAGE:-python:3.12-slim}
+    image: aibroker-agent-checks
+    container_name: aibroker-agent-checks
+    network_mode: none
+    volumes:
+      - agent_checks:/run/aibroker-agent-checks:ro
+    tmpfs:                       # counted in mem_limit; Docker adds noexec, nosuid and nodev
+      - /work:size=192m,uid=10001,gid=10001,mode=0700
+      - /tmp:size=64m,uid=10001,gid=10001,mode=0700
+    shm_size: 16m
+    read_only: true
+    init: false                  # checks_runner.py must be PID 1: its exit ends every process
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]     # with Docker's default seccomp and AppArmor profiles
+    cpus: 1
+    mem_limit: 768m              # RUN_MEMORY_MB in agent/quick_checks.py
+    memswap_limit: 768m          # no swap
+    pids_limit: 128
+    stop_grace_period: 5s
+    restart: unless-stopped
+    logging: {driver: json-file, options: {max-size: 1m, max-file: 2}}
+
+volumes:
+  # One socket and nothing else. Read-only for agent-checks.
+  agent_checks:
+    driver: local

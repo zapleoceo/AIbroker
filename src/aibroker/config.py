@@ -308,6 +308,9 @@ class Settings(BaseSettings):
     AGENT_EXECUTOR_CLAUDE_PROJECT: str = ""
     # Where the git of the Codex executor runs: in its own worker, or in agent-git (always for Claude)
     AGENT_EXECUTOR_GIT: Literal["local", "agent-git"] = "local"
+    # Gives runs of the Claude executor the run_checks tool: fixed quick checks in the agent-checks
+    # container (docs/quick-checks.md). Off = no tool, no socket, the CLI command line as before.
+    AGENT_QUICK_CHECKS_ENABLED: bool = False
     # file:// remotes are for tests only (Dot #9027); production stays False
     AGENT_EXECUTOR_ALLOW_FILE_REMOTES: bool = False
 

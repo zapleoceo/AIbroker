@@ -14,6 +14,7 @@ from aibroker.agent.executor_check import stop_checks
 from aibroker.agent.login_install import recover
 from aibroker.agent.login_worker import login_loop
 from aibroker.agent.project_access import access_refresh_loop, refresh_access
+from aibroker.agent.quick_checks import CHECKS, start_quick_checks
 from aibroker.agent.rpc import start_worker_rpc, stop_worker_rpc
 from aibroker.agent.worker import REQUIRED_HOME, agent_worker_loop, worker_capabilities
 from aibroker.config import get_settings
@@ -74,6 +75,7 @@ async def run_worker() -> None:
     access = asyncio.create_task(access_refresh_loop(stop))
     # login health + dashboard re-login: separate task, so a sign-in never blocks a run
     login = asyncio.create_task(login_loop(stop, caps))
+    await start_quick_checks()
     isolation = asyncio.create_task(isolation_loop(stop)) if is_claude_executor_worker() else None
     try:
         await agent_worker_loop(stop, wake, drain_s=get_settings().AGENT_DRAIN_S)
@@ -83,6 +85,7 @@ async def run_worker() -> None:
         login.cancel()
         if isolation is not None:
             isolation.cancel()
+        await CHECKS.stop()
         await stop_checks()          # before the RPC server: closing it waits for open requests
         if len(caps) == 1:
             await stop_worker_rpc(rpc, caps[0])

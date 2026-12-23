@@ -319,6 +319,7 @@ reported - never dollars. Text is clipped to `MAX_TEXT_CHARS` on store.
 | `workspace.ready` | `WorkspaceReady` | project_key, head_sha, branch, fresh_clone (agent-executor only, after `run.started`) |
 | `workspace.publishing` | `WorkspacePublishing` | project_key, branch, base_sha, head_sha, files (agent-executor only, right before the push; not a result) |
 | `workspace.published` | `WorkspacePublished` | project_key, branch, base_sha, head_sha, files, error_class, message (agent-executor only, after the CLI's completion, before the terminal event) |
+| `check.finished` | `CheckFinished` | base_sha, snapshot_sha256, profile, paths, outcome (finished, timed_out, failed, refused), started_at, finished_at, exit_code, peak_memory_bytes, cpu_seconds, reason (agent-executor with quick checks on only; see [quick-checks.md](quick-checks.md)) |
 | `session.assigned` | `SessionAssigned` | session_id (first one wins) |
 | `message.delta` | `MessageDelta` | text |
 | `tool.call` / `tool.result` | `ToolCall` / `ToolResult` | call_id, name, input / ok, output |
@@ -1351,7 +1352,7 @@ it. A refused entry (see `tool_problem`) disables the whole list: the run gets n
 partial list. Codex gets no list; it stays sandboxed to the workspace as on the ephemeral path.
 The executor applies this list again at run start (`profile_tools` in `agent/executor_profile.py`):
 a non-ephemeral run gets it for `agent:claude` (off today) and none for `agent:codex`, whatever the
-stored request says. Only the ephemeral path still uses the request's `allowed_tools`.
+stored request says. Only the ephemeral path still uses the request's `allowed_tools`. With `AGENT_QUICK_CHECKS_ENABLED` on, a Claude run also gets the `run_checks` tool, described in [quick-checks.md](quick-checks.md). With that setting on, the run's idle timeout is at least 180 s (`CALL_LIMIT_S`), because the CLI is silent while a check runs.
 
 **Workspace.** `AGENT_EXECUTOR_WORKSPACE_ROOT/<project_key>` (default
 `/var/lib/aibroker/executor-workspaces/<project_key>`): one directory per project, kept after the
