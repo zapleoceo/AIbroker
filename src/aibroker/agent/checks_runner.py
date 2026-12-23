@@ -1,9 +1,11 @@
 """PID 1 of the agent-checks container: runs ONE quick check in a copy of the project, then exits.
 
-The code under test is written by an agent and is treated as hostile. The container is the boundary
-(docker-compose.executor-checks.yml): no network, no secrets, no capabilities, read-only root. This
-process adds what only PID 1 can: nothing inside the container can kill, stop or trace it, it kills
-every other process before it answers, and its exit ends the container with all its files.
+The code under test is written by an agent and is treated as hostile. The container is the outer boundary
+(docker-compose.executor-checks.yml): no network, no secrets, read-only root. Inside it the kernel keeps
+the check away from the control channel: this process (uid 0 with SETUID and SETGID only) holds the one
+connection to the worker, and the check runs as CHECK_UID, without any capability, which can neither enter
+the directory of the socket nor signal, trace or read this process. As PID 1 it kills every other process
+before it answers, and its exit ends the container with all its files.
 
 Standard library only: the image gets this one file and nothing else of the broker. The worker's side
 (agent/quick_checks.py) imports the limits, the path rules and the frame format from here."""
@@ -22,13 +24,14 @@ import subprocess
 import sys
 import tarfile
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
 
-PROTOCOL = 1                          # raised with every change of the frames: old and new never mix
+PROTOCOL = 2                          # raised with every change of the channel: old and new never mix
 SOCKET_PATH = "/run/aibroker-agent-checks/checks.sock"
 WORK_DIR = "/work"
+CHECK_UID = 10002                     # the code under test; no other container or file of ours uses it
 RUN_SECONDS = 90.0
 OUTPUT_BYTES = 16 * 1024              # the end of the output: that is where the summary is
 SNAPSHOT_BYTES = 128 * 1024 * 1024    # the copy lives in memory and counts against the container's limit
@@ -147,12 +150,39 @@ def _unpack(conn: socket.socket, work: str) -> None:
     source.finish()
 
 
+# --- the two users of the container ---------------------------------------------------------------------
+
+
+@contextlib.contextmanager
+def _as_user(uid: int) -> Iterator[None]:
+    """PID 1 acts as `uid` for file access and signals, then as itself again. Used only while no code under
+    test runs, or to kill it. Without the container (unit tests) there is one user and nothing changes."""
+    if os.getpid() != 1:
+        yield
+        return
+    os.setegid(uid)
+    os.seteuid(uid)
+    try:
+        yield
+    finally:
+        os.seteuid(0)
+        os.setegid(0)
+
+
+def _worker_uid(path: str) -> int:
+    """The owner of the socket's directory. Refuses a directory that the check could enter."""
+    info = os.stat(os.path.dirname(path))
+    if info.st_mode & 0o077 or info.st_uid in (0, CHECK_UID) or info.st_gid == CHECK_UID:
+        raise PermissionError("the socket's directory is not private to the worker")
+    return info.st_uid
+
+
 # --- the run ------------------------------------------------------------------------------------------
 
 
-def _child_limits() -> Callable[[], None]:
-    """What the child does before it becomes the check. No RLIMIT_NPROC: it counts the uid on the whole
-    host, so pids_limit of the container does that job."""
+def _child_setup(work: str, hidden: str) -> Callable[[], None]:
+    """What the child does before it becomes the check. An error here means that no check starts. No
+    RLIMIT_NPROC: it counts the uid on the whole host, so pids_limit of the container does that job."""
     # not on Windows, where the worker modules are only imported
     import resource
 
@@ -161,20 +191,33 @@ def _child_limits() -> Callable[[], None]:
         resource.setrlimit(resource.RLIMIT_FSIZE, (FILE_BYTES, FILE_BYTES))
         with contextlib.suppress(OSError), open("/proc/self/oom_score_adj", "w", encoding="ascii") as score:
             score.write("1000")                # out of memory: the check dies, not PID 1
+        if hidden:
+            os.setgroups([])
+            os.setresgid(CHECK_UID, CHECK_UID, CHECK_UID)
+            os.setresuid(CHECK_UID, CHECK_UID, CHECK_UID)       # for good: every capability is gone too
+            if os.getresuid() != (CHECK_UID,) * 3 or os.getresgid() != (CHECK_UID,) * 3:
+                raise PermissionError("the user did not change")
+            try:
+                os.stat(hidden)
+            except PermissionError:
+                pass
+            else:
+                raise PermissionError("the check could reach the worker's socket")
+        os.chdir(work)
 
     return apply
 
 
 def _kill_all(child: subprocess.Popen[bytes]) -> None:
-    """As PID 1: every process of the container, whatever session or group it moved to. Elsewhere (unit
-    tests) only the check's own process group."""
+    """As PID 1: every process of the check, whatever session or group it moved to; it cannot leave its
+    user. Elsewhere (unit tests) only the check's own process group."""
     if os.getpid() != 1:
         with contextlib.suppress(ProcessLookupError, PermissionError):
             os.killpg(child.pid, signal.SIGKILL)
         child.wait()
         return
     for _ in range(100):
-        with contextlib.suppress(ProcessLookupError):
+        with contextlib.suppress(ProcessLookupError, PermissionError), _as_user(CHECK_UID):
             os.kill(-1, signal.SIGKILL)
         try:
             while os.waitpid(-1, os.WNOHANG)[0]:
@@ -182,15 +225,17 @@ def _kill_all(child: subprocess.Popen[bytes]) -> None:
         except ChildProcessError:
             return                             # no process is left
         time.sleep(0.02)
+    raise OSError("a process of the check is still there")      # no result; the exit of PID 1 ends it
 
 
 def run_command(argv: list[str], work: str, seconds: float,
-                caller: socket.socket | None = None) -> dict[str, Any]:
-    """Run it until it ends, the time is up or the caller hangs up; then nothing of it is alive."""
+                caller: socket.socket | None = None, hidden: str = "") -> dict[str, Any]:
+    """Run it until it ends, the time is up or the caller hangs up; then nothing of it is alive. `hidden`
+    is the socket path the check must not reach. Descriptors other than 0, 1 and 2 are closed for it."""
     read_end, write_end = os.pipe()
-    child = subprocess.Popen(argv, cwd=work, env=check_env(work), stdin=subprocess.DEVNULL,
-                             stdout=write_end, stderr=write_end, start_new_session=True,
-                             preexec_fn=_child_limits())
+    child = subprocess.Popen(argv, env=check_env(work), stdin=subprocess.DEVNULL,
+                             stdout=write_end, stderr=write_end, start_new_session=True, close_fds=True,
+                             preexec_fn=_child_setup(work, hidden))
     os.close(write_end)
     os.set_blocking(read_end, False)
     output, total = bytearray(), 0
@@ -245,14 +290,15 @@ def _cgroup_number(name: str, key: str = "") -> int | None:
         return None
 
 
-def _serve(conn: socket.socket, request: dict[str, Any], work: str) -> dict[str, Any]:
+def _serve(conn: socket.socket, request: dict[str, Any], work: str, hidden: str = "") -> dict[str, Any]:
     if request.get("protocol") != PROTOCOL:
         raise ValueError("the worker speaks another protocol version")
     argv = check_command(request["profile"], request["paths"])
     seconds = min(max(float(request["seconds"]), 0.1), RUN_SECONDS)
-    _unpack(conn, work)
+    with _as_user(CHECK_UID):                  # the files belong to the check; nothing of it runs yet
+        _unpack(conn, work)
     cpu = _cgroup_number("cpu.stat", "usage_usec")
-    result = run_command(argv, work, seconds, conn)
+    result = run_command(argv, work, seconds, conn, hidden)
     cpu_after = _cgroup_number("cpu.stat", "usage_usec")
     result["cpu_seconds"] = None if cpu is None or cpu_after is None else (cpu_after - cpu) / 1e6
     result["peak_memory_bytes"] = _cgroup_number("memory.peak")
@@ -263,10 +309,12 @@ def _serve(conn: socket.socket, request: dict[str, Any], work: str) -> dict[str,
 def _next_request(path: str) -> tuple[socket.socket, dict[str, Any]]:
     """Wait for the worker, then for its request. A worker that restarts or is busy closes the
     connection: then this starts over. Only trusted code runs in the container up to here."""
+    uid = _worker_uid(path) if os.getpid() == 1 else -1
     while True:
         conn = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         try:
-            conn.connect(path)
+            with _as_user(uid):                # the worker checks the user of its peer (SO_PEERCRED)
+                conn.connect(path)
             conn.sendall(frame(json.dumps({"protocol": PROTOCOL}).encode()))
             request = json.loads(read_frame(conn))
             conn.settimeout(30.0)
@@ -282,9 +330,11 @@ def main(path: str = SOCKET_PATH, work: str = WORK_DIR, min_life_s: float = MIN_
     if ctypes.CDLL(None, use_errno=True).prctl(PR_SET_DUMPABLE, 0, 0, 0, 0) != 0:
         return 1
     signal.signal(signal.SIGTERM, lambda *_: os._exit(0))       # PID 1 has no default action
+    with _as_user(CHECK_UID):                                   # without the two capabilities: stop here
+        pass
     conn, request = _next_request(path)
     try:
-        result = _serve(conn, request, work)
+        result = _serve(conn, request, work, path if os.getpid() == 1 else "")
     except (OSError, ValueError, KeyError, TypeError, tarfile.TarError, subprocess.SubprocessError) as exc:
         result = {"error": type(exc).__name__}
     with contextlib.suppress(OSError):

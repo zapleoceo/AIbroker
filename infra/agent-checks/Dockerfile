@@ -11,10 +11,11 @@ USER root
 RUN python -m pip install --no-cache-dir --disable-pip-version-check \
         pytest==9.1.1 pytest-asyncio==1.4.0 ruff==0.15.20 \
     && mkdir -p /work /run/aibroker-agent-checks \
-    && chown 10001:10001 /work /run/aibroker-agent-checks \
+    && chown 10002:10002 /work && chown 10001:10001 /run/aibroker-agent-checks \
     && chmod 0700 /work /run/aibroker-agent-checks
 COPY src/aibroker/agent/checks_runner.py /opt/agent-checks/checks_runner.py
-USER 10001:10001
+# checks_runner.py gives the check its own user and stops when compose did not give it SETUID and SETGID
+USER 0:0
 WORKDIR /
 HEALTHCHECK NONE
 ENTRYPOINT []

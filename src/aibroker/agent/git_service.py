@@ -243,6 +243,23 @@ async def _commit(run: _Run) -> dict[str, Any]:
     return {"branch": made.branch, "head_sha": made.head_sha, "files": made.files}
 
 
+async def _tracked(run: _Run) -> dict[str, Any]:
+    """The files of the run's base commit, for the copy a quick check gets (checks_snapshot.py). Names, modes
+    and object ids only."""
+    base = await _base_of(run)
+    store = project_git_dir(run.staging)
+    listed = await _git(["ls-tree", "-r", "-z", "--full-tree", base], store, _git_env({}),
+                        run.cfg.git_timeout_s, store=store)
+    files = []
+    for line in filter(None, listed.split("\0")):
+        about, _, path = line.partition("\t")
+        mode, _kind, oid = about.split(" ")
+        if mode not in ("100644", "100755", "120000") or "\ufffd" in path:
+            raise ExecutorRepoError("the commit has an entry that is not a plain file, or a name that is not UTF-8")
+        files.append([mode, oid, path])
+    return {"base_sha": base, "files": files}
+
+
 async def _push(run: _Run) -> dict[str, Any]:
     announced = await _announced(run)
     if announced["base_sha"] != await _base_of(run):
@@ -263,7 +280,7 @@ async def _confirm(run: _Run) -> dict[str, Any]:
 
 
 _RUN_CALLS: dict[str, Callable[[_Run], Awaitable[dict[str, Any]]]] = {
-    "sync": _sync, "keep": _keep, "commit": _commit, "push": _push, "confirm": _confirm}
+    "sync": _sync, "keep": _keep, "commit": _commit, "push": _push, "confirm": _confirm, "tracked": _tracked}
 
 
 async def _answer_run_call(name: str, run_id: int) -> CheckReply:

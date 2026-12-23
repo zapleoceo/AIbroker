@@ -72,7 +72,7 @@ async def _call(run: AgentRunSpec, params: dict[str, Any]) -> CheckReport | None
     if (params.get("name") != TOOL_NAME or not isinstance(arguments, dict)
             or set(arguments) != {"profile", "changed_paths"}):
         return None
-    return await CHECKS.run(workspace=run.workspace, base_sha=str(run.checks_base_sha),
+    return await CHECKS.run(workspace=run.workspace, run_id=run.run_id, base_sha=str(run.checks_base_sha),
                             profile=arguments["profile"], changed_paths=arguments["changed_paths"])
 
 

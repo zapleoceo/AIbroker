@@ -13,11 +13,11 @@ import logging
 import math
 import os
 import re
+import socket
 import stat
 import struct
-import tarfile
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -29,18 +29,25 @@ from aibroker.agent.checks_runner import (
     PROFILES,
     PROTOCOL,
     RUN_SECONDS,
-    SNAPSHOT_BYTES,
-    SNAPSHOT_ENTRIES,
     SOCKET_PATH,
     checked_paths,
     frame,
 )
+from aibroker.agent.checks_snapshot import (
+    CheckRefused,
+    Snapshot,
+    TrackedFile,
+    inspect_workspace,
+    pack_snapshot,
+    secret_content,
+)
 from aibroker.agent.claude_executor import is_claude_executor_worker
 from aibroker.agent.events import CheckFinished
-from aibroker.agent.executor_publish import MAX_DEPTH, link_leaves_project
+from aibroker.agent.executor_repo import ExecutorRepoError
+from aibroker.agent.git_client import tracked_files
 from aibroker.agent.redact import redact
 from aibroker.agent.rpc import claim_private_path
-from aibroker.agent.workspace_copy import _DIR, _READ
+from aibroker.agent.workspace_copy import _DIR
 from aibroker.config import get_settings
 
 log = logging.getLogger(__name__)
@@ -52,14 +59,10 @@ MAX_PRESSURE_PERCENT = 10.0
 READING_MAX_AGE_S = 5.0
 RUNNER_WAIT_S = 20.0             # the runner restarts after every check
 TRANSFER_S = 30.0                # sending the copy and reading the answer, on top of the run itself
-SETTLE_S = 1.0                   # after a run, until the old container is surely gone
-_CHUNK = 512 * 1024
-_MTIME = 1_000_000_000           # one fixed time, so the same files always give the same digest
+TRACKED_WAIT_S = 20.0            # agent-git's list of the files of the base commit
 _CONTROL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f]")
 
-
-class CheckRefused(Exception):
-    """The check does not start; the text tells the agent why."""
+Tracked = Callable[[int], Awaitable[tuple[str, Mapping[str, TrackedFile]]]]
 
 
 @dataclass(frozen=True)
@@ -121,6 +124,8 @@ def check_request(workspace: str, profile: object, paths: object) -> list[str]:
         files = checked_paths(profile, paths)
     except ValueError as exc:
         raise CheckRefused(str(exc)) from exc
+    if any(secret_content(path.encode()) for path in files):
+        raise CheckRefused("a path has secret-looking text in it")
     for path in files:
         *above, name = path.split("/")
         try:
@@ -138,67 +143,6 @@ def check_request(workspace: str, profile: object, paths: object) -> list[str]:
         if not regular:
             raise CheckRefused(f"{path} is not a regular file of the project")
     return files
-
-
-def pack_workspace(workspace: str) -> Iterator[bytes]:
-    """The workspace as a tar stream. Directories are opened by descriptor and links are never followed;
-    git data and the broker's own directory stay out."""
-    left, entries = SNAPSHOT_BYTES - 1024, SNAPSHOT_ENTRIES      # 1024: the end mark below
-
-    def header(name: str, kind: bytes, mode: int, size: int = 0, link: str = "") -> bytes:
-        nonlocal left, entries
-        info = tarfile.TarInfo(name)
-        info.type, info.mode, info.size, info.linkname, info.mtime = kind, mode, size, link, _MTIME
-        data = info.tobuf(errors="surrogateescape")
-        entries -= 1
-        left -= len(data) + size + 512
-        if left < 0 or entries < 0:
-            raise CheckRefused("the project is too large for a quick check")
-        return data
-
-    def tree(here: int, above: tuple[str, ...]) -> Iterator[bytes]:
-        if len(above) > MAX_DEPTH:
-            raise CheckRefused("the project's directories are nested too deeply")
-        for name in sorted(os.listdir(here)):
-            if not above and name in (".git", ".agent-home"):
-                continue
-            path = "/".join((*above, name))
-            mode = os.stat(name, dir_fd=here, follow_symlinks=False).st_mode
-            if stat.S_ISLNK(mode):
-                target = os.readlink(name, dir_fd=here)
-                if link_leaves_project(target, len(above)):
-                    raise CheckRefused(f"the link {path[:160]!r} could lead out of the project")
-                yield header(path, tarfile.SYMTYPE, 0o777, link=target)
-            elif stat.S_ISDIR(mode):
-                yield header(path, tarfile.DIRTYPE, 0o700)
-                child = os.open(name, _DIR, dir_fd=here)
-                try:
-                    yield from tree(child, (*above, name))
-                finally:
-                    os.close(child)
-            elif stat.S_ISREG(mode):              # sockets and pipes are left out, as git does
-                with os.fdopen(os.open(name, _READ, dir_fd=here), "rb") as source:
-                    info = os.fstat(source.fileno())
-                    if not stat.S_ISREG(info.st_mode):
-                        raise CheckRefused("a file changed while the project was copied")
-                    yield header(path, tarfile.REGTYPE, 0o700 if info.st_mode & stat.S_IXUSR else 0o600,
-                                 info.st_size)
-                    todo = info.st_size
-                    while todo:
-                        data = source.read(min(_CHUNK, todo))
-                        if not data:
-                            raise CheckRefused("a file changed while the project was copied")
-                        todo -= len(data)
-                        yield data
-                    if info.st_size % 512:
-                        yield bytes(512 - info.st_size % 512)
-
-    root = os.open(workspace, _DIR)
-    try:
-        yield from tree(root, ())
-    finally:
-        os.close(root)
-    yield bytes(1024)
 
 
 async def _read_frame(reader: asyncio.StreamReader, limit: int) -> dict[str, Any]:
@@ -221,20 +165,33 @@ def _now() -> str:
     return datetime.now(UTC).isoformat(timespec="milliseconds")
 
 
+def _peer_uid(writer: asyncio.StreamWriter) -> int | None:
+    """The user the kernel recorded when the peer connected; None where that is not known."""
+    option = getattr(socket, "SO_PEERCRED", None)
+    if option is None:
+        return None
+    raw = writer.get_extra_info("socket").getsockopt(socket.SOL_SOCKET, option, struct.calcsize("3i"))
+    return int(struct.unpack("3i", raw)[1])
+
+
 class QuickChecks:
-    """One runner connection and one check at a time."""
+    """One runner connection and one check at a time. Only the runner may use the worker's own uid on this
+    socket, once at a time: any other connection is closed and spoils the check it meets."""
 
     def __init__(self, capacity: Callable[[], CapacityReading | None] = read_capacity, *,
-                 seconds: float = RUN_SECONDS, runner_wait_s: float = RUNNER_WAIT_S) -> None:
+                 tracked: Tracked = tracked_files, seconds: float = RUN_SECONDS,
+                 runner_wait_s: float = RUNNER_WAIT_S) -> None:
         self._capacity = capacity
+        self._tracked = tracked
         self._seconds = seconds
         self._runner_wait_s = runner_wait_s
         self._server: asyncio.AbstractServer | None = None
         self._path = Path(SOCKET_PATH)
         self._idle: tuple[asyncio.StreamReader, asyncio.StreamWriter] | None = None
         self._busy = False               # a request is being handled
-        self._running = False            # a check runs: hostile code may be trying to connect
-        self._quiet_until = 0.0
+        self._running = False            # a check runs: its connection is the only one there may be
+        self._intruded = False           # another one came during the check
+        self._active: asyncio.StreamWriter | None = None
 
     async def start(self, path: Path = Path(SOCKET_PATH)) -> None:
         claim_private_path(path)
@@ -257,19 +214,37 @@ class QuickChecks:
             self._idle[1].close()
             self._idle = None
 
-    def _wants_runner(self) -> bool:
-        """Never during a check: then only the code under test could be calling."""
-        if self._running or time.monotonic() < self._quiet_until:
+    def _has_runner(self) -> bool:
+        return self._idle is not None and not self._idle[0].at_eof()
+
+    def _spoil(self) -> None:
+        """The running check gets no result, and its runner stops because the connection ends."""
+        self._intruded = True
+        if self._active is not None:
+            self._active.close()
+
+    def _one_too_many(self) -> bool:
+        """Whether there is a runner already. Which of the two is real is not knowable: neither is kept,
+        and a check that is running gets no result."""
+        if self._running:
+            self._spoil()
+        elif self._has_runner():
+            self._drop_idle()
+        else:
             return False
-        return self._idle is None or self._idle[0].at_eof()
+        log.error("a second connection reached the socket of the quick checks")
+        return True
 
     async def _connected(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         try:
-            if self._wants_runner():
+            if _peer_uid(writer) != os.getuid():
+                self._spoil()
+                log.error("another user connected to the socket of the quick checks")
+            elif not self._one_too_many():
                 hello = await asyncio.wait_for(_read_frame(reader, 1024), 5.0)
                 if hello.get("protocol") != PROTOCOL:
                     log.error("agent-checks has another version: rebuild its image")
-                elif self._wants_runner():
+                elif not self._one_too_many():
                     self._drop_idle()
                     self._idle = (reader, writer)
                     return
@@ -279,17 +254,32 @@ class QuickChecks:
 
     async def _wait_for_runner(self) -> None:
         give_up = time.monotonic() + self._runner_wait_s
-        while self._idle is None or self._idle[0].at_eof():
+        while not self._has_runner():
             if time.monotonic() >= give_up:
                 raise CheckRefused("no check runner is available on the server")
             await asyncio.sleep(0.1)
 
+    async def _inspected(self, workspace: str, run_id: int, base_sha: str, files: list[str]) -> Snapshot:
+        try:
+            commit, tracked = await asyncio.wait_for(self._tracked(run_id), TRACKED_WAIT_S)
+        except (ExecutorRepoError, TimeoutError) as exc:
+            raise CheckRefused("the list of the project's tracked files is not available") from exc
+        if commit != base_sha:
+            raise CheckRefused("the list of tracked files is for another commit")
+        try:
+            snapshot = await asyncio.to_thread(inspect_workspace, workspace, tracked)
+        except OSError as exc:
+            raise CheckRefused("the project's files could not be inspected") from exc
+        if not all(snapshot.has_file(path) for path in files):
+            raise CheckRefused("a path is neither in the project's commit nor a new source or test file")
+        return snapshot
+
     async def _exchange(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter, workspace: str,
-                        profile: str, files: list[str]) -> tuple[str, dict[str, Any]]:
+                        copy: Snapshot, profile: str, files: list[str]) -> tuple[str, dict[str, Any]]:
         writer.write(frame(json.dumps({"protocol": PROTOCOL, "profile": profile, "paths": files,
                                        "seconds": self._seconds}).encode()))
         digest = hashlib.sha256()
-        tar = pack_workspace(workspace)
+        tar = pack_snapshot(workspace, copy)
         while (chunk := await asyncio.to_thread(next, tar, None)) is not None:
             digest.update(chunk)
             writer.write(frame(chunk))
@@ -298,7 +288,7 @@ class QuickChecks:
         await writer.drain()
         return digest.hexdigest(), await _read_frame(reader, FRAME_BYTES)
 
-    async def run(self, *, workspace: str, base_sha: str, profile: object,
+    async def run(self, *, workspace: str, run_id: int, base_sha: str, profile: object,
                   changed_paths: object) -> CheckReport:
         """One check of the workspace as it is now. Never raises for a check that cannot run."""
         started_at = _now()
@@ -317,46 +307,55 @@ class QuickChecks:
         try:
             files = await asyncio.to_thread(check_request, workspace, profile, changed_paths)
             record["paths"] = files
+            copy = await self._inspected(workspace, run_id, base_sha, files)
             await self._wait_for_runner()                # the reading comes last, so that it is fresh
             reading = await asyncio.to_thread(self._capacity)
             if (problem := capacity_problem(reading, time.monotonic())) is not None:
                 raise CheckRefused(problem)
-            if self._idle is None or self._idle[0].at_eof():
+            if self._idle is None or not self._has_runner():
                 raise CheckRefused("no check runner is available on the server")
             reader, writer = self._idle
-            self._idle, self._running = None, True
+            self._idle, self._active, self._running, self._intruded = None, writer, True, False
             try:
                 snapshot, answer = await asyncio.wait_for(
-                    self._exchange(reader, writer, workspace, record["profile"], files),
+                    self._exchange(reader, writer, workspace, copy, record["profile"], files),
                     self._seconds + TRANSFER_S)
             finally:
                 writer.close()                         # a runner still at work stops when it sees this
-                self._running = False
-                self._quiet_until = time.monotonic() + SETTLE_S
+                self._active, self._running = None, False
+            if self._intruded:
+                raise ConnectionError("another connection reached the control channel")
         except CheckRefused as exc:
             return report("refused", reason=str(exc)[:300])
         except (OSError, EOFError, ValueError, TimeoutError) as exc:
             log.warning("a quick check got no result: %s", type(exc).__name__)
-            return report("failed", reason="the check runner stopped without a result")
+            return report("failed", reason="another connection reached the check's control channel"
+                          if self._intruded else "the check runner stopped without a result")
         finally:
             self._busy = False
-        return self._read_answer(report, snapshot, answer)
+        return self._read_answer(report, snapshot, answer, copy.left_out)
 
     @staticmethod
-    def _read_answer(report: Callable[..., CheckReport], snapshot: str, answer: dict[str, Any]) -> CheckReport:
+    def _read_answer(report: Callable[..., CheckReport], snapshot: str, answer: dict[str, Any],
+                     left_out: int) -> CheckReport:
         more: dict[str, Any] = {"snapshot_sha256": snapshot, "cpu_seconds": _number(answer.get("cpu_seconds"))}
         peak = _number(answer.get("peak_memory_bytes"))
         more["peak_memory_bytes"] = None if peak is None else int(peak)
         code, text = answer.get("exit_code"), answer.get("output")
         output = redact(_CONTROL.sub("", text[-OUTPUT_BYTES:])) if isinstance(text, str) else ""
-        if answer.get("truncated") is True:
+        if secret_content(output.encode("utf-8", "replace")):
+            output = "[the output is withheld: it has secret-looking text]"
+        elif answer.get("truncated") is True:
             output = "[only the end of the output is shown]\n" + output
+        if left_out:
+            output = f"[{left_out} untracked files were not copied]\n" + output
         if answer.get("oom_killed") is True:
             more["reason"] = f"a process was stopped at the memory limit of {RUN_MEMORY_MB} MB"
         if answer.get("timed_out") is True:
-            return report("timed_out", output, **{"reason": "the time limit was reached", **more})
+            also = f"; {more['reason']}" if "reason" in more else ""
+            return report("timed_out", output, **{**more, "reason": f"the time limit was reached{also}"})
         if type(code) is not int or not -255 <= code <= 255:
-            return report("failed", output, **{"reason": "the check could not be started", **more})
+            return report("failed", output, **{"reason": "the check runner gave no valid result", **more})
         return report("finished", output, exit_code=code, **more)
 
 

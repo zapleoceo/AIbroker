@@ -22,15 +22,19 @@ services:
     image: aibroker-agent-checks
     container_name: aibroker-agent-checks
     network_mode: none
+    # PID 1 (checks_runner.py) is uid 0 with two capabilities, to give the check another user (10002) that
+    # cannot enter the socket's directory. The check itself has no capability and cannot get one back.
+    user: "0:0"
     volumes:
       - agent_checks:/run/aibroker-agent-checks:ro
     tmpfs:                       # counted in mem_limit; Docker adds noexec, nosuid and nodev
-      - /work:size=192m,uid=10001,gid=10001,mode=0700
-      - /tmp:size=64m,uid=10001,gid=10001,mode=0700
+      - /work:size=192m,uid=10002,gid=10002,mode=0700
+      - /tmp:size=64m,uid=10002,gid=10002,mode=0700
     shm_size: 16m
     read_only: true
     init: false                  # checks_runner.py must be PID 1: its exit ends every process
     cap_drop: [ALL]
+    cap_add: [SETUID, SETGID]
     security_opt: ["no-new-privileges:true"]     # with Docker's default seccomp and AppArmor profiles
     cpus: 1
     mem_limit: 768m              # RUN_MEMORY_MB in agent/quick_checks.py

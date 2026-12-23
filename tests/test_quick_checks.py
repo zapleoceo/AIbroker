@@ -8,12 +8,14 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import hashlib
+import io
 import json
 import os
 import runpy
 import shutil
 import subprocess
 import sys
+import tarfile
 import tempfile
 import threading
 import time
@@ -24,9 +26,17 @@ import pytest
 import yaml
 from test_agent_claude_tool_turn import _INIT, _Adapter, _Process, _result
 
-from aibroker.agent import checks_runner, claude_checks_turn, quick_checks
+from aibroker.agent import checks_runner, checks_snapshot, claude_checks_turn, quick_checks
 from aibroker.agent import events as ev
 from aibroker.agent.adapter import AgentRunSpec
+from aibroker.agent.checks_snapshot import (
+    TrackedFile,
+    inspect_workspace,
+    pack_snapshot,
+    secret_content,
+    secret_name,
+)
+from aibroker.agent.executor_repo import ExecutorRepoError
 from aibroker.agent.quick_checks import CapacityReading, CheckRefused, QuickChecks
 from aibroker.agent.real_cli import ClaudeCLI, SubprocessCLI, build_claude_argv
 from aibroker.config import Settings, get_settings
@@ -42,14 +52,33 @@ def _room() -> CapacityReading:
     return CapacityReading(8000, 0, 0, time.monotonic())
 
 
+def _commit(root: Path) -> dict[str, TrackedFile]:
+    """What agent-git would say if the files under `root` were the base commit."""
+    files = {}
+    for path in root.rglob("*"):
+        link = path.is_symlink()
+        if link or path.is_file():
+            data = os.readlink(path).encode() if link else path.read_bytes()
+            files[path.relative_to(root).as_posix()] = TrackedFile(
+                "120000" if link else "100644", hashlib.sha1(b"blob %d\0" % len(data) + data).hexdigest())
+    return files
+
+
 @pytest.fixture
-def project(tmp_path):
+def commit() -> dict[str, TrackedFile]:
+    """The base commit of the test's project."""
+    return {}
+
+
+@pytest.fixture
+def project(tmp_path, commit):
     root = tmp_path / "ws"
     (root / "tests").mkdir(parents=True)
     (root / "src").mkdir()
     (root / "src" / "calc.py").write_text("def add(a, b):\n    return a + b\n")
     (root / "tests" / "test_calc.py").write_text(
         "from calc import add\n\n\ndef test_add():\n    assert add(1, 2) == 3\n")
+    commit.update(_commit(root))
     return root
 
 
@@ -66,15 +95,18 @@ def _serve_in_thread(sock: Path, work: Path) -> None:
 
 
 @pytest.fixture
-async def service():
+async def service(commit):
     """make(...) -> a started QuickChecks; `runner`: "thread", "process" (the shipped file alone) or None."""
     homes, services, processes = [], [], []
+
+    async def tracked(_run_id):
+        return SHA, commit
 
     async def make(capacity=_room, runner="thread", seconds=60.0) -> QuickChecks:
         home = Path(tempfile.mkdtemp(prefix="qc-"))         # short: a socket path has at most 107 bytes
         homes.append(home)
         (home / "work").mkdir()
-        checks = QuickChecks(capacity, seconds=seconds, runner_wait_s=20.0 if runner else 0.2)
+        checks = QuickChecks(capacity, tracked=tracked, seconds=seconds, runner_wait_s=20.0 if runner else 0.2)
         await checks.start(home / "c.sock")
         services.append(checks)
         checks.home = home
@@ -98,7 +130,7 @@ async def service():
 
 
 def _run(checks: QuickChecks, project: Path, profile="unit", paths=("tests/test_calc.py",)):
-    return checks.run(workspace=str(project), base_sha=SHA, profile=profile, changed_paths=list(paths))
+    return checks.run(workspace=str(project), run_id=1, base_sha=SHA, profile=profile, changed_paths=list(paths))
 
 
 def _tree(root: Path) -> dict[str, tuple[int, bytes]]:
@@ -190,9 +222,18 @@ async def test_a_link_out_of_the_project_is_never_copied(project, service, tmp_p
     assert done.record.outcome == "refused" and "link" in done.record.reason
 
 
-def test_the_copy_has_the_files_but_no_git_data_and_a_stable_digest(project):
+def _packed(project: Path, commit: dict[str, TrackedFile]) -> bytes:
+    return b"".join(pack_snapshot(str(project), inspect_workspace(str(project), commit)))
+
+
+def _names(project: Path, commit: dict[str, TrackedFile]) -> set[str]:
+    with tarfile.open(fileobj=io.BytesIO(_packed(project, commit))) as tar:
+        return set(tar.getnames())
+
+
+def test_the_copy_has_the_files_but_no_git_data_and_a_stable_digest(project, commit):
     def digest():
-        return hashlib.sha256(b"".join(quick_checks.pack_workspace(str(project)))).hexdigest()
+        return hashlib.sha256(_packed(project, commit)).hexdigest()
 
     first = digest()
     (project / ".git").mkdir()
@@ -205,9 +246,181 @@ def test_the_copy_has_the_files_but_no_git_data_and_a_stable_digest(project):
 
 
 async def test_a_project_over_the_size_limit_is_refused(project, service, monkeypatch):
-    monkeypatch.setattr(quick_checks, "SNAPSHOT_BYTES", 4096)
+    monkeypatch.setattr(checks_snapshot, "SNAPSHOT_BYTES", 4096)
     done = await _run(await service(), project)
     assert done.record.outcome == "refused" and "too large" in done.record.reason
+    monkeypatch.setattr(checks_snapshot, "SNAPSHOT_ENTRIES", 3)
+    with pytest.raises(CheckRefused, match="too large"):
+        inspect_workspace(str(project), _commit(project))
+    monkeypatch.setattr(checks_snapshot, "SNAPSHOT_ENTRIES", 1000)
+    monkeypatch.setattr(checks_snapshot, "COPY_FILE_BYTES", 10)
+    with pytest.raises(CheckRefused, match="too large"):
+        inspect_workspace(str(project), _commit(project))
+
+
+# --- the allowlist -------------------------------------------------------------------------
+
+
+def test_only_files_of_the_commit_and_new_source_and_test_files_are_copied(project, commit):
+    for name in ("data/rows.json", "notes.txt", "src/dump.sql", "local.cfg", "newtop/x.py", ".hidden/x.py",
+                 "tests/fixtures/photo.png", "tests/.cache/x.json"):
+        (project / name).parent.mkdir(parents=True, exist_ok=True)
+        (project / name).write_text("untracked")
+    for name in ("src/new.py", "conftest.py", "tests/test_new.py", "tests/fixtures/rows.json"):
+        (project / name).parent.mkdir(parents=True, exist_ok=True)
+        (project / name).write_text("new = 1\n")
+    (project / "tests" / "link.py").symlink_to("test_calc.py")               # untracked, inside
+    (project / "logo.png").write_bytes(b"\x89PNG\xff\x00")
+    commit.update({"logo.png": _commit(project)["logo.png"], "gone.py": TrackedFile("100644", "0" * 40)})
+    assert _names(project, commit) == {
+        "src/calc.py", "tests/test_calc.py", "src/new.py", "conftest.py", "tests/test_new.py",
+        "tests/fixtures/rows.json", "logo.png"}
+    assert inspect_workspace(str(project), commit).left_out == 9
+
+
+async def test_the_agent_learns_how_many_files_were_left_out_and_cannot_check_one(project, service):
+    (project / "data").mkdir()
+    (project / "data" / "x.py").write_text("a = 1\n")
+    done = await _run(await service(), project)
+    assert done.record.exit_code == 0 and done.output.startswith("[1 untracked files were not copied]")
+    done = await _run(await service(), project, "lint", ["data/x.py"])
+    assert done.record.outcome == "refused" and "neither in the project's commit" in done.record.reason
+
+
+# Made here and never written out, so that no scanner takes this file for a leak.
+VALUE = "Zq7" + "x9Kd2" * 6
+SECRETS = {
+    "github": "gh" + "p_" + VALUE, "openai": "s" + "k-" + VALUE, "aws": "AK" + "IA" + "ABCD1234EFGH5678",
+    "telegram": "123456789" + ":AA" + VALUE, "jwt": ".".join(["ey" + "J" + VALUE, VALUE, VALUE]),
+    "pem": "-----BEGIN " + "RSA PRIVATE" + " KEY-----", "url": "postgres://app:" + VALUE + "@db/x",
+    "assigned": "API_KEY=" + VALUE, "quoted": '{"client_' + 'secret": "' + VALUE + '"}',
+    "telethon": "1" + VALUE * 12}
+
+
+@pytest.mark.parametrize("in_commit", [False, True])
+@pytest.mark.parametrize("name", [
+    ".env", "deploy/.env.local", "prod.env", "server.pem", "certs/deep/er/server.PEM", "a/user.session",
+    "credentials.json", "conf/google-credentials.json", "tests/fixtures/auth.json", "tests/id_ed25519",
+    ".ssh/config", "src/.aws/x.py", "tests/client_secret_1.json", ".netrc", "src/tokens.yaml",
+    "tests/" + SECRETS["github"] + ".py"])
+async def test_a_secret_looking_name_anywhere_refuses_the_whole_check(project, service, commit, name, in_commit):
+    (project / name).parent.mkdir(parents=True, exist_ok=True)
+    (project / name).write_text("KEY=" + VALUE)
+    if in_commit:
+        commit.update(_commit(project))
+    checks = await service()
+    done = await _run(checks, project)
+    assert done.record.outcome == "refused" and "1 with a secret-looking name" in done.record.reason
+    text = claude_checks_turn.report_text(done) + done.record.model_dump_json()
+    assert VALUE not in text and name not in text
+    assert done.record.snapshot_sha256 is None and not any((checks.home / "work").iterdir())
+
+
+@pytest.mark.parametrize("name", ["src/calc.py", "src/new.py", "tests/fixtures/rows.json"])
+@pytest.mark.parametrize("kind", SECRETS)
+async def test_a_secret_in_a_file_that_would_be_copied_refuses_the_whole_check(project, service, name, kind):
+    (project / name).parent.mkdir(parents=True, exist_ok=True)
+    (project / name).write_text(f"x = 1\n# {SECRETS[kind]}\n")
+    checks = await service()
+    done = await _run(checks, project)
+    assert done.record.outcome == "refused" and "1 with secret-looking content" in done.record.reason
+    text = claude_checks_turn.report_text(done) + done.record.model_dump_json()
+    assert VALUE not in text and SECRETS[kind] not in text and name not in text
+    assert not any((checks.home / "work").iterdir())
+
+
+async def test_a_secret_in_a_file_that_is_left_out_reaches_neither_the_copy_nor_the_output(project, service):
+    (project / "data").mkdir()
+    (project / "data" / "rows.json").write_text(SECRETS["github"])
+    (project / "tests" / "test_calc.py").write_text(
+        "import pathlib\n\n\ndef test_all():\n"
+        "    for path in pathlib.Path('.').rglob('*'):\n"
+        "        print(path, path.read_bytes() if path.is_file() else '')\n    assert False\n")
+    done = await _run(await service(), project)
+    assert done.record.exit_code == 1 and "calc.py" in done.output
+    assert "rows.json" not in done.output and VALUE not in done.output
+
+
+async def test_output_with_a_secret_looking_text_is_withheld(project, service):
+    (project / "tests" / "test_calc.py").write_text(
+        "def test_x():\n    print('gh' + 'p_' + '" + VALUE[:9] + "' + '" + VALUE[9:] + "')\n    assert False\n")
+    done = await _run(await service(), project)
+    assert done.record.exit_code == 1 and "withheld" in done.output and VALUE not in done.output
+
+
+def test_secrets_are_found_across_pieces_and_in_utf16_and_ordinary_code_is_not_one():
+    for text in SECRETS.values():
+        assert secret_content(text.encode()) and secret_content(text.encode("utf-16"))
+    assert secret_content(b"\n" * (1024 * 1024 - 20) + SECRETS["github"].encode())
+    for text in ("", "token = settings.oauth2_client_secret", "access_token: str", "def token_of(password=None):",
+                 "url = 'postgresql://user:pass@localhost/db'", "api_key = os.environ['API_KEY']", "sk-toggle",
+                 "sha256:" + "0a" * 32, "secret_name(name, path in tracked)"):
+        assert not secret_content(text.encode()), text
+    for name in ("auth", "secrets.py", "token.py", "test_credentials.py", "environment.md", "keys.py", "a.env.py"):
+        assert not secret_name(name), name
+    assert secret_name(".env.example") and not secret_name(".env.example", tracked=True)
+
+
+def test_the_search_is_linear_on_hostile_text():
+    started = time.monotonic()
+    for piece in (b"token", b"eyJ-", b"sk-", b"://a:", b"-----BEGIN ", b"a.eyJaaaaaaaaa."):
+        assert not secret_content(piece * (2 * 1024 * 1024 // len(piece)))
+    assert time.monotonic() - started < 30
+
+
+def test_what_cannot_be_judged_refuses_the_check(project, commit, tmp_path):
+    def refused(text):
+        with pytest.raises(CheckRefused, match=text):
+            inspect_workspace(str(project), commit)
+
+    with pytest.raises(CheckRefused, match="no files"):
+        inspect_workspace(str(project), {})
+    (project / "src" / "calc.py").write_bytes(b"\xff\xfe\x00binary")          # changed by the run, not text
+    refused("1 that cannot be judged")
+    (project / "src" / "calc.py").write_text("a = 1\n")
+    (project / "sub" / ".git").mkdir(parents=True)
+    refused("1 that cannot be judged")
+    (project / "sub" / ".git").rmdir()
+    (project / "src" / "calc2.py").symlink_to("calc.py")
+    commit["src/calc2.py"] = TrackedFile("100644", "0" * 40)                  # was a file in the commit
+    refused("1 that cannot be judged")
+    commit["src/calc2.py"] = TrackedFile("120000", "0" * 40)
+    assert "src/calc2.py" in _names(project, commit)
+    kept = commit["src/calc.py"]
+    commit["src/calc.py"] = TrackedFile("120000", "0" * 40)                   # was a link in the commit
+    refused("1 that cannot be judged")
+    commit["src/calc.py"] = kept
+    (project / "src" / "calc2.py").unlink()
+    (project / "src" / "calc2.py").symlink_to("../.env")
+    refused("1 with a secret-looking name")
+    (project / "src" / "calc2.py").unlink()
+    (tmp_path / "other.py").write_text("a = 1\n")
+    os.link(tmp_path / "other.py", project / "src" / "hard.py")
+    refused("second name")
+
+
+def test_a_file_that_changes_after_the_inspection_is_not_sent(project, commit):
+    snapshot = inspect_workspace(str(project), commit)
+    (project / "src" / "calc.py").write_text(SECRETS["github"])
+    sent = []
+    with pytest.raises(CheckRefused, match="changed"):
+        for chunk in pack_snapshot(str(project), snapshot):
+            sent.append(chunk)
+    assert VALUE.encode() not in b"".join(sent)
+
+
+@pytest.mark.parametrize("answer, text", [
+    (ExecutorRepoError("agent-git is not reachable"), "not available"), (("b" * 40, {}), "another commit")])
+async def test_without_the_list_of_tracked_files_nothing_is_checked(project, service, answer, text):
+    async def tracked(_run_id):
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+    checks = await service()
+    checks._tracked = tracked
+    done = await _run(checks, project)
+    assert done.record.outcome == "refused" and text in done.record.reason
 
 
 # --- capacity ------------------------------------------------------------------------------
@@ -398,13 +611,67 @@ async def test_the_answer_is_not_trusted(project, service, answer, outcome):
     assert done.record.cpu_seconds is None and "\x00" not in done.output
 
 
-async def test_nobody_can_pose_as_the_runner_during_or_right_after_a_check(service):
+async def test_a_second_connection_during_a_check_ends_it_without_a_result(project, service):
+    (project / "tests" / "test_calc.py").write_text(SLOW)
+    checks = await service(runner="process")
+    task = asyncio.create_task(_run(checks, project))
+    pids = await _pids(checks)
+    reader, writer = await _caller(checks)
+    assert await _hung_up(reader)
+    writer.close()
+    done = await asyncio.wait_for(task, 20)
+    assert done.record.outcome == "failed" and "another connection" in done.record.reason
+    assert done.record.exit_code is None and done.output == ""
+    assert all([await _gone(pid) for pid in pids])
+
+
+async def test_of_two_waiting_connections_none_is_used(project, service):
     checks = await service(runner=None)
-    for running, quiet in ((True, 0.0), (False, time.monotonic() + 60)):
-        checks._running, checks._quiet_until = running, quiet
+    (first, one), (second, two) = await _caller(checks), await _caller(checks)
+    assert await _hung_up(first) and await _hung_up(second) and checks._idle is None
+    done = await _run(checks, project)
+    assert done.record.outcome == "refused" and "no check runner" in done.record.reason
+    one.close()
+    two.close()
+
+
+async def test_a_connection_that_died_while_it_waited_is_not_used(project, service):
+    checks = await service(runner=None)
+    _, writer = await _caller(checks)
+    while checks._idle is None:
+        await asyncio.sleep(0.01)
+    writer.close()
+    done = await _run(checks, project)
+    assert done.record.outcome == "refused" and "no check runner" in done.record.reason
+    reader, writer = await _caller(checks)                       # the restarted runner takes its place
+    while not checks._has_runner():
+        await asyncio.sleep(0.01)
+    writer.close()
+
+
+async def test_another_user_is_turned_away(service, monkeypatch):
+    checks = await service(runner=None)
+    reader, writer = await _caller(checks)
+    while checks._idle is None:
+        await asyncio.sleep(0.01)
+    assert quick_checks._peer_uid(checks._idle[1]) == os.getuid()            # what the kernel says
+    writer.close()
+    for uid in (os.getuid() + 1, None):
+        monkeypatch.setattr(quick_checks, "_peer_uid", lambda _w, uid=uid: uid)
+        checks._drop_idle()
         reader, writer = await _caller(checks)
         assert await _hung_up(reader) and checks._idle is None
         writer.close()
+
+
+def test_the_runner_wants_a_private_directory_of_another_user(tmp_path, monkeypatch):
+    tmp_path.chmod(0o755)
+    with pytest.raises(PermissionError):
+        checks_runner._worker_uid(str(tmp_path / "s"))
+    tmp_path.chmod(0o700)
+    monkeypatch.setattr(checks_runner, "CHECK_UID", os.getuid())
+    with pytest.raises(PermissionError):
+        checks_runner._worker_uid(str(tmp_path / "s"))
 
 
 async def test_a_runner_of_another_version_is_not_used(service):
@@ -513,14 +780,15 @@ COMPOSE = yaml.safe_load((ROOT / "docker-compose.executor-checks.yml").read_text
 def test_the_container_has_no_network_no_secret_and_the_agreed_limits():
     checks = COMPOSE["services"]["agent-checks"]
     assert checks["network_mode"] == "none" and checks["cap_drop"] == ["ALL"] and checks["read_only"] is True
+    assert checks["cap_add"] == ["SETUID", "SETGID"] and checks["user"] == "0:0"      # for PID 1 only
     assert checks["security_opt"] == ["no-new-privileges:true"] and checks["init"] is False
     assert checks["volumes"] == ["agent_checks:/run/aibroker-agent-checks:ro"]
-    assert not set(checks) & {"environment", "env_file", "networks", "ports", "privileged", "cap_add", "devices",
-                              "secrets", "user", "group_add", "pid", "ipc", "depends_on"}
+    assert not set(checks) & {"environment", "env_file", "networks", "ports", "privileged", "devices",
+                              "secrets", "group_add", "pid", "ipc", "depends_on", "userns_mode"}
     memory = f"{quick_checks.RUN_MEMORY_MB}m"
     assert (checks["cpus"], checks["mem_limit"], checks["memswap_limit"]) == (1, memory, memory) == (1, "768m", "768m")
     assert checks["pids_limit"] == 128 and checks_runner.RUN_SECONDS == 90
-    assert all("uid=10001" in mount and "size=" in mount for mount in checks["tmpfs"])
+    assert all(f"uid={checks_runner.CHECK_UID}," in mount and "size=" in mount for mount in checks["tmpfs"])
 
 
 def test_the_worker_gets_one_setting_and_one_socket_volume_and_no_privilege():

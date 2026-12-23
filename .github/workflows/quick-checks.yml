@@ -8,6 +8,7 @@ on:
       - docker-compose.executor-checks.yml
       - infra/agent-checks/**
       - src/aibroker/agent/checks_runner.py
+      - src/aibroker/agent/checks_snapshot.py
       - src/aibroker/agent/quick_checks.py
       - tests/test_quick_checks_container.py
       - .github/workflows/quick-checks.yml
