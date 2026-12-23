@@ -8,6 +8,14 @@ one-line rationale per entry; the evidence is here. Entries are grouped by subje
 
 ## Chain order (routing/chains.py)
 
+- **2026-12-23 vision: self-hosted `local` removed.** Qwen3-VL-4B on this 8 GB host held
+  4.1-4.4 GB; on 2026-12-23 swap was 4095/4095 MB, about 1 token per second, and one
+  picture took over 4 minutes. 9 of 22 attempts in 24 h failed and Gemini served the
+  rest. Decision: remove it. The chain is now `gemini -> sambanova -> openrouter ->
+  deepseek -> openai`: the regular walk takes the free keys of the whole chain in chain
+  order; paid keys are used only on the final retry.
+  Every picture goes to a cloud provider, Gemini first. Budget caps are unchanged. See `docs/deploy-ops.md`, "Local vision removed
+  (2026-12-23)".
 - **2026-11-16 Vivix foundation disabled.** Added an opt-in asynchronous transport
   with separate A1 generations and W1 jobs contracts. No routable models, chain
   slots or automatic probes: personal workspace access is unverified and video

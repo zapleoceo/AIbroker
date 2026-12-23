@@ -19,7 +19,6 @@ numbers here are what a PAID key would be charged. Code: `providers/pricing.py`
 | Gemini TTS (`speech`) | Token price: text tokens in at the text rate, audio tokens out at the audio output rate (`providers/gemini_tts.py` `tts_cost`). See Gemini audio. |
 | Gemini Omni video (`video`) | Token price: input tokens at the text rate, video output tokens at the video rate (`providers/gemini_video.py` `video_cost`). See Gemini Omni video. |
 | Gemini image (`image`) | Token price: prompt tokens at the text input rate, image output tokens (candidate + thought tokens) at the image output rate (`providers/gemini_image.py` `image_cost`). See Gemini image. |
-| `local/*` (Qwen3-VL) | Free, no external bill. |
 
 The usage write after a successful paid call runs as its own tracked task behind `asyncio.shield` (`services/attempt.py`). The provider has already billed, so the ledger row lands even if the client disconnects: the cancel is raised at once and does not wait for the write, which completes in the background. A failed background write is logged with `log.error` (key, project, model).
 
@@ -35,7 +34,7 @@ not refused. Set the variable to `false` to restore the old behaviour.
 
 "Has a price" is `has_known_price(model)` (`providers/cost.py`):
 
-* registry pricing `free` / `local` is a declared $0 and counts as a price;
+* registry pricing `free` is a declared $0 and counts as a price;
 * `override` and `per_minute` need a non-zero registry rate;
 * `litellm` needs a non-zero LiteLLM token rate. A 0/0 LiteLLM answer is not a price:
   LiteLLM answers 0/0 for an unknown model of a known provider instead of failing, so

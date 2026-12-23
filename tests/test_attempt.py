@@ -211,13 +211,6 @@ async def test_rejection_books_a_billed_error_and_returns_its_flow(rig):
     rig.note.assert_not_awaited()           # a rejected answer must not pin affinity
 
 
-async def test_unbilled_rejection_books_zeros(rig):
-    rej = Rejection("EmptyBody", Flow.NEXT_PROVIDER, http_status=502, bill=False)
-    await run_attempt(rig.attempt(check=lambda payload, meta: rej))
-    kw = rig.record.await_args.kwargs
-    assert (kw["tokens_in"], kw["tokens_out"], kw["cost_usd"], kw["http_status"]) == (0, 0, 0.0, 502)
-
-
 async def test_passing_gate_is_a_success(rig):
     res = await run_attempt(rig.attempt(check=lambda payload, meta: None))
     assert res.flow is Flow.SUCCESS

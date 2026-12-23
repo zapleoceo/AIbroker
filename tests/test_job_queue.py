@@ -5,13 +5,13 @@ from __future__ import annotations
 
 import asyncio
 import os
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from unittest.mock import AsyncMock, patch
 
 import pytest
 
 from aibroker.db import get_session
-from aibroker.db.models import DeepJobRow, ProjectRow
+from aibroker.db.models import ApiKeyRow, DeepJobRow, ProjectRow
 from aibroker.services import job_queue
 from aibroker.services.deep_jobs import AUDIO_FIELD
 from aibroker.services.job_queue import (
@@ -248,6 +248,51 @@ async def test_execute_no_paid_escalation_when_chain_has_no_paid_tail():
          patch.object(job_queue, "_requeue_or_fail", AsyncMock()):
         await job_queue._execute(row)
     assert seen == [False]      # final retry, but no paid tail → normal walk
+
+
+def _vision_row(pid: int, retry_count: int, model: str | None = None) -> DeepJobRow:
+    row = _unclaimed_row(pid, retry_count)
+    row.capability = "vision"
+    row.request = {**row.request, "model": model}
+    return row
+
+
+async def test_a_vision_job_waits_for_cooling_free_keys_and_pays_only_on_its_final_retry():
+    """The free pool cools down: the job is requeued with no paid pick. The final retry
+    then goes to the paid keys, as before."""
+    pid = 990404
+    async with get_session() as s:
+        s.add(ProjectRow(id=pid, name="vision-wait", project_key_hash="h",
+                         project_key_prefix="pk_x", allowed_scopes=["llm:vision"]))
+        s.add(ApiKeyRow(id=990404, provider="sambanova", label="cooling", tier="free",
+                        scopes=["llm:vision"], token_encrypted="x", is_active=True, is_alive=True,
+                        cooldown_until=datetime.now(UTC).replace(tzinfo=None) + timedelta(hours=1)))
+    tiers: list[str | None] = []
+
+    async def no_key(provider, scope, **kw):
+        tiers.append(kw.get("require_tier"))
+
+    with patch("aibroker.services.llm_service.pick_and_reserve", no_key), \
+         patch.object(job_queue, "_requeue_or_fail", AsyncMock()) as requeue:
+        await job_queue._execute(_vision_row(pid, retry_count=0))
+        assert tiers and set(tiers) == {"free"}
+        assert requeue.await_count == 1
+        tiers.clear()
+        await job_queue._execute(_vision_row(pid, retry_count=job_queue._MAX_RETRIES - 1))
+    assert tiers and set(tiers) == {"paid"}
+
+
+async def test_a_job_pinned_to_the_removed_local_model_fails_at_once():
+    pid = 990505
+    async with get_session() as s:
+        s.add(ProjectRow(id=pid, name="vision-pin", project_key_hash="h",
+                         project_key_prefix="pk_x", allowed_scopes=["llm:vision"]))
+    with patch.object(job_queue, "_finish", AsyncMock()) as finish, \
+         patch.object(job_queue, "_requeue_or_fail", AsyncMock()) as requeue:
+        await job_queue._execute(_vision_row(pid, retry_count=0, model="local/qwen3vl"))
+    requeue.assert_not_awaited()
+    assert finish.await_args.kwargs["status"] == "error"
+    assert "local/qwen3vl" in finish.await_args.kwargs["error_message"]
 
 
 @pytest.mark.skipif(ON_SQLITE, reason="claim uses FOR UPDATE SKIP LOCKED — Postgres only")

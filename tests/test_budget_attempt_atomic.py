@@ -47,7 +47,7 @@ async def test_answered_call_keeps_hold_until_atomic_booking_even_if_caller_canc
     a = att.Attempt(key=ordinary[0], project=ordinary[1], provider="other", model="fixture",
                     capability="video", workflow=None, call=call, estimated_cost=2,
                     note_affinity=False, check=(lambda *_: att.Rejection(
-                        "fixture", att.Flow.NEXT_PROVIDER, bill=True)) if reject else None)
+                        "fixture", att.Flow.NEXT_PROVIDER)) if reject else None)
     caller = asyncio.create_task(att.run_attempt(a))
     try:
         await asyncio.wait_for(entered.wait(), 5)

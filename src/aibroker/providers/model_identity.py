@@ -1,7 +1,7 @@
 """Which model ACTUALLY answered — the exact one, for the logs and the client.
 
 `usage_log.model` and the client's `model` field carry the name the ROUTER
-asked for (`deepseek/deepseek-flash`, `local/qwen3vl`). That is the right key
+asked for (`deepseek/deepseek-flash`). That is the right key
 for pricing and for aggregating history, but it is not always the model that
 ran, and the owner cannot tell which from the log (2026-09-13):
 
@@ -11,8 +11,8 @@ ran, and the owner cannot tell which from the log (2026-09-13):
     answers with V4.1-Flash (changelog 2026-09-10). (2026-10-02 correction:
     `deepseek-v4-pro` is NOT one of them - it is still a separate model at its
     own price; we simply no longer route to it.)
-  - `local/qwen3vl` is OUR label, invented for routing; it never leaves the
-    broker. The real model is whatever gguf llama-server has loaded.
+  - a compatible endpoint the owner added by address may answer under its own
+    name: llama-server, for one, reports the gguf file it has loaded.
 
 So this module answers one question — "what exactly served this call?" — from
 two sources, in order of authority:
@@ -56,7 +56,7 @@ MODEL_IDENTITY: dict[str, str] = {
 def _normalise_reported(reported: str) -> str:
     """A provider's own model string, reduced to a bare model name.
 
-    llama-server reports the file it loaded ("/models/qwen3-vl-4b-Q4_K_M.gguf");
+    llama-server reports the file it loaded ("/models/some-model-Q4_K_M.gguf");
     OpenAI-compatible providers report a plain id. Strips any directory and a
     single model-file extension, and nothing else — an unfamiliar shape is
     returned as-is rather than mangled.

@@ -15,7 +15,7 @@
 > | `PAID_PROVIDERS` | `ProviderSpec.paid` (`registry.paid_providers()`) |
 > | `_CACHE_STICKY_PROVIDERS` | `ProviderSpec.cache_sticky` |
 > | `_MAX_KEYS_BY_PROVIDER` | `ProviderSpec.max_keys` |
-> | `litellm_adapter.py` | split: `litellm_client.py`, `cost.py`, `prompt_cache.py`, `local_vision.py`, `gemini_asr.py`, dispatch in `transport.py` |
+> | `litellm_adapter.py` | split: `litellm_client.py`, `cost.py`, `prompt_cache.py`, `gemini_asr.py`, dispatch in `transport.py` |
 > | `_run_attempt`, `_reserve_or_block`, `_handle_attempt_failure`, `_penalize`, `_record_error` | the one template in `services/attempt.py` |
 > | the old prefix-based pin resolver / "a pinned model stays on its own provider" | exact pinning via `providers/catalog.py` (below) |
 > | `selector._affinity`, `note_affinity_shared` | `routing/affinity.py` |
@@ -477,6 +477,31 @@
 > would fail the same way). If both fail, the fallback's error is raised
 > (`__cause__` = the ASR error) and the normal key cooldown applies.
 
+> **2026-12-23 (local vision removed)**: the self-hosted Qwen3-VL-4B (provider
+> `local`, compose service `vision-local`) is gone. It held 4.1-4.4 GB on an 8 GB
+> host. On 2026-12-23 swap was 4095/4095 MB, about 1 token per second, and one
+> picture took over 4 minutes; 9 of 22 attempts in 24 h failed and Gemini served
+> the rest. The vision chain is now `gemini -> sambanova -> openrouter -> deepseek
+> -> openai`. The regular walk tries the free keys of the whole chain in chain order:
+> every free Gemini key, then sambanova free, then openrouter free. No paid key is
+> called on the regular walk. A job that got no answer goes back to the queue, also when the
+> chain has no live free key at all, with no paid call. Paid keys, in chain order (gemini,
+> sambanova, openrouter, deepseek, openai), are used only on the job queue's final
+> `paid_only` retry (`FREE_WALK_CAPABILITIES`, `free_first_walk`). Before 2026-12-23 a Gemini key was picked at random among free and
+> paid. Budget caps and the refusal of unpriced paid calls are unchanged: a spent budget
+> outside the final retry returns the job to the queue, and only the final retry ends as
+> budget exhausted.
+>
+> Where pictures go: every picture goes to a cloud provider. Google (Gemini) is first,
+> then SambaNova, then OpenRouter (which passes it to the host of the free Gemma model);
+> on the final retry also DeepSeek or OpenAI if they have a key. Video and PDF go only
+> to Gemini. `ProviderSpec.empty_is_failure`, the transport hook
+> `call_timeout(capability)` and the pricing kind `local` are removed; every
+> non-chat:deep call has the flat 60 s ceiling. See `docs/deploy-ops.md`,
+> "Local vision removed (2026-12-23)".
+>
+> Superseded 2026-12-23: the local vision model described in this note was removed.
+>
 > **2026-09-12 (vision: slow but free)** — owner request: vera's image backlog
 > (800 photos pending on her side, ~350 jobs/day) must drain on the local
 > model, "долго, но бесплатно". Four changes, all measured on the day's
@@ -591,6 +616,8 @@
 >   overrun by deepseek's ~7k-token summary either way — a caller budget
 >   issue; gemini serves the same job within budget.
 
+> Superseded 2026-12-23: local vision was removed; see the 2026-12-23 note above.
+>
 > **2026-08-31 (local vision leads)**: `vision` became
 > `[local, gemini, openrouter, openai]`. Self-hosted Qwen3-VL-4B on this host
 > (compose service `vision-local`, upstream `llama-server`) now heads the chain.
@@ -982,7 +1009,7 @@ provider in a chain has a `DEFAULT_MODEL` entry.
 | `prefilter` | groq → gemini → openrouter → sambanova → cloudflare | `llm:chat` | No paid; cheap pre-filter. cerebras removed 2026-10-02 (Cerebras deleted gemma-4-31b on 2026-09-03); cohere no longer chained; github removed. |
 | `translate` | gemini → groq | `llm:chat` | Trivial task: SMALL FAST non-reasoning models first. Now **gemini → groq** — cerebras (gemma-4-31b deleted by Cerebras 2026-09-03), mistral (2026-09-12) and cohere (2026-10-02) were all removed. Reuses `llm:chat` keys but hits models the chat chains reach last. |
 | `structured` | groq → gemini → anthropic → openai | `llm:chat` | cerebras dropped 2026-07-01: HTTP-200 malformed JSON (~4.6k/wk); cohere and openrouter dropped 2026-10-02. Only gemini and openai grammar-constrain JSON; groq is `json_reliability=unreliable` (since 2026-09-07), so on JSON requests it is walked after gemini. |
-| `vision` | **local** → gemini → sambanova → openrouter → deepseek → openai | `llm:vision` | **2026-09-12:** sambanova (free gemma-4-31B-it, verified on a real inline image) is a second free cloud pool after gemini; **deepseek-flash** (V4.1, native vision, ~$0.0002/image off-peak) is the paid tail — the first paid vision provider that actually holds keys (openai never had one). **2026-11-21:** a request with an inline video or PDF block walks only the models whose `ModelSpec.media_inputs` cover those kinds (today the gemini vision models; `reads_media`). See `docs/api.md` Vision. gemini now ROTATES vision across 2.5-flash / 3.5-flash-lite / 3.5-flash / 3.1-flash-lite (per-model free buckets). local leads since 2026-08-31. anthropic dropped 2026-07-01: 400 "Unable to download the file" on Vera's image URLs (~1.4k/wk). Re-add once images are passed as base64. cloudflare tried and pulled same day 2026-07-04, see below. |
+| `vision` | gemini → sambanova → openrouter → deepseek → openai | `llm:vision` | **2026-12-23:** the self-hosted `local` tier (Qwen3-VL) was removed. The regular walk takes the free keys of the whole chain in chain order (every free gemini key, then sambanova free, then openrouter free); paid keys (gemini, sambanova, openrouter, deepseek, openai, in chain order) are used only on the final `paid_only` retry, also when the chain has no live free key at all. A job with no answer goes back to the queue. Every picture goes to a cloud provider, gemini first; video and PDF only to gemini. **2026-09-12:** sambanova (free gemma-4-31B-it, verified on a real inline image) is a second free cloud pool after gemini; **deepseek-flash** (V4.1, native vision, ~$0.0002/image off-peak) is the paid tail — the first paid vision provider that actually holds keys (openai never had one). **2026-11-21:** a request with an inline video or PDF block walks only the models whose `ModelSpec.media_inputs` cover those kinds (today the gemini vision models; `reads_media`). See `docs/api.md` Vision. gemini now ROTATES vision across 2.5-flash / 3.5-flash-lite / 3.5-flash / 3.1-flash-lite (per-model free buckets). local led from 2026-08-31 until it was removed on 2026-12-23. anthropic dropped 2026-07-01: 400 "Unable to download the file" on Vera's image URLs (~1.4k/wk). Re-add once images are passed as base64. cloudflare tried and pulled same day 2026-07-04, see below. |
 | `transcription` | **gemini** → groq → openai | `llm:audio` | **Reordered 2026-10-04 after a 15-clip bake-off on real voice notes (owner decision): gemini (`gemini-3.5-transcribe`) first, groq fallback; the self-hosted whisper was removed entirely** (chain item, service, provider, settings, proofreading pass). Numbers: gemini 1-3.4 s, 15/15 ok, most faithful / verbatim; groq `whisper-large-v3-turbo` 0.2-0.7 s but it normalizes surzhyk / Ukrainian speech into literary Ukrainian and made meaning errors; self-hosted faster-whisper 16-84 s, worst quality, one 180 s timeout. **Privacy:** on the gemini free tier Google may use submitted audio to improve its products; the paid tier ($0.005/min) does not. Earlier history: the self-hosted whisper led the chain on 2026-07-18 and was moved behind groq on 2026-07-26 after measuring 131-168 s per transcription with 35 timeouts vs 23 successes (groq 753-1150 ms), then behind gemini earlier on 2026-10-04 before its removal. `/v1/transcribe` route. |
 | `embedding` | voyage → cohere | `llm:embed` | voyage primary; cohere fallback (embed-english-v3) |
 | `speech` | gemini (`gemini-3.8-flash-tts`; `gemini-3.8-flash-lite-tts` via a `model` pin) | `llm:speech` | **New 2026-11-11 (owner: persona voice on the newest Google TTS).** Text → speech, `POST /v1/speech` (sync, not a `/v1/jobs` capability); `POST /v1/speech/stream` (2026-12-13) runs the same walk and streams the PCM while it is generated (`services/speech_stream.py`). **Paid gemini keys only** (`run_speech`, `require_tier="paid"`); a free key is never picked. Single-provider chain, no fallback. `providers/gemini_tts.py`. See `docs/api.md`. |
@@ -1356,7 +1383,6 @@ The base values are `ProviderSpec.cooldown_base_s` (`providers/provider_specs/`)
 | `nvidia` | 300s | one-time credits + invisible quota |
 | `sambanova`, `cloudflare` | 120s | tiny/invisible daily budget |
 | `zai` | 60s | no visible quota |
-| `local` | 30s | single-worker self-hosted service: a timeout means the lock was busy, not a dead credential |
 | _(unknown)_ | 300s | safe default |
 
 Exponential backoff: each consecutive 429 on the same key within a 1h
@@ -2080,8 +2106,8 @@ it `run_chat` stops starting attempts and returns `None`, so the job settles
 before the reclaim window.
 
 **It is a FINISH-BY deadline, not a start deadline (2026-09-12).** Asking only
-"may I still *start*" silently assumed every call is ≤60s. Self-hosted local
-vision is not: `_call_timeout("vision", "local")` is
+"may I still *start*" silently assumed every call is ≤60s. Until 2026-12-23 the self-hosted local
+vision was not: `_call_timeout("vision", "local")` was
 `VISION_LOCAL_TIMEOUT_S + VISION_LOCAL_QUEUE_WAIT_S + 30` = **570s**
 (2026-08-31), so an attempt started at minute 17:59 may legally run to 27:29 —
 past the 25-min reclaim, and the job would then be executed twice.
@@ -2101,13 +2127,15 @@ working, and `_finish`'s `started_at` guard discards the loser's result, so
 correctness was never at risk — the cost is duplicated work and a 25-minute
 delay before the job restarts.**
 
-What the finish-by gate does fix is a dependency nobody stated: today a 570s
-local attempt is always the *first* of a vision walk only because exactly ONE
-local key carries `llm:vision`. Raise a timeout or add a second vision-scoped
-local key and the old start gate would silently allow an attempt that ends past
+What the finish-by gate does fix is a dependency nobody stated: until 2026-12-23 a 570s
+local attempt was always the *first* of a vision walk, because exactly ONE
+local key carried `llm:vision`. The local model is removed (2026-12-23); every
+non-chat:deep call now has the flat 60 s ceiling. Had a second vision-scoped local
+key been added, the old start gate would have allowed an attempt that ends past
 the reclaim. The gate now refuses an attempt whose own `call_timeout` would end
 past the finish-by moment:
-`_now() + _call_timeout(capability, provider) > finish_by → stop`. For 60s
+`_now() + call timeout > finish_by → stop` (since 2026-12-23 the call timeout is the
+flat 60 s of every non-chat:deep call). For 60s
 cloud calls that is the previous behaviour minus one minute; `chat:deep` keeps
 its exact old semantics through `_DEEP_FINISH_BY_S = _DEEP_WALL_DEADLINE_S +
 _DEEP_CALL_TIMEOUT_S` (5 + 19 = 24min &lt; 25).

@@ -82,7 +82,6 @@ computed and discarded:
 
 | Provider | chat:fast | chat:smart | chat:sales | chat:code | vision | embedding |
 |---|---|---|---|---|---|---|
-| local (self-hosted, this host) | — | — | — | — | **Qwen3-VL-4B Q4_K_M via llama.cpp — leads the vision chain** | — |
 | **cerebras** (keys inactive; no `prefilter`/`translate` since 2026-10-02) | gpt-oss-120b | gpt-oss-120b | — | gpt-oss-120b | — | — |
 | **groq** | openai/gpt-oss-120b | openai/gpt-oss-120b | — | openai/gpt-oss-120b | — | — |
 | **gemini** | gemini-2.5-flash | gemini-2.5-flash | gemini-2.5-flash | gemini-2.5-flash | gemini-2.5-flash (+ rotation 3.5-flash-lite / 3.5-flash / 3.1-flash-lite, 2026-09-12) | — |
@@ -175,7 +174,7 @@ every call) — all its chat lanes + vision moved to
 ## Which model actually answered (2026-09-13)
 
 `usage_log.model`, the dashboard's model column and the client's `model` field
-all carried the **routing** name — `deepseek/deepseek-flash`, `local/qwen3vl`.
+all carried the **routing** name — `deepseek/deepseek-flash`.
 That is the right key for pricing and for every by-model aggregate, but the
 owner could not tell from it which model ran, and sometimes it is not even
 true:
@@ -184,8 +183,9 @@ true:
   `deepseek-v4-flash` and (from 2026-09-14) `deepseek-v4-pro` with
   **DeepSeek-V4.1-Flash**, so a row saying `v4-pro` after that date names a
   model that did not run.
-- `local/qwen3vl` is a label this broker invented for routing; it never leaves
-  the process. The real model is whichever gguf llama-server has loaded.
+- `local/qwen3vl` (removed 2026-12-23) was a label this broker invented for
+  routing; it never left the process. The real model was whichever gguf
+  llama-server had loaded.
 
 `providers/model_identity.py:served_model(routed, reported)` answers "what
 exactly served this call?" from two sources, in order of authority:
