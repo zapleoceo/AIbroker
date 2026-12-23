@@ -897,7 +897,7 @@ email, no token): `ClaudeCLI` reads only `authMethod` / `apiProvider` from the p
   the run's unstamped (pre-stamp) `run.waiting_quota` / `run.failed` events with the old pool before the row moves. `auth_health.codex_auth_available` also reads Codex 401 failures stamped
   `agent:codex`/`owner` on runs whose row moved on.
 - **Account-down pause** (`ACCOUNT_DOWN_CODES`, `_reset_of`; 2026-10-21, `auth_refresh_failed` added 2026-10-28): a
-  `run.failed` whose `error_code` is `subscription_disabled` ("organization has disabled Claude subscription access") or
+  `run.failed` whose `error_code` is `subscription_disabled` ("organization has disabled Claude subscription access", from 2.1.354 "Claude Code can't use your Claude subscription") or
   `auth_refresh_failed` ("Failed to refresh OAuth token") means the login cannot serve at all, which is not a usage
   limit. It pauses that account for `AGENT_ACCOUNT_DISABLED_PAUSE_S` (default 3600 s, `0` = off) from the failure time,
   through the same `quota_resets` scan. Selection then sends new runs to the other login even when that one is busier;
