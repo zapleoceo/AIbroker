@@ -8,6 +8,8 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
+from aibroker.providers.subscriptions import QUEUE_SCOPES
+
 SQL_DIR = Path(__file__).resolve().parent.parent / "infra" / "sql"
 
 _ALTER = re.compile(r"ALTER\s+TABLE\s+(?:IF\s+EXISTS\s+)?(\w+)\s+(.*?);", re.I | re.S)
@@ -70,7 +72,16 @@ def test_init_sql_usage_log_has_model_served():
 
 
 def test_init_sql_has_the_same_scope_check_as_migration_044():
-    migration = (SQL_DIR / "migrations" / "044_agent_run_has_scopes.sql").read_text(encoding="utf-8")
+    migration = (SQL_DIR / "migrations" / "044_agent_run_may_start.sql").read_text(encoding="utf-8")
     body = migration[migration.index("CREATE OR REPLACE FUNCTION"):migration.index("COMMIT;")]
     assert "SECURITY DEFINER SET search_path = pg_catalog, pg_temp" in body
     assert body in (SQL_DIR / "init.sql").read_text(encoding="utf-8")
+
+
+def test_migration_044_and_the_api_need_the_same_scopes():
+    """The worker's check has its own fixed list in SQL; the API's source is QUEUE_SCOPES."""
+    sql = _strip_comments(
+        (SQL_DIR / "migrations" / "044_agent_run_may_start.sql").read_text(encoding="utf-8"))
+    pairs = re.findall(r"WHEN '([^']+)' THEN ARRAY\[([^\]]+)\]", sql)
+    assert len(pairs) == sql.count("WHEN ") == len(QUEUE_SCOPES) == 2
+    assert {queue: set(re.findall(r"'([^']+)'", scopes)) for queue, scopes in pairs} == QUEUE_SCOPES

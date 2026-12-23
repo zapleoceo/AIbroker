@@ -6,12 +6,13 @@
 # out on purpose: ROUTE_QUEUES_ENABLED is off by default, and without the tables the system queues use
 # their built-in version (only named queues and their console pages need the tables).
 # An index is checked by name, table, validity and (unique_index) uniqueness, NOT by its columns or WHERE.
-# A function is checked by name, SECURITY DEFINER and, where the role aibroker_agent exists, its right to run it.
-# <column|index|unique_index|function> <table.column|table.index name|schema.function> <migration file>
+# A function is checked by exact signature, SECURITY DEFINER, search_path = pg_catalog, pg_temp, no right for PUBLIC
+# and, where the role aibroker_agent exists, its right to run it.
+# <column|index|unique_index|function> <table.column|table.index name|schema.function(argument,types)> <migration file>
 column deep_jobs.worker_deaths 035_deep_jobs_worker_deaths.sql
 column agent_runs.executor_project_key 036_agent_runs_executor_project.sql
 unique_index agent_runs.ux_agent_runs_executor_project 036_agent_runs_executor_project.sql
 column agent_login_status.model_discovery_at 041_subscription_discovery.sql
 column agent_login_status.model_discovery 041_subscription_discovery.sql
 column agent_login_status.quota_reading 043_subscription_quota.sql
-function public.agent_run_has_scopes 044_agent_run_has_scopes.sql
+function public.agent_run_may_start(bigint) 044_agent_run_may_start.sql

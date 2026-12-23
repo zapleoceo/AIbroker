@@ -346,7 +346,7 @@ def test_anything_but_a_full_commit_id_is_refused_before_any_work(tmp_path, comm
 SCHEMA_FILE = "infra/sql/required-schema.txt"
 COLUMN = "worker_deaths executor_project_key model_discovery_at model_discovery quota_reading"  # all of them
 INDEX = "ux_agent_runs_executor_project"
-FUNCTION = "agent_run_has_scopes"
+FUNCTION = "public.agent_run_may_start(bigint)"
 TABLES = "public.deep_jobs public.agent_runs public.agent_login_status"
 
 
@@ -435,8 +435,7 @@ def test_an_applied_migration_lets_the_deploy_through(tmp_path):
     index = next(ln for ln in asked if INDEX in ln)       # not just any index of that name
     assert "t.relname = 'agent_runs'" in index and "indisvalid AND i.indisunique" in index
     function = next(ln for ln in asked if FUNCTION in ln)
-    assert "n.nspname = 'public'" in function and "f.prosecdef" in function
-    assert "has_function_privilege(r.oid, f.oid, 'EXECUTE')" in function
+    assert f"to_regprocedure('{FUNCTION}')" in function     # the rest: tests/test_agent_db_role.py
 
 
 @needs_bash
@@ -447,15 +446,18 @@ def test_a_missing_function_stops_the_deploy_before_any_change(tmp_path):
     proc = server.deploy(target, STUB_DB_HAS=f"{COLUMN} {INDEX}")
     assert proc.returncode == 16, proc.stdout + proc.stderr
     assert server.head() == server.old
-    assert f"{target}:infra/sql/migrations/044_agent_run_has_scopes.sql" in proc.stdout
+    assert f"{target}:infra/sql/migrations/044_agent_run_may_start.sql" in proc.stdout
     assert "do not exist at all" not in proc.stdout
 
 
 @needs_bash
 @needs_git
-def test_an_unreadable_schema_line_never_reaches_the_database(tmp_path):
+@pytest.mark.parametrize("line", [
+    "column agent_runs.x');DROP 036.sql", "function public.agent_run_may_start 044.sql",
+    "function public.f(bigint');DROP) 044.sql", "column agent_runs.x(bigint) 036.sql"])
+def test_an_unreadable_schema_line_never_reaches_the_database(tmp_path, line):
     server = _Server(tmp_path)
-    target = _commit_schema_file(server, "column agent_runs.x');DROP 036.sql\n")
+    target = _commit_schema_file(server, line + "\n")
     proc = server.deploy(target)
     assert proc.returncode == 16, proc.stdout + proc.stderr
     assert server.head() == server.old and server.log.read_text() == ""
@@ -550,6 +552,7 @@ def test_the_schema_file_names_real_migrations_and_objects():
         assert kind in ("column", "index", "unique_index", "function")
         body = (ROOT / "infra/sql/migrations" / migration).read_text(encoding="utf-8")
         table, _, item = name.partition(".")
+        item = item.partition("(")[0]
         assert item and table in body and item in body
 
 

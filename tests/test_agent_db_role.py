@@ -75,7 +75,7 @@ from aibroker.services.project_gate import project_enabled
 
 ROOT = Path(__file__).resolve().parent.parent
 DIR = ROOT / "infra" / "agent-db-role"
-MIGRATION_044 = ROOT / "infra" / "sql" / "migrations" / "044_agent_run_has_scopes.sql"
+MIGRATION_044 = ROOT / "infra" / "sql" / "migrations" / "044_agent_run_may_start.sql"
 ROLE = "aibroker_agent"
 PID = 9970
 CAP = "agent:claude"
@@ -329,7 +329,7 @@ async def role(db, monkeypatch):
     finally:
         clear_adapters()
         await _script(sql("drop.sql"))
-        await _script("DROP FUNCTION IF EXISTS public.agent_run_has_scopes(bigint, text[])")
+        await _script("DROP FUNCTION IF EXISTS public.agent_run_may_start(bigint)")
 
 
 async def _project(pid: int = PID) -> None:
@@ -450,7 +450,7 @@ QUEUE_CASES = {
                          "data_b64": base64.b64encode(b"\x89PNG\r\n\x1a\nx").decode()}]},
 }
 FULL = {NIGHTLY_QUEUE: ["llm:agent", "llm:chat"], VIDEO_QUEUE: ["llm:agent", "llm:vision"]}
-SCOPE_FUNCTION = "public.agent_run_has_scopes(bigint, text[])"
+SCOPE_FUNCTION = "public.agent_run_may_start(bigint)"
 every_queue = pytest.mark.parametrize("case", list(QUEUE_CASES.values()), ids=list(QUEUE_CASES))
 
 
@@ -546,7 +546,7 @@ async def test_no_answer_to_the_scope_check_is_a_refusal(role, queues, tmp_path,
     """The same refusal when a worker starts before migration 044."""
     await _project(NIGHTLY_PROJECT)
     await _set_scopes(_full(case))
-    head = ("CREATE OR REPLACE FUNCTION public.agent_run_has_scopes(p_run_id bigint, p_needed text[]) "
+    head = ("CREATE OR REPLACE FUNCTION public.agent_run_may_start(p_run_id bigint) "
             "RETURNS boolean SECURITY DEFINER ")
     monkeypatch.setattr(run_scopes, "CHECK_TIMEOUT_S", 1.0)
     for broken in (f"REVOKE EXECUTE ON FUNCTION {SCOPE_FUNCTION} FROM {role.name}",
@@ -599,25 +599,43 @@ async def test_scopes_do_not_replace_any_other_check(role, queues, tmp_path, cas
 
 
 @pg_only
-async def test_the_scope_function_answers_only_for_a_running_run(role, queues):
+async def test_the_scope_function_answers_only_for_a_running_nightly_or_video_run(role, queues):
     case = QUEUE_CASES[NIGHTLY_MODELS[0]]
     await _project(NIGHTLY_PROJECT)
-    await _set_scopes(_full(case))
+    every = sorted({scope for scopes in FULL.values() for scope in scopes})
+    await _set_scopes(every)
     rid = await _enqueue(case)
 
-    async def ask(needed: str = "ARRAY['llm:agent', 'llm:chat']", run_id: int = rid) -> bool:
-        return (await role.rows(f"SELECT public.agent_run_has_scopes({run_id}, {needed})"))[0][0]
+    async def ask(run_id: int = rid) -> bool:
+        return (await role.rows(f"SELECT public.agent_run_may_start({run_id})"))[0][0]
+
+    async def queue(value: str) -> None:                    # `value` is JSON
+        await _script("UPDATE deep_jobs SET request = jsonb_set(request, '{client_job,route,queue}', "
+                      f"'{value}') WHERE id = {rid}")
 
     assert await ask() is False                             # still waiting
     await _claim(role, rid, case)
     assert await ask() is True
-    assert await ask(run_id=rid + 1000) is False
-    for needed in ("ARRAY['llm:agent', 'llm:vision']", "ARRAY['llm:agent', NULL]", "ARRAY[]::text[]",
-                   "NULL"):
-        assert await ask(needed) is False, needed
-    await _set_scopes(_full(case), active=False)
+    assert await ask(rid + 1000) is False
+    for name in FULL:
+        await queue(f'"{name}"')
+        await _set_scopes(every)
+        assert await ask() is True, name
+        for missing in FULL[name]:                          # every scope of the fixed set counts
+            await _set_scopes([scope for scope in every if scope != missing])
+            assert await ask() is False, (name, missing)
+    await _set_scopes(every)
+    for unknown in ('"chat.default"', '""', "null", '["agent.office.nightly"]'):
+        await queue(unknown)
+        assert await ask() is False, unknown
+    await _script(f"UPDATE deep_jobs SET request = request #- '{{client_job,route}}' WHERE id = {rid}")
+    assert await ask() is False                             # an ordinary run has no queue
+    await _script(f"UPDATE deep_jobs SET request = jsonb_set(request, '{{client_job,route}}', "
+                  f"'{{\"queue\": \"{NIGHTLY_QUEUE}\"}}') WHERE id = {rid}")
+    assert await ask() is True
+    await _set_scopes(every, active=False)
     assert await ask() is False
-    await _set_scopes(_full(case))
+    await _set_scopes(every)
     await _script(f"UPDATE agent_runs SET outcome = 'completed' WHERE run_id = {rid}")
     assert await ask() is False
 
@@ -629,17 +647,51 @@ async def test_the_scope_function_answers_only_for_a_running_run(role, queues):
     async with role.engine.connect() as conn:               # a computed column of the view
         with pytest.raises(DBAPIError, match="cannot update column"):
             await conn.execute(text("UPDATE projects SET allowed_scopes = '[]'"))
+
+
+@pg_only
+async def test_public_may_not_run_the_scope_function(role):
+    other = f"{role.name}_other"
+    async with engine_mod._engine.connect() as conn:        # rolled back: nothing remains
+        await conn.execute(text(f"CREATE ROLE {other}"))
+        await conn.execute(text(f"GRANT USAGE ON SCHEMA public TO {other}"))
+        await conn.execute(text(f"SET LOCAL ROLE {other}"))
+        with pytest.raises(DBAPIError, match="permission denied for function"):
+            await conn.execute(text("SELECT public.agent_run_may_start(1)"))
+        await conn.rollback()
+
+
+@pg_only
+async def test_the_deploy_check_accepts_only_the_exact_safe_function(role):
+    """The deploy script's question and the documented verify query, on a real database."""
     gate = re.search(r'function\).*?\n\s+SQL="(.+)" ;;', (ROOT / "infra" / "aibroker-deploy.sh").read_text(
-        encoding="utf-8")).group(1)                         # what the deploy asks before it starts workers
-    gate = gate.replace("${name%%.*}", "public").replace("${name#*.}", "agent_run_has_scopes").replace(
-        f"'{ROLE}'", f"'{role.name}'")
-    async with engine_mod._engine.connect() as conn:        # PUBLIC may not run it
-        assert await conn.scalar(text(gate)) is True
-        assert await conn.scalar(text(
-            "SELECT proacl IS NOT NULL AND NOT EXISTS (SELECT 1 FROM aclexplode(proacl) WHERE grantee = 0) "
-            f"FROM pg_proc WHERE oid = '{SCOPE_FUNCTION}'::regprocedure"))
-        await conn.execute(text(f"REVOKE EXECUTE ON FUNCTION {SCOPE_FUNCTION} FROM {role.name}"))
-        assert await conn.scalar(text(gate)) is False       # rolled back with the connection
+        encoding="utf-8")).group(1).replace("$name", SCOPE_FUNCTION)
+    docs = (ROOT / "docs" / "deploy-ops.md").read_text(encoding="utf-8")
+    verify = re.search(r"SELECT to_regprocedure\('public\.agent_run_may_start.*?;", docs, re.S).group(0)
+    gate, verify = (sql.replace(f"'{ROLE}'", f"'{role.name}'") for sql in (gate, verify))
+
+    async def passes() -> tuple[bool, bool]:
+        async with engine_mod._engine.connect() as conn:
+            row = (await conn.execute(text(verify))).one()
+            return await conn.scalar(text(gate)), all(value is True for value in row)
+
+    assert await passes() == (True, True)
+    alter = f"ALTER FUNCTION {SCOPE_FUNCTION} "
+    for broken in (alter + "SECURITY INVOKER", alter + "RESET search_path",
+                   alter + "SET search_path = public, pg_catalog",
+                   f"GRANT EXECUTE ON FUNCTION {SCOPE_FUNCTION} TO PUBLIC",
+                   f"REVOKE EXECUTE ON FUNCTION {SCOPE_FUNCTION} FROM {role.name}",
+                   f"DROP FUNCTION {SCOPE_FUNCTION}"):
+        await _script(broken)
+        assert await passes() == (False, False), broken
+        await _script(role.migration)                       # idempotent: repairs each of them
+        assert await passes() == (True, True), broken
+    try:                                                    # the right name with another signature
+        await _script(f"DROP FUNCTION {SCOPE_FUNCTION}")
+        await _script(role.migration.replace("bigint", "integer"))
+        assert await passes() == (False, False)
+    finally:
+        await _script("DROP FUNCTION IF EXISTS public.agent_run_may_start(integer)")
 
 
 @pg_only

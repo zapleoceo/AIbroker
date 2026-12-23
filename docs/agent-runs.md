@@ -103,9 +103,10 @@ restricted-role worker can still claim a run in the window between the switch-of
 
 **Scopes at the start of a nightly or video run.** The same view hides `projects.allowed_scopes`. So right before
 the CLI starts, `run_has_queue_scopes` (`agent/run_scopes.py`) asks the database function
-`public.agent_run_has_scopes(run_id, needed)` (migration 044): yes or no, for one run that is being executed. The
-needed scopes are `QUEUE_SCOPES` in `providers/subscriptions.py`: `llm:agent` with `llm:chat` for
-`agent.office.nightly`, `llm:agent` with `llm:vision` for `video.recognize`. The API admission uses the same list.
+`public.agent_run_may_start(run_id)` (migration 044): yes or no, for one run that is being executed. The function
+reads the queue from the run's own handoff and has two fixed scope sets; any other queue is a no. They equal
+`QUEUE_SCOPES` in `providers/subscriptions.py`, the list of the API admission (a test compares them): `llm:agent`
+with `llm:chat` for `agent.office.nightly`, `llm:agent` with `llm:vision` for `video.recognize`.
 The worker asks when it picks the run up and again after the auth-gate wait. Only a clear yes starts the run:
 
 - no: `nightly access revoked` or `video scopes revoked`. A scope is missing, or the project is inactive;

@@ -885,8 +885,8 @@ Limits:
 - An index is checked by name, table, validity and (kind `unique_index`) uniqueness. Its columns and
   its `WHERE` are not compared: a wrong index made by hand under the right name passes.
 - A column is checked by name only, not by type or default.
-- A function is checked by name, `SECURITY DEFINER` and, where the role `aibroker_agent` exists, its right to run it.
-  Its body is not compared.
+- A function is checked by exact signature, `SECURITY DEFINER`, `search_path = pg_catalog, pg_temp`, no EXECUTE for
+  PUBLIC and, where the role `aibroker_agent` exists, EXECUTE for it. Its body is not compared.
 - If a listed table does not exist at all, the script names the table and prints no command: migration
   036 needs `agent_runs` from 017, so the older migrations go first, in number order.
 - New server: the gate needs a running database, and `up` comes after it. Start Postgres first with
@@ -951,16 +951,21 @@ come before it. `SHA` is the full commit id of the reviewed pull request head.
 
    ```
    git -C /var/www/aibroker fetch origin "$SHA"
-   git -C /var/www/aibroker show "$SHA":infra/sql/migrations/044_agent_run_has_scopes.sql \
+   git -C /var/www/aibroker show "$SHA":infra/sql/migrations/044_agent_run_may_start.sql \
      | docker exec -i aibroker-postgres psql -v ON_ERROR_STOP=1 -U aibroker aibroker
    ```
 
-   Verify; both values must be `t`:
+   Verify; all five values must be `t` (without the role `aibroker_agent` the query fails):
 
    ```
    docker exec -i aibroker-postgres psql -v ON_ERROR_STOP=1 -U aibroker aibroker <<'SQL'
-   SELECT prosecdef, has_function_privilege('aibroker_agent', oid, 'EXECUTE')
-     FROM pg_proc WHERE oid = 'public.agent_run_has_scopes(bigint,text[])'::regprocedure;
+   SELECT to_regprocedure('public.agent_run_may_start(bigint)') IS NOT NULL AS signature,
+          coalesce(bool_and(f.prosecdef), false) AS security_definer,
+          coalesce(bool_and('search_path=pg_catalog, pg_temp' = ANY (f.proconfig)), false) AS fixed_search_path,
+          coalesce(bool_and(NOT EXISTS (SELECT 1 FROM aclexplode(coalesce(f.proacl, acldefault('f', f.proowner))) a
+            WHERE a.grantee = 0)), false) AS closed_to_public,
+          coalesce(bool_and(has_function_privilege('aibroker_agent', f.oid, 'EXECUTE')), false) AS worker_may_run
+     FROM pg_proc f WHERE f.oid = to_regprocedure('public.agent_run_may_start(bigint)');
    SQL
    ```
 2. Install the deploy script of that commit. The installed one does not know the kind `function` and would end
