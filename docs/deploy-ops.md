@@ -1142,6 +1142,12 @@ the `VISION_LOCAL_*` settings, `infra/aibroker-vision.slice`, `infra/install-hos
 and its monitor check (alert key `local:vision`). Vision now
 runs `gemini -> sambanova -> openrouter -> deepseek -> openai`; see `docs/routing.md`.
 
+**Where pictures go now.** Every picture goes to a cloud provider: Google (Gemini) first,
+then SambaNova, then OpenRouter (which passes it to the host of the free Gemma model); on
+the final retry also DeepSeek or OpenAI, if they have a key. Before, the local model went
+first and the cloud providers got a picture only when it failed. Video and PDF go only to
+Gemini.
+
 **Why.** It held 4.1-4.4 GB on an 8 GB host. On 2026-12-23 swap was 4095/4095 MB, the
 model ran at about 1 token per second, and one picture took over 4 minutes. In 24 h,
 9 of 22 attempts failed and Gemini served the rest.
@@ -1159,8 +1165,9 @@ job returns to the queue. The deploy script no longer prints the args of `vision
 - the `api_keys` row with provider `local` (unused; can be set inactive)
 - any `VISION_*` lines in `.env` (ignored)
 
-**Rollback.** Revert the PR and deploy. The model files, the slice and the key row are
-still there.
+**Rollback.** Revert the PR and deploy. Do not delete the model files in
+`/var/lib/aibroker-vision/model`, the slice unit or the `local` key row before you are sure,
+because the rollback needs them. Nothing in the deploy deletes them.
 
 **Lesson.** A swap limit that Docker writes into a container's cgroup is reset by
 `systemctl daemon-reload`. Only a systemd unit keeps it.

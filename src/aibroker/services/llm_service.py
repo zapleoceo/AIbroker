@@ -606,10 +606,13 @@ async def run_chat(
         chain = await _size_filtered(chain, est_tokens, capability)
         if capability in FREE_THEN_PAID_CAPABILITIES:
             steps = await _every_free_key(_free_then_paid_steps(chain, paid_only=paid_only))
-        elif capability in FREE_WALK_CAPABILITIES:   # the same, provider by provider
+        elif capability in FREE_WALK_CAPABILITIES:
             retry_when_capped = True
-            steps = await _every_free_key(
-                [s for p in chain for s in _free_then_paid_steps([p], paid_only=paid_only)])
+            steps = await _every_free_key(_free_then_paid_steps(chain, paid_only=paid_only))
+            if not paid_only and await has_free_key(chain, scope):
+                # Busy free keys come back: the job waits in the queue for them, and only
+                # its final retry (paid_only) may pay.
+                steps = [s for s in steps if s.tier != "paid"]
         else:
             steps = [_Step(p) for p in chain]
     if tools:

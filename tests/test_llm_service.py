@@ -2193,11 +2193,11 @@ async def test_run_chat_retries_same_provider_free_after_a_cap_block(monkeypatch
     assert ("gemini", "free") in picked
 
 
-# ─── vision: free keys, then the paid key of the same provider (2026-12-23); ──
-# ─── paid providers only on the final paid_only retry (2026-09-12) ───────────
+# ─── vision: free keys of the whole chain; paid keys only on the final ───────
+# ─── paid_only retry, or when the chain has no live free key (2026-12-23) ────
 
 
-async def _vision_walk(monkeypatch, *, key_for=None, result=None, **kw):
+async def _vision_walk(monkeypatch, *, key_for=None, result=None, free_alive=True, **kw):
     """Outcome and (provider, tier) picks of a vision walk over the real chain."""
     from types import SimpleNamespace
 
@@ -2219,10 +2219,14 @@ async def _vision_walk(monkeypatch, *, key_for=None, result=None, **kw):
     async def first(pool, key_id, start):
         return pool[0]
 
+    async def has_free(providers, scope):
+        return free_alive
+
     monkeypatch.setattr(svc, "_rotate_model", first)
     monkeypatch.setattr(svc, "pick_and_reserve", fake_pick)
     monkeypatch.setattr(svc, "run_attempt", fake_attempt)
     monkeypatch.setattr(svc, "_free_key_count", seven)
+    monkeypatch.setattr(svc, "has_free_key", has_free)
     out = await svc.run_chat(
         project=SimpleNamespace(id=2, name="vera"), capability="vision",
         messages=[{"role": "user", "content": "x"}], model=None, max_tokens=400,
@@ -2231,15 +2235,41 @@ async def _vision_walk(monkeypatch, *, key_for=None, result=None, **kw):
     return out, picked
 
 
-async def test_vision_takes_gemini_free_then_gemini_paid_then_the_other_free_pools(monkeypatch):
+_VISION_FREE_PASS = [("gemini", "free"), ("sambanova", "free"), ("openrouter", "free")]
+
+
+async def test_vision_with_cooling_free_keys_is_requeued_without_a_paid_pick(monkeypatch):
+    """No free key is free right now (cooldown): None sends the job back to the queue."""
     out, picked = await _vision_walk(monkeypatch)
+    assert out is None and picked == _VISION_FREE_PASS
+
+
+async def test_vision_without_any_live_free_key_takes_the_paid_keys_in_chain_order(monkeypatch):
+    out, picked = await _vision_walk(monkeypatch, free_alive=False)
     assert out is None
-    assert picked == [("gemini", "free"), ("gemini", "paid"),
-                      ("sambanova", "free"), ("sambanova", "paid"),
-                      ("openrouter", "free"), ("openrouter", "paid")]
+    assert picked == [*_VISION_FREE_PASS, *((p, "paid") for p, _ in _VISION_FREE_PASS)]
 
 
-async def test_vision_tries_every_free_gemini_key_before_the_paid_one(monkeypatch):
+@pytest.mark.parametrize("provider", ["sambanova", "openrouter"])
+async def test_vision_uses_another_providers_free_key_before_the_paid_gemini_key(
+        monkeypatch, provider):
+    from types import SimpleNamespace
+
+    from aibroker.services.attempt import AttemptResult, Flow
+
+    def key_for(name, tier):       # gemini's free keys cool, its paid key is ready
+        if (name, tier) in ((provider, "free"), ("gemini", "paid")):
+            return SimpleNamespace(id=3, tier=tier, label=f"{name}-{tier}")
+        return None
+
+    ok = AttemptResult(flow=Flow.SUCCESS, payload="a receipt", meta={
+        "model": "m", "tokens_in": 1, "tokens_out": 1, "cost_usd": 0.0, "latency_ms": 5})
+    out, picked = await _vision_walk(monkeypatch, key_for=key_for, result=ok, free_alive=False)
+    assert (out.provider, out.key_tier) == (provider, "free")
+    assert ("gemini", "paid") not in picked
+
+
+async def test_vision_tries_every_free_gemini_key_and_a_429_never_leads_to_a_paid_one(monkeypatch):
     from types import SimpleNamespace
 
     from aibroker.services.attempt import AttemptResult, Flow
@@ -2251,8 +2281,9 @@ async def test_vision_tries_every_free_gemini_key_before_the_paid_one(monkeypatc
         return SimpleNamespace(id=n, tier="free", label=f"f{n}") if n else None
 
     limited = AttemptResult(flow=Flow.NEXT_KEY, error=RuntimeError("429"))
-    _, picked = await _vision_walk(monkeypatch, key_for=key_for, result=limited)
-    assert picked[:7] == [("gemini", "free")] * 6 + [("gemini", "paid")]
+    out, picked = await _vision_walk(monkeypatch, key_for=key_for, result=limited)
+    assert out is None
+    assert picked == [("gemini", "free")] * 6 + _VISION_FREE_PASS[1:]
 
 
 async def test_vision_with_a_spent_budget_is_retried_later_on_free_keys(monkeypatch):
@@ -2268,15 +2299,15 @@ async def test_vision_with_a_spent_budget_is_retried_later_on_free_keys(monkeypa
                 if (provider, tier) == ("gemini", "paid") else None)
 
     capped = AttemptResult(flow=Flow.BUDGET_EXHAUSTED, error=RuntimeError("project cap"))
-    out, picked = await _vision_walk(monkeypatch, key_for=key_for, result=capped)
-    assert out is None and ("openrouter", "free") in picked
+    out, picked = await _vision_walk(monkeypatch, key_for=key_for, result=capped, free_alive=False)
+    assert out is None and ("gemini", "paid") in picked
     out, _ = await _vision_walk(monkeypatch, key_for=key_for, result=capped, paid_only=True)
     assert out is BUDGET_EXHAUSTED
 
 
 async def test_vision_key_tier_free_never_picks_a_paid_key(monkeypatch):
-    _, picked = await _vision_walk(monkeypatch, key_tier="free")
-    assert picked == [("gemini", "free"), ("sambanova", "free"), ("openrouter", "free")]
+    _, picked = await _vision_walk(monkeypatch, key_tier="free", free_alive=False)
+    assert picked == _VISION_FREE_PASS
 
 
 async def test_vision_final_retry_reaches_the_paid_tail(monkeypatch):
@@ -2365,7 +2396,7 @@ async def test_run_chat_cloud_attempt_still_starts_when_it_can_finish(monkeypatc
         max_tokens=64, temperature=0.1, response_format=None, workflow="w",
     )
     assert out is None
-    assert picks == ["gemini", "gemini"]      # its free keys, then the paid one
+    assert picks == ["gemini", "gemini"]      # no live free key here: free pass, then paid
 
 
 def test_deep_finish_by_reproduces_the_old_start_gate():

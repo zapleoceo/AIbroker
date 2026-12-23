@@ -1329,13 +1329,26 @@ message whose `content` is a block list —
 `[{"type":"text",...},{"type":"image_url","image_url":{"url":...}}]`, i.e. an
 image plus a prompt.
 
-Chain: `gemini` → `sambanova` → `openrouter` → `deepseek` → `openai`. Each
-provider's free-tier keys go first, then its paid key, then the next provider: so
-every free Gemini key is tried, then the paid Gemini key. `deepseek` and `openai`
-are reached only on the job queue's final `paid_only` retry (`FREE_WALK_CAPABILITIES`,
-`free_first_walk`). Budget caps are unchanged: when a cap blocks the paid key, the
-walk goes on with free keys and the job is retried later; only the final retry ends
+Chain: `gemini` → `sambanova` → `openrouter` → `deepseek` → `openai`. The regular walk
+tries the free keys of the whole chain in chain order: every free Gemini key, then
+sambanova free, then openrouter free. No paid key is called on the regular walk.
+While the chain has at least one live free key (also one cooling down after a 429 or
+out of today's quota; `has_free_key`), a job that got no answer goes back to the queue.
+No paid call is made.
+
+Paid keys, in chain order (gemini, sambanova, openrouter, deepseek, openai), are used
+only on the job queue's final retry (`paid_only`, `FREE_WALK_CAPABILITIES`,
+`free_first_walk`). Exception: if the chain has no live free key at all, waiting cannot
+help, so the regular walk takes the paid keys of gemini, sambanova and openrouter after
+the free pass. `deepseek` and `openai` are still reached only on the final retry.
+Budgets, caps and the refusal of unpriced paid calls are unchanged: a spent
+budget outside the final retry returns the job to the queue; only the final retry ends
 as budget exhausted.
+
+Where pictures go: every picture goes to a cloud provider. Google (Gemini) is first,
+then SambaNova, then OpenRouter (which passes the picture to the host of the free Gemma
+model); on the final retry also DeepSeek or OpenAI, if they have a key. The set of cloud
+providers is the same as before. Video and PDF go only to Gemini.
 
 The response fields `vision_type` and `vision_format` stay, but they are deprecated
 and always `null` since 2026-12-23, when the self-hosted vision model was removed.
@@ -1351,7 +1364,7 @@ Limits: each attachment is at most 20 MB decoded, and all video and PDF bytes of
 
 Gate (`routes/proxy.py` `_require_image_access`): any `video_url` block, or a `file` block with video, needs `llm:vision` (`403` without it) and `capability=vision` (`400` otherwise). Validation is `inline_media_problem` (`services/vision_payload.py`, `400`). A pinned `model` must read the media (`_validate_media_pin`, `400` "does not read inline ..."). `inline_image_problem` now hints "send video as a video_url block" or "send a PDF as a file block" when an `image_url` block actually holds a video or PDF.
 
-Routing (`services/llm_service.run_chat`): when a request carries video or PDF, the walk keeps only the models whose `ModelSpec.media_inputs` cover those kinds (`reads_media`, `providers/registry.py`). Today that is the gemini vision models only: gemini-2.5-flash, gemini-3.5-flash-lite, gemini-3.5-flash and gemini-3.1-flash-lite (`GEMINI_MEDIA_INPUTS`). The other chain providers (sambanova, openrouter, deepseek and openai) are skipped. Free gemini keys go first, then the paid gemini key, as for every vision job. Image-only vision requests are unchanged and start at `gemini`. `GET /v1/models` shows the gemini vision models with `"modalities": ["text","image","video","pdf"]`.
+Routing (`services/llm_service.run_chat`): when a request carries video or PDF, the walk keeps only the models whose `ModelSpec.media_inputs` cover those kinds (`reads_media`, `providers/registry.py`). Today that is the gemini vision models only: gemini-2.5-flash, gemini-3.5-flash-lite, gemini-3.5-flash and gemini-3.1-flash-lite (`GEMINI_MEDIA_INPUTS`). The other chain providers (sambanova, openrouter, deepseek and openai) are skipped. Free gemini keys go first; the paid gemini key is taken only on the final retry, or on the regular walk when the chain has no live free key left (see Chain above). Image-only vision requests are unchanged and start at `gemini`. `GET /v1/models` shows the gemini vision models with `"modalities": ["text","image","video","pdf"]`.
 
 Gemini adapter: `gemini_media_messages` (`providers/media_inputs.py`) rewrites `video_url` blocks into litellm `file` blocks inside `_GeminiAdapter.prepare` (`providers/adapters.py`). It works on a copy and never mutates the stored request. The leaf helpers in that module are `data_url_of`, `declared_mime`, `block_kind`, `media_kinds` and `media_chars`; `media_chars` is the token proxy that `estimate_prompt_tokens` uses (about 1000 tokens per MB of video, 4000 per MB of PDF, at least 1000). The constants are `VIDEO_MIMES`, `PDF_MIME`, `GEMINI_MEDIA_INPUTS` and `MEDIA_BLOCK_TYPES`.
 

@@ -69,8 +69,8 @@ CAPABILITY_CHAINS: dict[Capability, list[str]] = {
     # Small fast NON-reasoning models first (gpt-oss "thinks" ~16s on one phrase).
     "translate": ["gemini", "groq"],
     "structured": ["groq", "gemini", "anthropic", "openai"],
-    # Gemini free keys, then its paid key, then the free pools of the others; deepseek and
-    # openai are final-retry only (see FREE_WALK_CAPABILITIES).
+    # Free keys only, in this order; paid keys (deepseek and openai included) are
+    # final-retry only (see FREE_WALK_CAPABILITIES).
     "vision": ["gemini", "sambanova", "openrouter", "deepseek", "openai"],
     # 2026-10-04 bake-off (15 real voice notes): gemini-3.5-transcribe is the most
     # faithful (verbatim surzhyk/Ukrainian, 15/15, 1-3.4 s); groq is faster but
@@ -151,8 +151,8 @@ def usable_scopes_for_provider(provider: str, *, default_only: bool = False) -> 
 
 
 # Capabilities whose regular walk skips the PAID providers; that tail is reachable
-# solely through the job queue's final-retry paid_only escalation. Within a provider
-# the free-tier keys go first, then its paid key (run_chat).
+# solely through the job queue's final-retry paid_only escalation. The paid keys of the
+# other providers wait for it too while the chain has a live free key (run_chat).
 FREE_WALK_CAPABILITIES: frozenset[str] = frozenset({"vision"})
 
 
