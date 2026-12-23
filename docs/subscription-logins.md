@@ -283,7 +283,12 @@ The result is stored in `agent_login_status.quota_reading` as `QuotaReading`: `m
 and `windows` as `{window, percent_used, resets_at}`. `stored_reading` reads it. `current_reading` returns
 it only while it is at most `QUOTA_STALE_AFTER` (1 h) old and not from before the current sign-in. A
 changed login clears it (`record_status`). The capacity answer uses it; see Capacity in
-[agent-runs.md](agent-runs.md).
+[agent-runs.md](agent-runs.md). It also ends a pause early (`agent/quota_recovery.py`): providers
+sometimes give the quota back before the reset the CLI named. `current_readings` loads the
+measurements, and `Readings.disprove` drops a limit message when a later measurement shows the same
+account window (`limit_window`) below `RECOVERED_BELOW_PERCENT` (95). A limit of one model (the message names Opus,
+Sonnet, Haiku or Fable anywhere), a message that names no window (Codex) and an account-down failure keep their pause. So does a measurement that
+cannot be read or is dated in the future (`CLOCK_SLACK`).
 
 Both wire shapes come from the protocol types of the pinned CLI versions (codex 0.171, agent SDK
 0.3.322). They have NOT been verified against a real login yet.

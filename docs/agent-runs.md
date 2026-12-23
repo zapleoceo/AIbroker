@@ -846,7 +846,8 @@ email, no token): `ClaudeCLI` reads only `authMethod` / `apiProvider` from the p
   `reported_reset(account, capability)` (`accounts`) is a thin wrapper over `reported_pause(account, capability)`,
   which returns `(reset, CLI wording)` (wording = the event's `reason` or `message`): the latest still-future
   reset the CLI actually reported (`run.waiting_quota` with `reset_reported`, or `run.failed` quota_exhausted with
-  `reset_at`); a backoff guess never counts. For `run.waiting_quota` the reset is `not_before` minus
+  `reset_at`); a backoff guess never counts, nor does a limit that a later quota measurement disproves
+  (see Quota measurement in [subscription-logins.md](subscription-logins.md)). For `run.waiting_quota` the reset is `not_before` minus
   `QUOTA_RESET_MARGIN_S` (5 s, constant in `accounts`), i.e. the CLI's own reset instant, because `not_before`
   already includes the margin. It reads ONLY events stamped with exactly that pool (SQL on the payload fields,
   no run-row join), so a run that later fails over to another pool (#259 Codex->Claude) never carries its old
@@ -1594,9 +1595,10 @@ the CLI login works. The route is `agent_executor_workspace_check`.
 base in the run note). `agent/run_workspace.py`: `RunWorkspace`,
 `open_run_workspace`, `prepare_run_workspace`, `close_run_workspace`. `agent/executor_capacity.py`:
 `ExecutorCapacity`, `project_key_in_flight`, `executor_capacity`. `agent/executor_account.py`:
-`ExecutorAccount`, `QuotaWindow`, `executor_account`, `executor_account_id`, `public_plan`, `limit_window`,
+`ExecutorAccount`, `QuotaWindow`, `executor_account`, `executor_account_id`, `public_plan`,
 `spent_windows`, `measured_windows`, `newest_windows`, `QuotaUnknown`. `agent/quota_reading.py`:
 `QuotaReading`, `QUOTA_REFRESH`, `QUOTA_STALE_AFTER`, `stored_reading`, `current_reading`, `refresh_quota`.
+`agent/quota_recovery.py`: `limit_window`, `Readings`, `current_readings`, `RECOVERED_BELOW_PERCENT`, `CLOCK_SLACK`.
 `agent/quota_probe.py`: `QUOTA_TIMEOUT_S`, `probe_quota`, `parse_codex_limits`, `parse_claude_usage`.
 `agent/accounts.py`: `ConfirmedLimit`, `confirmed_limits` (read by `reported_pause` too),
 `ADOPTED_CLI`. `agent/runs.py`:

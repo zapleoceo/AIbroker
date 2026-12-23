@@ -114,7 +114,8 @@ def test_the_plan_never_carries_the_organization_or_a_mailbox(stored, shown):
     ("error: weekly limit reached", "week"),
     ("You've hit your opus limit · resets 8pm (UTC)", None),
     ("Opus weekly limit reached ∙ resets 8pm (UTC)", None),
-    ("You've hit your weekly limit for Opus", None),
+    ("You've hit your weekly limit for Opus", None), ("Weekly limit reached for Opus", None),
+    ("Opus: weekly limit reached", None), ("weekly limit reached (Opus)", None),
     ("You've hit your usage limit. Try again at Dec 23rd, 2026 10:40 AM.", None), ("", None)])
 def test_only_wording_that_names_an_account_window_counts(wording, window):
     assert limit_window(wording) == window
