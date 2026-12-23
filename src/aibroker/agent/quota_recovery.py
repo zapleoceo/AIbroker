@@ -27,12 +27,14 @@ CLOCK_SLACK = timedelta(minutes=1)
 # limit", "Opus weekly limit reached") is not an account window, so it names none.
 _WINDOW = re.compile(r"\bhit your (weekly|session|5-hour) limit\b(?!\s+for\b)|"
                      r"(?:^|[.:]\s*)(weekly|5-hour) limit reached\b(?!\s+for\b)", re.I)
+# Any mention of a model makes the message a one-model limit, wherever the name stands.
+_ONE_MODEL = re.compile(r"\b(opus|sonnet|haiku|fable)\b", re.I)
 
 
 def limit_window(wording: str) -> Window | None:
     """The account window a CLI limit message names, or None when it names none."""
     found = _WINDOW.search(wording)
-    if found is None:
+    if found is None or _ONE_MODEL.search(wording):
         return None
     return "week" if (found[1] or found[2]).lower() == "weekly" else "5h"
 
