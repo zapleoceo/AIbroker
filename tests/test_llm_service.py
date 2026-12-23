@@ -2227,6 +2227,9 @@ async def _vision_walk(monkeypatch, *, key_for=None, result=None, free_alive=Tru
     monkeypatch.setattr(svc, "run_attempt", fake_attempt)
     monkeypatch.setattr(svc, "_free_key_count", seven)
     monkeypatch.setattr(svc, "has_free_key", has_free)
+    # An answer cached by one walk must not serve the next one.
+    monkeypatch.setattr(svc.response_cache, "get", lambda *a, **k: None)
+    monkeypatch.setattr(svc.response_cache, "put", lambda *a, **k: None)
     out = await svc.run_chat(
         project=SimpleNamespace(id=2, name="vera"), capability="vision",
         messages=[{"role": "user", "content": "x"}], model=None, max_tokens=400,
