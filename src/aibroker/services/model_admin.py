@@ -203,7 +203,7 @@ def _set_price(row: BrokerModelRow, price: PriceIn | None) -> None:
         row.pricing = "subscription"
         return
     if price is not None and code is not None and (
-            code.transport != "litellm" or code.pricing in ("per_minute", "per_character", "local")):
+            code.transport != "litellm" or code.pricing in ("per_minute", "per_character")):
         raise HTTPException(422, "The price of this model is not a plain price per token")
     if price is None and code is not None:
         for name in PRICE_FACTS:

@@ -5,6 +5,10 @@ in `services/attempt.py`. The code keeps a one-line rationale; the incidents are
 
 ## Walk constants (llm_service.py)
 
+- **Removed 2026-12-23: the self-hosted vision model (`local`).** Its timeout
+  (`VISION_LOCAL_TIMEOUT_S`, `VISION_LOCAL_QUEUE_WAIT_S`) and the `empty_is_failure`
+  flag are gone. Every non-chat:deep call has the flat 60 s ceiling.
+
 - **`_MAX_EMPTY_RETRIES` (REMOVED 2026-10-04: an empty body now goes straight to the
   next provider, see docs/routing.md "Content failures"; the history below is why it
   existed).** It was 1, on the premise that a big-prompt DeepSeek

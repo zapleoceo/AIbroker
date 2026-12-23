@@ -126,8 +126,8 @@ def _staging(live: Path, session_id: int) -> Path:
 
 async def _claude(session_id: int, email: str | None) -> str | None:
     """-> None when the new login is in place, else why it is not. HOME moves to the staging
-    directory too: in the worker image it IS the live config dir. stdin is not a terminal, so the
-    code is never echoed into the output; it is scrubbed from the reported tail anyway."""
+    directory too: in the worker image it IS the live config dir. The CLI may
+    echo the pasted code (2.1.326), so it is scrubbed from the reported tail."""
     home = os.environ.get("CLAUDE_CONFIG_DIR", "")
     if not home:
         return "CLAUDE_CONFIG_DIR is not set on this worker"
@@ -137,7 +137,9 @@ async def _claude(session_id: int, email: str | None) -> str | None:
     proc = await asyncio.create_subprocess_exec(
         *argv, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.STDOUT, start_new_session=True, cwd=str(staging),
-        env={**cli_env(), "CLAUDE_CONFIG_DIR": str(staging), "HOME": str(staging)})
+        env={**cli_env(), "CLAUDE_CONFIG_DIR": str(staging), "HOME": str(staging),
+             # since 2.1.330 the CLI prints a short link; parse_login_url knows the full one
+             "CLAUDE_CODE_FULL_SIGN_IN_LINK": "1"})
     out = _Output(proc)
     try:
         if not await out.until(parse_login_url, LINK_WAIT_S):

@@ -319,6 +319,7 @@ reported - never dollars. Text is clipped to `MAX_TEXT_CHARS` on store.
 | `workspace.ready` | `WorkspaceReady` | project_key, head_sha, branch, fresh_clone (agent-executor only, after `run.started`) |
 | `workspace.publishing` | `WorkspacePublishing` | project_key, branch, base_sha, head_sha, files (agent-executor only, right before the push; not a result) |
 | `workspace.published` | `WorkspacePublished` | project_key, branch, base_sha, head_sha, files, error_class, message (agent-executor only, after the CLI's completion, before the terminal event) |
+| `check.finished` | `CheckFinished` | base_sha, snapshot_sha256, profile, paths, outcome (finished, timed_out, failed, refused), started_at, finished_at, exit_code, peak_memory_bytes, cpu_seconds, reason (agent-executor with quick checks on only; see [quick-checks.md](quick-checks.md)) |
 | `session.assigned` | `SessionAssigned` | session_id (first one wins) |
 | `message.delta` | `MessageDelta` | text |
 | `tool.call` / `tool.result` | `ToolCall` / `ToolResult` | call_id, name, input / ok, output |
@@ -687,13 +688,28 @@ description, are not returned as outputs, and are dropped from the stored reques
 The worker runs in its own container, `agent-worker` (`infra/agent-worker/Dockerfile`, compose
 profile `agent`, so a normal `docker compose up -d` does NOT start it). It is built on the
 broker image plus Node 22 and the official CLI pinned to an exact version
-(`@anthropic-ai/claude-code@2.1.322` since 2026-11-12, was 2.1.296; must be >= 2.1.277). Entry point:
+(`@anthropic-ai/claude-code@2.1.354` since 2026-12-23, was 2.1.322; must be >= 2.1.277). Entry point:
 `python -m aibroker.agent.run_worker` (`run_worker`: only the agent lane, no HTTP, no LLM
 dispatcher). No docker.sock, no privileged, no host network, no home mounts, `cap_drop: ALL`,
 `no-new-privileges`; CLI login state is the named volume `agent_claude_auth`
 (`/home/app/claude-state`). Resource limits (cpus 1, mem 1g, pids 256) are declared in compose
-and marked **needs owner OK**. Smoke (no login): `claude --version` -> `2.1.322 (Claude Code)`;
+and marked **needs owner OK**. Smoke (no login): `claude --version` -> `2.1.354 (Claude Code)`;
 `claude auth status` -> `loggedIn: false`.
+
+**Pin 2.1.354** (not yet checked on the real CLI):
+
+- It adds Opus 5.6 and Sonnet 5.6 to the CLI's model list. Whether each subscription offers
+  them is not proven yet.
+- The aliases `opus` and `sonnet` and the CLI default now mean the 5.6 models; `haiku` is still
+  Haiku 5.5. Every run passes the `--model=` its caller chose, and all model ids in the
+  repository defaults are exact, so they do not move. A bare alias in a server setting would.
+  In the code only the Haiku discovery check (`model_discovery.py`) uses an alias, `haiku`.
+- Since 2.1.341 `claude -p --resume` stops when the session was started on another account.
+  The broker does not pass `--allow-account-switch`, so a run that waited for quota across a
+  sign-in to a different mailbox fails instead of continuing.
+- Rollback: set `ARG CLAUDE_CODE_VERSION` in `infra/agent-worker/Dockerfile` back to `2.1.322`
+  (revert the PR) and deploy. The deploy rebuilds the shared worker image and recreates all
+  running agent workers together.
 
 ### Owner checklist (all on the server, in the compose project directory)
 
@@ -882,7 +898,7 @@ email, no token): `ClaudeCLI` reads only `authMethod` / `apiProvider` from the p
   the run's unstamped (pre-stamp) `run.waiting_quota` / `run.failed` events with the old pool before the row moves. `auth_health.codex_auth_available` also reads Codex 401 failures stamped
   `agent:codex`/`owner` on runs whose row moved on.
 - **Account-down pause** (`ACCOUNT_DOWN_CODES`, `_reset_of`; 2026-10-21, `auth_refresh_failed` added 2026-10-28): a
-  `run.failed` whose `error_code` is `subscription_disabled` ("organization has disabled Claude subscription access") or
+  `run.failed` whose `error_code` is `subscription_disabled` ("organization has disabled Claude subscription access", from 2.1.354 "Claude Code can't use your Claude subscription") or
   `auth_refresh_failed` ("Failed to refresh OAuth token") means the login cannot serve at all, which is not a usage
   limit. It pauses that account for `AGENT_ACCOUNT_DISABLED_PAUSE_S` (default 3600 s, `0` = off) from the failure time,
   through the same `quota_resets` scan. Selection then sends new runs to the other login even when that one is busier;
@@ -957,10 +973,11 @@ What is guaranteed, and what is not.
   every value is joined (`--allowedTools=`, `--model=`, `--resume=`). Besides the scoped
   permissions the argv passes `--tools=<names>` (`tool_names`: the built-in tool set is cut to the requested
   names; none requested = `--tools ""`) and `--strict-mcp-config` without any `--mcp-config`
-  (no MCP servers); both flags exist in the pinned 2.1.322 (`claude --help`, re-checked 2026-11-12 with `-p`,
-  `--output-format`, `--verbose`, `--model`, `--resume`, `--allowedTools`, `--permission-mode`,
+  (no MCP servers); both flags were checked in 2.1.322 (`claude --help`, re-checked 2026-11-12 with
+  `-p`, `--output-format`, `--verbose`, `--model`, `--resume`, `--allowedTools`, `--permission-mode`,
   `--settings`, `--setting-sources`; `--max-turns` is hidden from help in both 2.1.296 and
-  2.1.322, still accepted, and not passed by the broker). Runs with
+  2.1.322, still accepted, and not passed by the broker). The `claude --help` of 2.1.354 has not
+  been re-checked; its release notes name no removal of these flags. Runs with
   attachments get exactly one extra permission, the scoped `Read(inputs/**)`.
 - **Environment: allow-list built from scratch.** `cli_env` creates the CLI's environment from
   `PATH, HOME, CLAUDE_CONFIG_DIR, DISABLE_AUTOUPDATER, LANG, TMPDIR` only (never a copy of the
@@ -1351,7 +1368,7 @@ it. A refused entry (see `tool_problem`) disables the whole list: the run gets n
 partial list. Codex gets no list; it stays sandboxed to the workspace as on the ephemeral path.
 The executor applies this list again at run start (`profile_tools` in `agent/executor_profile.py`):
 a non-ephemeral run gets it for `agent:claude` (off today) and none for `agent:codex`, whatever the
-stored request says. Only the ephemeral path still uses the request's `allowed_tools`.
+stored request says. Only the ephemeral path still uses the request's `allowed_tools`. With `AGENT_QUICK_CHECKS_ENABLED` on, a Claude run also gets the `run_checks` tool, described in [quick-checks.md](quick-checks.md). With that setting on, the run's idle timeout is at least 180 s (`CALL_LIMIT_S`), because the CLI is silent while a check runs.
 
 **Workspace.** `AGENT_EXECUTOR_WORKSPACE_ROOT/<project_key>` (default
 `/var/lib/aibroker/executor-workspaces/<project_key>`): one directory per project, kept after the

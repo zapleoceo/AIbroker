@@ -21,6 +21,8 @@ T0 = datetime(2026, 10, 21, 10, 0, 0)
 
 @pytest.mark.parametrize("status, cls, message, code", [
     ("error", "cli_error", "Your organization has disabled Claude subscription access", "subscription_disabled"),
+    ("error", "cli_error", "Claude Code can't use your Claude subscription, usually because your plan has ended",
+     "subscription_disabled"),
     ("error", "cli_error", "Failed to refresh OAuth token: another Claude Code process", "auth_refresh_failed"),
     ("error", "cli_error", "error_during_execution", "cli_error"),
     ("error", "client_tool_protocol", "tool call expired", "tool_call_expired"),

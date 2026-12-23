@@ -34,10 +34,11 @@ RUN pip install --no-cache-dir --no-deps -e .
 # monitor hit PermissionError there once we dropped root (2026-07-10).
 RUN useradd --create-home --uid 10001 app \
     && mkdir -p /var/lib/aibroker /run/aibroker-agent-rpc/claude /run/aibroker-agent-rpc/codex \
-        /run/aibroker-agent-git/worker /run/aibroker-agent-git/api \
+        /run/aibroker-agent-git/worker /run/aibroker-agent-git/api /run/aibroker-agent-checks \
     && chown -R app:app /app /var/lib/aibroker /run/aibroker-agent-rpc /run/aibroker-agent-git \
+        /run/aibroker-agent-checks \
     && chmod 0700 /run/aibroker-agent-rpc/claude /run/aibroker-agent-rpc/codex \
-        /run/aibroker-agent-git/worker /run/aibroker-agent-git/api
+        /run/aibroker-agent-git/worker /run/aibroker-agent-git/api /run/aibroker-agent-checks
 USER app
 
 EXPOSE 8000
@@ -47,4 +48,4 @@ HEALTHCHECK --interval=30s --timeout=5s --start-period=10s \
 
 CMD ["uvicorn", "aibroker.main:app", "--host", "0.0.0.0", "--port", "8000", \
      "--workers", "2", "--proxy-headers", "--forwarded-allow-ips", "*", \
-     "--timeout-graceful-shutdown", "10"]
+     "--timeout-graceful-shutdown", "10", "--timeout-worker-healthcheck", "30"]

@@ -279,6 +279,9 @@ class ClaudeCLI(SubprocessCLI):
         if run.client_tools:
             from aibroker.agent.claude_tool_turn import run_tool_turn
             stream = run_tool_turn(self, run)
+        elif run.checks_base_sha is not None:
+            from aibroker.agent.claude_checks_turn import run_checks_turn
+            stream = run_checks_turn(self, run)
         else:
             stream = super().start(run)
         async for item in stream:

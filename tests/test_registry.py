@@ -75,10 +75,10 @@ def test_every_model_is_priced_or_explicitly_marked():
         elif m.pricing == "per_character":
             assert m.usd_per_kchar and m.usd_per_kchar > 0, m.id
         else:
-            assert m.pricing in ("free", "local"), m.id
+            assert m.pricing == "free", m.id
     assert not unpriced, (
         "models litellm cannot price — give each an explicit price or mark it "
-        f"pricing='free'/'local' in providers/provider_specs/: {unpriced}")
+        f"pricing='free' in providers/provider_specs/: {unpriced}")
 
 
 def test_registered_overrides_reach_litellm():
@@ -88,12 +88,6 @@ def test_registered_overrides_reach_litellm():
 
     assert litellm.model_cost["voyage/voyage-4"]["input_cost_per_token"] == pytest.approx(6e-8)
     assert litellm.model_cost["deepseek/deepseek-flash"]["cache_read_input_token_cost"] == pytest.approx(3e-9)
-
-
-def test_local_models_are_marked_local_and_use_a_raw_transport():
-    for mid, transport in (("local/qwen3vl", "local_vision"),):
-        m = model_spec(mid)
-        assert m.pricing == "local" and m.transport == transport
 
 
 # --- transports ---------------------------------------------------------------
@@ -108,7 +102,7 @@ def test_every_model_transport_exists_and_implements_its_protocol():
     assert isinstance(table["litellm"], t.ChatTransport)
     assert isinstance(table["litellm"], t.EmbedTransport)
     assert isinstance(table["litellm"], t.TranscribeTransport)
-    assert isinstance(table["local_vision"], t.ChatTransport)
+    assert "local_vision" not in table
     assert isinstance(table["gemini_asr"], t.TranscribeTransport)
     assert isinstance(table["openrouter_decisions"], t.DecideTransport)
 
@@ -120,10 +114,10 @@ def test_provider_module_can_register_its_own_transport(monkeypatch):
         "example", defaults={"chat:fast": "example/model"},
         model_meta={"example/model": {"transport": "example_chat", "pricing": "free"}},
         transport_factories={
-            "example_chat": "aibroker.providers.local_vision:LocalVisionTransport"})
+            "example_chat": "aibroker.providers.litellm_client:LiteLLMChatAudioTransport"})
     monkeypatch.setitem(REGISTRY, "example", spec)
     monkeypatch.setattr(t, "_transports", {})
-    assert type(t.transport_for("example/model")).__name__ == "LocalVisionTransport"
+    assert type(t.transport_for("example/model")).__name__ == "LiteLLMChatAudioTransport"
 
 
 def test_invalid_provider_transport_does_not_publish_partial_table(monkeypatch):
@@ -141,7 +135,6 @@ def test_transport_for_unknown_model_defaults_to_litellm():
     from aibroker.providers.transport import transport_for
 
     assert type(transport_for("gemini/some-pinned-thing")).__name__ == "LiteLLMTransport"
-    assert type(transport_for("local/qwen3vl")).__name__ == "LocalVisionTransport"
     assert type(transport_for("gemini/gemini-3.5-transcribe")).__name__ == "GeminiAsrTransport"
 
 
@@ -160,7 +153,6 @@ def test_views_match_the_tables_they_replaced():
     assert registry.max_keys_for("gemini") == registry.max_keys_for("cerebras") == 3
     assert registry.max_keys_for("groq") == 5 and registry.max_keys_for("unknown") == 5
     assert registry.cooldown_base_for("mistral") == 10
-    assert registry.cooldown_base_for("local") == 30
     assert registry.cooldown_base_for("nonexistent") == 300
     assert REGISTRY["groq"].max_request_tokens == 8_000
     assert REGISTRY["cerebras"].max_request_tokens is None

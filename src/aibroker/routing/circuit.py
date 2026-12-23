@@ -33,13 +33,10 @@ _EMPTY_MEMORY_S = 600.0
 
 _key_timeouts: dict[int, float] = {}
 # Provider-level storms are bucketed by (provider, scope), not provider alone
-# (2026-09-07). One provider NAME can front several unrelated backends: `local`
-# is both self-hosted whisper (llm:audio) and self-hosted Qwen3-VL (llm:vision),
-# two processes with disjoint keys. Keyed by provider only, one vision timeout
-# plus one unrelated ASR timeout inside 120s counted as "2 keys storming" and
-# soft-skipped BOTH backends for two minutes, though only one was unhealthy —
-# and with one key per backend a genuine single-backend storm can never reach
-# the 2-key threshold, so every such skip was a false positive. The key-level
+# (2026-09-07). One provider NAME can front several unrelated backends: gemini's
+# audio, vision and chat models hang independently. Keyed by provider only, one
+# vision timeout plus one unrelated ASR timeout inside 120s counted as "2 keys
+# storming" and soft-skipped BOTH for two minutes. The key-level
 # penalty (`recent_timeout_key_ids`) stays global: a hung key is hung whatever
 # scope asked. scope=None is the legacy provider-only bucket.
 _provider_timeouts: dict[tuple[str, str | None], dict[int, float]] = {}

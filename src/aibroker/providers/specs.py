@@ -15,7 +15,6 @@ from aibroker.providers.provider_specs import (
     gemini,
     groq,
     heygen,
-    local,
     mistral,
     nvidia,
     openai,
@@ -38,7 +37,6 @@ register(mistral.SPEC)
 register(cohere.SPEC)
 register(nvidia.SPEC)
 register(voyage.SPEC)
-register(local.SPEC)
 register(deepseek.SPEC)
 register(anthropic.SPEC)
 register(openai.SPEC)

@@ -37,7 +37,6 @@ def test_unknown_model_has_no_price(model):
     "gemini/gemini-3.8-flash-tts",              # override kept out of LiteLLM's map
     "groq/whisper-large-v3-turbo",              # per minute
     "openrouter/google/gemma-4-31b-it:free",    # declared free
-    "local/qwen3vl",                            # self-hosted
 ])
 def test_priced_or_declared_free_model_has_a_price(model):
     assert has_known_price(model)

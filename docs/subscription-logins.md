@@ -141,6 +141,8 @@ links) and waits for the code on stdin. The owner opens the link, signs in to th
 slot should use, and pastes the code into the dashboard. The CLI signs in to a staging
 directory, never to the live files; the swap is described below. The panel stops polling while the
 code box is open, so a refresh never wipes a half-pasted code.
+Since 2.1.330 the CLI prints a short link by default. The worker sets
+`CLAUDE_CODE_FULL_SIGN_IN_LINK=1` so the CLI prints the full link that `parse_login_url()` accepts.
 
 **Codex** — `codex login` (browser flow, NOT `--device-auth`, which needs device-code sign-in
 enabled in the ChatGPT security settings first) prints a sign-in link and listens on
@@ -304,7 +306,7 @@ Sonnet, Haiku or Fable anywhere), a message that names no window (Codex) and an 
 cannot be read or is dated in the future (`CLOCK_SLACK`).
 
 Both wire shapes come from the protocol types of the pinned CLI versions (codex 0.171, agent SDK
-0.3.322). They have NOT been verified against a real login yet.
+0.3.354). They have NOT been verified against a real login yet.
 
 Apply [migration 043](../infra/sql/migrations/043_subscription_quota.sql) **before** the new images
 start. The deploy refuses without the column (`infra/sql/required-schema.txt`):

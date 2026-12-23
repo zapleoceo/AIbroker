@@ -70,17 +70,15 @@ def wired_providers() -> list[str]:
     wired = [p for p in provider_names()
              if p != "heygen" and usable_scopes_for_provider(p, default_only=True)]
     paid_set = paid_providers()
-    free = [p for p in wired if p not in paid_set and p != "local"]
+    free = [p for p in wired if p not in paid_set]
     paid = [p for p in wired if p in paid_set]
-    return sorted(free) + sorted(paid) + (["local"] if "local" in wired else [])
+    return sorted(free) + sorted(paid)
 
 
 def _providers_html() -> str:
     rows = []
     for p in wired_providers():
-        if p == "local":
-            badge = '<span class="badge" data-i18n data-en="self-hosted" data-ru="свой сервер">self-hosted</span>'
-        elif p in paid_providers():
+        if p in paid_providers():
             badge = '<span class="badge paid">paid</span>'
         else:
             badge = '<span class="badge">free</span>'
@@ -139,7 +137,7 @@ _HTML = """<!doctype html>
 <meta name="viewport" content="width=device-width,initial-scale=1">
 {favicon}
 <title>AIbroker — one API key, every LLM provider · free-first routing, cost guard, self-hosted</title>
-<meta name="description" content="Self-hosted LLM key broker. One API across {n_providers} providers (Cerebras, Groq, Gemini, DeepSeek, Anthropic, OpenAI, Voyage and more, plus a self-hosted local one). Free-tier first with paid fallback, per-key cost caps, automatic health probing, encrypted token storage. Self-host on any VPS.">
+<meta name="description" content="Self-hosted LLM key broker. One API across {n_providers} providers (Cerebras, Groq, Gemini, DeepSeek, Anthropic, OpenAI, Voyage and more). Free-tier first with paid fallback, per-key cost caps, automatic health probing, encrypted token storage. Self-host on any VPS.">
 <meta name="keywords" content="LLM router, LLM proxy, AI gateway, OpenAI alternative, key rotation, free LLM tier, multi-provider LLM, LiteLLM, AI cost management, self-hosted LLM broker, Cerebras Groq Gemini Cohere OpenRouter DeepSeek Anthropic Voyage">
 <meta name="author" content="zapleoceo">
 <meta name="robots" content="index, follow">
@@ -175,7 +173,7 @@ _HTML = """<!doctype html>
       "url": "https://aib.zapleo.com/",
       "applicationCategory": "DeveloperApplication",
       "operatingSystem": "Linux / Docker",
-      "description": "Self-hosted LLM key broker. Routes calls across Cerebras, Groq, Gemini, Cohere, OpenRouter, DeepSeek, Anthropic, OpenAI, Voyage, SambaNova, NVIDIA NIM, Cloudflare Workers AI and Z.ai, plus a self-hosted local provider (vision, transcription fallback) — free tiers first, paid fallback. Per-key, per-project and global cost caps. Automatic health probing and adaptive cooldowns. Encrypted token storage. Self-hosted on any VPS.",
+      "description": "Self-hosted LLM key broker. Routes calls across Cerebras, Groq, Gemini, Cohere, OpenRouter, DeepSeek, Anthropic, OpenAI, Voyage, SambaNova, NVIDIA NIM, Cloudflare Workers AI and Z.ai — free tiers first, paid fallback. Per-key, per-project and global cost caps. Automatic health probing and adaptive cooldowns. Encrypted token storage. Self-hosted on any VPS.",
       "softwareVersion": "{version}",
       "license": "Proprietary — all rights reserved. Source visible on GitHub, not licensed for reuse.",
       "offers": {{"@type": "Offer", "price": "0", "priceCurrency": "USD"}},
@@ -773,8 +771,7 @@ _SITEMAP_XML = """<?xml version="1.0" encoding="UTF-8"?>
 _LLMS_TXT = """# AIbroker
 
 > Self-hosted centralized LLM key broker. One API endpoint routes calls across
-> @@N@@ LLM providers (@@PROVIDERS@@; `local` is a self-hosted provider
-> for vision and a transcription fallback) with free-tier-first ordering, paid fallback,
+> @@N@@ LLM providers (@@PROVIDERS@@) with free-tier-first ordering, paid fallback,
 > per-key and per-project cost caps, automatic health probing, and
 > Fernet-encrypted token storage at rest. Self-host on any VPS.
 
@@ -843,8 +840,7 @@ _LLMS_TXT = """# AIbroker
 def llms_text() -> str:
     """_LLMS_TXT with the provider / capability / scope lists filled in from the
     routing tables (they used to be hand-copied and drifted)."""
-    names = ", ".join(_PROVIDER_LABEL.get(p, p).title() if p != "local" else "local"
-                      for p in wired_providers() if p != "local")
+    names = ", ".join(_PROVIDER_LABEL.get(p, p).title() for p in wired_providers())
     return (_LLMS_TXT.replace("@@N@@", str(len(wired_providers())))
             .replace("@@PROVIDERS@@", names)
             .replace("@@CAPABILITIES@@", _capability_list())

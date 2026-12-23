@@ -221,8 +221,7 @@ def listing(project_id: int | None = None,
             "object": "model",
             "owned_by": m.provider,
             "source": "broker",
-            "billing_type": ("subscription" if m.pricing == "subscription" else
-                             "local" if m.pricing == "local" else "api"),
+            "billing_type": "subscription" if m.pricing == "subscription" else "api",
             "name": canonical_name(m.id),
             # Artificial Analysis Intelligence Index: exact name+version match only, else null.
             "intelligence_index": intelligence_index(canonical_name(m.id)),

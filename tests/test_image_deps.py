@@ -38,3 +38,9 @@ def test_monitor_reuses_the_api_image():
     assert services["api"]["image"] == "aibroker-api:latest"
     assert services["monitor"]["image"] == "aibroker-api:latest"
     assert "build" not in services["monitor"]
+
+
+def test_a_slow_worker_is_not_killed_by_the_uvicorn_supervisor() -> None:
+    """The 5 s default SIGKILLed live workers on a host short of memory (2026-12-23)."""
+    df = (ROOT / "Dockerfile").read_text(encoding="utf-8")
+    assert '"--timeout-worker-healthcheck", "30"' in df

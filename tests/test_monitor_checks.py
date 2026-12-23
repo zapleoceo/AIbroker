@@ -1,16 +1,13 @@
-"""monitor's stack checks (2026-09-07): local-service reachability, backup
-freshness, queue backlog. Pure parts are tested directly; the network and DB
-edges are patched at the boundary."""
+"""monitor's stack checks (2026-09-07): backup freshness, queue backlog. Pure
+parts are tested directly; the DB edge is patched at the boundary."""
 from __future__ import annotations
 
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
-import httpx
 import pytest
 
 from aibroker import monitor
-from aibroker.config import get_settings
 
 
 def test_backup_is_fresh_decision():
@@ -52,51 +49,6 @@ async def test_check_backup_freshness_disabled_when_unset(monkeypatch):
     alert.assert_not_awaited()
 
 
-async def test_check_local_services_recovers_on_200(monkeypatch):
-    monkeypatch.setattr(get_settings(), "VISION_LOCAL_URL", "http://vision:8080")
-
-    class _Client:
-        def __init__(self, *a, **k): ...
-        async def __aenter__(self): return self
-        async def __aexit__(self, *a): return False
-        async def get(self, url):
-            return SimpleNamespace(status_code=200)
-
-    alert, recover = AsyncMock(), AsyncMock()
-    with patch.object(monitor.httpx, "AsyncClient", _Client),          patch.object(monitor, "alert", alert), patch.object(monitor, "recover", recover):
-        await monitor.check_local_services()
-    recover.assert_awaited_once()
-    assert recover.await_args.args[0] == "local:vision"
-    alert.assert_not_awaited()
-
-
-async def test_check_local_services_alerts_on_error(monkeypatch):
-    monkeypatch.setattr(get_settings(), "VISION_LOCAL_URL", "http://vision:8080")
-
-    class _Client:
-        def __init__(self, *a, **k): ...
-        async def __aenter__(self): return self
-        async def __aexit__(self, *a): return False
-        async def get(self, url):
-            raise httpx.ConnectError("refused")
-
-    alert, recover = AsyncMock(), AsyncMock()
-    with patch.object(monitor.httpx, "AsyncClient", _Client),          patch.object(monitor, "alert", alert), patch.object(monitor, "recover", recover):
-        await monitor.check_local_services()
-    alert.assert_awaited_once()
-    assert alert.await_args.args[0] == "local:vision"
-    assert "ConnectError" in alert.await_args.args[1]
-
-
-async def test_check_local_services_skips_unconfigured(monkeypatch):
-    monkeypatch.setattr(get_settings(), "VISION_LOCAL_URL", "")
-    alert, recover = AsyncMock(), AsyncMock()
-    with patch.object(monitor, "alert", alert), patch.object(monitor, "recover", recover):
-        await monitor.check_local_services()
-    alert.assert_not_awaited()
-    recover.assert_not_awaited()
-
-
 @pytest.mark.parametrize("stuck,expect_alert", [(0, False), (3, True)])
 async def test_check_queue_backlog(stuck, expect_alert):
     class _Session:
@@ -130,13 +82,13 @@ def test_compose_monitor_has_no_local_dump_age_check():
     are deliberately left as they were (no access change in this fix)."""
     service = _compose_monitor_service()
     assert "MONITOR_BACKUP_DIR" not in service
-    assert "VISION_LOCAL_URL" in service          # the other monitor inputs stay
+    assert "MONITOR_INTERVAL_S" in service        # the other monitor inputs stay
 
 
 def test_monitor_loop_keeps_the_other_checks():
     import inspect
     source = inspect.getsource(monitor)
-    assert "check_local_services, check_queue_backlog" in source
+    assert "check_queue_backlog, check_backup_freshness" in source
 
 
 def test_newest_dump_mtime_falls_back_to_child_dir_mtime_when_unreadable(tmp_path):

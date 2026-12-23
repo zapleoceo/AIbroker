@@ -25,7 +25,9 @@ _CLASS_CODES = {
 }
 # (error_class, case-insensitive text in the message) -> a narrower code; first match wins.
 _MESSAGE_CODES = (
+    # one API answer, two wordings: Claude Code before 2.1.352, and 2.1.354
     ("cli_error", "organization has disabled", "subscription_disabled"),
+    ("cli_error", "can't use your claude subscription", "subscription_disabled"),
     ("cli_error", "failed to refresh oauth token", "auth_refresh_failed"),
     ("client_tool_protocol", "tool call expired", "tool_call_expired"),
     ("client_tool_protocol", "required client tool was not called", "tool_not_called"),

@@ -96,6 +96,7 @@ max: `served=claude-fable-5-2`) and Broker job 612962 (`claude-sub/claude-fable-
 on the then-pinned CLI 2.1.296, which only warns `unrecognized_model`; the pin moved to 2.1.322
 the same day so the CLI knows it. Codex was re-checked the same day: the account's
 `models_cache.json` lists exactly the eight configured IDs, no new model.
+The Claude Code pin moved to 2.1.354 on 2026-12-23.
 The default verified list contains only the completed Claude Sonnet
 smoke model; other candidates remain unavailable until confirmed by a live run. The default Claude
 candidates are `claude-sonnet-5-5`, `claude-opus-5-5` and `claude-haiku-5-5`; the last two are listed
