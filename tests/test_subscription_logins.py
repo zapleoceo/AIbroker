@@ -85,6 +85,9 @@ def test_parse_codex_account() -> None:
 def test_login_url_parsing() -> None:
     claude = "If the browser didn't open, visit: https://claude.com/cai/oauth/authorize?code=true&x=1\n"
     assert parse_login_url(claude) == "https://claude.com/cai/oauth/authorize?code=true&x=1"
+    # Claude Code >= 2.1.330 prints a short link: an opaque code instead of the full query
+    short = "If the browser didn't open, visit:\nhttps://claude.ai/oauth/authorize?Ab3_x-9&login_hint=a%40b.c\nPaste"
+    assert parse_login_url(short) == "https://claude.ai/oauth/authorize?Ab3_x-9&login_hint=a%40b.c"
     codex = ("Starting local login server on http://localhost:1455.\n\n"
              "\x1b[94mhttps://auth.openai.com/oauth/authorize?response_type=code&x=1\x1b[0m\n")
     assert parse_login_url(codex) == "https://auth.openai.com/oauth/authorize?response_type=code&x=1"

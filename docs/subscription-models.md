@@ -94,7 +94,7 @@ default Fable) was added to both prod lists after live checks on both Claude log
 max: `served=claude-fable-5-2`) and Broker job 612962 (`claude-sub/claude-fable-5-2`, done,
 `model_served: claude-fable-5-2`, billing `subscription`, account `claude-2`). It also answered
 on the then-pinned CLI 2.1.296, which only warns `unrecognized_model`; the pin moved to 2.1.322
-the same day so the CLI knows it. Codex was re-checked the same day: the account's
+the same day so the CLI knows it. On 2026-12-23 the pin moved to 2.1.354, the first version that knows `claude-opus-5-6` and `claude-sonnet-5-6`. Neither is confirmed for any login until its model list is read and a probe passes. Codex was re-checked on 2026-11-12: the account's
 `models_cache.json` lists exactly the eight configured IDs, no new model.
 The default verified list contains only the completed Claude Sonnet
 smoke model; other candidates remain unavailable until confirmed by a live run. The default Claude

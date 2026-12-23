@@ -124,7 +124,7 @@ worker start-up expires sessions a previous process was running.
 
 **Claude** — `claude auth login --claudeai [--email <last known mailbox>]` prints a sign-in
 link (`parse_login_url()` accepts only `claude.com`, `claude.ai` and `auth.openai.com` https
-links) and waits for the code on stdin. The owner opens the link, signs in to the account the
+links) and waits for the code on stdin. Since 2.1.330 the CLI prints a short link on claude.ai (`/oauth/authorize?<code>&login_hint=...`); it was accepted unchanged in a local check of 2.1.354. The owner opens the link, signs in to the account the
 slot should use, and pastes the code into the dashboard. The CLI signs in to a staging
 directory, never to the live files; the swap is described below. The panel stops polling while the
 code box is open, so a refresh never wipes a half-pasted code.

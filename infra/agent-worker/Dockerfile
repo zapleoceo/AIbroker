@@ -3,14 +3,14 @@
 #   docker compose build api && docker compose --profile agent build agent-worker
 # Node 22 comes from the official node:22-slim image; both CLIs are pinned to exact versions
 # (claude >= 2.1.277, the wrap-up allowance release). Bump deliberately: staged build, smoke
-# (`claude --version`, `codex --version`), rollback = previous tag. NO login, NO credentials are
-# baked in. Codex ships its native binary through optionalDependencies: never --omit=optional.
+# (`claude --version`, `codex --version`), canary and rollback in docs/agent-runs.md.
+# NO login, NO credentials are baked in. Codex ships its native binary through optionalDependencies: never --omit=optional.
 ARG BASE_IMAGE=aibroker-api:latest
 FROM node:22-slim AS node
 
 FROM ${BASE_IMAGE}
 USER root
-ARG CLAUDE_CODE_VERSION=2.1.322
+ARG CLAUDE_CODE_VERSION=2.1.354
 ARG CODEX_VERSION=0.171.0
 # git + ssh: the agent-executor profile clones the project repo and pushes the run branch
 # with a per-repo deploy key (docs/agent-runs.md#profile-agent-executor).

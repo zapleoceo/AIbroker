@@ -687,12 +687,12 @@ description, are not returned as outputs, and are dropped from the stored reques
 The worker runs in its own container, `agent-worker` (`infra/agent-worker/Dockerfile`, compose
 profile `agent`, so a normal `docker compose up -d` does NOT start it). It is built on the
 broker image plus Node 22 and the official CLI pinned to an exact version
-(`@anthropic-ai/claude-code@2.1.322` since 2026-11-12, was 2.1.296; must be >= 2.1.277). Entry point:
+(`@anthropic-ai/claude-code@2.1.354` since 2026-12-23, was 2.1.322; must be >= 2.1.277). Entry point:
 `python -m aibroker.agent.run_worker` (`run_worker`: only the agent lane, no HTTP, no LLM
 dispatcher). No docker.sock, no privileged, no host network, no home mounts, `cap_drop: ALL`,
 `no-new-privileges`; CLI login state is the named volume `agent_claude_auth`
 (`/home/app/claude-state`). Resource limits (cpus 1, mem 1g, pids 256) are declared in compose
-and marked **needs owner OK**. Smoke (no login): `claude --version` -> `2.1.322 (Claude Code)`;
+and marked **needs owner OK**. Smoke (no login): `claude --version` -> `2.1.354 (Claude Code)`;
 `claude auth status` -> `loggedIn: false`.
 
 ### Owner checklist (all on the server, in the compose project directory)
@@ -882,7 +882,7 @@ email, no token): `ClaudeCLI` reads only `authMethod` / `apiProvider` from the p
   the run's unstamped (pre-stamp) `run.waiting_quota` / `run.failed` events with the old pool before the row moves. `auth_health.codex_auth_available` also reads Codex 401 failures stamped
   `agent:codex`/`owner` on runs whose row moved on.
 - **Account-down pause** (`ACCOUNT_DOWN_CODES`, `_reset_of`; 2026-10-21, `auth_refresh_failed` added 2026-10-28): a
-  `run.failed` whose `error_code` is `subscription_disabled` ("organization has disabled Claude subscription access") or
+  `run.failed` whose `error_code` is `subscription_disabled` ("organization has disabled Claude subscription access" in Claude Code before 2.1.352, "Claude Code can't use your Claude subscription" in 2.1.354) or
   `auth_refresh_failed` ("Failed to refresh OAuth token") means the login cannot serve at all, which is not a usage
   limit. It pauses that account for `AGENT_ACCOUNT_DISABLED_PAUSE_S` (default 3600 s, `0` = off) from the failure time,
   through the same `quota_resets` scan. Selection then sends new runs to the other login even when that one is busier;
@@ -918,6 +918,49 @@ email, no token): `ClaudeCLI` reads only `authMethod` / `apiProvider` from the p
    `claude-sub/claude-2` and confirm the account-only save in Settings. For a legacy env-managed
    project, add `"claude-2"` to `AGENT_PROJECT_POLICY`, for example `"accounts": ["owner", "claude-2"]`.
    An existing legacy dashboard policy overrides that env entry.
+
+### Moving the Claude Code pin: canary and rollback
+
+Why 2.1.354: it is the first CLI version that knows `claude-opus-5-6` and `claude-sonnet-5-6`. It is also the last version with a full official change list. Versions 2.1.355 to 2.1.357 only say "bug fixes", and 2.1.357 has an open report of a start-up crash on Windows.
+
+What was checked: on 2026-12-23, 2.1.322 and 2.1.354 were compared on Windows, without a login, against a local stand-in for the API (no model). The checks covered the same flags, `initialize`, `get_usage`, a client tool turn, a terminal interrupt, scoped tool permissions, error classes, and `--resume` in both directions (2.1.322 to 2.1.354 and back). Exact model ids such as `claude-opus-5-5` are sent unchanged.
+
+Differences found:
+
+- `claude auth status` adds `consoleProfileSignInOffered`.
+- `claude auth login` prints a short claude.ai link.
+- The ended-subscription wording changed (see Account-down pause above).
+- The aliases `opus` and `sonnet` now mean 5.6. The broker passes exact ids. It uses only the alias `haiku`, which still means claude-haiku-5-5.
+- By the change list (2.1.341, 2.1.348; not tested, it needs two logins), `--resume` with a session from another account is refused. `--allow-account-switch` exists, but the broker does not pass it. So after a slot is signed in to another mailbox, its old sessions cannot be continued.
+
+Not proven until the canary: the Linux build inside the container, a real login, real limit messages, and which models each subscription offers.
+
+Every deploy of `master` rebuilds the shared image and recreates every running worker. Merging the pin therefore moves all workers at once. Run the canary BEFORE the merge, and do not deploy during the canary. A deploy puts the canary worker back on `:latest`.
+
+Canary steps (operator, on the server, in /var/www/aibroker; `COMPOSE_FILE` in `.env` already names the compose files):
+
+1. Keep the old image: `docker tag aibroker-agent-worker:latest aibroker-agent-worker:cli-2.1.322`.
+2. Build a side image. Running workers are not touched: `docker build -f infra/agent-worker/Dockerfile --build-arg CLAUDE_CODE_VERSION=2.1.354 -t aibroker-agent-worker:cli-2.1.354 .`
+3. Smoke test without a login or network: `docker run --rm --network none --read-only --cap-drop ALL --security-opt no-new-privileges:true --memory 1g --pids-limit 256 --tmpfs /tmp:size=64m,uid=10001,gid=10001,mode=1777 --tmpfs /home/app/claude-state:uid=10001,gid=10001,mode=0700 aibroker-agent-worker:cli-2.1.354 sh -c 'claude --version; claude auth status; codex --version'`. Expect 2.1.354, `loggedIn: false`, and the pinned Codex version.
+4. Start with `agent-worker-claude2`. It serves one project: about 22 runs in 48 h, against about 108 on `owner`. Its runs are long (median 281 s, p95 698 s on 2026-12-23), longer than the 180 s drain. So wait until this SQL returns 0: `select count(*) from agent_runs r join deep_jobs j on j.id = r.run_id where r.capability = 'agent:claude' and r.account_id = 'claude-2' and j.status = 'running'`. Queued runs stay `pending`. A run claimed in the seconds between the check and the stop can still be lost.
+5. Put `services: {agent-worker-claude2: {image: "aibroker-agent-worker:cli-2.1.354"}}` in a file outside the checkout, e.g. `/root/cli-canary.yml`. Then run `docker compose -f docker-compose.yml -f docker-compose.executor.yml -f docker-compose.executor-claude.yml -f /root/cli-canary.yml --profile agent up -d --no-deps --no-build agent-worker-claude2`.
+6. Check the version, then the login, without printing the mailbox: `docker exec aibroker-agent-worker-claude2 sh -c 'claude auth status' | grep -E 'loggedIn|authMethod|subscriptionType'`.
+7. Read the model list. No prompt is sent, so no generation runs:
+
+```sh
+docker exec -i -w /tmp aibroker-agent-worker-claude2 sh -c 'claude -p --input-format stream-json --output-format stream-json --verbose --setting-sources=user --strict-mcp-config --tools ""' <<'EOF' | grep -oE '"resolvedModel": ?"[^"]+"' | sort -u
+{"type":"control_request","request_id":"models","request":{"subtype":"initialize","hooks":null}}
+EOF
+```
+
+Only ids seen here are offered to that login. Without a login the CLI prints its built-in list, so check step 6 first.
+
+8. Let ordinary runs on the current models pass. Check for `run.completed`, `billing.attested` as subscription, and `model.observed` naming the requested model. Watch memory (limit 1g) and errors.
+9. Repeat steps 5 to 8 for `agent-worker` (`owner`). Its runs were at most 47 s, so the 180 s drain covers them. Then merge at a moment when no `claude-2` run is running.
+
+Rollback of the canary: wait for 0 running runs as in step 4. Then run `docker compose --profile agent up -d --no-deps --no-build agent-worker-claude2` (without the extra file). This returns it to `:latest`.
+
+Rollback after the merge: revert the pin commit on `master` and let it deploy. For speed, first run `docker tag aibroker-agent-worker:cli-2.1.322 aibroker-agent-worker:latest` and recreate the workers with `up -d --no-deps --no-build`, then revert. Sessions written by 2.1.354 were resumed by 2.1.322 locally. That 2.1.322 accepts a login file renewed by 2.1.354 is not proven. If a worker shows logged out, sign in again from the dashboard. Do not delete the auth volumes. The wording entry in `job_status.py` can stay.
 
 ### Rollback
 
@@ -957,10 +1000,9 @@ What is guaranteed, and what is not.
   every value is joined (`--allowedTools=`, `--model=`, `--resume=`). Besides the scoped
   permissions the argv passes `--tools=<names>` (`tool_names`: the built-in tool set is cut to the requested
   names; none requested = `--tools ""`) and `--strict-mcp-config` without any `--mcp-config`
-  (no MCP servers); both flags exist in the pinned 2.1.322 (`claude --help`, re-checked 2026-11-12 with `-p`,
+  (no MCP servers); both flags exist in the pinned 2.1.354 (`claude --help`, re-checked 2026-12-23 with `-p`,
   `--output-format`, `--verbose`, `--model`, `--resume`, `--allowedTools`, `--permission-mode`,
-  `--settings`, `--setting-sources`; `--max-turns` is hidden from help in both 2.1.296 and
-  2.1.322, still accepted, and not passed by the broker). Runs with
+  `--settings`, `--setting-sources`). `--max-turns` is not passed by the broker. Runs with
   attachments get exactly one extra permission, the scoped `Read(inputs/**)`.
 - **Environment: allow-list built from scratch.** `cli_env` creates the CLI's environment from
   `PATH, HOME, CLAUDE_CONFIG_DIR, DISABLE_AUTOUPDATER, LANG, TMPDIR` only (never a copy of the
