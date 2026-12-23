@@ -207,6 +207,7 @@ rebuild and recreate it by hand. The protocol number is shared by the two files.
   and checks: no network, no secret, no privilege, read-only paths, no new namespace, the runner cannot be
   killed or read, the process limit stops a fork bomb, a process that left its session is killed by the time limit
   and the next check is clean, and a memory hog dies while the runner still answers.
+- The container tests passed on a GitHub runner on 2026-12-24. That says nothing about the server's own setup.
 - Tested nowhere: the server's kernel, Docker version and AppArmor profile; the real Claude CLI calling
   `run_checks` from start to end; the ownership of the named volume on the server; a kernel exploit; the deploy path.
 

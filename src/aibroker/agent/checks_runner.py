@@ -153,7 +153,8 @@ def _unpack(conn: socket.socket, work: str) -> None:
 def _child_limits() -> Callable[[], None]:
     """What the child does before it becomes the check. No RLIMIT_NPROC: it counts the uid on the whole
     host, so pids_limit of the container does that job."""
-    import resource                            # not on Windows, where the worker modules are only imported
+    # not on Windows, where the worker modules are only imported
+    import resource
 
     def apply() -> None:
         resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
