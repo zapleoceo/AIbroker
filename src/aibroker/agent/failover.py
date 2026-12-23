@@ -162,6 +162,9 @@ def compatibility_problem(job: DeepJobRow, target: str) -> str | None:
                                      s.AGENT_CODEX_PAID_CONTINUATION_VERIFIED_OFF):
             return "billing gate: codex paid continuation not verified off"
     client = (job.request or {}).get("client_job") or {}
+    listed = client.get("subscription_models")
+    if listed is not None and target not in listed:
+        return f"{target} is not in the client's subscription_models"
     if client.get("no_shell") and spec.provider != "codex-sub":
         # only the Codex adapter can run without command tools: the client forbade a shell
         return f"no_shell is not enforced on {spec.provider}"

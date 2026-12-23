@@ -2,8 +2,9 @@
 
 The body keeps FastAPI's `detail` text (older clients match on it) and adds
 `error: {type, stage}`: `queue_absent` (404) or `queues_off` (503), `stage` always `before_job`.
-A client may retry the same call on its old `capability=` route only on this body; no other
-refusal means "no job was created".
+A client may retry the same call on its old `capability=` route only on these two; no other
+refusal means "no job was created". `subscription_only_unavailable` (409) uses the same body: no
+subscription model may serve a `key_tier: "subscription"` job, so nothing was stored or sent.
 """
 from __future__ import annotations
 

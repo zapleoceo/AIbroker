@@ -59,7 +59,7 @@ async def test_fixed_queue_admission_and_billing(setup, monkeypatch):
     assert await route_queues.resolve(NIGHTLY_QUEUE, fresh=True) == NIGHTLY
     assert client.get(GET, headers=headers).json() == {
         "queue": NIGHTLY_QUEUE, "ready": True, "reason": "ready", "version": 1,
-        "no_paid": False}
+        "no_paid": False, "key_tier": None}
     assert policy.policy_violation(2, "gpt-6.2-astra", "owner", "agent:codex") == "model_not_allowed"
     assert policy.policy_violation(2, "gpt-6.2-astra", "other", "agent:codex", queue=NIGHTLY_QUEUE)
     assert policy.policy_violation(3, "gpt-6.2-astra", "owner", "agent:codex", queue=NIGHTLY_QUEUE)

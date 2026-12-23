@@ -30,6 +30,7 @@ from sqlalchemy import select, update
 from aibroker.db import close_engine, get_session, init_engine
 from aibroker.db.models import AgentRunRow, DeepJobRow
 from aibroker.providers.job_contract import DEFAULT_TEMPERATURE
+from aibroker.routing.key_tier import SUBSCRIPTION_ONLY
 from aibroker.services.deep_jobs import PRIORITY_BATCH, build_request
 
 TARGET = "chat:batch"
@@ -38,10 +39,12 @@ AGENT_CAPABILITIES = ("agent:codex", "agent:claude")
 
 def batch_request(req: dict[str, Any], max_tokens: int) -> dict[str, Any] | None:
     """The chat:batch request for one stored agent job request, or None when it cannot move
-    (client tools, image attachments, a subscription-first handoff, no prompt)."""
+    (client tools, image attachments, a subscription-first handoff, no prompt, or a client that
+    allows subscriptions only)."""
     client = req.get("client_job")
     prompt = req.get("prompt")
     if (not isinstance(client, dict) or client.get("tools") or client.get("subscription_first")
+            or client.get("key_tier") == SUBSCRIPTION_ONLY
             or req.get("attachments") or not isinstance(prompt, str) or not prompt):
         return None
     temperature = client.get("temperature")

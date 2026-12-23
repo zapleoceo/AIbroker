@@ -89,7 +89,7 @@ from aibroker.routes.jobs_control import idempotency_conflict, known_job_id
 from aibroker.routes.queue_refusal import QUEUE_ABSENT, QUEUES_OFF, QueueRefused
 from aibroker.routing import chain_for, pin_chain_for, scope_for
 from aibroker.routing.chains import TEXT_ONLY_CAPABILITIES, speech_pin_providers
-from aibroker.routing.key_tier import KeyTier, paid_lane
+from aibroker.routing.key_tier import SUBSCRIPTION_ONLY, JobKeyTier, KeyTier, paid_lane
 from aibroker.routing.queues import (
     NAME_RE,
     NIGHTLY,
@@ -102,6 +102,7 @@ from aibroker.services import (
     route_queues,
     speech_jobs,
     subscription_chain,
+    subscription_only,
     transcription_jobs,
     vivix_runtime,
 )
@@ -209,8 +210,10 @@ class ChatRequest(BaseModel):
     strict_provider: bool = False
     # Key tier for this request (docs/api.md "Key tier"): "auto" keeps the free-first walk,
     # "paid" uses only paid keys from the first attempt, "free" only free keys. Ignored by
-    # subscription models.
-    key_tier: KeyTier = "auto"
+    # subscription models. "subscription": no API key at all, only claude-sub / codex-sub models.
+    key_tier: JobKeyTier = "auto"
+    # With key_tier "subscription": the exact catalog ids that may serve the job.
+    subscription_models: list[str] | None = Field(None, min_length=1, max_length=16)
     # Nothing billed may answer (docs/api.md "Key tier"): subscription steps of the lane or queue
     # run as usual, everything after them only on keys of tier `free`. Not with a subscription pin.
     no_paid: bool = False
@@ -231,6 +234,29 @@ class ChatRequest(BaseModel):
     @classmethod
     def valid_labels(_cls, value: dict[str, str] | None) -> dict[str, str] | None:
         return check_labels(value)
+
+    @model_validator(mode="before")
+    @classmethod
+    def known_fields_only(cls, data: Any) -> Any:
+        """Other requests ignore unknown fields; a misspelled restriction must not pass silently."""
+        if (isinstance(data, dict) and data.get("key_tier") == SUBSCRIPTION_ONLY
+                and (unknown := sorted(str(k) for k in data.keys() - cls.model_fields.keys()))):
+            raise ValueError(f"key_tier 'subscription' refuses unknown fields: {unknown}")
+        return data
+
+    @model_validator(mode="after")
+    def valid_subscription_only(self) -> ChatRequest:
+        if self.key_tier != SUBSCRIPTION_ONLY:
+            if self.subscription_models is not None:
+                raise ValueError("subscription_models needs key_tier 'subscription'")
+            return self
+        if self.model is not None and subscription_model(self.model) is None:
+            raise ValueError("key_tier 'subscription' excludes an API model")
+        if self.subscription_models is not None:
+            subscription_only.check_models(self.subscription_models)
+            if self.model is not None and self.model not in self.subscription_models:
+                raise ValueError("model is not in subscription_models")
+        return self
 
     @model_validator(mode="after")
     def valid_no_paid(self) -> ChatRequest:
@@ -1050,6 +1076,7 @@ def _client_request(body: ChatRequest, queue: str | None = None) -> dict[str, An
         # only when not "auto", so payload hashes of existing clients do not change
         | ({"key_tier": body.key_tier} if body.key_tier != "auto" else {})
         | ({"no_paid": True} if body.no_paid else {})
+        | ({"subscription_models": body.subscription_models} if body.subscription_models else {})
         # only for `?queue=` jobs, so payload hashes of capability jobs do not change
         | ({"queue": queue} if queue else {}))
 
@@ -1206,12 +1233,35 @@ async def _queue_capability(name: str, capability: str | None, model: str | None
     return version.capability
 
 
+async def _admit_subscription_only(ctx: ProjectCtx, capability: str, queue: str | None,
+                                   request: dict[str, Any]) -> None:
+    """Refuse a subscription-only submit that no subscription could serve, before a job exists.
+    The dispatcher decides again from the queue active then (job_queue._run_subscription_only)."""
+    if not ctx.has_scope(AGENT_SCOPE):
+        raise HTTPException(403, f"project lacks scope: {AGENT_SCOPE}")
+    if not project_allowed(ctx.project.id):
+        raise AgentProjectNotAllowed(ctx.project.id)
+    try:
+        version = (await route_queues.resolve(queue, fresh=True) if queue
+                   else await route_queues.for_capability(capability))
+    except route_queues.QueueUnavailable as e:
+        raise HTTPException(503, "Could not read route queue") from e
+    if queue and version is None:
+        raise QueueRefused(404, f"unknown route queue {queue!r}", QUEUE_ABSENT)
+    routes = await subscription_only.routes(ctx.project, capability, request, version)
+    if problem := subscription_only.request_problem(request, routes.models):
+        raise HTTPException(400, f"key_tier 'subscription': {problem}")
+    if problem := subscription_only.route_problem(ctx.project, routes):
+        raise QueueRefused(409, f"key_tier 'subscription': {problem}", subscription_only.UNAVAILABLE)
+
+
 class QueueReadiness(BaseModel):
     ready: bool = False
     reason: str
     queue: str
     version: int | None = None
     no_paid: bool = False
+    key_tier: str | None = None
 
 
 @router.get("/queues/{name}/readiness")
@@ -1220,17 +1270,29 @@ async def queue_readiness(
     require_subscription: bool = False,
     ctx: ProjectCtx = Depends(require_project),
     no_paid: bool = False,
+    key_tier: Annotated[Literal["subscription"] | None, Query()] = None,
+    subscription_models: Annotated[list[str] | None, Query(max_length=16)] = None,
 ) -> QueueReadiness:
     """Read the current queue and project policy without starting jobs or provider calls.
     `no_paid=true` is echoed: the proof that this Broker enforces the field of the same name
-    on POST /v1/jobs (an older one ignores both)."""
-    result = await _queue_readiness(name, require_subscription, ctx)
+    on POST /v1/jobs (an older one ignores both). `key_tier=subscription` is echoed likewise and
+    checks only the subscription steps such a job may use."""
+    if subscription_models is not None:
+        try:
+            if key_tier is None:
+                raise ValueError("subscription_models needs key_tier 'subscription'")
+            subscription_only.check_models(subscription_models)
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+    only = {"key_tier": key_tier, "subscription_models": subscription_models} if key_tier else None
+    result = await _queue_readiness(name, require_subscription or only is not None, ctx, only)
     result.no_paid = no_paid
+    result.key_tier = key_tier
     return result
 
 
-async def _queue_readiness(name: str, require_subscription: bool,
-                           ctx: ProjectCtx) -> QueueReadiness:
+async def _queue_readiness(name: str, require_subscription: bool, ctx: ProjectCtx,
+                           only: dict[str, Any] | None = None) -> QueueReadiness:
     if not get_settings().ROUTE_QUEUES_ENABLED:
         return QueueReadiness(queue=name, reason="queues_off")
     try:
@@ -1244,6 +1306,8 @@ async def _queue_readiness(name: str, require_subscription: bool,
     if (queue.capability == "video" and all(s.provider == "vivix" for s in queue.steps)
             and vivix_runtime.get_runtime() is None):
         return QueueReadiness(queue=name, version=queue.version, reason="vivix_disabled")
+    if only and name in (NIGHTLY_QUEUE, VIDEO_QUEUE):    # fixed routes: a submit is a 400
+        return QueueReadiness(queue=name, version=queue.version, reason="key_tier_not_supported")
     if name == NIGHTLY_QUEUE:
         ready = (queue == NIGHTLY and ctx.has_scope(AGENT_SCOPE)
                  and any(subscription_chain.nightly_allowed(ctx.project, model) for model in NIGHTLY_MODELS))
@@ -1254,10 +1318,13 @@ async def _queue_readiness(name: str, require_subscription: bool,
                    else "subscription_project_not_allowed")
         return QueueReadiness(queue=name, version=queue.version, reason=problem or "ready",
                               ready=not problem)
-    steps = [step for step in queue.steps if step.provider in SUBSCRIPTION_PROVIDERS]
     # The readiness gate and the worker must resolve opt-in family pins the same way.
-    proofs = await subscription_chain.queue_model_proofs(ctx.project, steps)
-    models, _ = subscription_chain.queue_subscription_routes(ctx.project, steps, frozenset(), proofs)
+    if only:
+        models, _, proofs = await subscription_only.routes(ctx.project, queue.capability, only, queue)
+    else:
+        steps = [step for step in queue.steps if step.provider in SUBSCRIPTION_PROVIDERS]
+        proofs = await subscription_chain.queue_model_proofs(ctx.project, steps)
+        models, _ = subscription_chain.queue_subscription_routes(ctx.project, steps, frozenset(), proofs)
     result = QueueReadiness(queue=name, version=queue.version, reason="ready")
     if require_subscription and not models:
         result.reason = "subscription_required"
@@ -1306,8 +1373,9 @@ async def jobs_submit(
         if queue == VIDEO_QUEUE:
             if not ctx.has_scope(AGENT_SCOPE) or subscription_chain.video_problem(ctx.project):
                 raise HTTPException(403, "video.recognize is not available to this project")
-            if (body.key_tier == "paid" or body.tools or body.tool_choice or body.terminal_tools
-                    or body.response_format or any(m.tool_calls or m.tool_call_id for m in body.messages)):
+            if (body.key_tier in ("paid", SUBSCRIPTION_ONLY) or body.tools or body.tool_choice
+                    or body.terminal_tools or body.response_format or any(
+                        m.tool_calls or m.tool_call_id for m in body.messages)):
                 raise HTTPException(400, "video.recognize accepts only a video and optional text")
     capability = capability or "chat:fast"
     if capability not in _JOB_CAPABILITIES:
@@ -1397,6 +1465,8 @@ async def jobs_submit(
                             # the CLI ignores it; kept for a later move to an API lane
                             "temperature": body.temperature,
                             **({"key_tier": body.key_tier} if body.key_tier != "auto" else {}),
+                            **({"subscription_models": body.subscription_models}
+                               if body.subscription_models else {}),
                             **({"no_shell": True} if body.no_shell else {}),
                             **({"strict_provider": True} if body.strict_provider else {})},
                 job_idempotency_key=idempotency_key, job_payload_hash=client_hash,
@@ -1423,6 +1493,8 @@ async def jobs_submit(
     if (body.response_format and body.response_format.get("type") == "json_schema"
             and (problem := json_schema_problem(body.response_format))):   # never parse-only
         raise HTTPException(400, problem)
+    if body.key_tier == SUBSCRIPTION_ONLY:
+        await _admit_subscription_only(ctx, capability, queue, _client_request(body, queue))
     messages = [m.model_dump(exclude_unset=True) for m in body.messages]
     _validate_media_pin(body.model, capability, messages)
     video_extra = {}
@@ -1447,6 +1519,8 @@ async def jobs_submit(
                    # only when not "auto": the payload hash of existing clients is unchanged
                    | ({"key_tier": body.key_tier} if body.key_tier != "auto" else {})
                    | ({"no_paid": True} if body.no_paid else {})
+                   | ({"subscription_models": body.subscription_models}
+                      if body.subscription_models else {})
                    | ({"queue": queue} if queue else {})) or None,
             trace_id=trace_id, labels=body.labels, idempotency_key=idempotency_key,
             priority=priority, charge_request=True, **video_extra,

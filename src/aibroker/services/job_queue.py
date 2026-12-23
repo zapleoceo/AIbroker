@@ -49,8 +49,14 @@ from aibroker.providers.catalog import UnknownModel
 from aibroker.providers.subscriptions import VIDEO_MODEL, VIDEO_QUEUE
 from aibroker.routing.chains import has_paid_tail
 from aibroker.routing.key_tier import normalize as normalize_key_tier
-from aibroker.routing.queues import NIGHTLY, SUBSCRIPTION_PROVIDERS
-from aibroker.services import route_queues, speech_jobs, subscription_chain, subscription_primary
+from aibroker.routing.queues import NIGHTLY, SUBSCRIPTION_PROVIDERS, QueueVersion
+from aibroker.services import (
+    route_queues,
+    speech_jobs,
+    subscription_chain,
+    subscription_only,
+    subscription_primary,
+)
 from aibroker.services.attempt import PaidCall, paid_call
 from aibroker.services.deep_jobs import AUDIO_FIELD, JOBS_CHANNEL, VIDEO_ROUTE_FIELD, _finish
 from aibroker.services.image_service import (
@@ -693,6 +699,37 @@ async def _walk_ordered(row, queue, req, trace, skipped, deadline_at, **chat):
     return failure
 
 
+async def _run_subscription_only(row: DeepJobRow, project: ProjectRow, req: dict[str, Any],
+                                 queue: QueueVersion | None, trace: list[dict[str, Any]]) -> None:
+    """Hand a `key_tier: "subscription"` job to an allowed subscription, wait for one, or end it.
+    Every claim comes here (first run, retry, reclaim, return of a failed subscription), and no
+    branch reaches an API key. `queue` is the version active now; None = the project's lane list."""
+    models, budgets, proofs = await subscription_only.routes(project, row.capability, req, queue)
+    skipped: list[str] = []
+    route = _route_meta(queue, trace) if queue is not None else None
+    if (subscription_primary.wants_subscription(row.project_id, row.capability, req, models)
+            and await subscription_primary.hand_off(
+                row, project, req, skipped, models=models, budgets=budgets, proofs=proofs,
+                queue_deadline_s=queue.deadline_ms / 1000 if queue is not None else None,
+                route=route)):
+        return
+    tried = subscription_chain.tried_models(req)
+    left = [] if tried is None else [m for m in models if m not in tried]
+    if left and (queue is None or queue.deadline_ms > _QUEUE_NO_RETRY_DEADLINE_MS):
+        await _requeue_or_fail(
+            row.id, row.retry_count,
+            f"{subscription_only.UNAVAILABLE}: no subscription can take the job now "
+            f"({'; '.join(skipped)[:300]})", expect_started_at=row.started_at)
+        return
+    reason = "; ".join(skipped)[:300] or (
+        "every allowed model was tried" if models else "no allowed subscription step")
+    await _finish(row.id, status="error",
+                  error_message=f"{subscription_only.UNAVAILABLE}: {reason}",
+                  result_meta={"error_class": subscription_only.UNAVAILABLE,
+                               **({"route": route} if route else {})},
+                  expect_started_at=row.started_at)
+
+
 async def _execute(row: DeepJobRow) -> None:  # pragma: no cover
     """Run one claimed job to a terminal state (done) or re-queue/fail it.
     Reached only from a real claimed row → Postgres-only via drain_once tests
@@ -771,7 +808,9 @@ async def _execute(row: DeepJobRow) -> None:  # pragma: no cover
             or req.get("key_tier") == "paid" or req.get("model") or req.get("tools")
             or subscription_chain.video_problem(project)):
         queue_error = "video.recognize: access denied"
-    ordered = bool(queue and not queue.legacy and _interleaved(queue))
+    only = subscription_chain.subscription_only(req)
+    # API steps are never walked for a subscription-only job, so their position does not matter
+    ordered = bool(queue and not queue.legacy and _interleaved(queue)) and not only
     if "_queue_next" in req and (not ordered or req.get("_queue_version") != queue.version):
         queue_error = "route queue changed during subscription"
     if queue_error:
@@ -805,16 +844,20 @@ async def _execute(row: DeepJobRow) -> None:  # pragma: no cover
             deadline_at = time.monotonic() + subscription_deadline_s - max(age, 0)
             if time.monotonic() >= deadline_at:
                 await _finish(row.id, status="error", error_message=f"route queue {queue.name}: deadline elapsed",
-                              result_meta={"route": _route_meta(queue, trace)},
+                              result_meta={"route": _route_meta(queue, trace),
+                                           **({"error_class": subscription_only.UNAVAILABLE} if only else {})},
                               expect_started_at=row.started_at)
                 return
-        if ((not custom_queue or models)
+        if ((not custom_queue or models) and not only
                 and subscription_primary.wants_subscription(row.project_id, row.capability, req, models)
                 and await subscription_primary.hand_off(row, project, req, skipped, models=models,
                                                         budgets=budgets, proofs=proofs,
                                                         queue_deadline_s=subscription_deadline_s,
                                                         route=_route_meta(queue, trace) if custom_queue else None)):
             return
+    if only:
+        await _run_subscription_only(row, project, req, queue if custom_queue else None, trace)
+        return
     if nightly:
         # Terminal on every refusal, even on the final retry and after both CLIs fail.
         await _finish(row.id, status="error", error_message="agent.office.nightly: subscriptions unavailable",

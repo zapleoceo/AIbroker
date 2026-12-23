@@ -29,6 +29,9 @@ subscription rows at start; from then on the table decides which models are list
 the owner adds a model with a probe from the console instead of editing the settings. The probe of a
 subscription model runs on its own worker (`agent/model_probe.py`). See [model-table.md](model-table.md).
 
+To keep a job on subscriptions only, with an optional list of exact models, send
+`key_tier: "subscription"` ([api.md](api.md#key-tier-2026-11-21)).
+
 Submit using the existing `POST /v1/jobs?capability=chat:fast` and the ordinary
 `ChatRequest`, setting `model` to the exact catalog id. The response keeps
 `job_id`, `poll_url`, and `poll_after_s`; poll the existing `GET /v1/jobs/{id}`.

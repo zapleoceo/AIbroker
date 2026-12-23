@@ -404,7 +404,7 @@ async def test_queue_readiness_checks_project_and_subscription_without_starting_
     assert client.get("/v1/queues/unknown/readiness", headers=headers).json()["reason"] == "queue_inactive"
     assert client.get("/v1/queues/agent.api/readiness?require_subscription=true", headers=headers).json() == {
         "ready": False, "reason": "subscription_required", "queue": "agent.api", "version": 1,
-        "no_paid": False,
+        "no_paid": False, "key_tier": None,
     }
     monkeypatch.setattr(proxy, "project_allowed", lambda _: False)
     assert client.get(path, headers=headers).json()["reason"] == "subscription_project_not_allowed"
@@ -423,7 +423,7 @@ async def test_queue_readiness_checks_project_and_subscription_without_starting_
     monkeypatch.setattr(settings, "AGENT_CODEX_PAID_CONTINUATION_VERIFIED_OFF", True)
     assert client.get(path, headers=headers).json() == {
         "ready": True, "reason": "ready", "queue": "agent.office", "version": 1,
-        "no_paid": False,
+        "no_paid": False, "key_tier": None,
     }
     assert client.get(path + "&no_paid=true", headers=headers).json()["no_paid"] is True
     monkeypatch.setattr(settings, "AGENT_CODEX_PAID_CONTINUATION_VERIFIED_OFF", False)
@@ -468,7 +468,7 @@ async def test_queue_readiness_follows_the_same_family_as_dispatch(monkeypatch):
     response = client.get("/v1/queues/agent.office/readiness?require_subscription=true",
                           headers={"X-Project-Key": key})
     assert response.json() == {"ready": True, "reason": "ready", "queue": "agent.office", "version": 1,
-                               "no_paid": False}
+                               "no_paid": False, "key_tier": None}
 
 
 # ─── edge branches ──────────────────────────────────────────────────────────
