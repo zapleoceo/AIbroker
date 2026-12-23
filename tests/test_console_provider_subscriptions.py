@@ -89,6 +89,34 @@ async def test_subscription_snapshot_only_returns_current_safe_account_proof(own
     assert all(marker not in response.text for marker in (CREDENTIAL, "candidates", "gpt-6.2-terra"))
 
 
+async def test_account_models_are_compared_with_the_served_catalog(owner, monkeypatch):
+    now = datetime(2026, 12, 23, 13)
+    monkeypatch.setattr(management_subscriptions, "_now", lambda: now)
+    monkeypatch.setattr(get_settings(), "AGENT_SUBSCRIPTION_MODELS",
+                        '{"claude-sub":["claude-sonnet-5-5","claude-opus-5-5","claude-fable-5-1"]}')
+    monkeypatch.setattr(get_settings(), "AGENT_SUBSCRIPTION_VERIFIED_MODELS",
+                        '{"claude-sub":["claude-sonnet-5-5"]}')
+    listing = {"checked_at": now.isoformat(),
+               "models": ["claude-opus-5-5", "claude-opus-5-6", "claude-sonnet-5-5"]}
+    async with get_session() as db:
+        db.add_all([
+            AgentLoginStatusRow(provider="claude-sub", account_id="claude-2", logged_in=True, checked_at=now,
+                                changed_at=now - timedelta(days=1), model_discovery={"listing": listing}),
+            # read before the current sign-in: another account may have been behind it
+            AgentLoginStatusRow(provider="claude-sub", account_id="owner", logged_in=True, checked_at=now,
+                                changed_at=now + timedelta(seconds=1), model_discovery={"listing": listing})])
+    accounts = {(row["provider"], row["account_id"]): row["account_models"]
+                for row in (await owner.get(SUBSCRIPTIONS)).json()["accounts"]}
+    assert accounts["claude-sub", "claude-2"] == {
+        "checked_at": "2026-12-23T13:00:00Z",
+        "models": [{"id": "claude-sub/claude-opus-5-5", "state": "unverified"},
+                   {"id": "claude-sub/claude-opus-5-6", "state": "new"},
+                   {"id": "claude-sub/claude-sonnet-5-5", "state": "ready"}],
+        "missing": ["claude-sub/claude-fable-5-1"]}
+    assert accounts["claude-sub", "owner"] is None
+    assert accounts["codex-sub", "owner"] is None
+
+
 async def test_vivix_keeps_paid_credentials_separate_from_generation(owner, probe_calls, monkeypatch):
     response = await owner.get(PROVIDERS)
     entries = response.json()["catalogue"]

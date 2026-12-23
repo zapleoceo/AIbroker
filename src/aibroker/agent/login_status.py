@@ -23,6 +23,8 @@ from aibroker.providers.subscription_families import subscription_family
 STALE_AFTER = timedelta(minutes=20)
 MODEL_DISCOVERY_TTL = timedelta(hours=36)
 
+LISTING_KEY = "listing"        # model_discovery: what the CLI offers, apart from the route proof
+
 OK, LOGGED_OUT, BROKEN, STALE, UNKNOWN = "ok", "logged_out", "broken", "stale", "unknown"
 DOWN_STATES = frozenset({LOGGED_OUT, BROKEN})
 
@@ -37,6 +39,14 @@ class ModelEvidence:
 
 
 @dataclass(frozen=True)
+class ModelListing:
+    """Models the account's CLI offers. `checked_at` is naive UTC. Not a proof that one answers."""
+
+    models: tuple[str, ...]
+    checked_at: datetime
+
+
+@dataclass(frozen=True)
 class AccountLogin:
     provider: str
     account_id: str
@@ -48,6 +58,7 @@ class AccountLogin:
     reason: str
     checked_at: datetime | None
     model_evidence: ModelEvidence | None = None
+    model_listing: ModelListing | None = None
 
     @property
     def key(self) -> str:
@@ -100,6 +111,21 @@ def _model_evidence(row: AgentLoginStatusRow, now: datetime) -> ModelEvidence | 
     if verified_at.tzinfo is None and row.changed_at <= verified_at <= now and now - verified_at < MODEL_DISCOVERY_TTL:
         return ModelEvidence(model, kind, verified_at.replace(tzinfo=UTC))
     return None
+
+
+def stored_listing(row: AgentLoginStatusRow) -> ModelListing | None:
+    """The last model list of the current sign-in, whatever its age: the date goes with it."""
+    raw = row.model_discovery.get(LISTING_KEY) if isinstance(row.model_discovery, dict) else None
+    models = raw.get("models") if isinstance(raw, dict) else None
+    if not isinstance(models, list) or not all(isinstance(m, str) for m in models):
+        return None
+    try:
+        checked_at = datetime.fromisoformat(raw.get("checked_at") or "")
+    except (TypeError, ValueError):
+        return None
+    if checked_at.tzinfo is not None or checked_at < row.changed_at:
+        return None
+    return ModelListing(tuple(models), checked_at)
 
 
 def current_model_proof(row: AgentLoginStatusRow, now: datetime) -> str | None:
@@ -182,7 +208,8 @@ async def account_logins(now: datetime | None = None) -> list[AccountLogin]:
             app=APP_LABEL.get(choice.provider, choice.provider), email=email,
             plan=row.plan if row else None, state=state, reason=reason,
             checked_at=row.checked_at if row else None,
-            model_evidence=_model_evidence(row, now) if row is not None and state == OK else None))
+            model_evidence=_model_evidence(row, now) if row is not None and state == OK else None,
+            model_listing=stored_listing(row) if row is not None and row.logged_in else None))
     return out
 
 

@@ -113,9 +113,9 @@ container. Hidden internal and legacy entries (`visibility: hide`, e.g. `gpt-res
 `codex-auto-review`) are not Broker candidates.
 Account-aware discovery supports adding a candidate; it does not prove a run
 will complete. Add each exact ID to the verified list only after a successful
-live subscription run. Claude Code has no documented read-only model-list CLI,
-so the owner must confirm further Claude models in the interactive account. These
-lists do not grant project access. A project may enumerate exact CLI ids or,
+live subscription run. Which models an account offers is shown in
+[Models an account offers](#models-an-account-offers); the owner still adds each
+new model with a probe. These lists do not grant project access. A project may enumerate exact CLI ids or,
 with explicit owner approval, use `"models":["*"]` to admit only configured
 candidates for the requested Claude or Codex provider. The account allowlist
 still applies. The universal jobs route also requires the global verified-model
@@ -123,6 +123,45 @@ check; direct diagnostic agent runs have their own CLI model guards. Never infer
 availability from API-model catalogs. The default Codex
 route is disabled by `AGENT_SUBSCRIPTION_CODEX_ENABLED=false`. Enabling it
 requires separate approval of its sandbox profile and a live CLI canary.
+
+## Models an account offers
+
+`refresh_listing` (`agent/model_listing.py`) reads which models a worker's own login offers.
+No model turn runs.
+
+- Claude Code: the `models` of the `initialize` control answer, read by `claude_session` in
+  `agent/quota_probe.py`. `parse_claude_models` keeps the exact `resolvedModel` ids. Aliases
+  such as `opus` or `default` are not ids and are dropped; a `[1m]` suffix is removed.
+- Codex: `model/list` over `codex app-server` (`probe_codex_models`).
+
+The worker calls `refresh_listing` after `refresh_quota`; `probe_models` does the read, at most once per
+`LISTING_REFRESH` (1 h). `LISTING_TIMEOUT_S` (40 s) bounds the Claude read. A failed read keeps
+the previous list and its date.
+
+The list is stored under the key `listing` (`LISTING_KEY`) of `agent_login_status.model_discovery`,
+as `{checked_at, models}`. It is kept apart from `candidates` and `proof`, so it never changes
+selection, queues or the model table. No migration is needed. It is not controlled by
+`AGENT_SUBSCRIPTION_DISCOVERY_ENABLED`, because no generation runs. A list read before the
+current sign-in is dropped.
+
+`GET /management/subscriptions` shows it as `account_models`. Each model is `ready` (verified),
+`unverified` (in the catalog, no passed probe) or `new` (not in the catalog). `missing` lists the
+catalog models this account does not offer. A `new` model is not added automatically: the owner
+adds it with a probe, which is a real subscription call.
+
+Being offered is not proof that a run completes. The list depends on the CLI version as well as
+on the login, so a model released after the pinned CLI is missing until the pin moves.
+
+Read-only check on production, 2026-12-23: with the pinned Claude Code 2.1.322 both Claude logins
+(`owner`, `claude-2`) offered the same 12 ids: claude-fable-5, claude-fable-5-1, claude-fable-5-2,
+claude-haiku-4-5-20251001, claude-haiku-5-5, claude-opus-4-6, claude-opus-4-7, claude-opus-4-8,
+claude-opus-5, claude-opus-5-5, claude-sonnet-5, claude-sonnet-5-5. Neither offered
+claude-opus-5-6 or claude-sonnet-5-6. The Claude Code changelog adds both in 2.1.354, so they are
+unconfirmed for these logins until the pin moves. The Codex login (CLI 0.171.0) offered
+gpt-6.3-astra, gpt-6.2-astra, gpt-6.2-sol, gpt-6.1-terra, gpt-6.1-sol, gpt-6-astra, gpt-6-sol,
+gpt-6-luna and gpt-5.6-luna. gpt-5.6-sol and gpt-5.6-terra are in the catalog but now hidden in the
+Codex list. gpt-6.3-astra stays outside the general catalog on purpose (only the
+`video.recognize` queue uses it).
 
 ## Following a verified family in a queue
 

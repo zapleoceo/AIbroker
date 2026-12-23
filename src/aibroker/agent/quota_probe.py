@@ -11,6 +11,8 @@ import contextlib
 import json
 import logging
 import math
+from collections.abc import AsyncIterator
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
 
@@ -119,28 +121,41 @@ async def _claude_request(proc: asyncio.subprocess.Process, request_id: str,
     return None
 
 
-async def _claude_usage(binary: str) -> dict[str, Any] | None:
+@dataclass(frozen=True, slots=True)
+class ClaudeSession:
+    """A `claude -p` stream-json process that never gets a prompt, so no turn can start."""
+    proc: asyncio.subprocess.Process
+    initialized: dict[str, Any]
+
+
+@contextlib.asynccontextmanager
+async def claude_session(binary: str) -> AsyncIterator[ClaudeSession | None]:
+    """An initialized control session, or None when the CLI refused it."""
     env = cli_env()
     if settings_problem(env.get("CLAUDE_CONFIG_DIR"), PROBE_CWD):
-        return None            # the same refusal as a run: user settings could start a process
+        yield None             # the same refusal as a run: user settings could start a process
+        return
     proc = await asyncio.create_subprocess_exec(
         binary, *_CLAUDE_ARGS, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.DEVNULL, env=env, cwd=PROBE_CWD, limit=MAX_FRAME_BYTES,
         start_new_session=True)
     try:
-        if await _claude_request(proc, "quota-init", {"subtype": "initialize",
-                                                      "hooks": None}) is None:
-            return None
-        answer = await _claude_request(proc, "quota-usage", {"subtype": "get_usage",
-                                                             "skip_behaviors": True})
+        answer = await _claude_request(proc, "probe-init", {"subtype": "initialize",
+                                                            "hooks": None})
+        yield ClaudeSession(proc, answer) if answer is not None else None
         # Let it exit by itself: a CLI killed during a token refresh leaves its lock behind.
         assert proc.stdin is not None
         proc.stdin.close()
         with contextlib.suppress(TimeoutError):
             await asyncio.wait_for(proc.wait(), EXIT_GRACE_S)
-        return answer
     finally:
         await kill_group(proc)
+
+
+async def _claude_usage(binary: str) -> dict[str, Any] | None:
+    async with claude_session(binary) as session:
+        return await _claude_request(session.proc, "quota-usage", {
+            "subtype": "get_usage", "skip_behaviors": True}) if session else None
 
 
 async def probe_quota(provider: str) -> list[dict[str, Any]] | None:

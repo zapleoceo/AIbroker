@@ -303,6 +303,11 @@ docker exec -i aibroker-postgres psql -v ON_ERROR_STOP=1 -U aibroker aibroker \
 
 Then rebuild/restart api and the three `agent-worker*` services.
 
+The same login check calls `refresh_listing` after `refresh_quota`, under the same lease keys.
+Both use `claude_session` / `ClaudeSession` in `agent/quota_probe.py`, the shared prompt-free
+control session. The model list it reads is described in
+[Models an account offers](subscription-models.md#models-an-account-offers).
+
 ## Model discovery for Office
 
 The worker's `refresh_worker_models` runs alongside its login check and attempts discovery

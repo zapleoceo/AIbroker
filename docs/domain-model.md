@@ -189,7 +189,7 @@ table read by `GET /v1/models` (`intelligence_index`):
 `(provider, account_id)`, written only by that worker from its own CLI: `logged_in`, the last
 known `email` (kept while logged out), `plan`, `detail`, `checked_at`, and `changed_at` (moves
 only when `logged_in` flips). `quota_reading` (JSONB, migration 043) holds the last quota
-measurement, `{measured_at, windows}`; see [subscription-logins.md](subscription-logins.md#quota-measurement).
+measurement, `{measured_at, windows}`; see [subscription-logins.md](subscription-logins.md#quota-measurement). The `listing` key of `model_discovery` holds the last model list the CLI offers, `{checked_at, models}`; see [subscription-models.md](subscription-models.md#models-an-account-offers).
 `agent_login_sessions` (`AgentLoginSessionRow`): one row per
 dashboard re-login with a compare-and-swap `state`, the vendor `verify_url`, the Codex
 `user_code` (unused since 2026-11-12, the Codex flow no longer shows a device code), the

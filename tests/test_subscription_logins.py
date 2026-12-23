@@ -690,14 +690,19 @@ def test_worker_identity_and_login_step(monkeypatch) -> None:
     async def fake_quota(provider: str, account: str) -> None:
         calls.append(f"quota:{provider}/{account}")
 
+    async def fake_listing(provider: str, account: str) -> None:
+        calls.append(f"models:{provider}/{account}")
+
     monkeypatch.setattr(login_worker, "probe", fake_probe)
     monkeypatch.setattr(login_worker, "run_login", fake_run)
     monkeypatch.setattr(login_worker, "refresh_quota", fake_quota)
+    monkeypatch.setattr(login_worker, "refresh_listing", fake_listing)
     assert ds.run(login_worker.login_step("codex-sub", "owner", False)) is False
     assert ds.run(login_worker.login_step("codex-sub", "owner", True)) is True
     sid = ds.run(ls.start_session("codex-sub", "owner"))
     assert ds.run(login_worker.login_step("codex-sub", "owner", False)) is True
-    assert calls == ["probe", "quota:codex-sub/owner", f"login:{sid}:g@p.t"]
+    assert calls == ["probe", "quota:codex-sub/owner", "models:codex-sub/owner",
+                     f"login:{sid}:g@p.t"]
 
 
 def test_login_loop_probes_then_stops(monkeypatch) -> None:
