@@ -214,6 +214,12 @@ VIDEO_PROJECT = 2
 VIDEO_MODEL = "codex-sub/gpt-6.3-astra"
 VIDEO_RESERVE = "gemini/gemini-3.5-flash-lite"
 
+# What the project must hold, at admission and again right before the run starts.
+QUEUE_SCOPES = {
+    NIGHTLY_QUEUE: frozenset({"llm:agent", "llm:chat"}),
+    VIDEO_QUEUE: frozenset({"llm:agent", "llm:vision"}),
+}
+
 
 def subscription_model(model: str | None, *, queue: str | None = None) -> ModelSpec | None:
     if queue == VIDEO_QUEUE and model == VIDEO_MODEL:

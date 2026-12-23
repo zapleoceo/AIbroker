@@ -85,7 +85,9 @@ if [ -n "$SCHEMA_ENTRY" ]; then
     NO_TABLE=""
     while read -r kind name migration; do
         case "$kind" in ""|\#*) continue ;; esac
-        if [[ ! "$name" =~ ^[a-z0-9_]+\.[a-z0-9_]+$ ]]; then kind="unreadable:$kind"; fi
+        NAME_RE='^[a-z0-9_]+\.[a-z0-9_]+$'
+        if [ "$kind" = function ]; then NAME_RE='^[a-z0-9_]+\.[a-z0-9_]+\([a-z0-9_,]*\)$'; fi
+        if [[ ! "$name" =~ $NAME_RE ]]; then kind="unreadable:$kind"; fi
         case "$kind" in
             column)
                 SQL="SELECT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = 'public' AND table_name = '${name%%.*}' AND column_name = '${name#*.}')" ;;
@@ -93,6 +95,8 @@ if [ -n "$SCHEMA_ENTRY" ]; then
                 SQL="SELECT EXISTS (SELECT 1 FROM pg_index i JOIN pg_class t ON t.oid = i.indrelid WHERE i.indexrelid = to_regclass('${name#*.}') AND t.relname = '${name%%.*}' AND i.indisvalid"
                 if [ "$kind" = unique_index ]; then SQL="$SQL AND i.indisunique"; fi
                 SQL="$SQL)" ;;
+            function)   # exact signature, SECURITY DEFINER, fixed search_path, closed to PUBLIC, open to the worker role (where it exists)
+                SQL="SELECT EXISTS (SELECT 1 FROM pg_proc f WHERE f.oid = to_regprocedure('$name') AND f.prosecdef AND 'search_path=pg_catalog, pg_temp' = ANY (f.proconfig) AND NOT EXISTS (SELECT 1 FROM aclexplode(coalesce(f.proacl, acldefault('f', f.proowner))) a WHERE a.grantee = 0) AND NOT EXISTS (SELECT 1 FROM pg_roles r WHERE r.rolname = 'aibroker_agent' AND NOT has_function_privilege(r.oid, f.oid, 'EXECUTE')))" ;;
             *)
                 echo "::error:: $SCHEMA_FILE has an unreadable line: $kind $name"
                 exit 16 ;;
@@ -101,6 +105,7 @@ if [ -n "$SCHEMA_ENTRY" ]; then
         if [ "$FOUND" != "t" ]; then
             echo "::error:: the database has no valid $kind $name (migration $migration)"
             MISSING="$MISSING $migration"
+            if [ "$kind" = function ]; then continue; fi
             ask_db "SELECT to_regclass('public.${name%%.*}') IS NOT NULL"
             if [ "$FOUND" != "t" ]; then NO_TABLE="$NO_TABLE ${name%%.*}"; fi
             if [ "$kind" != column ]; then

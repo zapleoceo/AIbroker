@@ -101,6 +101,22 @@ projects every few seconds (`fail_disabled_project_runs` in `agent/runs.py`, thr
 restricted-role worker can still claim a run in the window between the switch-off and the next sweep (about
 5 s). Workers on the owner URL check the flag directly at claim and before the CLI starts. Compose passes the legacy env settings to API and workers.
 
+**Scopes at the start of a nightly or video run.** The same view hides `projects.allowed_scopes`. So right before
+the CLI starts, `run_has_queue_scopes` (`agent/run_scopes.py`) asks the database function
+`public.agent_run_may_start(run_id, queue)` (migration 044): yes or no, for one run that is being executed. The
+worker passes the queue of the request it is about to start. It must equal the queue stored with the run, so a
+stored request changed meanwhile is refused. There are two fixed scope sets; any other queue is a no. They equal
+`QUEUE_SCOPES` in `providers/subscriptions.py`, the list of the API admission (a test compares them): `llm:agent`
+with `llm:chat` for `agent.office.nightly`, `llm:agent` with `llm:vision` for `video.recognize`.
+The worker asks when it picks the run up and again after the auth-gate wait. Only a clear yes starts the run:
+
+- no: `nightly access revoked` or `video scopes revoked`. A scope is missing, the project is inactive, or the stored queue differs;
+- no answer: `scope check unavailable`. The function is missing or not allowed, an error, NULL, or no answer in 5 s.
+
+A database user that sees the column (the owner URL) compares the list itself. Every other check stays:
+`nightly_route_open` covers project, model proof, billing confirmation, account and policy without the scopes.
+`nightly_allowed` (the API) adds the scopes.
+
 **Dashboard account selection (migration 026).** The Settings tab's "Agent runs" card
 (`agent_view` in `routes/dashboard_agent_access.py`) now offers subscription accounts, not model
 checkboxes. The form is always enabled for everyone who manages projects in the Broker dashboard;

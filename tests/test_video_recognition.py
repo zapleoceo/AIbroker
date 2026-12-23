@@ -186,6 +186,27 @@ async def test_order_and_receipt(context):
         assert err.value.status_code == 403
 
 
+async def test_worker_needs_a_clear_yes_about_the_scopes(context):
+    """None is what the restricted role reads: a question to the database, never a pass."""
+    job = await _hand_off(context)
+    for scopes, expected in (
+            (["llm:agent", "llm:vision"], None), ([], "video scopes revoked"),
+            (["llm:agent"], "video scopes revoked"), (["llm:vision"], "video scopes revoked"),
+            (None, "scope check unavailable")):          # no such function in this database
+        async with get_session() as db:
+            (await db.get(ProjectRow, VIDEO_PROJECT)).allowed_scopes = scopes     # None: a JSON null
+        async with get_session() as db:
+            run = await db.get(AgentRunRow, job.id)
+        problem = await executor._request_access_problem(run, job.request)
+        assert problem == (expected and ("video_not_allowed", expected)), scopes
+
+
+async def test_hidden_scopes_never_open_the_api_side(context):
+    assert subscription_chain.video_problem(context.project) is None
+    context.project.allowed_scopes = None
+    assert subscription_chain.video_problem(context.project) == "video_project_not_allowed"
+
+
 @pytest.mark.parametrize("event", [RunFailed(error_class="quota_exhausted"),
                                    RunFailed(error_class="model_unavailable"),
                                    RunFailed(error_class="service_unavailable"),

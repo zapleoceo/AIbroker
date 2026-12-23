@@ -39,6 +39,7 @@ from aibroker.providers.subscriptions import (
     NIGHTLY_PROJECT,
     NIGHTLY_QUEUE,
     PROVIDERS,
+    QUEUE_SCOPES,
     VIDEO_MODEL,
     VIDEO_PROJECT,
     VIDEO_QUEUE,
@@ -125,6 +126,13 @@ def request_problem(req: dict[str, Any], *, allow_client_tools: bool = False) ->
 
 
 def _route_problem(project: ProjectRow, model_id: str, *, worker_verified: bool = False) -> str | None:
+    if problem := _route_closed(project, model_id, worker_verified=worker_verified):
+        return problem
+    return None if AGENT_SCOPE in (project.allowed_scopes or []) else "project may not use agent runs"
+
+
+def _route_closed(project: ProjectRow, model_id: str, *, worker_verified: bool = False) -> str | None:
+    """Every rule of `_route_problem` but the project's scopes."""
     provider = model_id.partition("/")[0]
     if provider not in PROVIDERS or (not worker_verified and subscription_model(model_id) is None):
         return "not a subscription model"
@@ -136,7 +144,7 @@ def _route_problem(project: ProjectRow, model_id: str, *, worker_verified: bool 
         return "codex subscription route is not enabled"
     if not worker_verified and not subscription_model_verified(model_id):
         return "not verified"
-    if AGENT_SCOPE not in (project.allowed_scopes or []) or not project_allowed(project.id):
+    if not project_allowed(project.id):
         return "project may not use agent runs"
     return None
 
@@ -258,9 +266,16 @@ async def _account(project_id: int, provider: str, accounts_proven: Set[str] = f
 
 
 def nightly_allowed(project: ProjectRow, model: str) -> bool:
-    """Check project, subscription proof, account and owner billing confirmation for this leg."""
+    """Admission: the project's scopes and every rule of `nightly_route_open`."""
+    return (QUEUE_SCOPES[NIGHTLY_QUEUE] <= set(project.allowed_scopes or [])
+            and nightly_route_open(project, model))
+
+
+def nightly_route_open(project: ProjectRow, model: str) -> bool:
+    """Check project, subscription proof, account and owner billing confirmation for this leg.
+    NOT the scopes: a worker cannot read them and asks agent/run_scopes.py."""
     if (project.id != NIGHTLY_PROJECT or model not in NIGHTLY_MODELS
-            or "llm:chat" not in (project.allowed_scopes or []) or _route_problem(project, model)):
+            or _route_closed(project, model)):
         return False
     provider, _, cli_model = model.partition("/")
     return not _billing_gate(provider) and not policy_violation(
@@ -270,7 +285,7 @@ def nightly_allowed(project: ProjectRow, model: str) -> bool:
 def video_problem(project: ProjectRow) -> str | None:
     """The scoped vision grant never makes the pin a general account candidate."""
     if (project.id != VIDEO_PROJECT or not project_allowed(project.id)
-            or not {AGENT_SCOPE, "llm:vision"} <= set(project.allowed_scopes or [])):
+            or not QUEUE_SCOPES[VIDEO_QUEUE] <= set(project.allowed_scopes or [])):
         return "video_project_not_allowed"
     if not get_settings().AGENT_SUBSCRIPTION_CODEX_ENABLED or _billing_gate("codex-sub"):
         return "video_subscription_disabled"

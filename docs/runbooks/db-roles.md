@@ -125,6 +125,7 @@ Taken from `role.sql`. Nothing else in `public` is granted.
 | `public.agent_login_status` | SELECT, INSERT, UPDATE | Login health. |
 | `public.agent_login_sessions` | SELECT, UPDATE | Dashboard re-login. The dashboard, not the worker, inserts sessions. |
 | `aibroker_agent.projects` (view) | SELECT | The only route to `projects`. Visible: `id`, `daily_cost_cap_usd`, `agent_enabled`, `agent_models`, `agent_accounts`. Every other column reads as NULL. Rebuilt by an event trigger on `ALTER TABLE`. |
+| `public.agent_run_may_start(bigint, text)` | EXECUTE | Migration 044, `SECURITY DEFINER`, fixed `search_path`, not for PUBLIC. True only for a running nightly or video run whose stored queue equals the one asked for and whose project is active and holds the fixed scopes of that queue. Never returns the list, changes nothing. |
 | Everything else, sequences included | nothing | Including `api_keys`, `usage_log`, `audit_log`, `public.projects`. |
 
 The workers need no API key material and no project key hashes.
@@ -134,6 +135,9 @@ itself (NULL is "unknown", see [agent-runs.md](../agent-runs.md)). The LLM dispa
 disabled projects every few seconds (`fail_disabled_project_runs`). A run can still be claimed in the
 roughly 5 s between a switch-off and that sweep. The grants are unchanged by this.
 
+`allowed_scopes` reads as NULL too, and a worker never takes that for a permission. It asks
+`public.agent_run_may_start` (see [agent-runs.md](../agent-runs.md)).
+
 ### Residual exposure
 
 One role serves all three workers, so it does not separate them. The role still:
@@ -142,6 +146,8 @@ One role serves all three workers, so it does not separate them. The role still:
 - reads and writes the login session and login status rows of all accounts;
 - writes the run and queue rows, including `capability` and `request`, so it can re-queue an agent-run
   job into the API walk or change the prompt of another project's run;
+- learns by yes or no whether the project of an agent run holds the nightly or the video scope set. It cannot ask
+  about any other scope. The function answers only for a running run, but this role can set the status and the queue;
 - appends events to any agent run. So agent-git checks the commit ids and the branch of an event against its own
   store before it pushes, and the worker takes profile and project of an executor run from
   `agent_runs.executor_project_key`, which this role cannot write.

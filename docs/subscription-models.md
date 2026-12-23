@@ -273,6 +273,7 @@ The queue-specific authorization does not grant direct model pins or extend any 
 The worker rechecks the subscription and paid-continuation guard before launch. A skipped or
 failed final leg ends the job without a key-based API walk, including on the last retry.
 Use the normal job poll route for the outcome and route evidence.
+The project needs `llm:agent` and `llm:chat`, at admission and again when the worker starts the run.
 The `nightly_allowed` check ties `NIGHTLY_QUEUE` to `NIGHTLY_PROJECT` and the two
 `NIGHTLY_MODELS` of the immutable `NIGHTLY` version. Disabling either account's paid
 continuation verification makes the corresponding leg ineligible.
