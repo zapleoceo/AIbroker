@@ -230,6 +230,13 @@ The 8 s clamp on `JOB_SHUTDOWN_GRACE_S` exists so the grace always ends inside t
 
 The 25-minute stale reclaim now covers only hard crashes (SIGKILL, OOM, host loss).
 
+The uvicorn supervisor pings each worker and SIGKILLs one that does not answer in time. The default is
+5 s, and a host short of memory misses it: on 2026-12-23 six workers were killed between 12:06 and 15:33
+UTC while the container was inside its own memory limit, and jobs 692704 and 692706 stayed `running`
+with no executor. `--timeout-worker-healthcheck 30` (Dockerfile) gives a slow but live worker time to
+answer. A worker that really hangs is replaced after about 30 s instead of 5 s; one that exits is still
+replaced at once.
+
 Residual risk: a paid provider call that completed but whose finish had not
 committed within the grace is re-run, so double billing is possible in that
 narrow window (the `worker_deaths` cap bounds how often one job can repeat it). Agent jobs are untouched; they are executed by agent workers, not
