@@ -1,0 +1,45 @@
+name: quick-checks isolation
+
+# Runs the isolation tests of the agent-checks container in real Docker (docs/quick-checks.md). They are
+# skipped in the ordinary test jobs. Not a deploy gate.
+on:
+  pull_request:
+    paths:
+      - docker-compose.executor-checks.yml
+      - infra/agent-checks/**
+      - src/aibroker/agent/checks_runner.py
+      - src/aibroker/agent/checks_snapshot.py
+      - src/aibroker/agent/quick_checks.py
+      - tests/test_quick_checks_container.py
+      - .github/workflows/quick-checks.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: quick-checks-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  container:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+        with:
+          python-version: "3.12"
+          enable-cache: true
+      - name: Install
+        run: uv sync --locked --extra dev
+      - name: Isolation tests in a real container
+        env:
+          QUICK_CHECKS_DOCKER: "1"
+          TOKEN_SECRET: ueM0X5-w2TcWVG4gzvh-7oUZPz-YFAm3r4euvEaN1lo=   # throwaway, as in ci.yml
+          ADMIN_KEY: admin_test_key_for_ci_only
+          INTERNAL_SECRET: internal_test_secret
+          SESSION_SECRET: test-session-secret-not-for-prod
+          OWNER_TELEGRAM_ID: "169510539"
+          TEST_DATABASE_URL: "sqlite+aiosqlite:///:memory:"
+        run: PYTHONPATH=src uv run --no-sync pytest -p no:cacheprovider tests/test_quick_checks_container.py

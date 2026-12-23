@@ -80,6 +80,24 @@ class WorkspacePublished(_Event):
     message: str | None = Field(default=None, max_length=300)
 
 
+class CheckFinished(_Event):
+    """agent-executor profile with quick checks on (docs/quick-checks.md): one run_checks call. `base_sha`
+    is the commit the workspace started from, `snapshot_sha256` the digest of the copy that was checked
+    (that commit plus the edits so far). `refused` means that nothing was started; `reason` says why."""
+    type: Literal["check.finished"] = "check.finished"
+    base_sha: str = Field(min_length=7, max_length=64)
+    snapshot_sha256: str | None = Field(default=None, max_length=64)
+    profile: str = Field(max_length=16)
+    paths: list[str] = Field(default_factory=list, max_length=20)
+    outcome: Literal["finished", "timed_out", "failed", "refused"]
+    started_at: str
+    finished_at: str
+    exit_code: int | None = None
+    peak_memory_bytes: int | None = Field(default=None, ge=0)
+    cpu_seconds: float | None = Field(default=None, ge=0)
+    reason: str | None = Field(default=None, max_length=300)
+
+
 class SessionAssigned(_Event):
     type: Literal["session.assigned"] = "session.assigned"
     session_id: str = Field(min_length=1, max_length=128)
@@ -209,7 +227,7 @@ class RunTimedOut(_Event):
 
 AnyEvent = (RunStarted | WorkspaceReady | WorkspacePublishing | WorkspacePublished | SessionAssigned | ModelRerouted | ModelObserved | MessageDelta | ToolCall | ToolResult
             | FileChanged | Usage | RunCompleted | RunFailed | RunCancelled | RunTimedOut | RunWaitingQuota
-            | BillingAttested | RunFailover)
+            | BillingAttested | RunFailover | CheckFinished)
 AgentEvent = Annotated[AnyEvent, Field(discriminator="type")]
 _ADAPTER: TypeAdapter[AgentEvent] = TypeAdapter(AgentEvent)
 
