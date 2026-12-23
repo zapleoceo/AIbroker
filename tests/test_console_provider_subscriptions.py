@@ -293,6 +293,24 @@ async def test_a_list_is_not_current_while_the_login_is_not_ok(listed):
     assert out["state"] == "logged_out" and out["account_models"] is None
 
 
+async def test_a_list_is_not_current_while_the_mailbox_is_unknown(listed):
+    minute = timedelta(minutes=1)
+
+    async def current(ago: int, email: str | None) -> bool:
+        await _reports(listed.now - ago * minute, email)
+        shown = await listed.read("owner")
+        assert shown["state"] == "ok" and shown["account_models"]["models"]
+        return shown["account_models"]["current"]
+
+    assert await current(15, "a@example.com") is True
+    assert await current(10, None) is False            # the page still names the last known mailbox
+    assert await current(5, "b@example.com") is True
+    # a list read before the mailbox was seen again may be the other subscription's
+    await _reports(listed.now - 4 * minute, None)
+    await record_status("claude-sub", "owner", LoginReport(True, "b@example.com", "max"), listed.now)
+    assert (await listed.read("owner"))["account_models"]["current"] is False
+
+
 async def test_a_list_read_before_the_current_sign_in_is_dropped(listed):
     await listed.add("owner", age=timedelta(days=1, seconds=1))
     assert (await listed.read("owner"))["account_models"] is None

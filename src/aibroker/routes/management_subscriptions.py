@@ -141,7 +141,10 @@ def _account_models(account: AccountLogin, runs: dict[str, datetime],
     offered = {f"{provider}/{model}": model for model in listing.models}
     return AccountModels(
         checked_at=listing.checked_at.replace(tzinfo=UTC),
-        current=account.state == OK and now - listing.checked_at <= LISTING_CURRENT_FOR,
+        # a list read while the mailbox was unknown may be another subscription's
+        current=(account.state == OK and now - listing.checked_at <= LISTING_CURRENT_FOR
+                 and account.identity_since is not None
+                 and listing.checked_at >= account.identity_since),
         models=[ListedModel(id=mid, proven_at=proven_at(model),
                             catalog="verified" if mid in verified else
                             "unverified" if mid in catalog else "absent")

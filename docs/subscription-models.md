@@ -185,8 +185,8 @@ proves `claude-sonnet-5-5`.
 Codex reports only the model configured for the thread (`thread_config`), so Codex runs never
 count. Only the worker proof gives a Codex model a date.
 
-`current` is true only when the login state is `ok` and the list is not older than
-`LISTING_CURRENT_FOR` (3 h). The list is read hourly. A failed read is retried at every login
+`current` is true only when the login state is `ok`, the CLI names its mailbox, the list was read
+since that mailbox is known, and the list is not older than `LISTING_CURRENT_FOR` (3 h). The list is read hourly. A failed read is retried at every login
 check, every 5 minutes, so 3 h means two hours of failed reads. Otherwise the list is only the
 last known one, and `missing` is not a present fact either. After a sign-out the field is null,
 because the list is cleared with the login.
