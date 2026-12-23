@@ -31,6 +31,7 @@ from aibroker.agent.codex_cli import CODEX_REFRESH_DUE_AFTER_S, CodexCLI, refres
 from aibroker.agent.codex_refresh_proof import PROOF as REFRESH_PROOF
 from aibroker.agent.codex_refresh_proof import RefreshProof
 from aibroker.agent.constants import project_allowed
+from aibroker.agent.db_role import has_scopes, scopes_masked
 from aibroker.agent.executor_disk import watch_workspace, workspace_problem
 from aibroker.agent.executor_profile import (
     executor_profile_config,
@@ -193,7 +194,7 @@ async def _request_access_problem(run: AgentRunRow, req: dict[str, Any]) -> tupl
             return "nightly_not_allowed", "invalid nightly handoff"
         async with get_session() as db:
             project = await db.get(ProjectRow, run.project_id)
-        if not project or not nightly_allowed(project, model):
+        if not project or not nightly_allowed(project, model, scopes_masked=await scopes_masked(project)):
             return "nightly_not_allowed", "nightly access revoked"
         return None
     if client.get("confirm_video_model") or (client.get("route") or {}).get("queue") == VIDEO_QUEUE:
@@ -207,7 +208,8 @@ async def _request_access_problem(run: AgentRunRow, req: dict[str, Any]) -> tupl
             return "video_not_allowed", "invalid video handoff"
         async with get_session() as db:
             project = await db.get(ProjectRow, run.project_id)
-        if not project or not {"llm:agent", "llm:vision"} <= set(project.allowed_scopes or []):
+        if not project or not has_scopes(project, {"llm:agent", "llm:vision"},
+                                         masked=await scopes_masked(project)):
             return "video_not_allowed", "video scopes revoked"
         denial = policy_violation(run.project_id, run.model, run.account_id, run.capability,
                                   queue=VIDEO_QUEUE)

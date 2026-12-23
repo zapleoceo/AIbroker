@@ -25,6 +25,7 @@ from sqlalchemy import select
 from aibroker.agent.accounts import pick_account, quota_resets
 from aibroker.agent.billing import paid_continuation_refusal
 from aibroker.agent.constants import AGENT_SCOPE, project_allowed
+from aibroker.agent.db_role import has_scopes
 from aibroker.agent.executor_profile import reserved_accounts
 from aibroker.agent.login_status import LOGGED_OUT, current_model_proof, verdict
 from aibroker.agent.policy import ProjectPolicy, policy_for, policy_violation, worker_model_allowed
@@ -124,7 +125,8 @@ def request_problem(req: dict[str, Any], *, allow_client_tools: bool = False) ->
     return response_format_problem(req.get("response_format"))
 
 
-def _route_problem(project: ProjectRow, model_id: str, *, worker_verified: bool = False) -> str | None:
+def _route_problem(project: ProjectRow, model_id: str, *, worker_verified: bool = False,
+                   scopes_masked: bool = False) -> str | None:
     provider = model_id.partition("/")[0]
     if provider not in PROVIDERS or (not worker_verified and subscription_model(model_id) is None):
         return "not a subscription model"
@@ -136,7 +138,7 @@ def _route_problem(project: ProjectRow, model_id: str, *, worker_verified: bool 
         return "codex subscription route is not enabled"
     if not worker_verified and not subscription_model_verified(model_id):
         return "not verified"
-    if AGENT_SCOPE not in (project.allowed_scopes or []) or not project_allowed(project.id):
+    if not has_scopes(project, {AGENT_SCOPE}, masked=scopes_masked) or not project_allowed(project.id):
         return "project may not use agent runs"
     return None
 
@@ -257,10 +259,12 @@ async def _account(project_id: int, provider: str, accounts_proven: Set[str] = f
     return await pick_account(tuple(candidates), capability) if candidates else None
 
 
-def nightly_allowed(project: ProjectRow, model: str) -> bool:
-    """Check project, subscription proof, account and owner billing confirmation for this leg."""
+def nightly_allowed(project: ProjectRow, model: str, *, scopes_masked: bool = False) -> bool:
+    """Check project, subscription proof, account and owner billing confirmation for this leg.
+    `scopes_masked` is only for a worker whose database role hides the scopes (agent/db_role.py)."""
     if (project.id != NIGHTLY_PROJECT or model not in NIGHTLY_MODELS
-            or "llm:chat" not in (project.allowed_scopes or []) or _route_problem(project, model)):
+            or not has_scopes(project, {"llm:chat"}, masked=scopes_masked)
+            or _route_problem(project, model, scopes_masked=scopes_masked)):
         return False
     provider, _, cli_model = model.partition("/")
     return not _billing_gate(provider) and not policy_violation(

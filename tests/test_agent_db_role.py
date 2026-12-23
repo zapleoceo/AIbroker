@@ -34,10 +34,15 @@ from sqlalchemy.pool import NullPool
 import aibroker.db.engine as engine_mod
 from aibroker.agent import events as ev
 from aibroker.agent import login_sessions as ls
-from aibroker.agent import project_access, worker
+from aibroker.agent import db_role, policy, project_access, worker
 from aibroker.agent.client_tools import clear_pending_call, publish_call, submit_result, take_result
 from aibroker.agent.constants import AGENT_SCOPE
-from aibroker.agent.executor import ExecConfig, _cancel_flag, execute_run
+from aibroker.agent.executor import (
+    ExecConfig,
+    _cancel_flag,
+    _request_access_problem,
+    execute_run,
+)
 from aibroker.agent.fake import FakeAgentCLI
 from aibroker.agent.lock import acquire_lease, owner_key, release_lease
 from aibroker.agent.login_identity import LoginReport
@@ -55,6 +60,16 @@ from aibroker.db.models import (
     DeepJobRow,
     ProjectRow,
 )
+from aibroker.providers.subscriptions import (
+    NIGHTLY_MODELS,
+    NIGHTLY_PROJECT,
+    NIGHTLY_QUEUE,
+    PROVIDERS,
+    VIDEO_MODEL,
+    VIDEO_PROJECT,
+    VIDEO_QUEUE,
+)
+from aibroker.services import subscription_chain
 from aibroker.services.project_gate import project_enabled
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -310,11 +325,11 @@ async def role(db, monkeypatch):
         await _script(sql("drop.sql"))
 
 
-async def _project() -> None:
+async def _project(pid: int = PID) -> None:
     key = generate_project_key()
     async with get_session() as s:
         await s.execute(insert(ProjectRow).values(
-            id=PID, name="role-test", project_key_hash=hash_project_key(key),
+            id=pid, name="role-test", project_key_hash=hash_project_key(key),
             project_key_prefix=key[:12], allowed_scopes=[AGENT_SCOPE], is_active=True, notes="",
             owner_email="owner@example.test", daily_cost_cap_usd=3.5, agent_enabled=True,
             agent_models=["*"], agent_accounts=["owner"]))
@@ -410,6 +425,51 @@ async def test_the_masked_view_hides_is_active_so_the_worker_refuses_nothing(rol
     async with role.worker():
         assert await project_enabled(PID)                    # NULL through the view
     assert not await project_enabled(PID)                    # the dispatcher's role sees it
+
+
+@pg_only
+async def test_masked_scopes_do_not_refuse_nightly_and_video_runs(role, monkeypatch):
+    """allowed_scopes is NULL through the view: only the worker role may read that as "unknown"."""
+    settings = get_settings()
+    for flag in ("AGENT_SUBSCRIPTION_CODEX_ENABLED", "AGENT_CODEX_PAID_CONTINUATION_VERIFIED_OFF",
+                 "AGENT_PAID_CONTINUATION_VERIFIED_OFF"):
+        monkeypatch.setattr(settings, flag, True)
+    monkeypatch.setattr(settings, "CLAUDE_HANDOFF_PROJECT_ID", NIGHTLY_PROJECT)
+    monkeypatch.setattr(subscription_chain, "subscription_model_verified", lambda _model: True)
+    monkeypatch.setattr(policy, "policy_for", lambda _pid: policy.ProjectPolicy(
+        frozenset({"other"}), frozenset({"owner"})))
+    assert NIGHTLY_PROJECT == VIDEO_PROJECT
+    await _project(NIGHTLY_PROJECT)
+
+    def case(model: str, queue: str, **client) -> tuple[SimpleNamespace, dict]:
+        provider, _, cli_model = model.partition("/")
+        run = SimpleNamespace(run_id=1, project_id=NIGHTLY_PROJECT, capability=PROVIDERS[provider],
+                              account_id="owner", model=cli_model, resume_session_id=None)
+        return run, {"run_mode": "autonomous", "accept_paid_continuation_risk": False,
+                     "model": cli_model, "account_id": "owner", "client_job": {
+                         "provider": provider, "model": model, "subscription_first": True,
+                         "no_shell": True, "route": {"queue": queue},
+                         "fallback_request": {"queue": queue}, **client}}
+
+    cases = [case(m, NIGHTLY_QUEUE, capability="chat:smart", workflow="office.nightly")
+             for m in NIGHTLY_MODELS]
+    video_run, video_req = case(VIDEO_MODEL, VIDEO_QUEUE, capability="vision", confirm_video_model=True)
+    cases.append((video_run, video_req | {"attachments": [{"name": "frame.png"}]}))
+
+    async with role.worker():
+        await project_access.refresh_access()
+        async with get_session() as s:
+            assert (await s.get(ProjectRow, NIGHTLY_PROJECT)).allowed_scopes is None
+        for run, req in cases:                                  # connected as some other role
+            assert "revoked" in (await _request_access_problem(run, req))[1]
+        monkeypatch.setattr(db_role, "AGENT_DB_ROLE", role.name)    # the test role's own name
+        for run, req in cases:
+            assert await _request_access_problem(run, req) is None
+        with monkeypatch.context() as m:
+            m.setattr(settings, "AGENT_CODEX_PAID_CONTINUATION_VERIFIED_OFF", False)
+            assert await _request_access_problem(*cases[0])
+    for run, req in cases:              # the owner role reads the real list: llm:agent alone is not enough
+        assert "revoked" in (await _request_access_problem(run, req))[1]
 
 
 @pg_only

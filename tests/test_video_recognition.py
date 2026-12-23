@@ -14,7 +14,7 @@ import pytest
 from fastapi import HTTPException, Response
 from PIL import Image
 
-from aibroker.agent import codex_app_server, executor, policy, project_access
+from aibroker.agent import codex_app_server, db_role, executor, policy, project_access
 from aibroker.agent.events import ModelObserved, RunCompleted, RunFailed, RunTimedOut
 from aibroker.agent.runs import append_event
 from aibroker.auth import ProjectCtx
@@ -184,6 +184,36 @@ async def test_order_and_receipt(context):
         with pytest.raises(HTTPException) as err:
             await proxy.jobs_poll(job.id, Response(), wait=0, ctx=context)
         assert err.value.status_code == 403
+
+
+async def test_worker_accepts_scopes_hidden_by_its_database_role(context, monkeypatch):
+    job = await _hand_off(context)
+
+    async def problem(scopes, **changes):
+        async with get_session() as db:
+            (await db.get(ProjectRow, VIDEO_PROJECT)).allowed_scopes = scopes     # None: a JSON null
+        async with get_session() as db:
+            run = await db.get(AgentRunRow, job.id)
+        for name, value in changes.items():
+            setattr(run, name, value)
+        return await executor._request_access_problem(run, job.request)
+
+    revoked = ("video_not_allowed", "video scopes revoked")
+    assert await problem(None) == revoked                       # not the worker role
+    monkeypatch.setattr(db_role, "database_role_problem", AsyncMock(return_value=None))
+    assert await problem(None) is None
+    for scopes in ([], ["llm:agent"], ["llm:vision"]):
+        assert await problem(scopes) == revoked
+    assert await problem(None, model="other-model") == ("model_not_allowed", "video policy refused")
+    assert await problem(None, account_id="claude-2") == ("account_not_allowed", "video policy refused")
+    monkeypatch.setattr(get_settings(), "AGENT_ALLOWED_PROJECT_IDS", "")
+    assert await problem(None) == ("video_not_allowed", "invalid video handoff")
+
+
+async def test_masked_scopes_never_open_the_api_side(context):
+    assert subscription_chain.video_problem(context.project) is None
+    context.project.allowed_scopes = None
+    assert subscription_chain.video_problem(context.project) == "video_project_not_allowed"
 
 
 @pytest.mark.parametrize("event", [RunFailed(error_class="quota_exhausted"),

@@ -134,6 +134,9 @@ itself (NULL is "unknown", see [agent-runs.md](../agent-runs.md)). The LLM dispa
 disabled projects every few seconds (`fail_disabled_project_runs`). A run can still be claimed in the
 roughly 5 s between a switch-off and that sweep. The grants are unchanged by this.
 
+`allowed_scopes` reads as NULL too. Only a process connected as this role treats that as unknown, in the nightly
+and video re-checks (`scopes_masked`, see "Masked scopes" in [agent-runs.md](../agent-runs.md)).
+
 ### Residual exposure
 
 One role serves all three workers, so it does not separate them. The role still:
