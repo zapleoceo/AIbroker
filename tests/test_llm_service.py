@@ -2403,7 +2403,7 @@ async def test_run_chat_cloud_attempt_still_starts_when_it_can_finish(monkeypatc
         max_tokens=64, temperature=0.1, response_format=None, workflow="w",
     )
     assert out is None
-    assert picks == ["gemini", "gemini"]      # no live free key here: free pass, then paid
+    assert picks == ["gemini"]      # the free pass only: photos never walk on to a paid key
 
 
 def test_deep_finish_by_reproduces_the_old_start_gate():
