@@ -142,7 +142,7 @@ The list is stored under the key `listing` (`LISTING_KEY`) of `agent_login_statu
 as `{checked_at, models}`. It is kept apart from `candidates` and `proof`, so it never changes
 selection, queues or the model table. No migration is needed. It is not controlled by
 `AGENT_SUBSCRIPTION_DISCOVERY_ENABLED`, because no generation runs. `stored_listing`
-returns it as a `ModelListing` and drops a list read before the current sign-in.
+returns it as a `ModelListing` and drops a list read before the current identity start.
 
 `GET /management/subscriptions` shows it as `account_models` (`AccountModels`). It holds three
 separate facts. Do not merge them.
@@ -156,18 +156,28 @@ separate facts. Do not merge them.
   subscription call.
 - **Proven.** `proven_at` (UTC, or null) is the last time this very account answered with the model.
   It is the later of two proofs:
-  - the worker's own proof (`ModelEvidence`), and
-  - the last completed subscription run of this account, read by `account_run_proofs`
+  - the worker's own proof (`ModelEvidence`), which counts only if it is not older than the
+    identity start, and
+  - the last completed subscription run of this account, read by `account_run_proofs(since, now)`
     (`agent/model_runs.py`) within `RUN_PROOF_WINDOW` (7 days, the retention of finished jobs).
+
+The identity start is `identity_since` (`AccountLogin.identity_since`). It is the start of the
+login the account is known to be. See [subscription-logins.md](subscription-logins.md).
 
 A run counts only if all of these are true:
 
 - It completed on subscription billing.
 - Its `model.observed` event has kind `response`, so the vendor's answer named the model.
-- The event comes after the run's last `run.started`. A run may move to another account, so
+- Its last `run.started` is at or after the identity start. A run that started before it does
+  not count, even if it answered after it.
+- The answer comes after that last `run.started`. A run may move to another account, so
   earlier events do not count for the new one.
-- It is not before the current sign-in (`changed_at`, or the last console sign-in session,
-  whichever is later).
+
+With no known mailbox, `identity_since` is null and nothing is proven: `proven_at` is null.
+This happens when a logged-in CLI names no mailbox. Once the same mailbox is named again, the
+identity starts then, so runs from the gap do not count.
+
+`account_run_proofs` takes only the identity start per account, not the console sign-in sessions.
 
 `served_as` accepts the exact id or its dated release. For example, `claude-sonnet-5-5-20261101`
 proves `claude-sonnet-5-5`.
@@ -181,10 +191,10 @@ check, every 5 minutes, so 3 h means two hours of failed reads. Otherwise the li
 last known one, and `missing` is not a present fact either. After a sign-out the field is null,
 because the list is cleared with the login.
 
-Known limit: if the CLI login is changed to another mailbox outside the console, and no sign-out
-is seen, `changed_at` does not move. Earlier runs may then still count for up to 7 days.
+A changed mailbox is seen at the next login check (every 5 minutes). Until then the page still
+shows the old login.
 
-Performance: the proof query took 100 to 160 ms on production on 2026-12-23 (67k events, 7k runs).
+Performance: the proof query took about 65 ms on production on 2026-12-23 (67k events, 7k runs).
 
 Being offered is not proof that a run completes. The list depends on the CLI version as well as
 on the login, so a model released after the pinned CLI is missing until the pin moves.

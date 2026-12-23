@@ -259,7 +259,7 @@ async def run_login(provider: str, account_id: str, session_id: int,
         log.exception("login session %s failed", session_id)
         stopped = f"the worker failed: {exc.__class__.__name__}"
     report = await probe(provider)
-    await record_status(provider, account_id, report, new_login=True)
+    await record_status(provider, account_id, report, new_login=True, signed_in=stopped is None)
     if stopped == "expired":
         await ls.finish(session_id, ls.EXPIRED, "no sign-in within the time limit")
     elif stopped == "cancelled":

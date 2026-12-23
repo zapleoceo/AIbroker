@@ -55,8 +55,20 @@ in under a second (prod 2026-11-11).
 `record_status()` (`agent/login_status.py`) upserts `agent_login_status`
 (`AgentLoginStatusRow`, migration 027; primary key `(provider, account_id)`).
 The last known mailbox survives a logout (a logged-out CLI reports none) so the alert can
-still name it; `changed_at` moves only when `logged_in` flips. `known_email()` reads it back
-to pre-fill the next sign-in page.
+still name it. `known_email()` reads it back to pre-fill the next sign-in page.
+
+`changed_at` is the start of the current identity. It moves when `logged_in` flips, when a
+console sign-in completes (`record_status(..., signed_in=True)`, sent by `run_login`), and when
+the CLI names a mailbox different from the stored one, including the first one after none. A
+cancelled or failed sign-in leaves the old login in place and does not move it. Any sign-in
+attempt, and any identity change, clears `model_discovery` and `quota_reading`.
+
+A logged-in CLI that names no mailbox is not a new login. `record_status` then stores
+`mailbox_since: null` (`MAILBOX_KEY`) in `model_discovery` and keeps `changed_at`. This keeps a
+`broken` verdict and the quota measurement. When the same mailbox is named again,
+`mailbox_since` becomes that time. Runs from the gap do not count. No `mailbox_since` key means
+the identity starts at `changed_at`. `identity_since(row)` (`AccountLogin.identity_since`) gives
+the start, or null when it is unknown. No migration is needed.
 
 ### Verdict
 
@@ -71,7 +83,8 @@ to pre-fill the next sign-in page.
 | `broken` | signed in, but the newest run that failed with an account-down code (`ACCOUNT_DOWN_CODES`: `auth_refresh_failed`, `subscription_disabled`) is newer than both the last completed run and the last login change |
 | `ok` | otherwise |
 
-A later successful run or a fresh sign-in clears `broken`. Ordinary failures (bad JSON,
+`broken` is cleared by a later successful run, a completed sign-in or another mailbox. A
+cancelled sign-in or a missing mailbox does not clear it. Ordinary failures (bad JSON,
 quota waits) never count. `AccountLogin` is the per-slot result.
 
 ## One-shot Telegram alerts

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from typing import Any
 
 from sqlalchemy import func, select
 
@@ -24,6 +25,10 @@ STALE_AFTER = timedelta(minutes=20)
 MODEL_DISCOVERY_TTL = timedelta(hours=36)
 
 LISTING_KEY = "listing"        # model_discovery: what the CLI offers, apart from the route proof
+
+# model_discovery: since when the CLI has named its mailbox without a gap; null while it does not.
+# Absent = since changed_at.
+MAILBOX_KEY = "mailbox_since"
 
 OK, LOGGED_OUT, BROKEN, STALE, UNKNOWN = "ok", "logged_out", "broken", "stale", "unknown"
 DOWN_STATES = frozenset({LOGGED_OUT, BROKEN})
@@ -59,6 +64,7 @@ class AccountLogin:
     checked_at: datetime | None
     model_evidence: ModelEvidence | None = None
     model_listing: ModelListing | None = None
+    identity_since: datetime | None = None      # naive UTC; None = whose login it is, is unknown
 
     @property
     def key(self) -> str:
@@ -128,6 +134,31 @@ def stored_listing(row: AgentLoginStatusRow) -> ModelListing | None:
     return ModelListing(tuple(models), checked_at)
 
 
+def identity_since(row: AgentLoginStatusRow) -> datetime | None:
+    """Since when this login is known to be the same mailbox. Older runs belong to nobody known."""
+    if not row.logged_in or row.email is None:
+        return None
+    stored = row.model_discovery if isinstance(row.model_discovery, dict) else {}
+    if MAILBOX_KEY not in stored:
+        return row.changed_at
+    raw = stored[MAILBOX_KEY]
+    return max(row.changed_at, datetime.fromisoformat(raw)) if isinstance(raw, str) else None
+
+
+def _mailbox_mark(row: AgentLoginStatusRow, report: LoginReport, now: datetime,
+                  moved: bool) -> dict[str, Any]:
+    """The MAILBOX_KEY entry after this report; {} = none needed. A CLI that never names a
+    mailbox gets the same null every time."""
+    if not report.logged_in:
+        return {}
+    if report.email is None:
+        return {MAILBOX_KEY: None}
+    stored = row.model_discovery if isinstance(row.model_discovery, dict) else {}
+    if moved or MAILBOX_KEY not in stored:
+        return {}
+    return {MAILBOX_KEY: stored[MAILBOX_KEY] or now.isoformat()}
+
+
 def current_model_proof(row: AgentLoginStatusRow, now: datetime) -> str | None:
     """Exact ID from the current login's completed-turn evidence, if available."""
     evidence = _model_evidence(row, now)
@@ -135,10 +166,13 @@ def current_model_proof(row: AgentLoginStatusRow, now: datetime) -> str | None:
 
 
 async def record_status(provider: str, account_id: str, report: LoginReport,
-                        now: datetime | None = None, *, new_login: bool = False) -> None:
+                        now: datetime | None = None, *, new_login: bool = False,
+                        signed_in: bool = False) -> None:
     """Upsert this worker's row. The last known mailbox survives a logout (a logged-out CLI
-    reports none), and changed_at moves only when logged_in flips. A probe that could not ask
-    the CLI (`report.failed`) writes nothing: the row ages into "stale", never "logged out"."""
+    reports none). changed_at is the start of the current identity: it moves when logged_in
+    flips, when a console sign-in succeeded (`signed_in`; a cancelled one leaves the old login in
+    place) and when the CLI names another mailbox. A probe that could not ask the CLI
+    (`report.failed`) writes nothing: the row ages into "stale", never "logged out"."""
     if report.failed:
         return
     now = now or _now()
@@ -150,13 +184,17 @@ async def record_status(provider: str, account_id: str, report: LoginReport,
                 email=report.email, plan=report.plan, detail=report.detail,
                 checked_at=now, changed_at=now))
             return
-        if row.logged_in != report.logged_in:
+        moved = (row.logged_in != report.logged_in or signed_in
+                 or (report.email is not None and row.email != report.email))
+        mark = _mailbox_mark(row, report, now, moved)
+        if moved:
             row.changed_at = now
-        if (new_login or row.logged_in != report.logged_in
-                or (report.email is not None and row.email != report.email)
-                or (report.plan is not None and row.plan != report.plan)):
+        if new_login or moved or (report.plan is not None and row.plan != report.plan):
             row.model_discovery = row.model_discovery_at = None
             row.quota_reading = None
+        kept = {k: v for k, v in (row.model_discovery or {}).items() if k != MAILBOX_KEY}
+        if (row.model_discovery or {}) != kept | mark:
+            row.model_discovery = kept | mark or None
         row.logged_in = report.logged_in
         row.email = report.email or row.email
         row.plan = report.plan or row.plan
@@ -209,7 +247,8 @@ async def account_logins(now: datetime | None = None) -> list[AccountLogin]:
             plan=row.plan if row else None, state=state, reason=reason,
             checked_at=row.checked_at if row else None,
             model_evidence=_model_evidence(row, now) if row is not None and state == OK else None,
-            model_listing=stored_listing(row) if row is not None and row.logged_in else None))
+            model_listing=stored_listing(row) if row is not None and row.logged_in else None,
+            identity_since=identity_since(row) if row is not None else None))
     return out
 
 

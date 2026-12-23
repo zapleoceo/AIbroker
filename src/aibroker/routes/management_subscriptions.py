@@ -133,7 +133,8 @@ def _account_models(account: AccountLogin, runs: dict[str, datetime],
 
     def proven_at(model: str) -> datetime | None:
         times = [at.replace(tzinfo=UTC) for served, at in runs.items() if served_as(model, served)]
-        if evidence and evidence.model_id == f"{provider}/{model}":
+        if (evidence and evidence.model_id == f"{provider}/{model}" and account.identity_since
+                and evidence.verified_at >= account.identity_since.replace(tzinfo=UTC)):
             times.append(evidence.verified_at)
         return max(times, default=None)
 
@@ -164,8 +165,10 @@ async def _existing_session(session_id: int) -> AgentLoginSessionRow:
 async def console_subscriptions() -> Subscriptions:
     now = _now()
     accounts = []
-    proofs = await account_run_proofs(now)
-    for account in await account_logins(now):
+    logins = await account_logins(now)
+    proofs = await account_run_proofs(
+        {(login.provider, login.account_id): login.identity_since for login in logins}, now)
+    for account in logins:
         row = await ls.latest_session(account.provider, account.account_id)
         accounts.append(SubscriptionAccount(
             provider=account.provider, account_id=account.account_id, name=account.name,

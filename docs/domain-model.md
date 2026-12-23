@@ -187,9 +187,8 @@ table read by `GET /v1/models` (`intelligence_index`):
 
 `agent_login_status` (`AgentLoginStatusRow`): one row per subscription worker slot, PK
 `(provider, account_id)`, written only by that worker from its own CLI: `logged_in`, the last
-known `email` (kept while logged out), `plan`, `detail`, `checked_at`, and `changed_at` (moves
-only when `logged_in` flips). `quota_reading` (JSONB, migration 043) holds the last quota
-measurement, `{measured_at, windows}`; see [subscription-logins.md](subscription-logins.md#quota-measurement). The `listing` key of `model_discovery` holds the last model list the CLI offers, `{checked_at, models}`; see [subscription-models.md](subscription-models.md#models-an-account-offers).
+known `email` (kept while logged out), `plan`, `detail`, `checked_at`, and `changed_at` (the start of the current identity: moves when `logged_in` flips, on a completed console sign-in, or when another mailbox is named; see [subscription-logins.md](subscription-logins.md)). `quota_reading` (JSONB, migration 043) holds the last quota
+measurement, `{measured_at, windows}`; see [subscription-logins.md](subscription-logins.md#quota-measurement). The `listing` key of `model_discovery` holds the last model list the CLI offers, `{checked_at, models}`; see [subscription-models.md](subscription-models.md#models-an-account-offers). The `mailbox_since` key (`MAILBOX_KEY`) of `model_discovery` is null while a logged-in CLI names no mailbox, then the time the same mailbox was named again; no key means `changed_at`; see [subscription-logins.md](subscription-logins.md).
 `agent_login_sessions` (`AgentLoginSessionRow`): one row per
 dashboard re-login with a compare-and-swap `state`, the vendor `verify_url`, the Codex
 `user_code` (unused since 2026-11-12, the Codex flow no longer shows a device code), the

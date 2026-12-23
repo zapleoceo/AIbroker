@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import sys
-from datetime import timedelta
+from datetime import datetime, timedelta
 from typing import Any
 
 import pytest
@@ -623,6 +623,29 @@ def test_success_with_unconfirmed_probe_still_counts_as_signed_in(monkeypatch, t
     _, row = ds.run(_drive("codex-sub", "owner",
                            "http://127.0.0.1:1455/auth/callback?code=ac_1", LoginReport(False)))
     assert row.state == ls.DONE and "could not confirm" in (row.message or "")
+
+
+@pytest.mark.parametrize(("code", "state", "moves"), [
+    ("good-code", ls.DONE, True), ("bad-code", ls.FAILED, False)])
+def test_only_a_completed_sign_in_starts_a_new_identity(monkeypatch, code, state, moves) -> None:
+    _fake_exec(monkeypatch, login_flow, _CLAUDE_LOGIN)
+    monkeypatch.setattr(login_flow, "POLL_S", 0.05)
+
+    async def same_mailbox(provider: str) -> LoginReport:
+        return LoginReport(True, "a@b.c", "max")
+
+    async def changed_at() -> datetime:
+        async with get_session() as s:
+            row = await s.get(AgentLoginStatusRow, ("claude-sub", "claude-2"))
+            assert row is not None
+            return row.changed_at
+
+    monkeypatch.setattr(login_flow, "probe", same_mailbox)
+    before = ds.now() - timedelta(hours=1)
+    ds.run(st.record_status("claude-sub", "claude-2", LoginReport(True, "a@b.c", "max"), before))
+    _, row = ds.run(_drive("claude-sub", "claude-2", code, LoginReport(True)))
+    assert row.state == state
+    assert (ds.run(changed_at()) > before) is moves
 
 
 def test_login_flow_without_link_fails_and_cancel_wins(monkeypatch) -> None:

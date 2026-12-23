@@ -11,7 +11,9 @@ import pytest
 from sqlalchemy import select
 
 from aibroker.agent import login_sessions as ls
+from aibroker.agent.login_identity import LoginReport
 from aibroker.agent.login_seal import new_key, public_pem, unseal
+from aibroker.agent.login_status import record_status
 from aibroker.agent.model_listing import LISTING_CURRENT_FOR
 from aibroker.config import get_settings
 from aibroker.crypto import decrypt
@@ -102,7 +104,7 @@ async def test_subscription_snapshot_only_returns_current_safe_account_proof(own
 
 
 async def _finished_run(run_id, account, at, *, capability="agent:claude", model="claude-sonnet-5-5",
-                        kind="response", outcome="completed", restarted=False):
+                        kind="response", outcome="completed", restarted=False, started=None):
     """One finished subscription run whose events name `model` as the one that served it."""
     observed = ("model.observed", {"model": model, "kind": kind, "source": "test"})
     events = [("run.started", {}), observed, *([("run.started", {})] if restarted else []), (f"run.{outcome}", {})]
@@ -113,7 +115,8 @@ async def _finished_run(run_id, account, at, *, capability="agent:claude", model
                            account_id=account, model=model, outcome=outcome, billing_mode="subscription",
                            last_event_at=at, last_seq=len(events)))
         await db.flush()
-        db.add_all([AgentRunEventRow(run_id=run_id, seq=seq, ts=at, type=kind_, payload=payload)
+        db.add_all([AgentRunEventRow(run_id=run_id, seq=seq, ts=(started or at) if seq == 1 else at,
+                                     type=kind_, payload=payload)
                     for seq, (kind_, payload) in enumerate(events, 1)])
 
 
@@ -135,7 +138,8 @@ async def listed(owner, monkeypatch):
                    "models": ["claude-opus-5-5", "claude-opus-5-6", "claude-sonnet-5-5"]}
         async with get_session() as db:
             await db.merge(AgentLoginStatusRow(
-                provider="claude-sub", account_id=account, logged_in=logged_in, checked_at=now - seen,
+                provider="claude-sub", account_id=account, logged_in=logged_in, email="a@example.com",
+                checked_at=now - seen,
                 changed_at=now - timedelta(days=1), model_discovery={"listing": listing}))
 
     async def read(account, provider="claude-sub"):
@@ -182,15 +186,74 @@ async def test_runs_that_do_not_prove_the_account(listed, run):
     assert set(_proofs(await listed.read("owner")).values()) == {None}
 
 
-async def test_signing_in_again_ends_the_proof_of_earlier_runs(listed):
-    await listed.add("owner")
-    await _finished_run(99104, "owner", listed.now - timedelta(hours=2), model="claude-sonnet-5-5-20261101")
-    assert _proofs(await listed.read("owner"))["claude-sonnet-5-5"] == "2026-12-23T11:00:00Z"
-    at = listed.now - timedelta(hours=1)
+async def _reports(at, email, **sign_in):
+    """What the worker does after a login check: store the report, then a fresh list."""
+    await record_status("claude-sub", "owner", LoginReport(True, email, "max"), at, **sign_in)
     async with get_session() as db:
-        db.add(AgentLoginSessionRow(provider="claude-sub", account_id="owner", state=ls.DONE,
-                                    created_at=at, updated_at=at))
-    assert _proofs(await listed.read("owner"))["claude-sonnet-5-5"] is None
+        row = await db.get(AgentLoginStatusRow, ("claude-sub", "owner"))
+        row.model_discovery = {**(row.model_discovery or {}), "listing": {
+            "checked_at": at.isoformat(), "models": ["claude-sonnet-5-5"]}}
+        return row.changed_at
+
+
+async def _proven(listed):
+    return _proofs(await listed.read("owner"))["claude-sonnet-5-5"]
+
+
+async def test_another_mailbox_without_a_sign_out_starts_unproven(listed):
+    hour = timedelta(hours=1)
+    await _reports(listed.now - 9 * hour, "a@example.com")
+    await _finished_run(99104, "owner", listed.now - 8 * hour, model="claude-sonnet-5-5-20261101")
+    assert await _reports(listed.now - 7 * hour, "a@example.com") == listed.now - 9 * hour
+    assert await _proven(listed) == "2026-12-23T05:00:00Z"
+    assert await _reports(listed.now - 5 * hour, "b@example.com") == listed.now - 5 * hour
+    assert await _proven(listed) is None
+    # started under the first mailbox, answered after the change
+    await _finished_run(99106, "owner", listed.now - 4 * hour, started=listed.now - 6 * hour)
+    assert await _proven(listed) is None
+    await _finished_run(99107, "owner", listed.now - 3 * hour)
+    assert await _proven(listed) == "2026-12-23T10:00:00Z"
+
+
+async def test_a_new_sign_in_with_the_same_mailbox_starts_unproven(listed):
+    hour = timedelta(hours=1)
+    began = await _reports(listed.now - 9 * hour, "a@example.com")
+    await _finished_run(99108, "owner", listed.now - 8 * hour)
+    # a cancelled console sign-in leaves the old login in place
+    assert await _reports(listed.now - 7 * hour, "a@example.com", new_login=True) == began
+    assert await _proven(listed) == "2026-12-23T05:00:00Z"
+    at = listed.now - 6 * hour
+    assert await _reports(at, "a@example.com", new_login=True, signed_in=True) == at
+    assert await _proven(listed) is None
+    await _finished_run(99109, "owner", listed.now - 5 * hour)
+    assert await _proven(listed) == "2026-12-23T08:00:00Z"
+
+
+async def test_a_login_without_a_mailbox_proves_nothing(listed):
+    hour = timedelta(hours=1)
+    began = await _reports(listed.now - 9 * hour, "a@example.com")
+    await _finished_run(99110, "owner", listed.now - 8 * hour)
+    for ago in (7, 6):                      # changed_at stays, whatever the number of checks
+        assert await _reports(listed.now - ago * hour, None) == began
+        assert await _proven(listed) is None
+    await _finished_run(99111, "owner", listed.now - 5 * hour)
+    assert await _proven(listed) is None
+    # the mailbox is back: nobody knows whose the runs before that were
+    assert await _reports(listed.now - 4 * hour, "a@example.com") == began
+    assert await _reports(listed.now - 3 * hour, "a@example.com") == began
+    assert await _proven(listed) is None
+    await _finished_run(99112, "owner", listed.now - 2 * hour)
+    assert await _proven(listed) == "2026-12-23T11:00:00Z"
+
+
+async def test_a_mailbox_that_was_never_reported_starts_when_it_is(listed):
+    hour = timedelta(hours=1)
+    began = await _reports(listed.now - 9 * hour, None)
+    assert await _reports(listed.now - 8 * hour, None) == began
+    await _finished_run(99113, "owner", listed.now - 7 * hour)
+    assert await _proven(listed) is None
+    assert await _reports(listed.now - 6 * hour, "a@example.com") == listed.now - 6 * hour
+    assert await _proven(listed) is None
 
 
 async def test_the_worker_proof_counts_without_a_run(listed):
