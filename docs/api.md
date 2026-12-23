@@ -1332,15 +1332,12 @@ image plus a prompt.
 Chain: `gemini` → `sambanova` → `openrouter` → `deepseek` → `openai`. The regular walk
 tries the free keys of the whole chain in chain order: every free Gemini key, then
 sambanova free, then openrouter free. No paid key is called on the regular walk.
-While the chain has at least one live free key (also one cooling down after a 429 or
-out of today's quota; `has_free_key`), a job that got no answer goes back to the queue.
-No paid call is made.
+A job that got no answer goes back to the queue, also when the chain has no live free key
+at all. No paid call is made.
 
 Paid keys, in chain order (gemini, sambanova, openrouter, deepseek, openai), are used
 only on the job queue's final retry (`paid_only`, `FREE_WALK_CAPABILITIES`,
-`free_first_walk`). Exception: if the chain has no live free key at all, waiting cannot
-help, so the regular walk takes the paid keys of gemini, sambanova and openrouter after
-the free pass. `deepseek` and `openai` are still reached only on the final retry.
+`free_first_walk`).
 Budgets, caps and the refusal of unpriced paid calls are unchanged: a spent
 budget outside the final retry returns the job to the queue; only the final retry ends
 as budget exhausted.

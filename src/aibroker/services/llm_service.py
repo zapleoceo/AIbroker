@@ -609,9 +609,9 @@ async def run_chat(
         elif capability in FREE_WALK_CAPABILITIES:
             retry_when_capped = True
             steps = await _every_free_key(_free_then_paid_steps(chain, paid_only=paid_only))
-            if not paid_only and await has_free_key(chain, scope):
-                # Busy free keys come back: the job waits in the queue for them, and only
-                # its final retry (paid_only) may pay.
+            if not paid_only:
+                # Only the job's final retry (paid_only) may pay, also when no free key is live:
+                # the owner allowed no other paid picture call.
                 steps = [s for s in steps if s.tier != "paid"]
         else:
             steps = [_Step(p) for p in chain]

@@ -484,14 +484,10 @@
 > the rest. The vision chain is now `gemini -> sambanova -> openrouter -> deepseek
 > -> openai`. The regular walk tries the free keys of the whole chain in chain order:
 > every free Gemini key, then sambanova free, then openrouter free. No paid key is
-> called on the regular walk. While the chain has at least one live free key (also one
-> cooling down after a 429 or out of today's quota; `has_free_key`), a job that got no
-> answer goes back to the queue, with no paid call. Paid keys, in chain order (gemini,
+> called on the regular walk. A job that got no answer goes back to the queue, also when the
+> chain has no live free key at all, with no paid call. Paid keys, in chain order (gemini,
 > sambanova, openrouter, deepseek, openai), are used only on the job queue's final
-> `paid_only` retry (`FREE_WALK_CAPABILITIES`, `free_first_walk`). Exception: if the
-> chain has no live free key at all, the regular walk takes the paid keys of gemini,
-> sambanova and openrouter after the free pass; `deepseek` and `openai` still wait for
-> the final retry. Before 2026-12-23 a Gemini key was picked at random among free and
+> `paid_only` retry (`FREE_WALK_CAPABILITIES`, `free_first_walk`). Before 2026-12-23 a Gemini key was picked at random among free and
 > paid. Budget caps and the refusal of unpriced paid calls are unchanged: a spent budget
 > outside the final retry returns the job to the queue, and only the final retry ends as
 > budget exhausted.

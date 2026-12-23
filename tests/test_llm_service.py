@@ -2194,7 +2194,7 @@ async def test_run_chat_retries_same_provider_free_after_a_cap_block(monkeypatch
 
 
 # ─── vision: free keys of the whole chain; paid keys only on the final ───────
-# ─── paid_only retry, or when the chain has no live free key (2026-12-23) ────
+# ─── paid_only retry, also when the chain has no live free key ───────────────
 
 
 async def _vision_walk(monkeypatch, *, key_for=None, result=None, free_alive=True, **kw):
@@ -2247,10 +2247,14 @@ async def test_vision_with_cooling_free_keys_is_requeued_without_a_paid_pick(mon
     assert out is None and picked == _VISION_FREE_PASS
 
 
-async def test_vision_without_any_live_free_key_takes_the_paid_keys_in_chain_order(monkeypatch):
-    out, picked = await _vision_walk(monkeypatch, free_alive=False)
-    assert out is None
-    assert picked == [*_VISION_FREE_PASS, *((p, "paid") for p, _ in _VISION_FREE_PASS)]
+async def test_vision_without_any_live_free_key_never_pays_before_the_final_retry(monkeypatch):
+    from types import SimpleNamespace
+
+    def paid_ready(provider, tier):
+        return SimpleNamespace(id=5, tier="paid", label="paid") if tier == "paid" else None
+
+    out, picked = await _vision_walk(monkeypatch, key_for=paid_ready, free_alive=False)
+    assert out is None and picked == _VISION_FREE_PASS
 
 
 @pytest.mark.parametrize("provider", ["sambanova", "openrouter"])
@@ -2303,7 +2307,7 @@ async def test_vision_with_a_spent_budget_is_retried_later_on_free_keys(monkeypa
 
     capped = AttemptResult(flow=Flow.BUDGET_EXHAUSTED, error=RuntimeError("project cap"))
     out, picked = await _vision_walk(monkeypatch, key_for=key_for, result=capped, free_alive=False)
-    assert out is None and ("gemini", "paid") in picked
+    assert out is None and ("gemini", "paid") not in picked
     out, _ = await _vision_walk(monkeypatch, key_for=key_for, result=capped, paid_only=True)
     assert out is BUDGET_EXHAUSTED
 

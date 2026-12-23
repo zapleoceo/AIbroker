@@ -152,7 +152,7 @@ def usable_scopes_for_provider(provider: str, *, default_only: bool = False) -> 
 
 # Capabilities whose regular walk skips the PAID providers; that tail is reachable
 # solely through the job queue's final-retry paid_only escalation. The paid keys of the
-# other providers wait for it too while the chain has a live free key (run_chat).
+# other providers wait for it too (run_chat).
 FREE_WALK_CAPABILITIES: frozenset[str] = frozenset({"vision"})
 
 
