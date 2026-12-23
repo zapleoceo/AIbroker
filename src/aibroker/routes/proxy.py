@@ -1630,6 +1630,11 @@ class VideoJobRequest(BaseModel):
     image_base64: str | None = Field(
         None, description="optional reference image (first frame / subject), base64")
     image_mime: Literal["image/jpeg", "image/png", "image/webp"] = "image/jpeg"
+    image_role: Literal["reference", "first_frame"] = Field(
+        "reference", description="HeyGen only: first_frame opens the clip on the image itself; "
+                                 "the output then follows the image proportions")
+    end_on_image: StrictBool = Field(
+        False, description="with image_role=first_frame: the same image also guides the last frame")
     model: str | None = Field(None, description="override the lane model "
                                                 "(gemini-omni-1.2-flash by default)")
     workflow: str | None = None
@@ -1751,6 +1756,13 @@ def _video_request(body: VideoJobRequest) -> VideoRequest:
     if body.provider == "gemini" and (
             body.resolution not in (None, "360p", "720p") or body.aspect_ratio == "1:1"):
         raise HTTPException(422, "Gemini video requires 360p/720p and 9:16 or 16:9")
+    if body.end_on_image and body.image_role != "first_frame":
+        raise HTTPException(422, "end_on_image requires image_role=first_frame")
+    if body.image_role == "first_frame":
+        if body.provider != "heygen":
+            raise HTTPException(422, "image_role=first_frame requires provider=heygen")
+        if not body.image_base64:
+            raise HTTPException(422, "image_role=first_frame requires image_base64")
     try:
         image = body.reference_image()
     except ValueError as e:
@@ -1758,7 +1770,8 @@ def _video_request(body: VideoJobRequest) -> VideoRequest:
     return VideoRequest(
         prompt=body.prompt, duration_s=body.duration_s, aspect_ratio=body.aspect_ratio,
         resolution=body.resolution or ("768p" if body.provider == "heygen" else "720p"),
-        image=image, image_mime=body.image_mime if image else None, provider=body.provider)
+        image=image, image_mime=body.image_mime if image else None, provider=body.provider,
+        image_role=body.image_role, end_on_image=body.end_on_image)
 
 
 def _validate_video_key(key: str) -> None:

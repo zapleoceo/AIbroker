@@ -14,6 +14,35 @@ Supported here: 5–15 seconds, 480p or 768p, and 9:16, 16:9 or 1:1. A reference
 image uses reference-to-video; without it the job is text-to-video. State
 dialogue, room tone and any background effects in the prompt.
 
+## Opening on an exact still
+
+By default an image is only a reference: the subject is kept, the first frame is not.
+To join clips, or to open on a given still, send with `image_base64`:
+
+- `image_role: "first_frame"`: the image is the literal first frame (HeyGen mode
+  `image_to_video`). Default `"reference"`, unchanged.
+- `end_on_image: true` (optional, only with `first_frame`): the same image is also sent as
+  `end_image`. HeyGen uses it to guide the last frame, which is not a promise of an exact match.
+
+In this mode the output follows the image proportions and `aspect_ratio` is ignored, so crop the
+still first. The prompt is sent as written, without the `<Picture 1>` sentence. With Gemini,
+without an image, or with `end_on_image` alone the request is a `422` and no job is created. Both
+fields are part of the idempotency payload when they are set. The video MCP tool does not take them.
+
+## Price reserved
+
+| USD per output second | 480p | 768p |
+|---|---|---|
+| Text only, or `first_frame` (with or without `end_on_image`) | 0.02 | 0.035 |
+| Reference image | 0.04 | 0.06 |
+
+A 15 s `first_frame` clip at 768p reserves $0.525. Checked 2026-12-23 against
+[HeyGen's price table](https://help.heygen.com/en/articles/17272995), which lists no surcharge for
+an end image. For reference images it lists less (0.025 and 0.05), but another HeyGen page says
+0.06, so the higher rate stays.
+
+## Access and operation
+
 HeyGen access is opt-in per Broker project and requires the existing video
 permission plus its provider-specific grant. Configure a scoped video key
 using the normal provider credential flow. Keep vendor credentials out of

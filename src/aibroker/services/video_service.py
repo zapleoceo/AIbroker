@@ -102,6 +102,9 @@ def video_job_payload(request: VideoRequest) -> dict[str, Any]:
         "image_b64": base64.b64encode(request.image).decode() if request.image else None,
         "image_mime": request.image_mime,
         **({"provider": request.provider} if request.provider != "gemini" else {}),
+        # only when set, so the identity of older jobs and retries does not change
+        **({"image_role": request.image_role} if request.image_role != "reference" else {}),
+        **({"end_on_image": True} if request.end_on_image else {}),
     }
 
 
@@ -114,6 +117,8 @@ def video_request_from_job(payload: dict[str, Any]) -> VideoRequest:
         image=base64.b64decode(str(image_b64)) if image_b64 else None,
         image_mime=str(payload["image_mime"]) if payload.get("image_mime") else None,
         provider=str(payload.get("provider") or "gemini"),
+        image_role=str(payload.get("image_role") or "reference"),
+        end_on_image=payload.get("end_on_image") is True,
     )
 
 

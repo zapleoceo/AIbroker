@@ -1131,6 +1131,7 @@ Body (`VideoJobRequest`):
 - `aspect_ratio`: `9:16` (default) or `16:9`; HeyGen also takes `1:1`.
 - `resolution`: gemini `720p` (default) or `360p` (360p costs about a third of 720p); HeyGen `768p` (default) or `480p`, with a duration of at least 5 s.
 - `image_base64` (optional): a reference image (first frame / subject), at most 4 MB decoded. `reference_image()` decodes and validates it; invalid base64, empty or oversize is `400`. `image_mime`: `image/jpeg` (default), `image/png` or `image/webp`.
+- `image_role` (HeyGen only): `reference` (default) or `first_frame`, where the image is the literal first frame, the output follows its proportions and `aspect_ratio` is ignored. `end_on_image: true` with `first_frame` also guides the last frame with the same image. With Gemini or without an image: `422`. See [heygen-video.md](heygen-video.md#opening-on-an-exact-still).
 - `model` (optional): a pin, as for the other lanes. It must be a video model of the chosen provider (`gemini/gemini-omni-1.2-flash` or `heygen/heygen-video-1`); any other pin is `400`.
 - `workflow` (optional): the usual tag.
 
