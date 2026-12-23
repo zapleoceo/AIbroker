@@ -9,7 +9,10 @@ A caller may pick which tier of provider keys serves its request:
 - ``free``: keys of tier ``free`` or ``trial`` (both cost nothing); never a paid key, not even
   on the final retry.
 
-Subscription models (claude-sub / codex-sub) run on their own accounts and ignore it.
+``POST /v1/jobs`` alone also takes ``subscription``: only a claude-sub / codex-sub model may serve
+the job, never an API key (services/subscription_only.py). It never reaches a key walk.
+
+Otherwise subscription models run on their own accounts and ignore the tier.
 """
 from __future__ import annotations
 
@@ -17,10 +20,15 @@ from typing import Literal
 
 KeyTier = Literal["auto", "paid", "free"]
 KEY_TIERS: tuple[str, ...] = ("auto", "paid", "free")
+SUBSCRIPTION_ONLY = "subscription"
+JobKeyTier = Literal["auto", "paid", "free", "subscription"]
 
 
 def normalize(value: object) -> str:
-    """A stored request's tier; anything missing or unknown is ``auto``."""
+    """A stored request's tier; anything missing or unknown is ``auto``. Called only on the way to
+    an API key, so a subscription-only request is refused here."""
+    if value == SUBSCRIPTION_ONLY:
+        raise ValueError("key_tier 'subscription' may not use an API key")
     return value if isinstance(value, str) and value in KEY_TIERS else "auto"
 
 

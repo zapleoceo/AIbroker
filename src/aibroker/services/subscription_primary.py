@@ -194,8 +194,8 @@ def wants_subscription(project_id: int, capability: str, req: dict[str, Any],
     """True when this claimed chat job should go to a subscription before any API key: an
     untried model is listed for the lane (or, for a route queue, `models`: its leading
     subscription steps). An API model pin keeps the API path. An explicit key tier does too,
-    except for the Sniffer read-tool handoff with a free API fallback."""
-    explicit_tier = req.get("key_tier") and not (
+    except `subscription` and the Sniffer read-tool handoff with a free API fallback."""
+    explicit_tier = req.get("key_tier") and not subscription_chain.subscription_only(req) and not (
         req.get("queue") == VIDEO_QUEUE and req.get("key_tier") == "free")
     if req.get("model") or (explicit_tier and not _sniffer_client_tools(
             project_id, capability, req, models)):
@@ -230,6 +230,7 @@ async def hand_off(row: DeepJobRow, project: ProjectRow, req: dict[str, Any],
     native_tools = _sniffer_client_tools(project.id, row.capability, req, models)
     # A route queue passes its own subscription steps (in order) and each step's time budget.
     models = primary_models(project.id, row.capability) if models is None else models
+    models = subscription_chain.allowed_models(req, models)
     if native_tools:
         models = tuple(m for m in models if m.startswith("codex-sub/")
                        and subscription_tools_accepted(m, project.id))

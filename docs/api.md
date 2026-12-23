@@ -1764,6 +1764,42 @@ Subscription models (`claude-sub/...`, `codex-sub/...`) run on their own account
 
 `GET /v1/queues/{name}/readiness?no_paid=true` returns `"no_paid": true`. A Broker without this rule ignores the unknown field, so check the readiness reply before relying on it.
 
+**Subscriptions only.** `key_tier: "subscription"` (JSON body of `POST /v1/jobs` only) promises that no API key, free or paid, ever gets the
+payload: only `claude-sub/...` and `codex-sub/...` models may serve the job. Use it for private data. `no_paid` is
+weaker: it still allows free providers.
+
+| Field | Meaning |
+|---|---|
+| `key_tier: "subscription"` | Only the subscription steps of the route queue run, or without a queue the project's `SUBSCRIPTION_PRIMARY` models of the lane. API steps are skipped wherever they stand. A pinned subscription `model` is accepted too. |
+| `subscription_models` | Optional, 1 to 16 exact catalog ids, for example `["claude-sub/claude-sonnet-5-5", "codex-sub/gpt-6.1-sol"]`. No other model runs. A `follow_latest` step whose own model is listed runs that exact model; a newer one runs only when it is listed itself. A quota failover of a pinned model stays inside the list. |
+
+- The Broker enforces it at every claim, from the queue version active at that moment: first run, retry, the final
+  retry, a reclaim after a restart, and the return of a failed or timed-out subscription. A queue changed to free or
+  paid models after submit therefore ends the job; it never moves the payload.
+- While an allowed, untried model is only busy or out of quota, the job waits with the normal retry backoff, within the
+  queue deadline. A queue with a deadline of 60 s or less does not wait. When nothing is left, the job ends with
+  `status: "error"`, `error_code: "subscription_only_unavailable"` and the reason in `error`.
+- Both fields are stored with the job and are part of the payload hash. `max_tokens` is accepted but not stored,
+  because subscriptions ignore it.
+- The result names what ran: `provider`, `model` (the exact id the Broker started) and `route.chosen`. `model_served`
+  is set only when the CLI reported the answering model, otherwise it is `null`; `evidence` holds weaker observations.
+
+Refusals, all before a job exists:
+
+| Status | When |
+|---|---|
+| `422` | Unknown `key_tier`; `subscription_models` empty, without this tier, or with an id that is not in the subscription catalog; an API `model`; a `model` outside the list; any unknown body field together with this tier (a misspelled restriction is not ignored). |
+| `400` | The request cannot run on a subscription CLI (client tools without a pinned subscription model, tool history, prompt too long, images without a vision model), or the queue is `agent.office.nightly` or `video.recognize`. |
+| `403` | The project lacks `llm:agent` or may not use agent runs. |
+| `409` | `error.type: "subscription_only_unavailable"`: the active queue or lane has no allowed subscription step, or none is configured for the project. |
+
+**Detecting support.** A Broker without this tier answers the submit itself with `422`, because it does not know the
+`key_tier` value. It stores and sends nothing, so a client that sets the field fails closed without a separate check:
+never retry such a refusal without the field. To check without sending data, call
+`GET /v1/queues/{name}/readiness?key_tier=subscription&subscription_models=<id>&subscription_models=<id>`. A Broker
+with the rule returns `"key_tier": "subscription"`, and `ready` covers only the allowed subscription steps; an older
+one returns no such field. Readiness can change before the submit, the submit rule cannot.
+
 **Speech, image, video and live** run on paid keys only. `auto` and `paid` are accepted and change nothing. `free` is rejected with `422`.
 
 **Errors**

@@ -35,6 +35,7 @@ from aibroker.db import get_session
 from aibroker.db.models import DeepJobRow, ProjectRow
 from aibroker.db.resilience import retry_stale_statement, retry_terminal_write
 from aibroker.providers.subscriptions import VIDEO_QUEUE
+from aibroker.routing.key_tier import SUBSCRIPTION_ONLY
 from aibroker.services.job_meta import log_tag
 from aibroker.services.request_cap import admit_keyed_request
 
@@ -334,6 +335,10 @@ async def submit_job_ex(
     phash = (keyed_payload_hash(
         project.id, capability, request if idempotency_payload is None else idempotency_payload
     ) if keyed_admission else payload_hash(project.id, capability, idempotency_payload or request))
+    if request.get("key_tier") == SUBSCRIPTION_ONLY:
+        # A CLI run takes no max_tokens, an API walk needs it: a dispatcher rolled back to a
+        # version without this tier ends the job (KeyError) instead of sending it to an API key.
+        del request["max_tokens"]
     charge = keyed_admission or (charge_request and project.total_request_cap is not None)
     if idempotency_key:
         existing = await replayed_job_id(project.id, idempotency_key, phash)

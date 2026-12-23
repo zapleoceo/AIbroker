@@ -47,6 +47,7 @@ from aibroker.providers.subscriptions import (
     subscription_model_verified,
     verified_subscription_ids,
 )
+from aibroker.routing.key_tier import SUBSCRIPTION_ONLY
 from aibroker.routing.queues import QueueStep
 
 log = logging.getLogger(__name__)
@@ -113,6 +114,17 @@ def tried_models(req: dict[str, Any]) -> frozenset[str] | None:
     if isinstance(tried, list):
         return frozenset(m for m in tried if isinstance(m, str))
     return None if req.get("subscription_tried") else frozenset()
+
+
+def subscription_only(req: dict[str, Any]) -> bool:
+    """The client forbade every API key for this job (`key_tier: "subscription"`)."""
+    return req.get("key_tier") == SUBSCRIPTION_ONLY
+
+
+def allowed_models(req: dict[str, Any], models: tuple[str, ...]) -> tuple[str, ...]:
+    """`models` cut to the exact ids the client listed in `subscription_models` (no list: all)."""
+    listed = req.get("subscription_models")
+    return models if listed is None else tuple(m for m in models if m in listed)
 
 
 def request_problem(req: dict[str, Any], *, allow_client_tools: bool = False) -> str | None:
