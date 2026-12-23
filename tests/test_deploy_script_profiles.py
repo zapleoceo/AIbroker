@@ -51,6 +51,16 @@ def test_agent_workers_share_the_image_built_from_agent_worker():
         assert COMPOSE_SERVICES[name]["build"] == canonical["build"], name
 
 
+def test_deploy_removes_a_container_whose_service_left_the_compose_file():
+    """The self-hosted vision service is gone (2026-12-23): the normal deploy stops and
+    deletes its container as an orphan, and nothing in the stack may still wait for it."""
+    assert re.search(r"^docker compose up -d --remove-orphans$", SCRIPT, re.M)
+    assert "vision-local" not in SCRIPT and "vision-local" not in COMPOSE_SERVICES
+    for name, service in COMPOSE_SERVICES.items():
+        assert "vision-local" not in (service.get("depends_on") or {}), name
+        assert "cgroup_parent" not in service, name
+
+
 def test_health_gate_sees_exited_containers():
     assert re.search(r'^\s*PS="\$\(docker compose .*\bps -a --format', SCRIPT, re.M)
 

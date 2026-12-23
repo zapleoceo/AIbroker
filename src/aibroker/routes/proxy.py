@@ -778,14 +778,10 @@ class DeepJobResponse(BaseModel):
     mime_type: str | None = Field(
         None, description="video / image jobs only, e.g. video/mp4, image/jpeg")
     video_s: float | None = Field(None, description="video jobs only: clip length, seconds")
-    # Vision only, and only when the self-hosted `local` provider answered:
-    # what the image was, and what shape `text` is in. Additive on purpose —
-    # `text` stays prose for every provider, so a client that only reads `text`
-    # sees no difference whether local or gemini served the call.
-    vision_type: str | None = Field(
-        None, description="vision: detected image kind (чек, переписка, …)")
-    vision_format: str | None = Field(
-        None, description="vision: shape of `text` — text | markdown | json")
+    # Always null since 2026-12-23: only the removed self-hosted vision model
+    # filled them. Kept so a client that reads the keys does not break.
+    vision_type: str | None = Field(None, description="deprecated, always null")
+    vision_format: str | None = Field(None, description="deprecated, always null")
     poll_after_s: int | None = Field(
         None, description="present only while status=pending"
     )
@@ -978,8 +974,6 @@ def _job_response(row: Any, files: Any = _SYNC_FILES) -> DeepJobResponse:
         key_tier=(None if meta.get("provider") in ("codex-sub", "claude-sub")
                   or meta.get("billing_type") == "subscription" else _served_tier(meta.get("key_tier"))),
         key_label=meta.get("key_label"), request_id=meta.get("request_id"),
-        vision_type=meta.get("vision_type"),
-        vision_format=meta.get("vision_format"),
         tool_calls=meta.get("tool_calls"), finish_reason=meta.get("finish_reason"),
         refusal=meta.get("refusal"), route=meta.get("route") or named_video_route,
         files=live_files(meta.get("files")) if files is _SYNC_FILES else files,

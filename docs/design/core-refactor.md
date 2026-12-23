@@ -21,12 +21,12 @@ be a scattered table:
 | `max_keys` | `llm_service._MAX_KEYS_BY_PROVIDER` |
 | `paid`, `rank` | `chains.PAID_PROVIDERS`, new deterministic pin order |
 | `models` (`ModelSpec`), `defaults`, `rotation` | `DEFAULT_MODEL`, `MODEL_ROTATION`, `register_model`, `_WHISPER_USD_PER_MIN` |
-| `empty_is_failure` | `provider == "local"` special cases |
+| `empty_is_failure` | `provider == "local"` special cases (field removed 2026-12-23) |
 
 The old module-level names are gone (callers use accessor functions / views).
 `ModelSpec` carries `transport` (name of the Protocol implementation), the
 capabilities it serves and a price: litellm-priced (default), an override, or
-explicitly free/local. `chains.py` keeps the capability -> provider *order*
+explicitly free. `chains.py` keeps the capability -> provider *order*
 (policy), the registry keeps provider *facts*.
 
 ## 2. Transports (split of `litellm_adapter.py`)
@@ -34,7 +34,7 @@ explicitly free/local. `chains.py` keeps the capability -> provider *order*
 `providers/transport.py` defines small Protocols (`ChatTransport`,
 `EmbedTransport`, `TranscribeTransport`) and the name -> instance table.
 Implementations: `litellm_client.py` (chat/embed/whisper/chat-transcribe),
-`local_vision.py`, `gemini_asr.py`. Pure helpers moved out:
+`gemini_asr.py`. Pure helpers moved out:
 `cost.py` (pricing), `prompt_cache.py` (anthropic marks, cache-token parsing,
 stable cache-key kwargs). `call_llm`/`embed`/`transcribe` stay as facades that
 dispatch through the registry — no `provider == "local"` anywhere.

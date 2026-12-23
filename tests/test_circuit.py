@@ -72,13 +72,13 @@ def test_empty_entries_expire(monkeypatch):
 
 
 def test_timeout_storm_is_per_scope():
-    """REGRESSION (2026-09-07): `local` fronted two unrelated backends — whisper
-    (llm:audio) and Qwen3-VL (llm:vision) — with one key each. Keyed by
-    provider alone, one timeout on each counted as a 2-key storm and skipped
-    BOTH for two minutes. Buckets are (provider, scope) now."""
+    """REGRESSION (2026-09-07): one provider name can front unrelated backends
+    (audio and vision). Keyed by provider alone, one timeout on each counted as
+    a 2-key storm and skipped BOTH for two minutes. Buckets are (provider,
+    scope) now."""
     circuit.reset()
-    circuit.note_timeout("local", 104, scope="llm:audio")
-    circuit.note_timeout("local", 111, scope="llm:vision")
+    circuit.note_timeout("example", 104, scope="llm:audio")
+    circuit.note_timeout("example", 111, scope="llm:vision")
     assert circuit.providers_in_timeout_storm(2, scope="llm:vision") == frozenset()
     assert circuit.providers_in_timeout_storm(2, scope="llm:audio") == frozenset()
     # A real storm inside ONE scope still trips it, and only for that scope.

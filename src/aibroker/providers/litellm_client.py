@@ -344,9 +344,6 @@ class LiteLLMTransport:
     async def transcribe(self, *, model: str, **kw: Any) -> tuple[str, dict[str, Any]]:
         return await litellm_whisper(model=model, **kw)
 
-    def call_timeout(self, capability: str) -> float | None:
-        return None
-
 
 class LiteLLMChatAudioTransport(LiteLLMTransport):
     """Transcription by a multimodal chat model with the audio inlined."""

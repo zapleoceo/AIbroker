@@ -46,7 +46,7 @@ src/aibroker/
     catalog.py         pin-able models, resolve_pin, GET /v1/models rows
     transport.py       Chat/Embed/Transcribe/Decide/Live/Video/Image Protocols + registered dispatch (VideoTransport, generate_video, ImageTransport, generate_image; stream_speech for a transport that streams speech)
     litellm_client.py  litellm chat/embed/whisper transport
-    local_vision.py / gemini_asr.py / gemini_tts.py (tts_body: the one request body of a phrase) / gemini_voice_reply.py (raw generateContent for a call's reply: reply_via_gemini, reply_body, reply_text, thinking_level, Turn) / gemini_tts_stream.py (streamGenerateContent?alt=sse, PCM parts: stream_via_gemini, audio_parts, stream_meta, error_text: identifiers only, never the provider's message; StopStream: a sink's hang-up) / gemini_live.py / gemini_video.py   raw-HTTP/WebSocket: GeminiVideoTransport, VideoRequest, VideoRejected, generate_via_gemini, interaction_body; GeminiLiveSession (billed_usage) / GeminiLiveTransport, connect_gemini_live; PcmBytes, LiveEvent, ParsedMessage, LiveClosed, WebSocketLike, setup_message, audio_message, text_message, parse_server_message
+    gemini_asr.py / gemini_tts.py (tts_body: the one request body of a phrase) / gemini_voice_reply.py (raw generateContent for a call's reply: reply_via_gemini, reply_body, reply_text, thinking_level, Turn) / gemini_tts_stream.py (streamGenerateContent?alt=sse, PCM parts: stream_via_gemini, audio_parts, stream_meta, error_text: identifiers only, never the provider's message; StopStream: a sink's hang-up) / gemini_live.py / gemini_video.py   raw-HTTP/WebSocket: GeminiVideoTransport, VideoRequest, VideoRejected, generate_via_gemini, interaction_body; GeminiLiveSession (billed_usage) / GeminiLiveTransport, connect_gemini_live; PcmBytes, LiveEvent, ParsedMessage, LiveClosed, WebSocketLike, setup_message, audio_message, text_message, parse_server_message
     gemini_image.py    raw-HTTP image generation: GeminiImageTransport, ImageRequest, ImageRejected, ImageTimedOut, image_body, image_cost, estimate_image_cost, generate_via_gemini
     cost.py            pricing (litellm map + registry overrides, per-minute audio, live cost)
     prompt_cache.py    anthropic marks, cache-token parsing, stable cache-key param
@@ -161,7 +161,7 @@ split.
   Migration 012 adds a DB-side event trigger blocking `DROP TABLE`/`DROP SCHEMA` unless
   the session first runs `SET aibroker.allow_destructive_ddl = 'on'`.
 - **Test isolation** (`tests/_isolation.py`, applied by conftest before any app import):
-  `REDIS_URL`, `TELEGRAM_BOT_TOKEN`, `VISION_LOCAL_URL`, `MONITOR_BACKUP_DIR`
+  `REDIS_URL`, `TELEGRAM_BOT_TOKEN`, `MONITOR_BACKUP_DIR`
   (optional; empty disables the backup age check; the monitor service in `docker-compose.yml` no longer sets it, owner request of 2026-10-25, effective once deployed)
   are forced empty, `OWNER_TELEGRAM_ID` a fake id, `ALERT_STATE_DIR` a fresh temp dir, and
   `Settings` ignores any cwd `.env`. pytest refuses to start if `/.dockerenv` exists or cwd is

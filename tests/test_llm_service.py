@@ -2193,60 +2193,114 @@ async def test_run_chat_retries_same_provider_free_after_a_cap_block(monkeypatch
     assert ("gemini", "free") in picked
 
 
-# ─── vision: paid providers only on the final paid_only retry (2026-09-12) ──
+# ─── vision: free keys, then the paid key of the same provider (2026-12-23); ──
+# ─── paid providers only on the final paid_only retry (2026-09-12) ───────────
 
 
-async def _vision_walk(monkeypatch, *, paid_only: bool) -> list[str]:
+async def _vision_walk(monkeypatch, *, key_for=None, result=None, **kw):
+    """Outcome and (provider, tier) picks of a vision walk over the real chain."""
     from types import SimpleNamespace
 
     import aibroker.services.llm_service as svc
 
-    picked: list[str] = []
+    picked: list[tuple[str, str | None]] = []
 
-    async def fake_pick(provider, scope, **kw):
-        picked.append(provider)
+    async def fake_pick(provider, scope, **kwargs):
+        tier = kwargs.get("require_tier")
+        picked.append((provider, tier))
+        return key_for(provider, tier) if key_for else None
 
+    async def fake_attempt(attempt):
+        return result
+
+    async def seven(provider):
+        return 7
+
+    async def first(pool, key_id, start):
+        return pool[0]
+
+    monkeypatch.setattr(svc, "_rotate_model", first)
     monkeypatch.setattr(svc, "pick_and_reserve", fake_pick)
-    monkeypatch.setattr(svc, "chain_for",
-                        lambda cap: ["local", "gemini", "deepseek", "openai"])
-    await svc.run_chat(
+    monkeypatch.setattr(svc, "run_attempt", fake_attempt)
+    monkeypatch.setattr(svc, "_free_key_count", seven)
+    out = await svc.run_chat(
         project=SimpleNamespace(id=2, name="vera"), capability="vision",
         messages=[{"role": "user", "content": "x"}], model=None, max_tokens=400,
-        temperature=0.1, response_format=None, workflow="media_vision",
-        paid_only=paid_only,
+        temperature=0.1, response_format=None, workflow="media_vision", **kw,
     )
-    return picked
+    return out, picked
 
 
-async def test_vision_regular_walk_never_reaches_a_paid_provider(monkeypatch):
-    assert await _vision_walk(monkeypatch, paid_only=False) == ["local", "gemini"]
+async def test_vision_takes_gemini_free_then_gemini_paid_then_the_other_free_pools(monkeypatch):
+    out, picked = await _vision_walk(monkeypatch)
+    assert out is None
+    assert picked == [("gemini", "free"), ("gemini", "paid"),
+                      ("sambanova", "free"), ("sambanova", "paid"),
+                      ("openrouter", "free"), ("openrouter", "paid")]
 
 
-async def test_vision_final_retry_still_reaches_the_paid_tail(monkeypatch):
-    """paid_only keeps the full chain; the free providers ahead of deepseek
-    are skipped at KEY selection (pick_and_reserve's tier predicate), which
-    this fake pick does not model — so assert reachability, not position."""
-    walk = await _vision_walk(monkeypatch, paid_only=True)
-    assert "deepseek" in walk and "openai" in walk
+async def test_vision_tries_every_free_gemini_key_before_the_paid_one(monkeypatch):
+    from types import SimpleNamespace
+
+    from aibroker.services.attempt import AttemptResult, Flow
+
+    free = iter(range(1, 6))
+
+    def key_for(provider, tier):
+        n = next(free, None) if (provider, tier) == ("gemini", "free") else None
+        return SimpleNamespace(id=n, tier="free", label=f"f{n}") if n else None
+
+    limited = AttemptResult(flow=Flow.NEXT_KEY, error=RuntimeError("429"))
+    _, picked = await _vision_walk(monkeypatch, key_for=key_for, result=limited)
+    assert picked[:7] == [("gemini", "free")] * 6 + [("gemini", "paid")]
+
+
+async def test_vision_with_a_spent_budget_is_retried_later_on_free_keys(monkeypatch):
+    """The cap blocks the paid key, never the job: it returns to the queue (None), and only
+    the final paid_only retry reports the spent budget."""
+    from types import SimpleNamespace
+
+    from aibroker.services.attempt import AttemptResult, Flow
+    from aibroker.services.llm_service import BUDGET_EXHAUSTED
+
+    def key_for(provider, tier):
+        return (SimpleNamespace(id=5, tier="paid", label="paid")
+                if (provider, tier) == ("gemini", "paid") else None)
+
+    capped = AttemptResult(flow=Flow.BUDGET_EXHAUSTED, error=RuntimeError("project cap"))
+    out, picked = await _vision_walk(monkeypatch, key_for=key_for, result=capped)
+    assert out is None and ("openrouter", "free") in picked
+    out, _ = await _vision_walk(monkeypatch, key_for=key_for, result=capped, paid_only=True)
+    assert out is BUDGET_EXHAUSTED
+
+
+async def test_vision_key_tier_free_never_picks_a_paid_key(monkeypatch):
+    _, picked = await _vision_walk(monkeypatch, key_tier="free")
+    assert picked == [("gemini", "free"), ("sambanova", "free"), ("openrouter", "free")]
+
+
+async def test_vision_final_retry_reaches_the_paid_tail(monkeypatch):
+    _, picked = await _vision_walk(monkeypatch, paid_only=True)
+    assert picked == [(p, "paid") for p in
+                      ("gemini", "sambanova", "openrouter", "deepseek", "openai")]
 
 
 # ─── finish-by gate: an attempt must END before stale-reclaim, not just START ─
 
 
-async def test_run_chat_does_not_start_a_local_vision_attempt_it_cannot_finish(monkeypatch):
-    """2026-09-12 (preventive, no incident — 7 days of vision jobs peaked at
-    312s): a local vision call may take 570s (queue wait + model), so the old
-    "may I still START" gate could begin at 17:59 an attempt ending at 27:29,
-    past job_queue's 25-min reclaim, and the job would run twice. The walk must
-    refuse an attempt whose own timeout ends after the finish-by moment."""
+async def test_run_chat_does_not_start_an_attempt_it_cannot_finish(monkeypatch):
+    """2026-09-12 (preventive): with a long call timeout the old "may I still
+    START" gate could begin at 17:59 an attempt ending past job_queue's 25-min
+    reclaim, and the job would run twice. The walk must refuse an attempt whose
+    own timeout ends after the finish-by moment."""
     from types import SimpleNamespace
 
     import aibroker.services.llm_service as svc
 
     picks: list[str] = []
     clock = {"t": 0.0}
-    local_timeout = svc._call_timeout("vision", "local")
-    assert local_timeout > 300          # the premise: a long call, not 60s
+    long_timeout = 570.0
+    monkeypatch.setattr(svc, "_call_timeout", lambda capability: long_timeout)
 
     def fake_now() -> float:
         return clock["t"]
@@ -2256,10 +2310,10 @@ async def test_run_chat_does_not_start_a_local_vision_attempt_it_cannot_finish(m
 
     monkeypatch.setattr(svc, "_now", fake_now)
     monkeypatch.setattr(svc, "pick_and_reserve", fake_pick)
-    monkeypatch.setattr(svc, "chain_for", lambda cap: ["local"])
+    monkeypatch.setattr(svc, "chain_for", lambda cap: ["gemini"])
 
-    # elapsed such that a 60s call would still fit but a local call would not
-    clock["t"] = svc._CHAT_WALL_DEADLINE_S - local_timeout + 1
+    # elapsed such that a 60s call would still fit but the long one would not
+    clock["t"] = svc._CHAT_WALL_DEADLINE_S - long_timeout + 1
     # finish_by is computed at entry, so pin the clock BEFORE calling and let
     # the gate see the same instant: entry at t0 → finish_by = t0 + 18min; we
     # emulate "already 17+ minutes into the walk" by advancing on first pick.

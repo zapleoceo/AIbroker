@@ -20,7 +20,7 @@ JSON_UNRELIABLE_PROVIDERS = providers_with_json("unreliable")
 
 KNOWN_PAID = {"deepseek", "openai", "anthropic"}
 KNOWN_FREE = {"cerebras", "groq", "gemini", "openrouter", "sambanova",
-              "nvidia", "mistral", "cohere", "voyage", "zai", "local", "cloudflare"}
+              "nvidia", "mistral", "cohere", "voyage", "zai", "cloudflare"}
 
 
 @pytest.mark.parametrize("capability", list(CAPABILITY_CHAINS.keys()))
@@ -154,31 +154,16 @@ def test_vision_only_vision_providers():
 
 def test_vision_excludes_anthropic_keeps_openai_fallback():
     """anthropic removed from vision (2026-07-01): it 400'd on Vera's image
-    URLs. openai is the paid fallback when the free tiers are exhausted.
-
-    2026-08-31: gemini is no longer chain[0] — self-hosted `local` leads (see
-    test_vision_leads_with_local). gemini keeps its place as the FIRST CLOUD
-    provider, which is what this regression is really about: the anthropic
-    removal must not have promoted anything else ahead of it."""
+    URLs. openai is the paid fallback when the free tiers are exhausted."""
     chain = chain_for("vision")
     assert "anthropic" not in chain
-    assert chain[chain.index("local") + 1] == "gemini"
     assert "openai" in chain
 
 
-def test_vision_leads_with_local():
-    """2026-08-31: self-hosted Qwen3-VL (services: vision-local) heads the
-    vision chain. Vision was running an 8% success rate — 1762 ok against
-    ~20000 CapBlock/RateLimit errors over 14 days — so the cloud providers are
-    precisely the ones not answering. Local is unmetered; the cloud tail stays
-    for peak-hour overflow and for images passed by remote URL, which the local
-    provider deliberately does not fetch.
-
-    Transcription has no local tier any more (self-hosted whisper was retired);
-    vision still has no free-and-fast cloud alternative."""
-    chain = chain_for("vision")
-    assert chain[0] == "local"
-    assert chain[1:] == ["gemini", "sambanova", "openrouter", "deepseek", "openai"]
+def test_vision_leads_with_gemini_and_has_no_local():
+    """2026-12-23: the self-hosted Qwen3-VL is removed (it held 4+ GB of an 8 GB
+    host and ran at ~1 token/s in swap); the rest of the chain is unchanged."""
+    assert chain_for("vision") == ["gemini", "sambanova", "openrouter", "deepseek", "openai"]
 
 
 def test_vision_free_pools_precede_the_paid_tail():
@@ -497,9 +482,7 @@ def test_usable_scopes_match_chain_and_model_for_key_providers():
 
 
 def test_free_first_walk_strips_paid_tail_for_vision_until_the_final_retry():
-    """Owner: "пусть будет долго, но бесплатно". vision is vera's bulk
-    backfill — a busy local slot or a dry free pool must mean "retry later",
-    never "pay deepseek now". The paid tail is reachable ONLY through the job
+    """The paid providers behind gemini are reachable ONLY through the job
     queue's final paid_only attempt; every other capability is untouched."""
     from aibroker.routing.chains import FREE_WALK_CAPABILITIES, free_first_walk
     chain = chain_for("vision")

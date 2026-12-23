@@ -57,9 +57,8 @@ from aibroker.providers.registry import (
     reads_media,
     refuses_tools,
     rotation_for,
-    spec_or_default,
 )
-from aibroker.providers.transport import call_llm, decide, embed, transcribe, transport_for
+from aibroker.providers.transport import call_llm, decide, embed, transcribe
 from aibroker.routing import (
     CostGuardError,
     affinity,
@@ -71,7 +70,11 @@ from aibroker.routing import (
     pin_chain_for,
     scope_for,
 )
-from aibroker.routing.chains import FREE_THEN_PAID_CAPABILITIES, free_first_walk
+from aibroker.routing.chains import (
+    FREE_THEN_PAID_CAPABILITIES,
+    FREE_WALK_CAPABILITIES,
+    free_first_walk,
+)
 from aibroker.routing.model_cooldown import cooled_models
 from aibroker.routing.queues import SUBSCRIPTION_PROVIDERS, QueueVersion
 from aibroker.routing.selector import has_free_key
@@ -164,15 +167,9 @@ def _attempt_budget(chain: list[str], extra: int = 0) -> int:
     return min(_MAX_ATTEMPTS_ABS, sum(_max_keys(p) for p in chain) + extra)
 
 
-def _call_timeout(capability: str, provider: str | None = None) -> float:
-    """Per-call ceiling: chat:deep gets the long rope; otherwise the provider's
-    transport may ask for its own (self-hosted vision runs minutes on CPU and
-    cannot rack up a bill by being slow); default 60s."""
-    if capability == "chat:deep":
-        return _DEEP_CALL_TIMEOUT_S
-    model = model_for(provider, capability) if provider else None
-    own = transport_for(model).call_timeout(capability) if model else None
-    return own if own is not None else _CALL_TIMEOUT_S
+def _call_timeout(capability: str) -> float:
+    """Per-call ceiling: chat:deep gets the long rope, everything else 60s."""
+    return _DEEP_CALL_TIMEOUT_S if capability == "chat:deep" else _CALL_TIMEOUT_S
 
 
 def _transcribe_call_timeout() -> float:
@@ -208,11 +205,6 @@ class ChatOutcome:
     # The EXACT model that answered when it says more than `model` (the routing
     # name) does — see providers/model_identity.py. None when they are the same.
     model_served: str | None = None
-    # Vision extras: populated only by the self-hosted `local` provider, which
-    # classifies the image on the same pass; `text` keeps its meaning for EVERY
-    # provider so a mid-chain fallback cannot change the response shape.
-    vision_type: str | None = None
-    vision_format: str | None = None
     tool_calls: list[dict[str, Any]] | None = None
     finish_reason: str | None = None
     refusal: str | None = None
@@ -282,18 +274,12 @@ def _chat_gate(
     *, provider: str, key_id: int, response_format: dict[str, Any] | None,
     tools: list[dict[str, Any]] | None, tool_choice: Any,
 ):
-    """The chat quality gate: native-tool contract, untrusted-empty providers, and
-    the deterministic JSON check (an unparseable body is billed but a failure)."""
-    spec = spec_or_default(provider)
+    """The chat quality gate: native-tool contract and the deterministic JSON check
+    (an unparseable body is billed but a failure)."""
 
     def check(text: str, meta: dict[str, Any]) -> Rejection | None:
         if tools and (failure := validate_result(text, meta, tools, tool_choice)):
             return Rejection(failure, Flow.NEXT_PROVIDER, http_status=502)
-        if spec.empty_is_failure and not (text or "").strip():
-            # Never a real answer (a 4B model on CPU produced nothing): escalate to
-            # the next PROVIDER — re-asking a one-key local provider is deterministic.
-            return Rejection("EmptyBody", Flow.NEXT_PROVIDER, http_status=502, bill=False,
-                             log_message=f"{provider} returned an empty body — escalating")
         problem = output_problem(text, response_format) if _wants_json(response_format) else None
         if problem:
             # Empty and malformed are both a (model, prompt) property: the next
@@ -509,7 +495,6 @@ def _chat_outcome(provider: str, key_label: str, res: AttemptResult,
         key_label=key_label, request_id=res.usage_id or 0,
         cache_read_tokens=meta.get("cache_read_tokens", 0),
         cache_write_tokens=meta.get("cache_write_tokens", 0),
-        vision_type=meta.get("vision_type"), vision_format=meta.get("vision_format"),
         tool_calls=meta.get("tool_calls"), finish_reason=meta.get("finish_reason"),
         refusal=meta.get("refusal"),
     )
@@ -588,6 +573,7 @@ async def run_chat(
     # Inline video / PDF: only models that read them inline may be walked (Gemini),
     # every other provider would drop or reject the block.
     media = media_kinds(messages)
+    retry_when_capped = False   # a spent budget leaves the job to a later retry on free keys
     if custom:
         steps = await _queue_steps(queue, tools=tools, media=media,
                                    response_format=response_format, est_tokens=est_tokens,
@@ -618,8 +604,14 @@ async def run_chat(
         if media:
             chain = [p for p in chain if _media_pool(p, capability, None, media)]
         chain = await _size_filtered(chain, est_tokens, capability)
-        steps = (await _every_free_key(_free_then_paid_steps(chain, paid_only=paid_only))
-                 if capability in FREE_THEN_PAID_CAPABILITIES else [_Step(p) for p in chain])
+        if capability in FREE_THEN_PAID_CAPABILITIES:
+            steps = await _every_free_key(_free_then_paid_steps(chain, paid_only=paid_only))
+        elif capability in FREE_WALK_CAPABILITIES:   # the same, provider by provider
+            retry_when_capped = True
+            steps = await _every_free_key(
+                [s for p in chain for s in _free_then_paid_steps([p], paid_only=paid_only)])
+        else:
+            steps = [_Step(p) for p in chain]
     if tools:
         est_tokens += len(json.dumps(tools, ensure_ascii=False)) // 3 + 1
     # Sizes the money hold only; routing and size learning keep est_tokens.
@@ -677,7 +669,7 @@ async def run_chat(
                 log.warning("chat:%s hit per-request attempt cap (%d) — 503",
                             capability, attempt_cap)
                 return None
-            call_timeout = _call_timeout(capability, provider)
+            call_timeout = _call_timeout(capability)
             if step.timeout_s is not None:
                 # Queue step: the call gets what is left of the step (and of the deadline).
                 call_timeout = min(call_timeout, step_finish_by - _now())
@@ -799,6 +791,8 @@ async def run_chat(
                     log.warning("chat:%s — paid tail budget-capped, no free "
                                 "fallback (final retry)", capability)
                     return _exhausted_for(res.error)
+                if retry_when_capped:
+                    break
                 if step.tier is not None:
                     # Pinned walk: the free pass already ran before the paid one.
                     return _exhausted_for(res.error)

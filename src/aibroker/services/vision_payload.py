@@ -2,11 +2,11 @@
 
 Why this exists (2026-09-12): vera's Telegram ingestor labelled an MP4
 animation as `image/jpeg` and the media-worker sent it as a photo. Nothing
-in the pipeline could ever decode it — llama-server 400'd, gemini 400'd, the
+in the pipeline could ever decode it — every provider answered 400 or the
 free tail rate-limited — yet the job walked the whole chain, was re-queued
 eight times with backoff, failed, and vera re-submitted it: the same
-payload was processed 8 times in 24h, each pass burning a local-vision slot
-and cloud quota for a file that will never be an image. Rejecting it at
+payload was processed 8 times in 24h, each pass burning cloud quota for a
+file that will never be an image. Rejecting it at
 submit with a 400 is the only honest answer: vera's own retry policy treats
 a 400 as permanent and stops resubmitting.
 

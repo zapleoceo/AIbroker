@@ -29,7 +29,7 @@ def provider_catalogue() -> list[dict[str, Any]]:
                     "default_tier": spec_or_default(p).required_key_tier or "free",
                     "scopes": usable, "models": models})
     order = ["cerebras", "groq", "gemini", "cohere", "openrouter", "deepseek", "openai",
-             "anthropic", "voyage", "sambanova", "nvidia", "cloudflare", "zai", "local"]
+             "anthropic", "voyage", "sambanova", "nvidia", "cloudflare", "zai"]
     out.sort(key=lambda e: order.index(e["provider"]) if e["provider"] in order else 99)
     return out
 

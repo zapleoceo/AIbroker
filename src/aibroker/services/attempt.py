@@ -208,7 +208,6 @@ class Rejection:
     error_kind: str
     flow: Flow
     http_status: int = 200
-    bill: bool = True                       # carry the call's tokens/cost into the row
     note: Callable[[], None] | None = None  # side effect, e.g. circuit.note_empty_body
     log_message: str = ""
 
@@ -388,16 +387,15 @@ async def _refuse_unpriced(a: Attempt) -> AttemptResult:
 
 
 async def _record_rejection(a: Attempt, rej: Rejection, meta: dict[str, Any]) -> None:
-    billed = rej.bill
     await _shield_booking(record_usage(
         api_key_id=a.key.id, project_id=a.project.id, lease_id=None,
         provider=a.provider, model=a.model, capability=a.capability,
         workflow=a.workflow,
-        tokens_in=meta.get("tokens_in", 0) if billed else 0,
-        tokens_out=meta.get("tokens_out", 0) if billed else 0,
-        cost_usd=meta.get("cost_usd", 0.0) if billed else 0.0,
-        cache_read_tokens=meta.get("cache_read_tokens", 0) if billed else 0,
-        cache_write_tokens=meta.get("cache_write_tokens", 0) if billed else 0,
+        tokens_in=meta.get("tokens_in", 0),
+        tokens_out=meta.get("tokens_out", 0),
+        cost_usd=meta.get("cost_usd", 0.0),
+        cache_read_tokens=meta.get("cache_read_tokens", 0),
+        cache_write_tokens=meta.get("cache_write_tokens", 0),
         latency_ms=meta.get("latency_ms"), status="error",
         error_kind=rej.error_kind, http_status=rej.http_status,
         request_id=current_request_id(),

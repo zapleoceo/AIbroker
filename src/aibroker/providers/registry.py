@@ -21,8 +21,7 @@ from typing import Any, Literal
 from aibroker.providers.adapters import ProviderAdapter
 
 JsonReliability = Literal["reliable", "unreliable", "incapable"]
-Pricing = Literal["litellm", "override", "per_minute", "per_character", "free", "local", "subscription",
-                  "unknown"]
+Pricing = Literal["litellm", "override", "per_minute", "per_character", "free", "subscription", "unknown"]
 AuthStyle = Literal["bearer", "anthropic", "gemini", "gemini_key", "elevenlabs"]
 
 DEFAULT_COOLDOWN_S = 300
@@ -46,8 +45,8 @@ class ModelSpec:
     `pricing` says where its price comes from — every model must be priced or
     explicitly marked: "litellm" (litellm's pricing map knows it), "override"
     (our own per-token list price, registered into litellm when `register`),
-    "per_minute" (audio), "per_character" (speech), "free" (free by construction / no usable meter) or
-    "local" (self-hosted, no bill). "unknown" (a model the owner added without a price) is
+    "per_minute" (audio), "per_character" (speech) or "free" (free by construction / no usable
+    meter). "unknown" (a model the owner added without a price) is
     shown as such and never reaches a paid key.
     """
     id: str                                    # routing id, provider prefix included
@@ -128,7 +127,6 @@ class ProviderSpec:
     paid: bool = False                         # billed per token (paid-tier tail)
     required_key_tier: Literal["paid"] | None = None
     rank: int = 1000                           # deterministic order among providers of one model
-    empty_is_failure: bool = False             # an empty body is never a real answer (local)
     native_tools: bool = False                  # Broker may forward native tool calls
     transport_factories: Mapping[str, str] = field(default_factory=dict)
     defaults: Mapping[str, str] = field(default_factory=dict)       # capability -> model id

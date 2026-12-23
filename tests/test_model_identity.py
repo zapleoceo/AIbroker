@@ -1,7 +1,7 @@
 """providers.model_identity — which model ACTUALLY answered.
 
 Owner request 2026-09-13: the logs page and the client response showed only
-the routing name (`deepseek`, `deepseek/deepseek-flash`, `local/qwen3vl`),
+the routing name (`deepseek`, `deepseek/deepseek-flash`),
 which does not say which model ran.
 """
 from __future__ import annotations
@@ -26,12 +26,10 @@ def test_deepseek_v4_pro_is_deliberately_not_mapped():
     assert served_model("deepseek/deepseek-v4-pro") is None
 
 
-def test_local_model_comes_from_the_file_llama_server_loaded():
-    """`local/qwen3vl` is OUR label and never leaves the broker. llama-server
-    reports the gguf it loaded — the only place the real local model is
-    knowable, and it follows a model swap with no code change."""
+def test_a_reported_model_file_is_reduced_to_its_name():
+    """llama-server behind a compatible endpoint reports the gguf path it loaded."""
     assert served_model(
-        "local/qwen3vl", "/models/qwen3-vl-4b-Q4_K_M.gguf") == "qwen3-vl-4b-Q4_K_M"
+        "example/label", "/models/some-model-Q4_K_M.gguf") == "some-model-Q4_K_M"
 
 
 def test_an_echo_of_the_requested_name_adds_nothing():
