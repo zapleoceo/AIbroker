@@ -13,7 +13,7 @@ one-line rationale per entry; the evidence is here. Entries are grouped by subje
   picture took over 4 minutes. 9 of 22 attempts in 24 h failed and Gemini served the
   rest. Decision: remove it. The chain is now `gemini -> sambanova -> openrouter ->
   deepseek -> openai`: the regular walk takes the free keys of the whole chain in chain
-  order; paid keys are used only on the final retry (or when no live free key is left).
+  order; paid keys are used only on the final retry.
   Every picture goes to a cloud provider, Gemini first. Budget caps are unchanged. See `docs/deploy-ops.md`, "Local vision removed
   (2026-12-23)".
 - **2026-11-16 Vivix foundation disabled.** Added an opt-in asynchronous transport
