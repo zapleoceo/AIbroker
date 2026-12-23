@@ -4,6 +4,7 @@ from __future__ import annotations
 import hashlib
 import secrets
 from datetime import datetime, timedelta
+from types import SimpleNamespace
 
 import httpx
 import pytest
@@ -11,10 +12,20 @@ from sqlalchemy import select
 
 from aibroker.agent import login_sessions as ls
 from aibroker.agent.login_seal import new_key, public_pem, unseal
+from aibroker.agent.model_listing import LISTING_CURRENT_FOR
 from aibroker.config import get_settings
 from aibroker.crypto import decrypt
 from aibroker.db import get_session
-from aibroker.db.models import AgentLoginSessionRow, AgentLoginStatusRow, ApiKeyRow, AuditLogRow
+from aibroker.db.models import (
+    AgentLoginSessionRow,
+    AgentLoginStatusRow,
+    AgentRunEventRow,
+    AgentRunRow,
+    ApiKeyRow,
+    AuditLogRow,
+    DeepJobRow,
+    ProjectRow,
+)
 from aibroker.main import app
 from aibroker.providers import auto_discover
 from aibroker.providers.registry import default_models
@@ -27,6 +38,7 @@ PROVIDERS = "/management/providers"
 KEYS = f"{PROVIDERS}/keys"
 SUBSCRIPTIONS = "/management/subscriptions"
 OWNER_LOGIN = f"{SUBSCRIPTIONS}/codex-sub/owner/login"
+RUNS_PROJECT = 99100
 CREDENTIAL = "fake-provider-credential-do-not-return"
 
 
@@ -89,32 +101,138 @@ async def test_subscription_snapshot_only_returns_current_safe_account_proof(own
     assert all(marker not in response.text for marker in (CREDENTIAL, "candidates", "gpt-6.2-terra"))
 
 
-async def test_account_models_are_compared_with_the_served_catalog(owner, monkeypatch):
+async def _finished_run(run_id, account, at, *, capability="agent:claude", model="claude-sonnet-5-5",
+                        kind="response", outcome="completed", restarted=False):
+    """One finished subscription run whose events name `model` as the one that served it."""
+    observed = ("model.observed", {"model": model, "kind": kind, "source": "test"})
+    events = [("run.started", {}), observed, *([("run.started", {})] if restarted else []), (f"run.{outcome}", {})]
+    async with get_session() as db:
+        db.add(DeepJobRow(id=run_id, project_id=RUNS_PROJECT, capability=capability, status="done", request={}))
+        await db.flush()
+        db.add(AgentRunRow(run_id=run_id, project_id=RUNS_PROJECT, capability=capability, task_id="jobs",
+                           account_id=account, model=model, outcome=outcome, billing_mode="subscription",
+                           last_event_at=at, last_seq=len(events)))
+        await db.flush()
+        db.add_all([AgentRunEventRow(run_id=run_id, seq=seq, ts=at, type=kind_, payload=payload)
+                    for seq, (kind_, payload) in enumerate(events, 1)])
+
+
+@pytest.fixture
+async def listed(owner, monkeypatch):
+    """Two Claude accounts with one list, a catalog with one verified model, and a reader."""
     now = datetime(2026, 12, 23, 13)
     monkeypatch.setattr(management_subscriptions, "_now", lambda: now)
     monkeypatch.setattr(get_settings(), "AGENT_SUBSCRIPTION_MODELS",
                         '{"claude-sub":["claude-sonnet-5-5","claude-opus-5-5","claude-fable-5-1"]}')
     monkeypatch.setattr(get_settings(), "AGENT_SUBSCRIPTION_VERIFIED_MODELS",
                         '{"claude-sub":["claude-sonnet-5-5"]}')
-    listing = {"checked_at": now.isoformat(),
-               "models": ["claude-opus-5-5", "claude-opus-5-6", "claude-sonnet-5-5"]}
     async with get_session() as db:
-        db.add_all([
-            AgentLoginStatusRow(provider="claude-sub", account_id="claude-2", logged_in=True, checked_at=now,
-                                changed_at=now - timedelta(days=1), model_discovery={"listing": listing}),
-            # read before the current sign-in: another account may have been behind it
-            AgentLoginStatusRow(provider="claude-sub", account_id="owner", logged_in=True, checked_at=now,
-                                changed_at=now + timedelta(seconds=1), model_discovery={"listing": listing})])
-    accounts = {(row["provider"], row["account_id"]): row["account_models"]
-                for row in (await owner.get(SUBSCRIPTIONS)).json()["accounts"]}
-    assert accounts["claude-sub", "claude-2"] == {
-        "checked_at": "2026-12-23T13:00:00Z",
-        "models": [{"id": "claude-sub/claude-opus-5-5", "state": "unverified"},
-                   {"id": "claude-sub/claude-opus-5-6", "state": "new"},
-                   {"id": "claude-sub/claude-sonnet-5-5", "state": "ready"}],
+        db.add(ProjectRow(id=RUNS_PROJECT, name="listed-models", project_key_hash="listed-models",
+                          project_key_prefix="listed", allowed_scopes=[], is_active=True, notes=""))
+
+    async def add(account, *, age=timedelta(0), seen=timedelta(0), logged_in=True):
+        listing = {"checked_at": (now - age).isoformat(),
+                   "models": ["claude-opus-5-5", "claude-opus-5-6", "claude-sonnet-5-5"]}
+        async with get_session() as db:
+            await db.merge(AgentLoginStatusRow(
+                provider="claude-sub", account_id=account, logged_in=logged_in, checked_at=now - seen,
+                changed_at=now - timedelta(days=1), model_discovery={"listing": listing}))
+
+    async def read(account, provider="claude-sub"):
+        rows = (await owner.get(SUBSCRIPTIONS)).json()["accounts"]
+        return next(r for r in rows if (r["provider"], r["account_id"]) == (provider, account))
+
+    return SimpleNamespace(now=now, add=add, read=read)
+
+
+def _proofs(account):
+    return {m["id"].partition("/")[2]: m["proven_at"] for m in account["account_models"]["models"]}
+
+
+async def test_a_globally_verified_model_is_proven_only_on_the_account_that_ran_it(listed):
+    await listed.add("owner")
+    await listed.add("claude-2")
+    await _finished_run(99101, "owner", listed.now - timedelta(hours=2))
+    await _finished_run(99102, "owner", listed.now - timedelta(hours=5))
+    assert (await listed.read("owner"))["account_models"] == {
+        "checked_at": "2026-12-23T13:00:00Z", "current": True,
+        "models": [{"id": "claude-sub/claude-opus-5-5", "catalog": "unverified", "proven_at": None},
+                   {"id": "claude-sub/claude-opus-5-6", "catalog": "absent", "proven_at": None},
+                   {"id": "claude-sub/claude-sonnet-5-5", "catalog": "verified",
+                    "proven_at": "2026-12-23T11:00:00Z"}],
         "missing": ["claude-sub/claude-fable-5-1"]}
-    assert accounts["claude-sub", "owner"] is None
-    assert accounts["codex-sub", "owner"] is None
+    other = (await listed.read("claude-2"))["account_models"]
+    assert other["models"][2] == {"id": "claude-sub/claude-sonnet-5-5", "catalog": "verified", "proven_at": None}
+    assert (await listed.read("owner", "codex-sub"))["account_models"] is None
+
+
+@pytest.mark.parametrize("run", [
+    {"outcome": "failed"},
+    {"kind": "thread_config"},                      # configured, not named by an answer
+    {"kind": "session_init"},
+    {"restarted": True},                            # observed before the run moved to this account
+    {"capability": "agent:codex"},                  # same account name, another subscription
+    {"model": "claude-sonnet-5"},                   # another model
+    {"age": timedelta(days=1, minutes=1)},          # before the current sign-in
+])
+async def test_runs_that_do_not_prove_the_account(listed, run):
+    await listed.add("owner")
+    age = run.pop("age", timedelta(hours=1))
+    await _finished_run(99103, "owner", listed.now - age, **run)
+    assert set(_proofs(await listed.read("owner")).values()) == {None}
+
+
+async def test_signing_in_again_ends_the_proof_of_earlier_runs(listed):
+    await listed.add("owner")
+    await _finished_run(99104, "owner", listed.now - timedelta(hours=2), model="claude-sonnet-5-5-20261101")
+    assert _proofs(await listed.read("owner"))["claude-sonnet-5-5"] == "2026-12-23T11:00:00Z"
+    at = listed.now - timedelta(hours=1)
+    async with get_session() as db:
+        db.add(AgentLoginSessionRow(provider="claude-sub", account_id="owner", state=ls.DONE,
+                                    created_at=at, updated_at=at))
+    assert _proofs(await listed.read("owner"))["claude-sonnet-5-5"] is None
+
+
+async def test_the_worker_proof_counts_without_a_run(listed):
+    await listed.add("owner")
+    at = listed.now - timedelta(hours=1)
+    async with get_session() as db:
+        row = await db.get(AgentLoginStatusRow, ("claude-sub", "owner"))
+        row.model_discovery = {
+            "listing": {"checked_at": listed.now.isoformat(), "models": ["claude-haiku-5-5"]},
+            "candidates": ["claude-haiku-5-5"],
+            "proof": {"account": "owner", "billing": "subscription", "kind": "response",
+                      "model": "claude-sub/claude-haiku-5-5", "verified_at": at.isoformat()}}
+    assert _proofs(await listed.read("owner")) == {"claude-haiku-5-5": "2026-12-23T12:00:00Z"}
+
+
+async def test_an_old_list_is_only_the_last_known_one(listed):
+    await listed.add("owner", age=LISTING_CURRENT_FOR)
+    assert (await listed.read("owner"))["account_models"]["current"] is True
+    await listed.add("owner", age=LISTING_CURRENT_FOR + timedelta(seconds=1))
+    shown = (await listed.read("owner"))["account_models"]
+    assert shown["current"] is False and shown["checked_at"] == "2026-12-23T09:59:59Z" and shown["models"]
+
+
+async def test_a_list_is_not_current_while_the_login_is_not_ok(listed):
+    await listed.add("owner", seen=timedelta(minutes=21))
+    stale = await listed.read("owner")
+    assert stale["state"] == "stale" and stale["account_models"]["current"] is False
+    await listed.add("claude-2")
+    await _finished_run(99105, "claude-2", listed.now - timedelta(hours=1), outcome="failed")
+    async with get_session() as db:
+        failed = await db.get(AgentRunEventRow, (99105, 3))
+        failed.payload = {"error_class": "subscription_disabled", "message": ""}
+    broken = await listed.read("claude-2")
+    assert broken["state"] == "broken" and broken["account_models"]["current"] is False
+    await listed.add("claude-2", logged_in=False)
+    out = await listed.read("claude-2")
+    assert out["state"] == "logged_out" and out["account_models"] is None
+
+
+async def test_a_list_read_before_the_current_sign_in_is_dropped(listed):
+    await listed.add("owner", age=timedelta(days=1, seconds=1))
+    assert (await listed.read("owner"))["account_models"] is None
 
 
 async def test_vivix_keeps_paid_credentials_separate_from_generation(owner, probe_calls, monkeypatch):

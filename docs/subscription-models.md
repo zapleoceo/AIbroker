@@ -144,10 +144,47 @@ selection, queues or the model table. No migration is needed. It is not controll
 `AGENT_SUBSCRIPTION_DISCOVERY_ENABLED`, because no generation runs. A list read before the
 current sign-in is dropped.
 
-`GET /management/subscriptions` shows it as `account_models`. Each model is `ready` (verified),
-`unverified` (in the catalog, no passed probe) or `new` (not in the catalog). `missing` lists the
-catalog models this account does not offer. A `new` model is not added automatically: the owner
-adds it with a probe, which is a real subscription call.
+`GET /management/subscriptions` shows it as `account_models` (`AccountModels`). It holds three
+separate facts. Do not merge them.
+
+- **Offered.** The model is in `models`, a list of `ListedModel` entries (`id` is `provider/model`).
+  It comes from the last list the worker read. `missing` lists the catalog models this account
+  does not offer.
+- **Catalog.** `catalog` is `verified`, `unverified` (in the catalog, no passed probe) or `absent`
+  (not in the catalog). This is the Broker-wide status. It says nothing about this account.
+  An `absent` model is not added automatically: the owner adds it with a probe, which is a real
+  subscription call.
+- **Proven.** `proven_at` (UTC, or null) is the last time this very account answered with the model.
+  It is the later of two proofs:
+  - the worker's own proof (`ModelEvidence`), and
+  - the last completed subscription run of this account, read by `account_run_proofs`
+    (`agent/model_runs.py`) within `RUN_PROOF_WINDOW` (7 days, the retention of finished jobs).
+
+A run counts only if all of these are true:
+
+- It completed on subscription billing.
+- Its `model.observed` event has kind `response`, so the vendor's answer named the model.
+- The event comes after the run's last `run.started`. A run may move to another account, so
+  earlier events do not count for the new one.
+- It is not before the current sign-in (`changed_at`, or the last console sign-in session,
+  whichever is later).
+
+`served_as` accepts the exact id or its dated release. For example, `claude-sonnet-5-5-20261101`
+proves `claude-sonnet-5-5`.
+
+Codex reports only the model configured for the thread (`thread_config`), so Codex runs never
+count. Only the worker proof gives a Codex model a date.
+
+`current` is true only when the login state is `ok` and the list is not older than
+`LISTING_CURRENT_FOR` (3 h). The list is read hourly. A failed read is retried at every login
+check, every 5 minutes, so 3 h means two hours of failed reads. Otherwise the list is only the
+last known one, and `missing` is not a present fact either. After a sign-out the field is null,
+because the list is cleared with the login.
+
+Known limit: if the CLI login is changed to another mailbox outside the console, and no sign-out
+is seen, `changed_at` does not move. Earlier runs may then still count for up to 7 days.
+
+Performance: the proof query took about 100 ms on production on 2026-12-23 (67k events, 7k runs).
 
 Being offered is not proof that a run completes. The list depends on the CLI version as well as
 on the login, so a model released after the pinned CLI is missing until the pin moves.

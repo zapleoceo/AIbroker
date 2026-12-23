@@ -10,10 +10,19 @@ from pydantic import BaseModel, ConfigDict, Field, SecretStr
 from aibroker.agent import login_sessions as ls
 from aibroker.agent.account_choices import ACCOUNT_CHOICES
 from aibroker.agent.login_identity import parse_login_url
-from aibroker.agent.login_status import LOGGED_OUT, ModelEvidence, ModelListing, account_logins
+from aibroker.agent.login_status import (
+    LOGGED_OUT,
+    OK,
+    AccountLogin,
+    ModelEvidence,
+    account_logins,
+)
+from aibroker.agent.model_listing import LISTING_CURRENT_FOR
+from aibroker.agent.model_runs import account_run_proofs
 from aibroker.auth import client_ip
 from aibroker.config import get_settings
 from aibroker.db.models import AgentLoginSessionRow
+from aibroker.providers.subscription_families import served_as
 from aibroker.providers.subscriptions import subscription_models, verified_subscription_ids
 from aibroker.routes.management import _require
 from aibroker.routes.management_secret import SecretManagementRoute
@@ -48,13 +57,16 @@ class LoginPanel(BaseModel):
 
 
 class ListedModel(BaseModel):
-    """`ready`: usable; `unverified`: in the catalog without a passed probe; `new`: not in it."""
+    """A model this account's CLI offers. `catalog` is the Broker-wide status; only `proven_at`
+    says that this very account has answered with the model."""
     id: str
-    state: Literal["ready", "unverified", "new"]
+    catalog: Literal["verified", "unverified", "absent"]
+    proven_at: datetime | None
 
 
 class AccountModels(BaseModel):
     checked_at: datetime
+    current: bool               # false: only the last known list, not what is available now
     models: list[ListedModel]
     missing: list[str]          # catalog models this account's CLI does not offer
 
@@ -109,18 +121,31 @@ def _panel(row: AgentLoginSessionRow | None, now: datetime) -> LoginPanel | None
                       expires_at=expires_at, message=message, updated_at=updated_at)
 
 
-def _account_models(provider: str, listing: ModelListing | None) -> AccountModels | None:
-    """What the account offers, compared with the catalog the Broker serves right now."""
+def _account_models(account: AccountLogin, runs: dict[str, datetime],
+                    now: datetime) -> AccountModels | None:
+    """What the account offers, compared with the catalog, and what it has itself answered with."""
+    listing, evidence = account.model_listing, account.model_evidence
     if listing is None:
         return None
+    provider = account.provider
     catalog = {m.id for m in subscription_models() if m.provider == provider}
-    ready = verified_subscription_ids()
-    offered = [f"{provider}/{model}" for model in listing.models]
+    verified = verified_subscription_ids()
+
+    def proven_at(model: str) -> datetime | None:
+        times = [at.replace(tzinfo=UTC) for served, at in runs.items() if served_as(model, served)]
+        if evidence and evidence.model_id == f"{provider}/{model}":
+            times.append(evidence.verified_at)
+        return max(times, default=None)
+
+    offered = {f"{provider}/{model}": model for model in listing.models}
     return AccountModels(
         checked_at=listing.checked_at.replace(tzinfo=UTC),
-        models=[ListedModel(id=mid, state="ready" if mid in ready else
-                            "unverified" if mid in catalog else "new") for mid in offered],
-        missing=sorted(catalog - set(offered)))
+        current=account.state == OK and now - listing.checked_at <= LISTING_CURRENT_FOR,
+        models=[ListedModel(id=mid, proven_at=proven_at(model),
+                            catalog="verified" if mid in verified else
+                            "unverified" if mid in catalog else "absent")
+                for mid, model in offered.items()],
+        missing=sorted(catalog - offered.keys()))
 
 
 def _now() -> datetime:
@@ -139,6 +164,7 @@ async def _existing_session(session_id: int) -> AgentLoginSessionRow:
 async def console_subscriptions() -> Subscriptions:
     now = _now()
     accounts = []
+    proofs = await account_run_proofs(now)
     for account in await account_logins(now):
         row = await ls.latest_session(account.provider, account.account_id)
         accounts.append(SubscriptionAccount(
@@ -147,7 +173,8 @@ async def console_subscriptions() -> Subscriptions:
             reason="Not signed in" if account.state == LOGGED_OUT else account.reason,
             checked_at=account.checked_at.replace(tzinfo=UTC) if account.checked_at else None,
             login=_panel(row, now), model_evidence=account.model_evidence,
-            account_models=_account_models(account.provider, account.model_listing)))
+            account_models=_account_models(
+                account, proofs.get((account.provider, account.account_id), {}), now)))
     return Subscriptions(accounts=accounts)
 
 

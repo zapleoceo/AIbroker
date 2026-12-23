@@ -14,3 +14,8 @@ def subscription_family(model_id: str) -> tuple[str, tuple[int, int]] | None:
     if m := _CLAUDE.fullmatch(model_id):
         return f"family:claude-sub/{m[1]}", (int(m[2]), int(m[3]))
     return None
+
+
+def served_as(requested: str, served: str) -> bool:
+    """The exact model, or its dated release (`claude-x-1-20270101` for `claude-x-1`)."""
+    return served == requested or re.fullmatch(re.escape(requested) + r"-\d{8}", served) is not None

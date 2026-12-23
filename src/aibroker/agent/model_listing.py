@@ -23,6 +23,9 @@ from aibroker.providers.subscriptions import PROVIDERS
 
 log = logging.getLogger(__name__)
 LISTING_REFRESH = timedelta(hours=1)
+# Past an hour every login check (5 min) retries the read. Two more hours of failures are not a
+# missed read: the list then describes the past.
+LISTING_CURRENT_FOR = 3 * LISTING_REFRESH
 LISTING_TIMEOUT_S = 40.0
 _CLAUDE_ID = re.compile(r"claude-[a-z0-9]+(?:-[a-z0-9]+)*")
 
