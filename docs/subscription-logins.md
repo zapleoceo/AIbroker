@@ -287,7 +287,8 @@ changed login clears it (`record_status`). The capacity answer uses it; see Capa
 sometimes give the quota back before the reset the CLI named. `current_readings` loads the
 measurements, and `Readings.disprove` drops a limit message when a later measurement shows the same
 account window (`limit_window`) below `RECOVERED_BELOW_PERCENT` (95). A limit of one model, a message
-that names no window (Codex) and an account-down failure keep their pause.
+that names no window (Codex) and an account-down failure keep their pause. So does a measurement that
+cannot be read or is dated in the future (`CLOCK_SLACK`).
 
 Both wire shapes come from the protocol types of the pinned CLI versions (codex 0.171, agent SDK
 0.3.322). They have NOT been verified against a real login yet.

@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any, Literal
 
 from sqlalchemy import select
@@ -20,11 +20,13 @@ from aibroker.db.models import AgentLoginStatusRow
 Window = Literal["5h", "week"]
 # Above this the pause stays: the account would run into the limit again within a few runs.
 RECOVERED_BELOW_PERCENT = 95.0
+# Worker and API share one host clock; a measurement from further ahead is broken data, not proof.
+CLOCK_SLACK = timedelta(minutes=1)
 
 # Claude Code's wording for the two account-wide windows. A limit of one model ("hit your opus
 # limit", "Opus weekly limit reached") is not an account window, so it names none.
 _WINDOW = re.compile(r"\bhit your (weekly|session|5-hour) limit\b(?!\s+for\b)|"
-                     r"(?:^|[.:]\s*)(weekly|5-hour) limit reached\b", re.I)
+                     r"(?:^|[.:]\s*)(weekly|5-hour) limit reached\b(?!\s+for\b)", re.I)
 
 
 def limit_window(wording: str) -> Window | None:
@@ -45,14 +47,25 @@ class Readings:
         """Was the limit in this message lifted? Only a later measurement of the same window says so."""
         reading = self.by_account.get(account)
         window = limit_window(wording or "")
-        if reading is None or window is None or reading.measured_at <= reported_at:
+        if (reading is None or window is None
+                or not reported_at < reading.measured_at <= self.now + CLOCK_SLACK):
             return False
         return any(_below_limit(measured, window, self.now) for measured in reading.windows)
 
 
-def _below_limit(measured: dict[str, Any], window: Window, now: datetime) -> bool:
-    return (measured["window"] == window and measured["percent_used"] < RECOVERED_BELOW_PERCENT
-            and datetime.fromisoformat(measured["resets_at"]) > now.replace(tzinfo=UTC))
+def _below_limit(measured: Any, window: Window, now: datetime) -> bool:
+    """False for a stored value that cannot be read: broken data must not end a pause."""
+    if not isinstance(measured, dict) or measured.get("window") != window:
+        return False
+    percent = measured.get("percent_used")
+    if (isinstance(percent, bool) or not isinstance(percent, int | float)
+            or not 0 <= percent < RECOVERED_BELOW_PERCENT):
+        return False
+    try:
+        resets_at = datetime.fromisoformat(measured["resets_at"])
+    except (KeyError, TypeError, ValueError):
+        return False
+    return resets_at.tzinfo is not None and resets_at > now.replace(tzinfo=UTC)
 
 
 async def current_readings(s: Any, accounts: list[str], capability: str, now: datetime) -> Readings:
@@ -61,6 +74,12 @@ async def current_readings(s: Any, accounts: list[str], capability: str, now: da
         AgentLoginStatusRow.provider == CAPABILITY_PROVIDER.get(capability),
         AgentLoginStatusRow.account_id.in_(accounts),
         AgentLoginStatusRow.logged_in.is_(True)))).all()
-    found = {row.account_id: reading for row in rows
-             if (reading := current_reading(row, now)) is not None}
+    found: dict[str, QuotaReading] = {}
+    for row in rows:
+        try:
+            reading = current_reading(row, now)
+        except TypeError:      # a stored time with a zone cannot be compared: no proof
+            continue
+        if reading is not None:
+            found[row.account_id] = reading
     return Readings(found, now)

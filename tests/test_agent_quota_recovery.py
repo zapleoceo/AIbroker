@@ -113,3 +113,29 @@ async def test_another_accounts_measurement_does_not_count():
                 "measured_at": NOW.isoformat(),
                 "windows": [{"window": "week", "percent_used": 1.0, "resets_at": _iso(RESET)}]}))
     assert await _paused()
+
+
+_GOOD = {"window": "week", "percent_used": 39.0, "resets_at": _iso(RESET)}
+
+
+@pytest.mark.parametrize("stored", [
+    {"measured_at": (NOW + timedelta(hours=1)).isoformat(), "windows": [_GOOD]},   # from the future
+    {"measured_at": _iso(NOW), "windows": [_GOOD]},                                # not naive UTC
+    {"measured_at": "yesterday", "windows": [_GOOD]},
+    {"measured_at": NOW.isoformat(), "windows": "week"},
+    {"measured_at": NOW.isoformat(), "windows": [None]},
+    {"measured_at": NOW.isoformat(), "windows": [{"window": "week"}]},
+    {"measured_at": NOW.isoformat(), "windows": [_GOOD | {"percent_used": None}]},
+    {"measured_at": NOW.isoformat(), "windows": [_GOOD | {"percent_used": "39"}]},
+    {"measured_at": NOW.isoformat(), "windows": [_GOOD | {"percent_used": -1}]},
+    {"measured_at": NOW.isoformat(), "windows": [_GOOD | {"resets_at": "soon"}]},
+    {"measured_at": NOW.isoformat(), "windows": [_GOOD | {"resets_at": RESET.isoformat()}]},
+    {"measured_at": NOW.isoformat(), "windows": [_GOOD | {"resets_at": _iso(NOW - timedelta(hours=1))}]},
+])
+async def test_broken_measurements_keep_the_pause_and_raise_nothing(stored):
+    await _event(_failed(WEEKLY))
+    async with get_session() as s:
+        s.add(AgentLoginStatusRow(provider="claude-sub", account_id="owner", logged_in=True,
+                                  checked_at=NOW, changed_at=NOW - timedelta(days=30),
+                                  quota_reading=stored))
+    assert await _paused()

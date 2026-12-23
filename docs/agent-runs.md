@@ -1598,7 +1598,7 @@ base in the run note). `agent/run_workspace.py`: `RunWorkspace`,
 `ExecutorAccount`, `QuotaWindow`, `executor_account`, `executor_account_id`, `public_plan`,
 `spent_windows`, `measured_windows`, `newest_windows`, `QuotaUnknown`. `agent/quota_reading.py`:
 `QuotaReading`, `QUOTA_REFRESH`, `QUOTA_STALE_AFTER`, `stored_reading`, `current_reading`, `refresh_quota`.
-`agent/quota_recovery.py`: `limit_window`, `Readings`, `current_readings`, `RECOVERED_BELOW_PERCENT`.
+`agent/quota_recovery.py`: `limit_window`, `Readings`, `current_readings`, `RECOVERED_BELOW_PERCENT`, `CLOCK_SLACK`.
 `agent/quota_probe.py`: `QUOTA_TIMEOUT_S`, `probe_quota`, `parse_codex_limits`, `parse_claude_usage`.
 `agent/accounts.py`: `ConfirmedLimit`, `confirmed_limits` (read by `reported_pause` too),
 `ADOPTED_CLI`. `agent/runs.py`:
