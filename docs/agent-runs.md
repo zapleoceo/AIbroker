@@ -687,13 +687,28 @@ description, are not returned as outputs, and are dropped from the stored reques
 The worker runs in its own container, `agent-worker` (`infra/agent-worker/Dockerfile`, compose
 profile `agent`, so a normal `docker compose up -d` does NOT start it). It is built on the
 broker image plus Node 22 and the official CLI pinned to an exact version
-(`@anthropic-ai/claude-code@2.1.322` since 2026-11-12, was 2.1.296; must be >= 2.1.277). Entry point:
+(`@anthropic-ai/claude-code@2.1.354` since 2026-12-23, was 2.1.322; must be >= 2.1.277). Entry point:
 `python -m aibroker.agent.run_worker` (`run_worker`: only the agent lane, no HTTP, no LLM
 dispatcher). No docker.sock, no privileged, no host network, no home mounts, `cap_drop: ALL`,
 `no-new-privileges`; CLI login state is the named volume `agent_claude_auth`
 (`/home/app/claude-state`). Resource limits (cpus 1, mem 1g, pids 256) are declared in compose
-and marked **needs owner OK**. Smoke (no login): `claude --version` -> `2.1.322 (Claude Code)`;
+and marked **needs owner OK**. Smoke (no login): `claude --version` -> `2.1.354 (Claude Code)`;
 `claude auth status` -> `loggedIn: false`.
+
+**Pin 2.1.354** (not yet checked on the real CLI):
+
+- It adds Opus 5.6 and Sonnet 5.6 to the CLI's model list. Whether each subscription offers
+  them is not proven yet.
+- The aliases `opus` and `sonnet` and the CLI default now mean the 5.6 models; `haiku` is still
+  Haiku 5.5. Every run passes the `--model=` its caller chose, and all model ids in the
+  repository defaults are exact, so they do not move. A bare alias in a server setting would.
+  In the code only the Haiku discovery check (`model_discovery.py`) uses an alias, `haiku`.
+- Since 2.1.341 `claude -p --resume` stops when the session was started on another account.
+  The broker does not pass `--allow-account-switch`, so a run that waited for quota across a
+  sign-in to a different mailbox fails instead of continuing.
+- Rollback: set `ARG CLAUDE_CODE_VERSION` in `infra/agent-worker/Dockerfile` back to `2.1.322`
+  (revert the PR) and deploy. The deploy rebuilds the shared worker image and recreates all
+  running agent workers together.
 
 ### Owner checklist (all on the server, in the compose project directory)
 
@@ -957,10 +972,11 @@ What is guaranteed, and what is not.
   every value is joined (`--allowedTools=`, `--model=`, `--resume=`). Besides the scoped
   permissions the argv passes `--tools=<names>` (`tool_names`: the built-in tool set is cut to the requested
   names; none requested = `--tools ""`) and `--strict-mcp-config` without any `--mcp-config`
-  (no MCP servers); both flags exist in the pinned 2.1.322 (`claude --help`, re-checked 2026-11-12 with `-p`,
-  `--output-format`, `--verbose`, `--model`, `--resume`, `--allowedTools`, `--permission-mode`,
+  (no MCP servers); both flags were checked in 2.1.322 (`claude --help`, re-checked 2026-11-12 with
+  `-p`, `--output-format`, `--verbose`, `--model`, `--resume`, `--allowedTools`, `--permission-mode`,
   `--settings`, `--setting-sources`; `--max-turns` is hidden from help in both 2.1.296 and
-  2.1.322, still accepted, and not passed by the broker). Runs with
+  2.1.322, still accepted, and not passed by the broker). The `claude --help` of 2.1.354 has not
+  been re-checked; its release notes name no removal of these flags. Runs with
   attachments get exactly one extra permission, the scoped `Read(inputs/**)`.
 - **Environment: allow-list built from scratch.** `cli_env` creates the CLI's environment from
   `PATH, HOME, CLAUDE_CONFIG_DIR, DISABLE_AUTOUPDATER, LANG, TMPDIR` only (never a copy of the

@@ -179,6 +179,7 @@ def test_claude_parser_maps_a_full_conversation():
     p = ClaudeParser("/w/run-1")
     out = _feed(p, [
         {"type": "system", "subtype": "init", "session_id": "C-1", "apiKeySource": "none"},
+        {"type": "keep_alive"},                              # Claude Code 2.1.333+, not an event
         {"type": "assistant", "message": {"content": [
             {"type": "text", "text": "writing"},
             {"type": "tool_use", "id": "u1", "name": "Write",

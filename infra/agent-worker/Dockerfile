@@ -10,7 +10,7 @@ FROM node:22-slim AS node
 
 FROM ${BASE_IMAGE}
 USER root
-ARG CLAUDE_CODE_VERSION=2.1.322
+ARG CLAUDE_CODE_VERSION=2.1.354
 ARG CODEX_VERSION=0.171.0
 # git + ssh: the agent-executor profile clones the project repo and pushes the run branch
 # with a per-repo deploy key (docs/agent-runs.md#profile-agent-executor).

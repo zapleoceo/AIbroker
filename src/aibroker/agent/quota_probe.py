@@ -2,7 +2,7 @@
 
 Codex: `account/rateLimits/read` over `codex app-server`. Claude: the `get_usage` control request
 of a `claude -p` stream-json session that never gets a prompt. Both shapes are taken from the
-pinned versions' own protocol types (codex 0.171, agent SDK 0.3.322), UNVERIFIED on a real login.
+pinned versions' own protocol types (codex 0.171, agent SDK 0.3.354), UNVERIFIED on a real login.
 """
 from __future__ import annotations
 
