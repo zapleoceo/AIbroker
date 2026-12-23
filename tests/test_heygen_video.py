@@ -2,17 +2,23 @@
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import httpx
 import pytest
+from fastapi.testclient import TestClient
 
+from aibroker.db import get_session
+from aibroker.db.models import DeepJobRow
+from aibroker.main import app
 from aibroker.providers import heygen_video as hg
-from aibroker.providers.gemini_video import VideoRequest
+from aibroker.providers.gemini_video import VideoRejected, VideoRequest
 from aibroker.providers.provider_specs.heygen import HEYGEN_MODEL
 from aibroker.services.media_dispatch import MediaUnknown
 from aibroker.services.video_service import video_job_payload, video_request_from_job
+from tests.test_routes_proxy import _make_project
 
 MP4 = b"\x00\x00\x00\x18ftypmp42"
 REQ = VideoRequest('Speak: "Hello". Quiet room tone.', 5, "9:16", "768p",
@@ -84,6 +90,86 @@ def test_provider_survives_job_serialization_without_invalidating_older_jobs():
     assert video_request_from_job(video_job_payload(REQ)) == REQ
     old = VideoRequest("hello", 5, "9:16", "720p")
     assert "provider" not in video_job_payload(old)
+
+
+@pytest.mark.parametrize("end", [False, True])
+async def test_first_frame_uses_image_to_video(monkeypatch, end):
+    request = replace(REQ, duration_s=15, image_role="first_frame", end_on_image=end)
+    sent = []
+
+    def wire(req):
+        if req.method == "POST":
+            sent.append(json.loads(req.content))
+            return httpx.Response(202, json={"data": {"video_id": "clip-1", "status": "pending"}})
+        if req.url.host == "api.heygen.com":
+            return httpx.Response(200, json={"data": {
+                "video_id": "clip-1", "status": "completed", "duration": 15,
+                "video_url": "https://resource2.heygen.ai/v.mp4"}})
+        return httpx.Response(200, content=MP4)
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(wire))
+    monkeypatch.setattr(hg.httpx, "AsyncClient", lambda **_kw: client)
+    monkeypatch.setattr(hg, "_POLL_S", 0)
+    _, meta = await hg.HeyGenVideoTransport().generate_video(
+        model=HEYGEN_MODEL, request=request, api_key="synthetic", dispatch=_submit_dispatch())
+    image = {"type": "base64", "data": "aW1hZ2U=", "media_type": "image/jpeg"}
+    assert sent == [{
+        "model": "heygen-video-1", "mode": "image_to_video", "prompt": REQ.prompt, "duration": 15,
+        "resolution": "768p", "prompt_enhancement": "disabled", "image": image,
+        **({"end_image": image} if end else {})}]
+    assert meta["cost_usd"] == pytest.approx(0.525)
+
+
+@pytest.mark.parametrize("change", [{"image": None}, {"image_role": "reference", "end_on_image": True}])
+def test_a_frame_without_its_image_is_never_sent(change):
+    with pytest.raises(VideoRejected, match="needs an image"):
+        hg._body(replace(REQ, **{"image_role": "first_frame", **change}))
+
+
+@pytest.mark.parametrize(("resolution", "plain", "reference"), [("480p", 0.02, 0.025),
+                                                                ("768p", 0.035, 0.05)])
+def test_the_reserve_is_never_below_the_published_price(resolution, plain, reference):
+    """https://help.heygen.com/en/articles/17272995, checked 2026-12-23."""
+    base = replace(REQ, resolution=resolution)
+    for request, price in ((replace(base, image=None), plain), (base, reference),
+                           (replace(base, image_role="first_frame"), plain),
+                           (replace(base, image_role="first_frame", end_on_image=True), plain)):
+        assert hg.estimate_heygen_cost(request) >= price * base.duration_s
+
+
+def test_frame_fields_are_stored_only_when_set():
+    framed = replace(REQ, image_role="first_frame", end_on_image=True)
+    payload = video_job_payload(framed)
+    assert (payload["image_role"], payload["end_on_image"]) == ("first_frame", True)
+    assert video_request_from_job(payload) == framed
+    assert not {"image_role", "end_on_image"} & video_job_payload(REQ).keys()
+
+
+async def test_http_first_frame_admission_and_idempotency():
+    key, _ = await _make_project(["llm:video", "llm:video:heygen"])
+    client = TestClient(app)
+    body = {"provider": "heygen", "prompt": "She turns.", "duration_s": 15,
+            "image_base64": "aW1hZ2U=", "image_role": "first_frame", "end_on_image": True}
+
+    def post(changes=None, idem="frame-1"):
+        return client.post("/v1/video/jobs", json={**body, **(changes or {})},
+                           headers={"X-Project-Key": key, "Idempotency-Key": idem})
+
+    for changes, words in (({"provider": "gemini"}, "provider=heygen"),
+                           ({"image_base64": None}, "image_base64"),
+                           ({"image_role": "reference"}, "image_role=first_frame")):
+        refused = post(changes, "frame-bad")
+        assert refused.status_code == 422 and words in refused.json()["detail"], refused.text
+    assert post({"image_role": "last_frame"}).status_code == 422
+    first = post()
+    assert first.status_code == 202, first.text
+    job_id = first.json()["job_id"]
+    assert post().json()["job_id"] == job_id
+    assert post({"end_on_image": False}).status_code == 409
+    assert post({"image_role": "reference", "end_on_image": False}).status_code == 409
+    async with get_session() as s:
+        stored = (await s.get(DeepJobRow, job_id)).request["video"]
+    assert (stored["image_role"], stored["end_on_image"]) == ("first_frame", True)
 
 
 def _submit_dispatch():

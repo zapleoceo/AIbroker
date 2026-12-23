@@ -22,13 +22,17 @@ _CDN_SUFFIXES = (".heygen.ai", ".heygen.com")
 _MAX_VIDEO_BYTES = 32 * 1024 * 1024
 _TIMEOUT_S = 300
 _POLL_S = 4
-# Standard rate after launch promo; image reference mode is priced at 2x.
-# https://help.heygen.com/en/articles/17272995
-_RATE = {"480p": 0.02, "768p": 0.03}
+# USD per output second, never below HeyGen's published price (checked 2026-12-23).
+# https://help.heygen.com/en/articles/17272995 lists text and image-to-video at 0.02 (480p) and
+# 0.035 (768p), reference-to-video at 0.025 and 0.05. HeyGen's blog still says 0.06 for
+# reference mode, so the higher reference rates stay.
+_RATE = {"480p": 0.02, "768p": 0.035}
+_REFERENCE_RATE = {"480p": 0.04, "768p": 0.06}
 
 
 def estimate_heygen_cost(request: VideoRequest) -> float:
-    return _RATE[request.resolution] * request.duration_s * (2 if request.image else 1)
+    reference = request.image and request.image_role != "first_frame"
+    return (_REFERENCE_RATE if reference else _RATE)[request.resolution] * request.duration_s
 
 
 def _body(request: VideoRequest) -> dict[str, Any]:
@@ -39,13 +43,24 @@ def _body(request: VideoRequest) -> dict[str, Any]:
         "duration": request.duration_s, "resolution": request.resolution,
         "aspect_ratio": request.aspect_ratio, "prompt_enhancement": "disabled",
     }
+    first_frame = request.image_role == "first_frame"
+    if (first_frame and not request.image) or (request.end_on_image and not first_frame):
+        raise VideoRejected("HeyGen first/last frame needs an image used as the first frame")
     if request.image:
-        data["mode"] = "reference_to_video"
-        data["prompt"] = "The person in <Picture 1> is the subject. " + request.prompt
-        data["reference_images"] = [{
+        image = {
             "type": "base64", "data": base64.b64encode(request.image).decode("ascii"),
             "media_type": request.image_mime or "image/jpeg",
-        }]
+        }
+        if first_frame:
+            data["mode"] = "image_to_video"
+            del data["aspect_ratio"]      # the output follows the image
+            data["image"] = image
+            if request.end_on_image:
+                data["end_image"] = image
+        else:
+            data["mode"] = "reference_to_video"
+            data["prompt"] = "The person in <Picture 1> is the subject. " + request.prompt
+            data["reference_images"] = [image]
     return data
 
 

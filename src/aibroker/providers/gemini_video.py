@@ -69,6 +69,8 @@ class VideoRequest:
     image_mime: str | None = None
     provider: str = "gemini"
     timeout_s: float | None = None
+    image_role: str = "reference"    # HeyGen only: "first_frame" opens the clip on the image itself
+    end_on_image: bool = False       # with "first_frame": the same image also guides the last frame
 
 
 def video_cost(model: str, tokens_in: int, tokens_out: int) -> float:
