@@ -500,7 +500,7 @@ async def _execute(role: _Role, rid: int, case: dict, tmp_path: Path, **cfg) -> 
     await _claim(role, rid, case)
     async with role.worker():
         await project_access.refresh_access()
-        config = replace(_cfg(tmp_path), codex_paid_continuation_verified_off=True, **cfg)
+        config = replace(_cfg(tmp_path), **({"codex_paid_continuation_verified_off": True} | cfg))
         return await execute_run(rid, config), cli.started is not None
 
 
@@ -623,10 +623,12 @@ async def test_the_scope_function_answers_only_for_a_running_run(role, queues):
 
     assert await role.rows("SELECT allowed_scopes FROM projects") == [(None,)]
     for sql in ("SELECT allowed_scopes FROM public.projects",
-                "UPDATE projects SET allowed_scopes = '[]'",
                 "UPDATE public.projects SET allowed_scopes = '[]'",
                 f"DROP FUNCTION {SCOPE_FUNCTION}"):
         await role.refused(sql)
+    async with role.engine.connect() as conn:               # a computed column of the view
+        with pytest.raises(DBAPIError, match="cannot update column"):
+            await conn.execute(text("UPDATE projects SET allowed_scopes = '[]'"))
     gate = re.search(r'function\).*?\n\s+SQL="(.+)" ;;', (ROOT / "infra" / "aibroker-deploy.sh").read_text(
         encoding="utf-8")).group(1)                         # what the deploy asks before it starts workers
     gate = gate.replace("${name%%.*}", "public").replace("${name#*.}", "agent_run_has_scopes").replace(
