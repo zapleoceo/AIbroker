@@ -552,7 +552,7 @@ async def run_chat(
     `should_stop` is polled before every attempt (the job queue's cancel flag); True -> `CANCELLED`.
     `key_tier` (routing/key_tier.py): "paid" walks paid keys only from the first attempt
     (same shape as `paid_only`), "free" walks free-tier keys only and never escalates.
-    `no_paid` is the strict form of "free": it also skips paid providers and every model that
+    `no_paid` is the strict form of "free": it also skips trial keys, paid providers and every model that
     debits a balance on a free key (`bills_on_free_key`).
     `queue` (routing/queues.py): a route queue's version. A built-in (legacy) version changes
     nothing — the capability walk runs as before. Any other version walks ITS steps in order,
@@ -712,8 +712,10 @@ async def run_chat(
                                           models=pool or None,
                                           **({"only_key_id": step.key_id}
                                              if step.key_id else {}))
-            if key is not None and step.free_only and key.tier != "free":
-                key = None   # free-first is policy: a warm paid cache is not worth a bill
+            if key is not None and (step.free_only or no_paid) and key.tier != "free":
+                # free-first is policy: a warm paid cache is not worth a bill;
+                # no_paid: a trial key may still be booked with a cost
+                key = None
             if key is None:
                 if trace is not None and not tried:
                     trace.append({"provider": provider, "model": step.model, "ms": 0,

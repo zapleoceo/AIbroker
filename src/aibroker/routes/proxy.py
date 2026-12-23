@@ -212,7 +212,7 @@ class ChatRequest(BaseModel):
     # subscription models.
     key_tier: KeyTier = "auto"
     # Nothing billed may answer (docs/api.md "Key tier"): subscription steps of the lane or queue
-    # run as usual, everything after them only on free or trial keys. Not with a subscription pin.
+    # run as usual, everything after them only on keys of tier `free`. Not with a subscription pin.
     no_paid: bool = False
     # Client correlation (docs/api.md): stored on the job, echoed on submit and every poll, never
     # part of the payload hash. `trace_id` may also arrive as the X-Trace-Id header (body wins).

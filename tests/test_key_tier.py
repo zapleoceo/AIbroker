@@ -252,3 +252,20 @@ async def test_submit_refuses_no_paid_with_a_paid_tier_or_a_subscription_pin():
     pinned = client.post("/v1/jobs?capability=chat:smart", headers=headers,
                          json={**body, "model": "claude-sub/claude-sonnet-5-5"})
     assert pinned.status_code == 400 and "no_paid" in pinned.text
+
+
+async def test_no_paid_never_calls_a_trial_key(monkeypatch):
+    svc, _ = _walk_env(monkeypatch, ["nvidia"])
+    calls: list[object] = []
+
+    async def trial_key(provider, scope, **kw):
+        return SimpleNamespace(id=5, tier="trial", label="t")
+
+    async def fake_attempt(attempt):
+        calls.append(attempt)
+        raise AssertionError("a no_paid job reached a trial key")
+
+    monkeypatch.setattr(svc, "pick_and_reserve", trial_key)
+    monkeypatch.setattr(svc, "run_attempt", fake_attempt)
+    assert await _walk(svc, no_paid=True) is None
+    assert calls == []
