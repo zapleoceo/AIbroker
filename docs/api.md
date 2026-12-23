@@ -1754,6 +1754,16 @@ field, default `"auto"`.
 
 Subscription models (`claude-sub/...`, `codex-sub/...`) run on their own accounts and ignore the field.
 
+**`no_paid`** (JSON body of `POST /v1/jobs`, default `false`) promises that nothing billed answers the job:
+
+- Subscription steps of the lane or route queue run as usual. An explicit `key_tier` skips them, so `key_tier: "free"` is not a replacement.
+- After them only keys of tier `free` serve the job, on the final retry too. A `trial` key is not used: its calls may be booked with a cost. Paid providers and models that debit a balance on a free key (`bills_on_free_key`, OpenRouter) are skipped; a queue step skipped this way is `skipped:tier` in `route.steps`.
+- The flag is stored in the request, so it still holds when a failed subscription returns the job to the API walk. It is part of the payload hash only when `true`.
+- With no free key able to answer, the job ends with an error.
+- With `key_tier: "paid"` it is `422`. With a pinned subscription model it is `400` (`unsupported_for_subscription_model: no_paid`).
+
+`GET /v1/queues/{name}/readiness?no_paid=true` returns `"no_paid": true`. A Broker without this rule ignores the unknown field, so check the readiness reply before relying on it.
+
 **Speech, image, video and live** run on paid keys only. `auto` and `paid` are accepted and change nothing. `free` is rejected with `422`.
 
 **Errors**
