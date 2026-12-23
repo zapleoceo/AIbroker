@@ -346,7 +346,7 @@ def test_anything_but_a_full_commit_id_is_refused_before_any_work(tmp_path, comm
 SCHEMA_FILE = "infra/sql/required-schema.txt"
 COLUMN = "worker_deaths executor_project_key model_discovery_at model_discovery quota_reading"  # all of them
 INDEX = "ux_agent_runs_executor_project"
-FUNCTION = "public.agent_run_may_start(bigint)"
+FUNCTION = "public.agent_run_may_start(bigint,text)"
 TABLES = "public.deep_jobs public.agent_runs public.agent_login_status"
 
 

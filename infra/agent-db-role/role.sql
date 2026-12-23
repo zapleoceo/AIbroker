@@ -64,9 +64,9 @@ $models$;
 -- Yes/no scope check of the run being executed (migration 044 creates it and grants the same).
 DO $scopes$
 BEGIN
-  IF to_regprocedure('public.agent_run_may_start(bigint)') IS NOT NULL THEN
-    REVOKE ALL ON FUNCTION public.agent_run_may_start(bigint) FROM PUBLIC;
-    GRANT EXECUTE ON FUNCTION public.agent_run_may_start(bigint) TO aibroker_agent;
+  IF to_regprocedure('public.agent_run_may_start(bigint,text)') IS NOT NULL THEN
+    REVOKE ALL ON FUNCTION public.agent_run_may_start(bigint, text) FROM PUBLIC;
+    GRANT EXECUTE ON FUNCTION public.agent_run_may_start(bigint, text) TO aibroker_agent;
   END IF;
 END
 $scopes$;

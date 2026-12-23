@@ -15,4 +15,4 @@ unique_index agent_runs.ux_agent_runs_executor_project 036_agent_runs_executor_p
 column agent_login_status.model_discovery_at 041_subscription_discovery.sql
 column agent_login_status.model_discovery 041_subscription_discovery.sql
 column agent_login_status.quota_reading 043_subscription_quota.sql
-function public.agent_run_may_start(bigint) 044_agent_run_may_start.sql
+function public.agent_run_may_start(bigint,text) 044_agent_run_may_start.sql

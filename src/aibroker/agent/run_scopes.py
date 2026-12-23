@@ -2,7 +2,8 @@
 
 The workers' database role sees projects.allowed_scopes as NULL (infra/agent-db-role/role.sql). It asks the
 database function `agent_run_may_start` (migration 044) instead: yes or no, for one running run.
-The function reads the queue from the run itself and holds the same scope sets as QUEUE_SCOPES."""
+The function holds the same scope sets as QUEUE_SCOPES. It also refuses when the queue stored with the run is not
+`queue`, the one of the request this worker is about to start."""
 from __future__ import annotations
 
 import asyncio
@@ -26,8 +27,8 @@ async def run_has_queue_scopes(run_id: int, project: ProjectRow, queue: str) -> 
     try:
         async with asyncio.timeout(CHECK_TIMEOUT_S), get_session() as s:
             answer = (await s.execute(
-                text("SELECT public.agent_run_may_start(CAST(:run_id AS bigint))"),
-                {"run_id": run_id})).scalar_one()
+                text("SELECT public.agent_run_may_start(CAST(:run_id AS bigint), CAST(:queue AS text))"),
+                {"run_id": run_id, "queue": queue})).scalar_one()
     except Exception:  # noqa: BLE001 - no answer is a refusal, never a pass
         log.exception("scope check of run %s (%s) gave no answer", run_id, queue)
         return None

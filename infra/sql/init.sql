@@ -459,25 +459,26 @@ CREATE TABLE IF NOT EXISTS broker_models (
 );
 
 -- 044 scope check of the subscription workers; see migrations/044_agent_run_may_start.sql
-CREATE OR REPLACE FUNCTION public.agent_run_may_start(p_run_id bigint) RETURNS boolean
+CREATE OR REPLACE FUNCTION public.agent_run_may_start(p_run_id bigint, p_queue text) RETURNS boolean
 LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $fn$
   SELECT coalesce((
     SELECT p.is_active
        AND jsonb_typeof(p.allowed_scopes) = 'array'
-       AND p.allowed_scopes ?& CASE j.request #>> '{client_job,route,queue}'
+       AND p.allowed_scopes ?& CASE p_queue
              WHEN 'agent.office.nightly' THEN ARRAY['llm:agent', 'llm:chat']
              WHEN 'video.recognize' THEN ARRAY['llm:agent', 'llm:vision']
            END
       FROM public.agent_runs r
       JOIN public.deep_jobs j ON j.id = r.run_id AND j.project_id = r.project_id
       JOIN public.projects p ON p.id = r.project_id
-     WHERE r.run_id = p_run_id AND r.outcome IS NULL AND j.status = 'running'), false)
+     WHERE r.run_id = p_run_id AND r.outcome IS NULL AND j.status = 'running'
+       AND j.request #>> '{client_job,route,queue}' = p_queue), false)
 $fn$;
-REVOKE ALL ON FUNCTION public.agent_run_may_start(bigint) FROM PUBLIC;
+REVOKE ALL ON FUNCTION public.agent_run_may_start(bigint, text) FROM PUBLIC;
 DO $grants$
 BEGIN
   IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'aibroker_agent') THEN
-    GRANT EXECUTE ON FUNCTION public.agent_run_may_start(bigint) TO aibroker_agent;
+    GRANT EXECUTE ON FUNCTION public.agent_run_may_start(bigint, text) TO aibroker_agent;
   END IF;
 END
 $grants$;

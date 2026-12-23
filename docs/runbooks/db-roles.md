@@ -125,7 +125,7 @@ Taken from `role.sql`. Nothing else in `public` is granted.
 | `public.agent_login_status` | SELECT, INSERT, UPDATE | Login health. |
 | `public.agent_login_sessions` | SELECT, UPDATE | Dashboard re-login. The dashboard, not the worker, inserts sessions. |
 | `aibroker_agent.projects` (view) | SELECT | The only route to `projects`. Visible: `id`, `daily_cost_cap_usd`, `agent_enabled`, `agent_models`, `agent_accounts`. Every other column reads as NULL. Rebuilt by an event trigger on `ALTER TABLE`. |
-| `public.agent_run_may_start(bigint)` | EXECUTE | Migration 044, `SECURITY DEFINER`, fixed `search_path`, not for PUBLIC. True only for a running nightly or video run whose project is active and holds the fixed scopes of that queue. Never returns the list, changes nothing. |
+| `public.agent_run_may_start(bigint, text)` | EXECUTE | Migration 044, `SECURITY DEFINER`, fixed `search_path`, not for PUBLIC. True only for a running nightly or video run whose stored queue equals the one asked for and whose project is active and holds the fixed scopes of that queue. Never returns the list, changes nothing. |
 | Everything else, sequences included | nothing | Including `api_keys`, `usage_log`, `audit_log`, `public.projects`. |
 
 The workers need no API key material and no project key hashes.

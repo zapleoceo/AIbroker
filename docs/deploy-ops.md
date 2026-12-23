@@ -959,13 +959,13 @@ come before it. `SHA` is the full commit id of the reviewed pull request head.
 
    ```
    docker exec -i aibroker-postgres psql -v ON_ERROR_STOP=1 -U aibroker aibroker <<'SQL'
-   SELECT to_regprocedure('public.agent_run_may_start(bigint)') IS NOT NULL AS signature,
+   SELECT to_regprocedure('public.agent_run_may_start(bigint,text)') IS NOT NULL AS signature,
           coalesce(bool_and(f.prosecdef), false) AS security_definer,
           coalesce(bool_and('search_path=pg_catalog, pg_temp' = ANY (f.proconfig)), false) AS fixed_search_path,
           coalesce(bool_and(NOT EXISTS (SELECT 1 FROM aclexplode(coalesce(f.proacl, acldefault('f', f.proowner))) a
             WHERE a.grantee = 0)), false) AS closed_to_public,
           coalesce(bool_and(has_function_privilege('aibroker_agent', f.oid, 'EXECUTE')), false) AS worker_may_run
-     FROM pg_proc f WHERE f.oid = to_regprocedure('public.agent_run_may_start(bigint)');
+     FROM pg_proc f WHERE f.oid = to_regprocedure('public.agent_run_may_start(bigint,text)');
    SQL
    ```
 2. Install the deploy script of that commit. The installed one does not know the kind `function` and would end
