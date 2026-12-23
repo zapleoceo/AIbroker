@@ -63,6 +63,8 @@ def test_dockerfile_pins_cli_uses_node22_and_runs_non_root():
     m = re.search(r"ARG CLAUDE_CODE_VERSION=(\d+)\.(\d+)\.(\d+)\n", DOCKERFILE)
     assert m and tuple(map(int, m.groups())) >= (2, 1, 277)
     assert "npm install -g @anthropic-ai/claude-code@${CLAUDE_CODE_VERSION}" in DOCKERFILE
+    documented = (ROOT / "docs" / "agent-runs.md").read_text(encoding="utf-8")
+    assert f"@anthropic-ai/claude-code@{'.'.join(m.groups())}`" in documented
     assert "FROM node:22-slim" in DOCKERFILE and "@latest" not in DOCKERFILE
     assert DOCKERFILE.strip().splitlines().count("USER app") == 1
     assert DOCKERFILE.index("USER root") < DOCKERFILE.index("USER app")

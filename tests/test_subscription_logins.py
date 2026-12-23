@@ -478,6 +478,32 @@ def test_claude_login_flow_success(monkeypatch) -> None:
     assert seen[0] == ["claude", "auth", "login", "--claudeai", "--email", "a@b.c"]
 
 
+def test_claude_login_asks_for_the_full_link(monkeypatch) -> None:
+    """Claude Code 2.1.330+ prints a short sign-in link unless it is told otherwise."""
+    script = "import os\n" + _CLAUDE_LOGIN.replace(
+        "code=true'", "full=' + os.environ.get('CLAUDE_CODE_FULL_SIGN_IN_LINK', '0')")
+    _fake_exec(monkeypatch, login_flow, script)
+    monkeypatch.setattr(login_flow, "POLL_S", 0.05)
+    links: list[str] = []
+
+    async def no_code(session_id: int, provider: str, url: str) -> tuple[None, str]:
+        links.append(url)
+        return None, "cancelled"
+
+    async def out_probe(provider: str) -> LoginReport:
+        return LoginReport(False, detail="not logged in")
+
+    monkeypatch.setattr(login_flow, "_await_paste", no_code)
+    monkeypatch.setattr(login_flow, "probe", out_probe)
+
+    async def go() -> None:
+        sid = await ls.start_session("claude-sub", "claude-2")
+        await login_flow.run_login("claude-sub", "claude-2", sid, None)
+
+    ds.run(go())
+    assert links == ["https://claude.com/cai/oauth/authorize?full=1"]
+
+
 def test_claude_login_flow_refused_code_is_scrubbed(monkeypatch) -> None:
     _fake_exec(monkeypatch, login_flow, _CLAUDE_LOGIN)
     monkeypatch.setattr(login_flow, "POLL_S", 0.05)
