@@ -11,7 +11,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
 
-from aibroker.agent.accounts import exhausted_until
+from aibroker.agent.accounts import excluded_accounts, exhausted_until
 from aibroker.db.models import ProjectRow
 from aibroker.providers.subscriptions import PROVIDERS
 from aibroker.routing.queues import SUBSCRIPTION_PROVIDERS, QueueVersion
@@ -23,7 +23,7 @@ QUOTA_EXHAUSTED = "quota_exhausted"
 
 @dataclass(frozen=True)
 class SpentQuota:
-    """`resets_at` (naive UTC) is the earliest reset; None when the reset of any subscription is unknown."""
+    """`resets_at` (naive UTC) is the earliest reset; None when the reset of any account is unknown."""
     resets_at: datetime | None
 
     @property
@@ -50,10 +50,15 @@ async def spent_quota(project: ProjectRow, capability: str, req: dict[str, Any],
             if not subscription_chain.route_configured(project, model, proven):
                 continue     # no reset makes it serve this project
             provider = model.partition("/")[0]
-            account = await subscription_chain._account(project.id, provider, *((proven,) if proven else ()))
-            if account is None or not await _out(provider, account, model, req):
+            excluded = excluded_accounts() if provider == "claude-sub" else frozenset()
+            accounts = [a for a in subscription_chain.project_accounts(project.id, provider, proven)
+                        if a not in excluded]
+            if not accounts:
                 return None
-            resets.append(await exhausted_until(account, PROVIDERS[provider]))
+            for account in accounts:
+                if not await _out(provider, account, model, req):
+                    return None
+                resets.append(await exhausted_until(account, PROVIDERS[provider]))
     except Exception:  # noqa: BLE001 - the job must still end, with its ordinary reason
         log.exception("quota state of project %d could not be read", project.id)
         return None
@@ -67,4 +72,4 @@ async def _out(provider: str, account: str, model: str, req: dict[str, Any]) -> 
     """The account is paused by its quota, or this very job has just been refused by it."""
     block = await subscription_chain.account_block(provider, account, video=True)  # the stable code, not a text
     return block == QUOTA_EXHAUSTED or (
-        block is None and model in (req.get("subscription_quota_models") or ()))
+        block is None and [model, account] in (req.get("subscription_quota_refusals") or ()))

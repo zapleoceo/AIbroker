@@ -262,19 +262,26 @@ def queue_subscription_routes(
     return tuple(models), budgets
 
 
-async def _account(project_id: int, provider: str, accounts_proven: Set[str] = frozenset()) -> str | None:
-    """The account a new run of this provider would use (Claude rotates logins by load and pause)."""
+def project_accounts(project_id: int, provider: str,
+                     accounts_proven: Set[str] = frozenset()) -> tuple[str, ...]:
+    """Every account a new run of this provider may use for the project, in the policy order."""
     capability = PROVIDERS[provider]
     if provider == "codex-sub":
-        return CODEX_ACCOUNT if not accounts_proven or CODEX_ACCOUNT in accounts_proven else None
+        return (CODEX_ACCOUNT,) if not accounts_proven or CODEX_ACCOUNT in accounts_proven else ()
     policy = policy_for(project_id)
     candidates = policy.ordered_accounts(capability) if policy is not None else ()
     if accounts_proven:
         candidates = tuple(account for account in candidates if account in accounts_proven)
     eligible = tuple(account for account in candidates if not _billing_gate(provider, account))
-    if eligible:
-        candidates = eligible
-    return await pick_account(tuple(candidates), capability) if candidates else None
+    return tuple(eligible or candidates)
+
+
+async def _account(project_id: int, provider: str, accounts_proven: Set[str] = frozenset()) -> str | None:
+    """The account a new run of this provider would use (Claude rotates logins by load and pause)."""
+    candidates = project_accounts(project_id, provider, accounts_proven)
+    if provider == "codex-sub" or not candidates:
+        return next(iter(candidates), None)
+    return await pick_account(candidates, PROVIDERS[provider])
 
 
 def nightly_allowed(project: ProjectRow, model: str) -> bool:

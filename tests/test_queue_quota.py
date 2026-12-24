@@ -39,6 +39,7 @@ from tests.test_subscription_only import (  # noqa: F401 - api is a fixture
 CLAUDE, CODEX = ("claude-b", "agent:claude"), ("owner", "agent:codex")
 NOW = datetime.now(UTC).replace(tzinfo=None, microsecond=0)
 SOON, LATER = NOW + timedelta(hours=11), NOW + timedelta(days=3)
+REAL_ACCOUNT = subscription_chain._account
 OFFICE = {"messages": BODY["messages"], "no_paid": True}
 
 
@@ -66,10 +67,10 @@ async def _pause(pool: tuple[str, str], until: datetime, *, confirmed: bool) -> 
             "reset_reported": confirmed, "reason": "You've hit your usage limit."}))
 
 
-async def _measured(percent: float, resets_at: datetime) -> None:
+async def _measured(percent: float, resets_at: datetime, provider="codex-sub", account="owner") -> None:
     async with get_session() as s:
         s.add(AgentLoginStatusRow(
-            provider="codex-sub", account_id="owner", logged_in=True, checked_at=NOW,
+            provider=provider, account_id=account, logged_in=True, checked_at=NOW,
             changed_at=NOW - timedelta(days=9), quota_reading={
                 "measured_at": (NOW - timedelta(minutes=5)).isoformat(),
                 "windows": [{"window": "week", "percent_used": percent,
@@ -163,8 +164,55 @@ async def test_the_last_retry_names_the_quota_too(queue, body):
     assert job.result_meta["error_class"] == "quota_exhausted"
 
 
+@pytest.fixture
+def two_logins(queue, monkeypatch):
+    """Two Claude logins, the account of a run is chosen by the real code."""
+    async def account(project_id, provider, proven=frozenset()):
+        return await REAL_ACCOUNT(project_id, provider, proven)
+    monkeypatch.setattr(subscription_chain, "_account", account)
+    monkeypatch.setattr(subscription_chain, "policy_for", lambda _: SimpleNamespace(
+        ordered_accounts=lambda _: ("claude-b", "claude-c")))
+    return queue
+
+
+async def _refused_by_claude(api) -> dict:  # noqa: F811
+    job_id = _submit(api, BODY)
+    assert (await _claim(job_id)).capability == "agent:claude"
+    async with get_session() as s:
+        assert (await s.get(AgentRunRow, job_id)).account_id == "claude-b"
+    await append_event(job_id, RunFailed(error_class="quota_exhausted", message="You've hit your usage limit."))
+    async with get_session() as s:
+        (await s.get(DeepJobRow, job_id)).created_at = NOW - timedelta(seconds=301)
+    await _claim(job_id)
+    return client.get(f"/v1/jobs/{job_id}", headers=api.headers).json()
+
+
+async def test_a_free_second_login_is_not_a_spent_quota(two_logins):
+    await _pause(CODEX, SOON, confirmed=True)
+    answer = await _refused_by_claude(two_logins)
+    assert (answer["status"], answer["error_code"], answer["retry_at"]) == ("error", CODE, None)
+
+
+async def test_the_refused_login_and_the_paused_one_are_a_spent_quota(two_logins):
+    await _pause(CODEX, LATER, confirmed=True)
+    await _pause(("claude-c", "agent:claude"), SOON, confirmed=True)
+    answer = await _refused_by_claude(two_logins)
+    assert (answer["error_code"], answer["retry_at"]) == ("quota_exhausted", None)  # claude-b did not say when
+
+
+async def test_the_login_that_resets_first_gives_the_time(two_logins):
+    """claude-b has a short backoff, so it would be picked, but its week ends in three days."""
+    hour = NOW + timedelta(hours=1)
+    await _pause(CODEX, LATER, confirmed=True)
+    await _pause(CLAUDE, NOW + timedelta(minutes=20), confirmed=False)
+    await _measured(100.0, LATER, "claude-sub", "claude-b")
+    await _pause(("claude-c", "agent:claude"), hour + timedelta(seconds=5), confirmed=True)
+    assert await REAL_ACCOUNT(1, "claude-sub") == "claude-b"
+    assert _at(await _expired(two_logins)) == hour
+
+
 async def test_an_unreadable_quota_state_still_ends_the_job(queue, monkeypatch):
     async def broken(*_a, **_k):
         raise RuntimeError("database")
-    monkeypatch.setattr(subscription_chain, "_account", broken)
+    monkeypatch.setattr(subscription_chain, "account_block", broken)
     assert (await _expired(queue))["error_code"] == "internal_error"
