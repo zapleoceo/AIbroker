@@ -5,11 +5,18 @@ from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 
 import pytest
+from sqlalchemy import func, select
 
 from aibroker.agent.events import RunFailed, RunTimedOut
 from aibroker.agent.runs import append_event
 from aibroker.db import get_session
-from aibroker.db.models import AgentLoginStatusRow, AgentRunEventRow, AgentRunRow, DeepJobRow
+from aibroker.db.models import (
+    AgentLoginStatusRow,
+    AgentRunEventRow,
+    AgentRunRow,
+    DeepJobRow,
+    ProjectRow,
+)
 from aibroker.services import job_queue, subscription_chain
 from tests.test_job_queue import ON_SQLITE
 from tests.test_queue_subscription_steps import (  # noqa: F401 - subscriptions is a fixture
@@ -43,13 +50,16 @@ def queue(api, monkeypatch):  # noqa: F811
     return api
 
 
-async def _pause(pool: tuple[str, str], until: datetime, *, confirmed: bool, run: int) -> None:
+async def _pause(pool: tuple[str, str], until: datetime, *, confirmed: bool) -> None:
     """A parked run of another client: `confirmed` when the CLI named the reset, else a short backoff."""
     account, capability = pool
     async with get_session() as s:
-        s.add(DeepJobRow(id=run, project_id=1, capability=capability, status="pending", request={}))
+        project = await s.scalar(select(func.max(ProjectRow.id)))
+        job = DeepJobRow(project_id=project, capability=capability, status="pending", request={})
+        s.add(job)
         await s.flush()
-        s.add(AgentRunRow(run_id=run, project_id=1, capability=capability, task_id="t", account_id=account))
+        run = job.id
+        s.add(AgentRunRow(run_id=run, project_id=project, capability=capability, task_id="t", account_id=account))
         await s.flush()
         s.add(AgentRunEventRow(run_id=run, seq=1, ts=NOW - timedelta(minutes=5), type="run.waiting_quota", payload={
             "pool_account_id": account, "pool_capability": capability, "not_before": until.isoformat(),
@@ -88,8 +98,8 @@ def _at(answer: dict) -> datetime:
 @pytest.mark.parametrize("body", [OFFICE, BODY])
 async def test_both_paused_name_the_earliest_real_reset(queue, body):
     """24.12.2026: Codex was paused for minutes only, its week ends in three days."""
-    await _pause(CLAUDE, SOON + timedelta(seconds=5), confirmed=True, run=1)
-    await _pause(CODEX, NOW + timedelta(minutes=20), confirmed=False, run=2)
+    await _pause(CLAUDE, SOON + timedelta(seconds=5), confirmed=True)
+    await _pause(CODEX, NOW + timedelta(minutes=20), confirmed=False)
     await _measured(100.0, LATER)
     answer = await _expired(queue, body)
     assert (answer["status"], answer["error_code"], _at(answer)) == ("error", "quota_exhausted", SOON)
@@ -99,8 +109,8 @@ async def test_both_paused_name_the_earliest_real_reset(queue, body):
 
 
 async def test_a_backoff_is_not_reported_as_the_reset(queue):
-    await _pause(CLAUDE, SOON, confirmed=True, run=1)
-    await _pause(CODEX, NOW + timedelta(minutes=20), confirmed=False, run=2)
+    await _pause(CLAUDE, SOON, confirmed=True)
+    await _pause(CODEX, NOW + timedelta(minutes=20), confirmed=False)
     answer = await _expired(queue)
     assert (answer["error_code"], answer["retry_at"]) == ("quota_exhausted", None)
     assert "reset time is unknown" in answer["error"]
@@ -109,16 +119,16 @@ async def test_a_backoff_is_not_reported_as_the_reset(queue):
 @pytest.mark.parametrize("body, code", [(OFFICE, "internal_error"), (BODY, CODE)])
 @pytest.mark.parametrize("paused", [(), (CLAUDE,), (CODEX,)])
 async def test_a_free_subscription_keeps_the_earlier_error(queue, body, code, paused):
-    for run, pool in enumerate(paused, 1):
-        await _pause(pool, SOON, confirmed=True, run=run)
+    for pool in paused:
+        await _pause(pool, SOON, confirmed=True)
     answer = await _expired(queue, body)
     assert (answer["error_code"], answer["retry_at"]) == (code, None)
     assert answer["error"] == f"route queue {QUEUE}: deadline elapsed"
 
 
 async def test_a_queue_with_an_api_step_keeps_the_earlier_error(queue):
-    await _pause(CLAUDE, SOON, confirmed=True, run=1)
-    await _pause(CODEX, SOON, confirmed=True, run=2)
+    await _pause(CLAUDE, SOON, confirmed=True)
+    await _pause(CODEX, SOON, confirmed=True)
     await _set_steps([*SUBS, FREE])
     assert (await _expired(queue))["error_code"] == "internal_error"
 
@@ -128,7 +138,7 @@ async def test_a_queue_with_an_api_step_keeps_the_earlier_error(queue):
     (RunFailed(error_class="cli_error", message="boom"), CODE), (RunTimedOut(limit="deadline"), CODE)])
 async def test_a_leg_refused_by_the_quota_counts_as_spent(queue, event, code):
     """The pause of Codex was over, this job itself met the limit. A crash of the same leg is a real failure."""
-    await _pause(CLAUDE, SOON + timedelta(seconds=5), confirmed=True, run=1)
+    await _pause(CLAUDE, SOON + timedelta(seconds=5), confirmed=True)
     job_id = _submit(queue, BODY)
     assert (await _claim(job_id)).capability == "agent:codex"
     await append_event(job_id, event)
@@ -144,8 +154,8 @@ async def test_a_leg_refused_by_the_quota_counts_as_spent(queue, event, code):
 @pytest.mark.skipif(ON_SQLITE, reason="cancel and media checks of the last retry: Postgres only")
 @pytest.mark.parametrize("body", [OFFICE, BODY])
 async def test_the_last_retry_names_the_quota_too(queue, body):
-    await _pause(CLAUDE, SOON, confirmed=True, run=1)
-    await _pause(CODEX, LATER, confirmed=True, run=2)
+    await _pause(CLAUDE, SOON, confirmed=True)
+    await _pause(CODEX, LATER, confirmed=True)
     job_id = _submit(queue, body)
     await _claim(job_id, job_queue._MAX_RETRIES)
     job = await _get(job_id)
