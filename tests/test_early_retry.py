@@ -233,6 +233,33 @@ async def test_a_failed_claim_does_not_strand_the_early_job(dispatch):
     assert early_retry.due(PID) is None
 
 
+async def test_a_subscription_only_job_does_not_block_the_others():
+    """No API key may serve it, so it is skipped; the next live job still runs early."""
+    request = {"messages": [], "key_tier": "subscription"}
+    await _seed({"request": request}, {}, cooldown=timedelta(seconds=-30))
+    assert await _claim() == 1
+
+
+async def test_a_restart_during_an_early_attempt_keeps_the_regular_schedule():
+    await _seed({}, cooldown=timedelta(seconds=-30))
+    async with get_session() as s:
+        before = (await s.get(DeepJobRow, PID)).run_after
+    started = asyncio.Event()
+
+    async def walk(**_):
+        started.set()
+        await asyncio.Event().wait()
+
+    with patch.object(job_queue, "run_chat", walk):
+        task = asyncio.create_task(job_queue._execute_guarded(await _early_row()))
+        await asyncio.wait_for(started.wait(), timeout=5)
+        await job_queue._shutdown_inflight({task}, grace_s=0.01)
+    async with get_session() as s:
+        row = await s.get(DeepJobRow, PID)
+    assert (row.status, row.retry_count, row.run_after) == ("pending", 8, before)
+    assert early_retry.due(PID) is None
+
+
 async def test_two_processes_do_not_run_one_job_twice():
     """The second API process has its own memory; the row is what keeps the job single."""
     await _seed({}, cooldown=timedelta(seconds=-30))
