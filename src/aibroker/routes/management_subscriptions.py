@@ -27,6 +27,7 @@ from aibroker.providers.subscriptions import subscription_models, verified_subsc
 from aibroker.routes.management import _require
 from aibroker.routes.management_secret import SecretManagementRoute
 from aibroker.telemetry import audit
+from aibroker.telemetry.management_actor import management_actor
 
 router = APIRouter(prefix="/management/subscriptions", include_in_schema=False,
                    dependencies=[_require("subscriptions:manage")], route_class=SecretManagementRoute)
@@ -203,7 +204,7 @@ async def console_subscription_login_start(provider: str, account_id: str,
                                            request: Request) -> LoginPanel | None:
     _check_account(provider, account_id)
     session_id = await ls.start_session(provider, account_id, reuse_active=True)
-    await audit(actor="vera-console", action="subscription.relogin",
+    await audit(actor=management_actor("vera-console"), action="subscription.relogin",
                 target=f"{provider}/{account_id} session={session_id}", ip=client_ip(request))
     return _panel(await ls.get_login(session_id), _now())
 
@@ -216,7 +217,7 @@ async def console_subscription_login_code(session_id: SessionId, body: LoginCode
     if panel is None or not panel.wants_code:
         raise HTTPException(409, "This sign-in cannot accept the code")
     problem = await ls.submit_code(session_id, body.code.get_secret_value())
-    await audit(actor="vera-console", action="subscription.relogin.code",
+    await audit(actor=management_actor("vera-console"), action="subscription.relogin.code",
                 target=f"session={session_id} ok={problem is None}", ip=client_ip(request))
     if problem:
         raise HTTPException(409, "This sign-in cannot accept the code")
@@ -229,6 +230,6 @@ async def console_subscription_login_cancel(session_id: SessionId,
     await _existing_session(session_id)
     if not await ls.cancel_session(session_id):
         raise HTTPException(409, "This sign-in has already finished")
-    await audit(actor="vera-console", action="subscription.relogin.cancel",
+    await audit(actor=management_actor("vera-console"), action="subscription.relogin.cancel",
                 target=f"session={session_id}", ip=client_ip(request))
     return _panel(await ls.get_login(session_id), _now())

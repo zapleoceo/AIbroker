@@ -1930,39 +1930,83 @@ missing scope 403, absent project 404, stale version 409 and invalid changes 422
 After a conflict or uncertain response, reload before explicitly retrying.
 See the server-only setup in [deploy-ops](deploy-ops.md).
 
-A separate key serves Vera's MCP hub connector `aib/broker`.
-Set `HUB_MANAGEMENT_KEY_SHA256` and `HUB_MANAGEMENT_SCOPES`. The connector sends
-its key in `X-Console-Key` and reads usage, queue details and health with
-`usage:read,queues:read`. The credential is bound to active project 2 (`vera`).
-A missing, renamed or disabled project returns 503. Only GET is available to this reader,
-even if a legacy grant lists `queues:write`. The owner console keeps its own grants.
+Vera's MCP hub connector `aib/broker` has its own key, never the console key.
+Set `HUB_MANAGEMENT_KEY_SHA256` and `HUB_MANAGEMENT_SCOPES`. The connector sends its key
+in `X-Console-Key`. The hub may hold the same scopes as the owner console, for all projects.
+Every scope must be one of the known scopes listed in [deploy-ops](deploy-ops.md#optional-console-management).
 
-- `/management/queues` lists only explicitly owned queues. An unowned, built-in or
-  foreign queue is absent. Its details and statistics return 404. No operator notes
-  or authors are exposed. Statistics count only project jobs and matching project charges.
-- `/management/usage` limits totals, breakdowns, subscriptions and coverage to Vera.
-- `/management/health` reports only Vera traffic, hourly errors and daily spend.
-  It omits shared provider key counters. An idle project can have an empty provider map.
-- Project selectors are refused. Use the usual `from` and `to` dates or `hours` for stats.
-  A management credential cannot launch jobs.
-An empty grant or unsupported scope disables the hub credential.
-If both credentials have the same digest, requests with that credential are
-refused for both roles. `management_clients` lists both grants independently.
+- The hub sees what the console sees. Projects, limits, usage, queues, health,
+  providers, subscriptions and project runs are not limited to one project.
+- Each hub write is journaled with the calling agent as `hub:<agent>`. The name comes from
+  the `X-Vera-Hub-Agent` header, which is read only with the hub key. A missing or invalid name
+  (1 to 32 characters: letters, digits, `.`, `_` or `-`, starting with a letter or digit)
+  is journaled as `hub`. The console keeps its own names: `console:owner` for projects,
+  limits, queues and models, and `vera-console` for providers and subscriptions.
+- The hub never receives a project key. Its project views have `project_key_prefix: null`,
+  creating a project returns the project without a key, and `rotate-token` answers `403`.
+  Provider key values are never returned to any client.
+- An empty grant or an unknown scope makes the hub key answer `503`. The console key is not affected.
+- If both keys have the same digest, requests with that key are refused for both roles (`403`).
+  `management_clients` lists both grants independently.
+
+## Management job runs
+
+The `jobs:run` scope starts a job for a chosen project. The `jobs:read` scope reads it.
+The owner console key and the hub key can both hold these scopes. A run is the project's own
+`/v1` submit: the project's scopes, daily and monthly cost caps, request cap and queues apply
+unchanged. The project key is neither needed nor returned. Routes live under
+`/management/projects/{project_id}` and send `X-Console-Key`. Responses use `Cache-Control: no-store`.
+
+| Method and path | Handler | Scope | Result |
+|---|---|---|---|
+| `POST /management/projects/{id}/jobs` | `console_job_run` | `jobs:run` | Chat job, body as `/v1/jobs`. Query `capability` and `queue`. `202` with the job. |
+| `POST /management/projects/{id}/video-jobs` | `console_video_run` | `jobs:run` | Video job, body as `/v1/video/jobs` (Vivix bodies included). Query `queue`. `202`. |
+| `POST /management/projects/{id}/image-jobs` | `console_image_run` | `jobs:run` | Image job, body as `/v1/images/jobs`. `202`. |
+| `GET /management/projects/{id}/jobs/{job_id}` | `console_job_result` | `jobs:read` | The job as `/v1/jobs/{id}` shows it, with the media changes below. Query `wait` (0 to 25 seconds) long polls. |
+| `POST /management/projects/{id}/jobs/{job_id}/cancel` | `console_job_cancel` | `jobs:run` | Cancels one job of this project. Another project's job gives `404`. |
+| `GET /media/jobs/{job_id}?expires=...&signature=...` | `job_media` | none (signed link) | The clip (`video/mp4`) or image (`image/png`) bytes. Outside `/management`. |
+
+**Idempotency.** Every run needs an `Idempotency-Key` header. Without it the answer is `422`.
+A repeat with the same key and request returns the job as it is now, with `"replayed": true`,
+and starts nothing new. The same key with another request gives `409`.
+
+**Journal.** A run writes a `job.submit` row before the submit (target `project:<id>`, with the
+kind and the key). If that row cannot be written, the answer is `503` and nothing starts.
+After the job is accepted, a `job.accepted` row is written (target `project:<id> job:<job_id>`).
+If that second write fails, the job still stands and the error is only logged. A cancel writes
+`job.cancel` first. The actor is `hub:<agent>` or `console:owner`. An unknown project gives `404`,
+and a disabled project gives `409` on a run.
+
+**Result.** A run answers `202` with `job_id`, `status` (`pending`) and `poll_after_s`.
+The result route returns the poll body with two changes:
+
+- A finished clip or image is removed from the body and replaced by `result_url`. It is a
+  one-hour link, `https://<PUBLIC_HOST>/media/jobs/<id>?expires=...&signature=...`, signed with
+  `INTERNAL_SECRET`. It carries no credential. After it expires, or when the job is not done,
+  the link answers `404`. The file is sent with `Cache-Control: private, no-store`.
+- A file whose base64 content is over 100,000 characters gets `content_b64: null` and
+  `content_omitted: true`.
 
 ## Owner console project management
 
-The `projects:manage` scope gives the owner console access to project settings
+The `projects:manage` scope gives the owner console and the hub access to project settings
 and credential lifecycle. It is separate from the existing `projects:read`
 and `limits:write` scopes. All successful responses use `Cache-Control: no-store`.
+
+The hub differs from the console in three ways:
+
+- `POST /management/projects` returns the project without its key, and `project_key_prefix` is `null` in every view.
+- `POST /management/projects/{id}/rotate-token` answers `403`. Only the owner console issues a project key.
+- Audit rows carry the hub's `hub:<agent>` actor.
 
 | Method and path | Handler | Result |
 |---|---|---|
 | `GET /management/project-options` | `console_project_options` | Known project scopes, subscription models and account choices. |
 | `GET /management/projects/{id}` | `console_project_detail` | `ConsoleProjectDetail`, including configuration, usage counters and the key prefix. |
-| `POST /management/projects` | `console_project_create` | `ConsoleProjectCreate` requires name and a nonnegative daily cap, including zero for free-only. Returns a `ConsoleProjectReceipt` with the new key. |
+| `POST /management/projects` | `console_project_create` | `ConsoleProjectCreate` requires name and a nonnegative daily cap, including zero for free-only. Returns a `ConsoleProjectReceipt` with the new key (the hub gets no key). |
 | `PATCH /management/projects/{id}` | `console_project_edit` | `ConsoleProjectEdit` changes name, contact, notes, scope grants or status. Limits remain writable through their own endpoint. |
 | `PUT /management/projects/{id}/agent` | `console_project_agent` | `ConsoleAgentAccess` selects exact legacy models or switches explicitly to provider-qualified accounts. An empty account-only selection denies access. |
-| `POST /management/projects/{id}/rotate-token` | `console_project_rotate` | Immediately invalidates the old key and returns a `ConsoleProjectReceipt`. |
+| `POST /management/projects/{id}/rotate-token` | `console_project_rotate` | Immediately invalidates the old key and returns a `ConsoleProjectReceipt`. Answers `403` for the hub. |
 | `DELETE /management/projects/{id}` | `console_project_delete` | Removes the project and its queued jobs, using the same lifecycle as the owner dashboard. Usage history remains auditable. |
 
 Creation and rotation reuse `new_project` and `rotate_project_key`. The key is

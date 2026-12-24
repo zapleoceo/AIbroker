@@ -1290,14 +1290,14 @@ Obsolete `SIGNUP_*` variables (settings of the removed public registration) may 
 | `POSTGRES_PASSWORD` | broker postgres root |
 | `TOKEN_SECRET` | Fernet key for `api_keys.token_encrypted` |
 | `ADMIN_KEY` | X-Admin-Key for `/admin/*` and dashboard fallback |
-| `INTERNAL_SECRET` | reserved for monitor↔api auth (HMAC) |
+| `INTERNAL_SECRET` | HMAC for monitor↔api auth, and it signs the one-hour `/media/jobs/{id}` links of management job runs (changing it invalidates links not yet expired) |
 | `SESSION_SECRET` | HMAC for browser session cookies |
 | `TELEGRAM_BOT_TOKEN` | `@aibzapleo_bot` — sends alerts + signs login widget |
 | `TELEGRAM_BOT_USERNAME` | for embedding the widget on `/login` |
 | `OWNER_TELEGRAM_ID` | only this Telegram user can log into dashboard |
 | `GLOBAL_DAILY_CAP_USD` | global daily spend cap |
 | `REFUSE_UNPRICED_PAID_CALLS` | api (set by `docker-compose.yml`; default `true`): a call on a `paid` key whose model has no known price is refused before the provider request (`UnpricedModelError`) instead of booking $0 past every cap; `false` restores the old behaviour. See [pricing](pricing.md) |
-| `PUBLIC_HOST` | for absolute URLs on login page; must be the dashboard's host, matched as the exact origin `https://PUBLIC_HOST` (http and `null` refused), otherwise every dashboard POST answers 403 (`require_same_origin`) |
+| `PUBLIC_HOST` | for absolute URLs on login page and the host of the `result_url` links of management job runs; must be the dashboard's host, matched as the exact origin `https://PUBLIC_HOST` (http and `null` refused), otherwise every dashboard POST answers 403 (`require_same_origin`) |
 | `LOG_LEVEL` | INFO / DEBUG; applied by `aibroker.logging_setup.configure_logging` in the api AND in every agent worker (`run_worker`) - before 2026-10-14 the workers never configured logging and dropped all INFO |
 | `CONSERVATIVE_RESERVATIONS` | `true` (default; api env in `docker-compose.yml`, `.env.example`): larger pre-call money holds for audio transcription, chat and Live prompts; `false` restores the earlier estimates. Affects only the hold, not booked cost or caps. See [budget-reservations.md](budget-reservations.md#conservative-pre-call-holds) |
 | `AGENT_SUBSCRIPTION_IMAGE_OUTPUT_VERIFIED_MODELS` | JSON `{"codex-sub":[...]}` (api; default empty): verified Codex models whose live image generation was confirmed - the catalog lists them with `output_modalities` `["text", "image"]`; prod 2026-10-14: `gpt-6.1-sol` (PNG jobs 551063, 551214) |
@@ -1451,13 +1451,13 @@ built-in chain, use `rollback` with no body on a system queue with no earlier ve
 
 The MCP hub of Vera gets its own key, never the console key: `HUB_MANAGEMENT_KEY_SHA256`
 (SHA-256 of a separate 64-hex value) and `HUB_MANAGEMENT_SCOPES`, also API-container only.
-Use `usage:read,queues:read` for the H1 connector's usage, queue and health routes.
-Verify that active project 2 is Vera before enabling the reader. The server checks both
-identity and active status on every request. Only queues with explicit ownership are
-visible. Do not assign shared queues to Vera for this check. H1 accepts GET only.
+The hub may hold the same scopes as the console, for all projects. Set only the scopes the
+connector needs. The full list of scopes the code knows is:
+`projects:read,projects:manage,limits:write,usage:read,queues:read,queues:write,observability:read,providers:manage,subscriptions:manage,jobs:read,jobs:run`.
+Deploy the code before setting either variable. An unknown scope closes the hub key: it answers
+503 until the list is fixed. The console key is not affected.
 Keep the digests distinct. A shared credential is refused for both roles.
-Shared key health remains available in the owner console. This code deployment does
-not provision credentials, register an upstream or enable the connector.
-`projects:read` and `limits:write` are refused for this key (503). The raw value is stored only
-as the encrypted secret of the hub upstream `aib/broker`, never in a file or a message. To
-disable the hub, unset both variables and recreate the API container. The console key stays active.
+This code deployment does not provision credentials, register an upstream or enable the connector.
+The raw value is stored only encrypted, as the secret of the hub upstream `aib/broker`, never in a
+file or a message. The commands to issue it are in Vera's `docs/mcp-hub.md`.
+To disable the hub, unset both variables and recreate the API container. The console key stays active.

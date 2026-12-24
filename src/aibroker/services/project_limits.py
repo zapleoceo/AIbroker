@@ -13,6 +13,7 @@ from sqlalchemy.orm import load_only
 
 from aibroker.db import get_session
 from aibroker.db.models import AuditLogRow, ProjectRow
+from aibroker.telemetry.management_actor import management_actor
 
 FIELDS = ("daily_cost_cap_usd", "monthly_cost_cap_usd", "total_request_cap")
 
@@ -80,7 +81,7 @@ async def update_project_limits(project_id: int, body: LimitsPatch) -> dict:
             row.updated_at = max(datetime.now(UTC).replace(tzinfo=None),
                                  row.updated_at + timedelta(microseconds=1))
             await db.flush()
-            db.add(AuditLogRow(actor="console:owner", action="project.edit",
+            db.add(AuditLogRow(actor=management_actor(), action="project.edit",
                                target=f"project:{row.id}", metadata_={"limits": diff}))
             await db.flush()
             return _view(row)

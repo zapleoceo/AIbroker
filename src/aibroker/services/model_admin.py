@@ -46,9 +46,9 @@ from aibroker.providers.transport import call_llm, embed
 from aibroker.routing.chains import CHAT_FAMILY, scope_for
 from aibroker.routing.selector import record_usage
 from aibroker.services.model_refresh import as_model_row, refresh
+from aibroker.telemetry.management_actor import management_actor
 
 log = logging.getLogger(__name__)
-ACTOR = "console:owner"
 PROBE_TIMEOUT_S = 40.0
 PROBE_KEYS = 3               # another key is tried only when the failure was the key's own
 MAX_MODEL_ID = 100           # usage_log.model
@@ -113,7 +113,7 @@ def _now() -> datetime:
 
 
 def _audit(action: str, target: str, ip: str | None, **meta: Any) -> AuditLogRow:
-    return AuditLogRow(actor=ACTOR, action=action, target=target, metadata_=meta, ip=ip)
+    return AuditLogRow(actor=management_actor(), action=action, target=target, metadata_=meta, ip=ip)
 
 
 def _iso(value: datetime | None) -> str | None:

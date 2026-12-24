@@ -31,6 +31,7 @@ from aibroker.routes import (
     landing,
     live,
     management,
+    management_jobs,
     management_observability,
     management_projects,
     proxy,
@@ -249,6 +250,8 @@ app.include_router(live.router, prefix="/v1")
 app.include_router(admin.router, prefix="/admin")
 app.include_router(management.router)
 app.include_router(management_projects.router)
+app.include_router(management_jobs.router)
+app.include_router(management_jobs.media_router)
 app.include_router(dashboard.router)
 app.include_router(management_observability.router)
 app.include_router(video_mcp.router)
