@@ -22,6 +22,7 @@ from aibroker.agent.events import (
     RunCancelled,
     RunFailed,
     RunWaitingQuota,
+    Usage,
     WorkspaceReady,
 )
 from aibroker.agent.job_files import store_files
@@ -325,6 +326,27 @@ def served_model_meta(observations: Any, truncated: bool = False) -> dict[str, A
             "model_served_source": best.get("source") or "none", "model_observations": items}
 
 
+def _start_cache_marks(meta: dict[str, Any], counted: bool) -> dict[str, Any]:
+    """The marks describe exactly the counts of the run row. An attempt that starts from an empty row
+    starts them anew; counts kept from before the marks existed make them unknown for good."""
+    if counted and "cache_observed" in meta:
+        return meta
+    meta = {k: v for k, v in meta.items() if k != "cache_observed"}
+    return {**meta, "cache_observed": {"cache_in_input": None, "cache_write_tokens": None}} if counted else meta
+
+
+def _fold_cache(seen: dict[str, Any] | None, event: Usage) -> dict[str, Any]:
+    """Attempts may move between Claude and Codex, which count the cache differently. Once they
+    disagree, or one of them does not say, the sum has no single meaning and stays unknown."""
+    now = {"cache_in_input": event.cache_in_input, "cache_write_tokens": event.cache_write_tokens}
+    if seen is None:
+        return now
+    if None in (seen["cache_in_input"], now["cache_in_input"]) or seen["cache_in_input"] != now["cache_in_input"]:
+        return {"cache_in_input": None, "cache_write_tokens": None}
+    was, written = seen["cache_write_tokens"], now["cache_write_tokens"]
+    return {**now, "cache_write_tokens": None if was is None or written is None else was + written}
+
+
 async def append_event(run_id: int, event: AnyEvent, lease: Lease | None = None,
                        *, only_if_pending: bool = False,
                        only_if_unowned: tuple[str, str] | None = None) -> int:
@@ -400,6 +422,9 @@ async def append_event(run_id: int, event: AnyEvent, lease: Lease | None = None,
                     observed[key] = (observed.get(key) or 0) + value
             if observed:
                 meta["usage_observed"] = observed
+            if event.cache_in_input is not None or "cache_observed" in meta:
+                meta["cache_observed"] = _fold_cache(meta.get("cache_observed"), event)
+            if meta:
                 job.result_meta = meta
         if event.type == "model.observed" and job is not None and client_job:
             # The job row is read without a row lock here: the app-server ModelObserved arrives at
@@ -411,6 +436,9 @@ async def append_event(run_id: int, event: AnyEvent, lease: Lease | None = None,
             if cut:
                 meta["observations_truncated"] = True
             job.result_meta = meta
+        if event.type == "run.started" and job is not None and (
+                run.usage_source is not None or "cache_observed" in (job.result_meta or {})):
+            job.result_meta = _start_cache_marks(dict(job.result_meta or {}), run.usage_source is not None)
         # the FIRST execution start: a gate requeue or a quota wait must not reset queued_ms
         if (event.type == "run.started" and job is not None
                 and not (job.result_meta or {}).get("first_started_at")):
@@ -435,6 +463,7 @@ async def append_event(run_id: int, event: AnyEvent, lease: Lease | None = None,
                 first_started_at = (job.result_meta or {}).get("first_started_at")
                 history = (job.result_meta or {}).get("client_tool_history") or []
                 usage_observed = (job.result_meta or {}).get("usage_observed") or {}
+                cache_observed = (job.result_meta or {}).get("cache_observed") or {}
                 observations = (job.result_meta or {}).get("model_observations") or []
                 truncated = bool((job.result_meta or {}).get("observations_truncated"))
                 # every terminal outcome of a subscription job keeps its evidence envelope data
@@ -468,6 +497,7 @@ async def append_event(run_id: int, event: AnyEvent, lease: Lease | None = None,
                             "tokens_in": run.usage_input_tokens,
                             "tokens_out": run.usage_output_tokens,
                             "cache_read_tokens": run.usage_cache_read_tokens,
+                            **cache_observed,
                             "total_tokens": usage_observed.get("total_tokens"),
                             "reasoning_tokens": usage_observed.get("reasoning_tokens"),
                             "cost_usd": None,

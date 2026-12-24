@@ -334,6 +334,8 @@ class ClaudeParser:
             u = data.get("usage") or {}
             out = [ev.Usage(input_tokens=u.get("input_tokens"), output_tokens=u.get("output_tokens"),
                             cache_read_tokens=u.get("cache_read_input_tokens"),
+                            cache_write_tokens=u.get("cache_creation_input_tokens"),
+                            cache_in_input=False,
                             turns=data.get("num_turns"))]
             text = str(data.get("result") or "")
             if data.get("is_error") or str(data.get("subtype", "success")).startswith("error"):
@@ -439,7 +441,7 @@ class CodexParser:
             u = data.get("usage") or {}
             return [ev.Usage(input_tokens=u.get("input_tokens"), output_tokens=u.get("output_tokens"),
                              total_tokens=u.get("total_tokens"),
-                             cache_read_tokens=u.get("cached_input_tokens"),
+                             cache_read_tokens=u.get("cached_input_tokens"), cache_in_input=True,
                              reasoning_tokens=u.get("reasoning_output_tokens"), turns=1)]
         if kind == "turn.failed":
             self.error = str((data.get("error") or {}).get("message") or "turn failed")

@@ -188,12 +188,14 @@ def test_claude_parser_maps_a_full_conversation():
             {"type": "tool_result", "tool_use_id": "u1", "content": "ok", "is_error": False}]}},
         {"type": "result", "subtype": "success", "is_error": False, "result": "all done",
          "num_turns": 2, "total_cost_usd": 0.5,
-         "usage": {"input_tokens": 7, "output_tokens": 3, "cache_read_input_tokens": 1}},
+         "usage": {"input_tokens": 7, "output_tokens": 3, "cache_read_input_tokens": 1,
+                   "cache_creation_input_tokens": 60}},
     ])
     assert [e.type for e in out] == ["session.assigned", "message.delta", "tool.call",
                                      "file.changed", "tool.result", "usage", "run.completed"]
     assert out[3].path == "out/a.txt" and out[3].action == "created"
     assert (out[5].turns, out[5].cache_read_tokens) == (2, 1)
+    assert (out[5].input_tokens, out[5].cache_write_tokens, out[5].cache_in_input) == (7, 60, False)
     assert not any("cost" in k for e in out for k in e.model_dump())     # price is dropped
     assert out[-1].final_text == "all done"
 

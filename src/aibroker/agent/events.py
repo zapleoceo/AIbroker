@@ -154,6 +154,10 @@ class Usage(_Event):
     turns: int | None = None
     reasoning_tokens: int | None = None
     source: str = "cli_reported"   # where the numbers come from; never a price
+    cache_write_tokens: int | None = None
+    cache_in_input: bool | None = None   # do `input_tokens` already hold the cache counts? None: not known
+    model: str | None = Field(default=None, max_length=200)   # the one model that answered, never the requested
+    account_id: str | None = Field(default=None, max_length=64)   # short login label of the run, not an identity
 
 
 class RunWaitingQuota(_Event):

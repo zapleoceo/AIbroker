@@ -112,7 +112,8 @@ _INIT = {"type": "system", "subtype": "init", "session_id": "sess-1", "model": "
 def _result(text="done", is_error=False, out=5):
     return {"type": "result", "subtype": "success", "is_error": is_error, "result": text,
             "num_turns": 1, "usage": {"input_tokens": 10, "output_tokens": out,
-                                      "cache_read_input_tokens": 4}}
+                                      "cache_read_input_tokens": 4,
+                                      "cache_creation_input_tokens": 90}}
 
 
 def _assistant_use(name="mcp__broker__lookup", use_id="toolu_1"):
@@ -222,6 +223,7 @@ async def test_handshake_then_call_waits_for_the_caller_and_completes(monkeypatc
         ("call_claude_42_1", True, "[client tool result withheld]")]
     usage = next(e for e in events if e.type == "usage")
     assert (usage.input_tokens, usage.output_tokens, usage.cache_read_tokens) == (10, 5, 4)
+    assert (usage.cache_write_tokens, usage.cache_in_input) == (90, False)
     assert spawned["env"]["MCP_TOOL_TIMEOUT"].isdigit()
     first = sent[0]
     assert first["type"] == "control_request" and first["request"]["subtype"] == "initialize"

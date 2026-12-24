@@ -850,6 +850,7 @@ async def test_terminal_result_acks_then_interrupts_and_completes_with_empty_tex
     assert events[-1] == ev.RunCompleted(final_text="")
     usage = next(e for e in events if e.type == "usage")
     assert (usage.input_tokens, usage.output_tokens, usage.cache_read_tokens) == (40, 12, 8)
+    assert usage.cache_in_input is True and usage.cache_write_tokens is None
 
 
 async def test_terminal_without_usage_reports_no_usage_not_zero(monkeypatch, tmp_path):

@@ -283,6 +283,8 @@ async def run_tool_turn(adapter: Any, run: AgentRunSpec) -> AsyncIterator[Stream
                         input_tokens=_sum(usage.input_tokens, item.input_tokens),
                         output_tokens=_sum(usage.output_tokens, item.output_tokens),
                         cache_read_tokens=_sum(usage.cache_read_tokens, item.cache_read_tokens),
+                        cache_write_tokens=_sum(usage.cache_write_tokens, item.cache_write_tokens),
+                        cache_in_input=item.cache_in_input,
                         turns=_sum(usage.turns, item.turns), source="claude_stream_json")
                     continue
                 if stop_deadline is not None and item.type in ev.TERMINAL_TYPES:

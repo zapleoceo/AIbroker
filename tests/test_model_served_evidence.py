@@ -6,6 +6,8 @@ import json
 import logging
 from types import SimpleNamespace
 
+import pytest
+
 from aibroker.agent import events as ev
 from aibroker.agent.codex_app_server import run_tool_turn
 from aibroker.agent.parsers import ClaudeParser, CodexParser
@@ -14,6 +16,7 @@ from aibroker.agent.runs import (
     append_event,
     create_run,
     get_run,
+    record_usage,
     served_model_meta,
 )
 from aibroker.auth import generate_project_key, hash_project_key
@@ -361,6 +364,43 @@ async def test_terminal_outcomes_keep_files_tool_history_and_usage():
         assert meta["provider"] == "codex-sub", terminal.type
         if terminal.type == "run.completed":
             assert [f["path"] for f in meta["files"]] == ["a.txt"]
+
+
+def _spent(tokens: int, read: int, inside: bool | None, write: int | None = None) -> ev.Usage:
+    return ev.Usage(input_tokens=tokens, cache_read_tokens=read, cache_write_tokens=write, cache_in_input=inside)
+
+
+@pytest.mark.parametrize(("legs", "inside", "write"), [
+    ([_spent(2, 700, False, 50)], False, 50),
+    ([_spent(2, 700, False, 50), _spent(3, 10, False, 5)], False, 55),
+    ([_spent(2, 700, False, 50), _spent(3, 10, False)], False, None),
+    ([_spent(100, 80, True)], True, None),
+    ([_spent(2, 700, False, 50), _spent(100, 80, True)], None, None),      # Claude, then Codex
+    ([_spent(100, 80, True), _spent(2, 700, False, 50), _spent(2, 7, False, 5)], None, None),
+    ([_spent(2, 700, None), _spent(2, 7, False, 5)], None, None),          # an attempt of the older worker
+])
+async def test_a_job_says_how_its_cache_was_counted_only_if_every_attempt_agrees(legs, inside, write):
+    rid = await _subscription_job(51, capability="agent:claude", provider="claude-sub")
+    for leg in legs:
+        await append_event(rid, ev.RunStarted(capability="agent:claude", account_id="owner"))
+        await append_event(rid, leg)
+        await record_usage(rid, {"input_tokens": leg.input_tokens, "cache_read_tokens": leg.cache_read_tokens},
+                           "subscription")
+    await append_event(rid, ev.RunCompleted(final_text="ok"))
+    shown = proxy._job_response((await get_run(rid, 51))[1])
+    assert (shown.cache_in_input, shown.cache_write_tokens) == (inside, write)
+    assert shown.tokens_in == sum(leg.input_tokens for leg in legs)               # the old fields stay raw sums
+    assert shown.cache_read_tokens == sum(leg.cache_read_tokens for leg in legs)
+
+
+async def test_the_cache_marks_start_anew_with_the_counts_of_the_run():
+    """The rotation to another subscription empties the counts of the run row, so the marks go too."""
+    rid = await _subscription_job(52, capability="agent:claude", provider="claude-sub")
+    await append_event(rid, _spent(2, 700, False, 50))      # its counts were never recorded on the row
+    await append_event(rid, ev.RunStarted(capability="agent:codex", account_id="owner"))
+    await append_event(rid, _spent(100, 80, True))
+    await append_event(rid, ev.RunCompleted(final_text="ok"))
+    assert proxy._job_response((await get_run(rid, 52))[1]).cache_in_input is True
 
 
 def test_codex_parser_never_logs_token_like_key_names(caplog):

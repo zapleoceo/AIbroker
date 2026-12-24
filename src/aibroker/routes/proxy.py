@@ -748,6 +748,9 @@ class DeepJobResponse(BaseModel):
     total_tokens: int | None = None
     cache_read_tokens: int | None = None
     cache_write_tokens: int | None = None
+    cache_in_input: bool | None = Field(
+        None, description="subscription jobs: do `tokens_in` already hold the cache counts (Codex) or are "
+                          "they apart (Claude); null when not known or when attempts of both kinds are summed")
     reasoning_tokens: int | None = None
     cost_usd: float | None = None
     billing_type: str | None = None
@@ -968,6 +971,7 @@ def _job_response(row: Any, files: Any = _SYNC_FILES) -> DeepJobResponse:
         cache_read_tokens=meta.get("cache_read_tokens"),
         account_id=meta.get("account_id") or account_id,
         cache_write_tokens=meta.get("cache_write_tokens"),
+        cache_in_input=meta.get("cache_in_input"),
         reasoning_tokens=meta.get("reasoning_tokens"),
         cost_usd=meta.get("cost_usd"), latency_ms=meta.get("latency_ms"),
         billing_type=meta.get("billing_type"),
