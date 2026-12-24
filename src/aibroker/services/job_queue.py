@@ -886,7 +886,7 @@ async def _execute(row: DeepJobRow) -> None:  # pragma: no cover
     if (custom_queue and previous and previous.get("queue") == queue.name
             and previous.get("version") == queue.version and req.get("subscription_tried")):
         trace.extend(previous.get("steps") or [])
-    deadline_at = None
+    deadline_at = paid_until = None
     subscription_deadline_s = None
     # Capability jobs use the project's subscription-first list; a route queue its own leading
     # subscription steps (codex-sub, claude-sub), each with the step's time budget. A failed or
@@ -904,6 +904,7 @@ async def _execute(row: DeepJobRow) -> None:  # pragma: no cover
             subscription_deadline_s = queue.run_deadline_ms / 1000
             age = (datetime.now(UTC).replace(tzinfo=None) - row.created_at).total_seconds()
             deadline_at = time.monotonic() + subscription_deadline_s - max(age, 0)
+            paid_until = deadline_at - queue.paid_grace_ms / 1000    # of the whole chain, not of one block
             if time.monotonic() >= deadline_at:
                 await _finish_unserved(
                     row, project, req, queue, f"route queue {queue.name}: deadline elapsed",
@@ -971,6 +972,7 @@ async def _execute(row: DeepJobRow) -> None:  # pragma: no cover
                     "key_tier": key_tier,
                     **({"wall_at": _wall_at(row)} if custom_queue else {}),
                     **({"no_paid": True} if no_paid else {}),
+                    **({"paid_until": paid_until} if paid_until is not None else {}),
                 }
                 if ordered:
                     outcome = await _walk_ordered(row, queue, req, trace, skipped, deadline_at, **chat)
@@ -1064,7 +1066,7 @@ async def _execute(row: DeepJobRow) -> None:  # pragma: no cover
         return
     if outcome is None and custom_queue and (
             ordered or video or queue.deadline_ms <= _QUEUE_NO_RETRY_DEADLINE_MS
-            or (deadline_at is not None and time.monotonic() >= deadline_at)):
+            or (paid_until is not None and time.monotonic() >= paid_until)):
         await _finish_unserved(
             row, project, req, queue,
             f"route queue {queue.name}: no step answered within {queue.run_deadline_ms} ms",

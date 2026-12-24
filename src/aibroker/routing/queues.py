@@ -107,6 +107,8 @@ class QueueVersion:
     # Built-in system version: run the capability walk unchanged (see module docstring).
     legacy: bool = False
     note: str | None = field(default=None, compare=False)
+    # Set by `on_lane` for one request of another lane than the chain's own; never stored.
+    rerouted: bool = field(default=False, compare=False)
 
     @property
     def is_agent(self) -> bool:
@@ -125,6 +127,12 @@ class QueueVersion:
         if not self.is_agent:
             return self.deadline_ms
         return max(self.deadline_ms, self.steps_ms + AGENT_SERVICE_MS)
+
+    @property
+    def paid_grace_ms(self) -> int:
+        """How much later than the stored `deadline_ms` the run ends. A paid attempt may not start
+        in that extra time: it was added for the free steps and subscriptions, not to spend more."""
+        return self.run_deadline_ms - self.deadline_ms
 
     @property
     def longest_run_ms(self) -> int:
@@ -159,7 +167,7 @@ def on_lane(v: QueueVersion, capability: str, *, inline_media: bool = False) -> 
         return v
     steps = tuple(s for s in v.steps if _step_serves(s, capability)
                   and not (inline_media and s.provider in SUBSCRIPTION_PROVIDERS))
-    return replace(v, capability=capability, steps=steps) if steps else None
+    return replace(v, capability=capability, steps=steps, rerouted=True) if steps else None
 
 
 def _step_serves(s: QueueStep, capability: str) -> bool:

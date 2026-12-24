@@ -1,9 +1,11 @@
 """Agent chains: the owner sets models, order and timeouts; the total time and the lane follow."""
 from __future__ import annotations
 
+import asyncio
 import time
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 import pytest
@@ -17,6 +19,7 @@ from aibroker.main import app
 from aibroker.providers.subscriptions import subscription_model
 from aibroker.routing.queues import NIGHTLY, QueueStep, QueueVersion, on_lane, problems
 from aibroker.services import job_queue, route_queues, subscription_primary
+from aibroker.services.attempt import AttemptResult, Flow
 from tests.test_early_retry import (  # noqa: F401
     _clean_state,
     _early_row,
@@ -237,8 +240,8 @@ async def test_media_without_a_model_that_reads_it_is_refused():
     ("queue=agent.t&capability=vision", IMAGE, True),        # 400 before: stays unpaid
     ("queue=agent.t&capability=vision", MSGS, True),
     ("queue=agent.t&capability=chat:smart", IMAGE, True),
-    ("queue=agent.t&capability=chat:fast", IMAGE, None),     # 202 before: its rules stay
-    ("queue=agent.t", IMAGE, None)])
+    ("queue=agent.t&capability=chat:fast", IMAGE, True),     # 202 before, but groq answered first
+    ("queue=agent.t", IMAGE, True)])
 async def test_an_image_runs_only_on_the_steps_with_vision(query, messages, no_paid):
     await _store("agent.t", [{"provider": "groq", "model": BLIND, "timeout_ms": 1000},
                              {"provider": "gemini", "timeout_ms": 1000}])
@@ -257,6 +260,34 @@ async def test_no_vision_step_or_an_unknown_capability_is_refused(query, message
     await _store("agent.t", [{"provider": "groq", "model": BLIND, "timeout_ms": 1000}])
     reply, _ = await _submit(query, {"messages": messages})
     assert reply.status_code == 400, reply.text
+
+
+async def test_an_image_brings_no_new_paid_call_to_a_chain_that_took_images():
+    paid = {"provider": "gemini", "tier": "paid", "timeout_ms": 1000}
+    await _store("agent.t", [{"provider": "gemini", "timeout_ms": 1000}, paid])
+    reply, row = await _submit("queue=agent.t", {"messages": IMAGE})
+    assert reply.status_code == 202 and "no_paid" not in row.request     # the same steps as before
+    await _store("agent.u", [{"provider": "groq", "model": BLIND, "timeout_ms": 1000}, paid])
+    refused, _ = await _submit("queue=agent.u", {"messages": IMAGE})
+    assert refused.status_code == 400 and "only paid" in refused.json()["detail"]
+
+
+async def test_two_chains_do_not_share_the_answer_to_one_image(monkeypatch):
+    _stub_attempts(monkeypatch, hanging=set())
+    seen = []
+    real = svc.call_llm
+
+    async def call(**kw):
+        seen.append(kw["model"])
+        return await real(**kw)
+
+    monkeypatch.setattr(svc, "call_llm", call)
+    for name, model in (("agent.a", LITE), ("agent.b", "gemini/gemini-2.5-flash")):
+        chain = on_lane(QueueVersion(name, 1, "chat:fast", kind="agent", deadline_ms=1000,
+                                     steps=(QueueStep("gemini", model, timeout_ms=1000),)), "vision")
+        assert await svc.run_chat(project=PROJECT, capability="vision", messages=IMAGE, model=None, max_tokens=64,
+                                  temperature=0.0, response_format=None, workflow="t", queue=chain, trace=[])
+    assert len(set(seen)) == 2
 
 
 async def test_a_waiting_image_job_is_not_sent_to_a_chain_that_lost_its_vision_step():
@@ -414,6 +445,136 @@ async def test_subscription_to_reserve_gives_every_step_its_time(subscriptions, 
     async with get_session() as s:
         assert (await s.get(DeepJobRow, row.id)).status == "done"
     assert seen["left"] > 0 and seen["steps"][-1].timeout_ms == 30_000
+
+
+# ─── no new spending ────────────────────────────────────────────────────────
+
+
+def _tiers(monkeypatch, *, free_works=True):
+    """Keys of the asked tier for every provider; returns the (provider, tier) of each call."""
+    calls = []
+    _stub_attempts(monkeypatch, hanging=set())
+
+    async def pick(provider, scope, require_tier=None, **_):
+        tier = "paid" if require_tier == "paid" or provider == "deepseek" else "free"
+        return SimpleNamespace(id=1, label="k", tier=tier, provider=provider, token_encrypted="x", account_id=None)
+
+    async def attempt(a):
+        calls.append((a.provider, a.key.tier))
+        if a.key.tier == "free" and not free_works:
+            return AttemptResult(flow=Flow.NEXT_KEY, error=RuntimeError("429"))
+        return AttemptResult(flow=Flow.SUCCESS, payload="ok", meta={
+            "model": a.model, "tokens_in": 1, "tokens_out": 1, "cost_usd": 0.0, "latency_ms": 1})
+
+    monkeypatch.setattr(svc, "pick_and_reserve", pick)
+    monkeypatch.setattr(svc, "run_attempt", attempt)
+    return calls
+
+
+MEMORY = QueueVersion("agent.memory", 2, "chat:smart", kind="agent", deadline_ms=200_000, steps=(
+    QueueStep("codex-sub", TERRA, timeout_ms=50_000), QueueStep("claude-sub", HAIKU, timeout_ms=50_000),
+    QueueStep("groq", timeout_ms=50_000), QueueStep("gemini", tier="paid", timeout_ms=50_000)))
+
+
+@pytest.mark.parametrize("age,expected,status", [
+    (150, [("groq", "free"), ("gemini", "paid")], "done"),   # it started before: the same now
+    (205, [("groq", "free")], "error")])                     # "deadline elapsed" before: no paid call now
+async def test_a_paid_tail_starts_only_within_the_stored_deadline(
+        subscriptions, monkeypatch, age, expected, status):  # noqa: F811
+    assert MEMORY.run_deadline_ms == 230_000                 # the sum plus 30 s does not help a paid step
+    row, _ = await _job(991106, {
+        "messages": MSGS, "model": None, "max_tokens": 64, "temperature": 0.2, "response_format": None,
+        "workflow": "t", "queue": "agent.memory", "subscription_tried_models": [TERRA, HAIKU]})
+    row.created_at = datetime.now(UTC).replace(tzinfo=None) - timedelta(seconds=age)
+    monkeypatch.setattr(job_queue, "_job_queue_version", AsyncMock(return_value=(MEMORY, None)))
+    calls = _tiers(monkeypatch, free_works=False)
+    await job_queue._execute(row)
+    assert list(dict.fromkeys(calls)) == expected
+    async with get_session() as s:
+        assert (await s.get(DeepJobRow, row.id)).status == status    # and no retry with a fresh clock
+
+
+@pytest.mark.parametrize("step", [
+    QueueStep("gemini", tier="paid", timeout_ms=50_000), QueueStep("deepseek", timeout_ms=50_000)])
+async def test_a_mixed_order_does_not_hide_the_paid_limit(subscriptions, monkeypatch, step):  # noqa: F811
+    """API block, subscription, API block: the limit is the chain's, not that of the last block."""
+    chain = replace(MEMORY, steps=(MEMORY.steps[2], MEMORY.steps[0], MEMORY.steps[1], step))
+    req = {"messages": MSGS, "model": None, "max_tokens": 64, "temperature": 0.2, "response_format": None,
+           "workflow": "t", "queue": "agent.memory", "_queue_next": 3, "_queue_version": 2}
+    for n, (age, started) in enumerate(((150, True), (205, False))):
+        row, _ = await _job(991107 + n, req)
+        row.created_at = datetime.now(UTC).replace(tzinfo=None) - timedelta(seconds=age)
+        monkeypatch.setattr(job_queue, "_job_queue_version", AsyncMock(return_value=(chain, None)))
+        calls = _tiers(monkeypatch)
+        await job_queue._execute(row)
+        assert bool(calls) is started
+
+
+async def test_after_the_stored_deadline_an_open_tier_step_uses_only_free_keys(monkeypatch):
+    calls = _tiers(monkeypatch, free_works=False)
+    chain = replace(MEMORY, steps=(QueueStep("gemini", timeout_ms=1000),))
+    asked = []
+    real = svc.pick_and_reserve
+
+    async def pick(provider, scope, require_tier=None, **kw):
+        asked.append(require_tier)
+        return await real(provider, scope, require_tier, **kw)
+
+    monkeypatch.setattr(svc, "pick_and_reserve", pick)
+    await _walk(chain, [], deadline_at=time.monotonic() + 20, paid_until=time.monotonic() - 1)
+    assert calls and set(asked) == {"free"}
+
+
+# ─── the contract with a client ─────────────────────────────────────────────
+
+
+async def _claimed(job_id):
+    async with get_session() as s:
+        row = await s.get(DeepJobRow, job_id)
+        row.status, row.started_at = "running", datetime.now(UTC).replace(tzinfo=None)
+    async with get_session() as s:
+        return await s.get(DeepJobRow, job_id)
+
+
+@pytest.mark.parametrize("own_budget", [True, False])
+async def test_a_client_with_its_own_budget_leaves_and_a_patient_one_gets_the_last_answer(
+        monkeypatch, own_budget):
+    """The first model hangs. A client with a short budget cancels: no further model starts, and its
+    repeat returns the same job. A client that waits `wait_s` gets the answer of the last model."""
+    await _store("agent.t", [{"provider": "groq", "timeout_ms": 1500}, {"provider": "gemini", "timeout_ms": 1500}])
+    key, _ = await _make_project(["llm:chat"])
+    http = TestClient(app, headers={"X-Project-Key": key})
+
+    def submit():
+        return http.post("/v1/jobs?queue=agent.t", headers={"Idempotency-Key": "one"},
+                         json={"messages": MSGS, "max_tokens": 64}).json()
+
+    job = submit()
+    assert job["wait_s"] == 35                               # 1.5 + 1.5 + 30 + the longest step, rounded up
+    _stub_attempts(monkeypatch, hanging=_pool("groq"))
+    called = []
+    real = svc.call_llm
+
+    async def call(**kw):
+        called.append(kw["model"])
+        return await real(**kw)
+
+    monkeypatch.setattr(svc, "call_llm", call)
+    t0 = time.monotonic()
+    running = asyncio.create_task(job_queue._execute(await _claimed(job["job_id"])))
+    while not called:
+        await asyncio.sleep(0.01)
+    if own_budget:
+        assert http.get(f"/v1/jobs/{job['job_id']}").json()["status"] in ("pending", "running")
+        assert http.post(f"/v1/jobs/{job['job_id']}/cancel").status_code == 200
+    await running
+    assert time.monotonic() - t0 < job["wait_s"]
+    seen = http.get(f"/v1/jobs/{job['job_id']}").json()
+    if own_budget:
+        assert seen["status"] == "cancelled" and len(called) == 1
+    else:
+        assert seen["status"] == "done" and seen["text"] == "ok" and called[-1] in _pool("gemini")
+    assert submit()["job_id"] == job["job_id"]               # a repeat never makes a second job
 
 
 # ─── the early attempt of a waiting job (services/early_retry.py) ───────────

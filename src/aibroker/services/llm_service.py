@@ -527,7 +527,7 @@ async def run_chat(
     key_tier: str = "auto",
     queue: QueueVersion | None = None,
     trace: list[dict[str, Any]] | None = None,
-    deadline_at: float | None = None, wall_at: float | None = None,
+    deadline_at: float | None = None, wall_at: float | None = None, paid_until: float | None = None,
     no_paid: bool = False,
 ) -> ChatOutcome | _BudgetExhausted | _ContentFailed | _Cancelled | None:
     """Walk the capability chain; return the first provider that succeeds, else None.
@@ -569,7 +569,10 @@ async def run_chat(
     scope = scope_for(capability)
 
     # Exact-match cache for deterministic capabilities (translate/prefilter).
-    cached = (None if tools else response_cache.get(capability, messages, model=model,
+    # A request rerouted to another lane of an agent chain is not cached: the key knows no chain,
+    # so a second chain would get the answer of the first.
+    uncached = bool(tools) or (custom and queue.rerouted)
+    cached = (None if uncached else response_cache.get(capability, messages, model=model,
                                  max_tokens=max_tokens, temperature=temperature,
                                  project_id=project.id,
                                  response_format=response_format))
@@ -662,6 +665,9 @@ async def run_chat(
     own_time = custom and queue.is_agent
     if not own_time:
         wall_end = finish_by
+    elif paid_until is None:
+        paid_until = (_now() + queue.deadline_ms / 1000 if deadline_at is None
+                      else deadline_at - queue.paid_grace_ms / 1000)
     attempts = 0
     content_failures = 0     # attempts that came back EmptyBody / InvalidJSON
     rejected: RequestRejected | None = None   # first provider 400 on the request itself
@@ -695,6 +701,15 @@ async def run_chat(
                 log.warning("chat:%s hit per-request attempt cap (%d) — 503",
                             capability, attempt_cap)
                 return None
+            # Past the stored deadline of an agent chain only what costs nothing may start.
+            unpaid = no_paid or (own_time and paid_until - _now() < _MIN_QUEUE_CALL_S)
+            if unpaid and not no_paid:
+                if require_tier == "paid" or provider in paid_providers():
+                    if trace is not None and not tried:
+                        trace.append({"provider": provider, "model": step.model, "ms": 0,
+                                      "outcome": "deadline"})
+                    break
+                require_tier = "free"
             call_timeout = _call_timeout(capability)
             if step.timeout_s is not None:
                 # Queue step: the call gets what is left of the step (and of the deadline).
@@ -718,7 +733,7 @@ async def run_chat(
             primary = model_for(provider, capability)
             pool = (_media_pool(provider, capability, step.model, media) if media
                     else _model_pool(provider, capability, primary, step.model))
-            if no_paid:
+            if unpaid:
                 pool = [m for m in pool if not bills_on_free_key(m)]
                 if not pool:
                     _trace_tier_skip(trace, step)
@@ -731,7 +746,7 @@ async def run_chat(
                                           models=pool or None,
                                           **({"only_key_id": step.key_id}
                                              if step.key_id else {}))
-            if key is not None and (step.free_only or no_paid) and key.tier != "free":
+            if key is not None and (step.free_only or unpaid) and key.tier != "free":
                 # free-first is policy: a warm paid cache is not worth a bill;
                 # no_paid: a trial key may still be booked with a cost
                 key = None
@@ -807,7 +822,7 @@ async def run_chat(
                     other_failures = True
             if flow is Flow.SUCCESS:
                 # Cache deterministic (translate/prefilter) successes for repeats.
-                if not tools:
+                if not uncached:
                     response_cache.put(capability, messages, res.payload, model=model,
                                         max_tokens=max_tokens, temperature=temperature,
                                         project_id=project.id,

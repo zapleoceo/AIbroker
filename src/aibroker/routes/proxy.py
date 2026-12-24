@@ -1257,9 +1257,9 @@ def _on_agent_chain(chain: QueueVersion, asked: str | None,
                     body: ChatRequest) -> tuple[str, ChatRequest]:
     """The lane and the body of a request to agent chain `chain`. A caller need not know the
     chain's lane. An image, an inline video / PDF or `capability=vision` runs only on the steps with
-    vision; no such step = 400. A request that used to end with 400 (another `capability`, an inline
-    video / PDF) must not start to spend: it runs as `no_paid`, and a chain with nothing but paid
-    steps for it still answers 400."""
+    vision; no such step = 400. The chain must not start to spend on it: a request that used to end
+    with 400 (another `capability`, an inline video / PDF), or an image that no longer meets the
+    API steps without vision, runs as `no_paid`; nothing but paid steps for it = 400."""
     messages = [m.model_dump(exclude_unset=True) for m in body.messages]
     media = media_kinds(messages)
     sees = bool(media) or asked == "vision" or has_image(messages)
@@ -1268,11 +1268,17 @@ def _on_agent_chain(chain: QueueVersion, asked: str | None,
         if media:
             return chain.capability, body      # _require_image_access names the reason
         raise HTTPException(400, f"queue {chain.name!r} has no model with vision")
-    if asked in (None, chain.capability) and (served is chain or not media):
+    accepted_before = asked in (None, chain.capability) and not media
+    dropped = any(s not in served.steps and s.provider not in SUBSCRIPTION_PROVIDERS for s in chain.steps)
+    if served is chain and asked in (None, chain.capability):
+        return chain.capability, body
+    if accepted_before and (not dropped or body.key_tier == "paid"):
         return served.capability, body
     if body.key_tier == "paid" or not any(_never_bills(s) for s in served.steps):
-        if asked in (None, chain.capability):
-            return chain.capability, body
+        if media and asked in (None, chain.capability):
+            return chain.capability, body      # _require_image_access refuses it on this lane
+        if accepted_before:
+            raise HTTPException(400, f"queue {chain.name!r} has only paid models with vision")
         raise _other_lane(chain.name, chain.capability, asked)
     return served.capability, body.model_copy(update={"no_paid": True})
 
