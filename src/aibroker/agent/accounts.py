@@ -194,6 +194,18 @@ async def reported_pause(account: str, capability: str,
     return last.resets_at, last.wording
 
 
+async def exhausted_until(account: str, capability: str,
+                          now: datetime | None = None) -> datetime | None:
+    """When a pool that is out of quota can really serve again (naive UTC), or None when unknown.
+    A pause without a confirmed reset is only a short backoff (`_wait_for_quota`), so its end is
+    never reported: the login's own measurement of a used up window tells the reset instead."""
+    now = now or _now()
+    async with get_session() as s:
+        measured = (await current_readings(s, [account], capability, now)).exhausted_until(account)
+    known = [at for at in (measured, await reported_reset(account, capability, now)) if at is not None]
+    return max(known, default=None)
+
+
 async def confirmed_limits(account: str, capability: str,
                            now: datetime | None = None) -> list[ConfirmedLimit]:
     """This pool's usage limits with a CONFIRMED reset time (`run.waiting_quota` with

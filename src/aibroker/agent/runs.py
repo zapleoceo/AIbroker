@@ -456,7 +456,8 @@ async def append_event(run_id: int, event: AnyEvent, lease: Lease | None = None,
                     and revert_to_api(job, client_job, OUTCOME_BY_TYPE[event.type],
                                       redact(getattr(event, "error_class", "")
                                              + ": " + getattr(event, "message", ""))
-                                      if event.type == "run.failed" else event.type, now)):
+                                      if event.type == "run.failed" else event.type, now,
+                                      run.account_id)):
                 await _notify_dispatcher(s)
                 return run.last_seq
             if job is not None:

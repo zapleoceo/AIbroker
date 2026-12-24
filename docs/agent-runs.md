@@ -1644,6 +1644,7 @@ base in the run note). `agent/run_workspace.py`: `RunWorkspace`,
 `spent_windows`, `measured_windows`, `newest_windows`, `QuotaUnknown`. `agent/subscription_identity.py`: `read_subject`, `account_fingerprint`. `agent/quota_reading.py`:
 `QuotaReading`, `QUOTA_REFRESH`, `QUOTA_STALE_AFTER`, `stored_reading`, `current_reading`, `refresh_quota`.
 `agent/quota_recovery.py`: `limit_window`, `Readings`, `current_readings`, `RECOVERED_BELOW_PERCENT`, `CLOCK_SLACK`.
+`Readings.exhausted_until` and `accounts.exhausted_until` (2026-12-24) only report the reset of a pool that is out of quota (`queue_quota`); pauses are unchanged, see [api.md](api.md).
 `agent/quota_probe.py`: `QUOTA_TIMEOUT_S`, `probe_quota`, `parse_codex_limits`, `parse_claude_usage`.
 `agent/accounts.py`: `ConfirmedLimit`, `confirmed_limits` (read by `reported_pause` too),
 `ADOPTED_CLI`. `agent/runs.py`:

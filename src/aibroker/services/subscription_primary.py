@@ -534,7 +534,7 @@ def video_fallback(outcome: str, error: str | None) -> bool:
 
 
 def revert_to_api(job: DeepJobRow, client_job: dict[str, Any], outcome: str,
-                  error: str | None, now: datetime) -> bool:
+                  error: str | None, now: datetime, account: str | None = None) -> bool:
     """Called inside agent/runs.py's terminal-event transaction for a failed / timed-out
     subscription-first run: restore the original chat job and re-queue it for the API walk.
     A published tool call commits the job to its live subscription turn. A failed turn ends
@@ -562,6 +562,9 @@ def revert_to_api(job: DeepJobRow, client_job: dict[str, Any], outcome: str,
                                                      "outcome": outcome,
                                                      "error": (error or "")[:300]},
                    "subscription_tried_models": [*tried, client_job.get("model")]}
+    if (error or "").startswith("quota_exhausted:"):     # read by services/queue_quota.py
+        job.request["subscription_quota_refusals"] = [*(original.get("subscription_quota_refusals") or []),
+                                                      [client_job.get("model"), account]]
     job.status = "pending"
     job.started_at = None
     job.completed_at = None
