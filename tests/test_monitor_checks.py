@@ -2,12 +2,14 @@
 parts are tested directly; the DB edge is patched at the boundary."""
 from __future__ import annotations
 
-from types import SimpleNamespace
+from datetime import UTC, datetime, timedelta
 from unittest.mock import AsyncMock, patch
 
 import pytest
 
 from aibroker import monitor
+from aibroker.db import get_session
+from aibroker.db.models import AgentRunRow, DeepJobRow, ProjectRow
 
 
 def test_backup_is_fresh_decision():
@@ -49,20 +51,54 @@ async def test_check_backup_freshness_disabled_when_unset(monkeypatch):
     alert.assert_not_awaited()
 
 
-@pytest.mark.parametrize("stuck,expect_alert", [(0, False), (3, True)])
-async def test_check_queue_backlog(stuck, expect_alert):
-    class _Session:
-        async def __aenter__(self): return self
-        async def __aexit__(self, *a): return False
-        async def execute(self, *a, **k):
-            return SimpleNamespace(scalar=lambda: stuck)
+async def _queued(job_id: int, status: str = "pending", age_min: int = 120,
+                  due_min: int | None = None, waits: int = 0) -> None:
+    """A subscription run of `age_min`, due `due_min` from now after `waits` quota waits."""
+    now = datetime.now(UTC).replace(tzinfo=None)
+    async with get_session() as s:
+        if await s.get(ProjectRow, 1) is None:
+            s.add(ProjectRow(id=1, name="queue-check", project_key_hash="h", project_key_prefix="p"))
+            await s.flush()
+        s.add(DeepJobRow(id=job_id, project_id=1, capability="agent:codex", status=status, request={},
+                         created_at=now - timedelta(minutes=age_min),
+                         run_after=None if due_min is None else now + timedelta(minutes=due_min)))
+        await s.flush()
+        s.add(AgentRunRow(run_id=job_id, project_id=1, capability="agent:codex", task_id="jobs",
+                          account_id="owner", quota_waits=waits))
 
+
+async def _backlog() -> str | None:
     alert, recover = AsyncMock(), AsyncMock()
-    with patch.object(monitor, "get_session", lambda: _Session()), \
-         patch.object(monitor, "alert", alert), patch.object(monitor, "recover", recover):
+    with patch.object(monitor, "alert", alert), patch.object(monitor, "recover", recover):
         await monitor.check_queue_backlog()
-    assert alert.await_count == (1 if expect_alert else 0)
-    assert recover.await_count == (0 if expect_alert else 1)
+    assert alert.await_count + recover.await_count == 1
+    return alert.await_args.args[1] if alert.await_count else None
+
+
+@pytest.mark.parametrize("job", [
+    {"waits": 6, "due_min": 29},                          # just parked again, half an hour at a time
+    {"waits": 6, "due_min": -1},                          # its time came, the worker is about to take it
+    {"waits": 6, "due_min": -1, "status": "running"},     # the short attempt between two waits
+    {"waits": 1, "due_min": 3 * 24 * 60},                 # the CLI named a reset days ahead
+    {"age_min": 10},
+    {"status": "done"},
+])
+async def test_queue_backlog_is_silent_about_a_known_wait(job):
+    await _queued(1, **job)
+    assert await _backlog() is None
+
+
+@pytest.mark.parametrize("job", [
+    {},
+    {"status": "running"},
+    {"waits": 2, "due_min": -40},                         # its time came, no worker took it
+    {"waits": 1, "due_min": -40, "status": "running"},    # it hangs after the wait
+    {"due_min": 20},                                      # postponed, but not for a quota
+])
+async def test_queue_backlog_alerts_on_a_stuck_job_during_a_subscription_pause(job):
+    await _queued(1, waits=1, due_min=20)                 # the pause: this one only waits
+    await _queued(2, **job)
+    assert "1 job(s) stuck" in (await _backlog() or "")
 
 
 def _compose_monitor_service() -> str:

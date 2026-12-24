@@ -22,12 +22,12 @@ import logging
 import os
 from datetime import UTC, datetime, timedelta
 
-from sqlalchemy import case, select, text, update
+from sqlalchemy import case, func, select, update
 
 from aibroker.agent.login_alerts import check_subscription_logins
 from aibroker.crypto import decrypt
 from aibroker.db import close_engine, get_session, init_engine
-from aibroker.db.models import ApiKeyRow
+from aibroker.db.models import AgentRunRow, ApiKeyRow, DeepJobRow
 from aibroker.logging_setup import configure_logging
 from aibroker.providers.health_probes import probe_all
 from aibroker.providers.provider_errors import is_billing_error
@@ -350,12 +350,18 @@ async def check_backup_freshness() -> None:
 
 async def check_queue_backlog() -> None:
     """Alert when jobs sit pending/running past _QUEUE_STUCK_MIN — a wedged
-    dispatcher is otherwise invisible until a client complains."""
+    dispatcher is otherwise invisible until a client complains. A run parked for a
+    subscription limit (`quota_waits`) is due at `run_after`: its age counts from that time,
+    so a worker that never takes it back still raises the alert. A move to another
+    subscription or lane clears `quota_waits`: a moved job is judged like any other."""
+    since = datetime.now(UTC).replace(tzinfo=None) - timedelta(minutes=_QUEUE_STUCK_MIN)
+    parked = select(AgentRunRow.run_id).where(
+        AgentRunRow.run_id == DeepJobRow.id, AgentRunRow.quota_waits > 0,
+        DeepJobRow.run_after > since)
     async with get_session() as s:
-        stuck = (await s.execute(text(
-            "SELECT count(*) FROM deep_jobs WHERE status IN ('pending', 'running') "
-            "AND created_at < now() - make_interval(mins => :m)"), {"m": _QUEUE_STUCK_MIN},
-        )).scalar() or 0
+        stuck = (await s.execute(select(func.count()).select_from(DeepJobRow).where(
+            DeepJobRow.status.in_(("pending", "running")),
+            DeepJobRow.created_at < since, ~parked.exists()))).scalar() or 0
     if stuck:
         await alert("queue:backlog",
                     f"{stuck} job(s) stuck pending/running for over {_QUEUE_STUCK_MIN} min",
