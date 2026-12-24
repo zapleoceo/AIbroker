@@ -4,17 +4,19 @@ from __future__ import annotations
 import time
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 
 import pytest
 from fastapi.testclient import TestClient
 
 import aibroker.services.llm_service as svc
+from aibroker.config import get_settings
 from aibroker.db import get_session
 from aibroker.db.models import DeepJobRow
 from aibroker.main import app
 from aibroker.routing.queues import NIGHTLY, QueueStep, QueueVersion, on_lane, problems
 from aibroker.services import job_queue, route_queues, subscription_primary
+from tests.test_early_retry import _clean_state, _early_row, _record_calls, _recovered_gemini  # noqa: F401
 from tests.test_queue_admin import PATH, _save_body, console  # noqa: F401
 from tests.test_queue_subscription_steps import _job, subscriptions  # noqa: F401
 from tests.test_route_queues import MSGS, PROJECT, _fresh_cache, _pool, _store, _stub_attempts  # noqa: F401
@@ -280,3 +282,30 @@ async def test_subscription_to_reserve_gives_every_step_its_time(subscriptions, 
     async with get_session() as s:
         assert (await s.get(DeepJobRow, row.id)).status == "done"
     assert seen["left"] > 0 and seen["steps"][-1].timeout_ms == 30_000
+
+
+# ─── the early attempt of a waiting job (services/early_retry.py) ───────────
+
+
+async def test_an_early_attempt_of_an_agent_chain_stays_on_free_keys():
+    """The chain's own time and full step timeouts must not open its paid steps to the early walk."""
+    chain = QueueVersion("agent.t", 1, "chat:smart", kind="agent", deadline_ms=180_000, steps=(
+        QueueStep("codex-sub", TERRA, timeout_ms=90_000),
+        QueueStep("deepseek", tier="paid", timeout_ms=60_000),
+        QueueStep("gemini", timeout_ms=30_000), QueueStep("anthropic", timeout_ms=30_000)))
+    await _recovered_gemini("chat:smart", "agent.t")
+    early: list[tuple[str, str]] = []
+    regular: list[tuple[str, str]] = []
+    with patch.object(job_queue, "_requeue_or_fail", AsyncMock()), \
+         patch.object(subscription_primary, "hand_off", AsyncMock(return_value=False)) as hand_off, \
+         patch.object(get_settings(), "ROUTE_QUEUES_ENABLED", True), \
+         patch.object(route_queues, "resolve", AsyncMock(return_value=chain)):
+        row = await _early_row()
+        with _record_calls(early):
+            await job_queue._run_claimed(row)
+        hand_off.assert_not_awaited()
+        row.created_at = datetime.now(UTC).replace(tzinfo=None)
+        with _record_calls(regular):
+            await job_queue._run_claimed(row)
+    assert early and set(early) == {("gemini", "free")}
+    assert "paid" in {tier for _, tier in regular}
