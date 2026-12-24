@@ -51,6 +51,7 @@ from aibroker.routing.chains import has_paid_tail
 from aibroker.routing.key_tier import normalize as normalize_key_tier
 from aibroker.routing.queues import NIGHTLY, SUBSCRIPTION_PROVIDERS, QueueVersion
 from aibroker.services import (
+    early_retry,
     queue_quota,
     route_queues,
     speech_jobs,
@@ -365,6 +366,17 @@ async def _claim_batch(limit: int) -> list[DeepJobRow]:  # pragma: no cover
     return [DeepJobRow(**dict(r)) for r in rows]
 
 
+async def _claim_early() -> list[DeepJobRow]:
+    """At most one interactive job whose key came back during its backoff. Never raises:
+    a failure here must not stop the regular claim."""
+    try:
+        row = await early_retry.claim(_backoff_s, _MAX_RETRIES)
+    except Exception as e:  # noqa: BLE001
+        log.warning("early retry skipped: %s", e)
+        return []
+    return [row] if row is not None else []
+
+
 async def _requeue_or_fail(job_id: int, retry_count: int, reason: str,
                             expect_started_at: datetime | None = None,
                             max_retries: int | None = None,
@@ -409,15 +421,18 @@ async def _requeue_or_fail(job_id: int, retry_count: int, reason: str,
                      run_after=datetime.now(UTC).replace(tzinfo=None)
                      + timedelta(seconds=_backoff_s(retry_count + 1))))
         return
+    early = early_retry.due(job_id)    # an early attempt leaves the regular schedule as it was
     async with get_session() as s:
         await s.execute(
             text(
                 "UPDATE deep_jobs SET status = 'pending', started_at = NULL, "
-                "  retry_count = :rc, run_after = now() + make_interval(secs => :backoff) "
+                "  retry_count = :rc, "
+                "  run_after = COALESCE(CAST(:due AS timestamp), now() + make_interval(secs => :backoff)) "
                 "WHERE id = :id AND status = 'running' "
                 "  AND (CAST(:expected AS timestamp) IS NULL OR started_at = :expected)"
             ),
-            {"id": job_id, "rc": retry_count + 1, "backoff": _backoff_s(retry_count + 1),
+            {"id": job_id, "rc": early.retry_count if early else retry_count + 1,
+             "backoff": _backoff_s(retry_count + 1), "due": early.run_after if early else None,
              "expected": expect_started_at},
         )
 
@@ -1088,6 +1103,8 @@ async def _execute_guarded(row: DeepJobRow) -> None:  # pragma: no cover
     except Exception:  # noqa: BLE001
         log.exception("job %d: could not record its outcome - left for stale-running "
                       "reclaim", row.id)
+    finally:
+        early_retry.finished(row.id)
     _CLAIMED.pop(row.id, None)
     _PAID_CALLS.pop(row.id, None)
 
@@ -1165,9 +1182,12 @@ async def drain_once(limit: int = _MAX_CONCURRENCY) -> int:  # pragma: no cover
     await _sweep_subscription_first()
     await _sweep_quota_failover()
     await _sweep_disabled_agent_runs()
-    claimed = await _claim_batch(limit)
+    early = await _claim_early()
+    claimed = early + await _claim_batch(limit - len(early))
     if claimed:
         await asyncio.gather(*(_execute(r) for r in claimed), return_exceptions=True)
+    for row in early:
+        early_retry.finished(row.id)
     return len(claimed)
 
 
@@ -1339,7 +1359,8 @@ async def _dispatch(stop: asyncio.Event,
         try:
             free = _MAX_CONCURRENCY - len(inflight)
             if free > 0:
-                for row in await _claim_batch(free):
+                early = await _claim_early()
+                for row in early + await _claim_batch(free - len(early)):
                     claimed += 1
                     t = asyncio.create_task(_execute_guarded(row))
                     inflight.add(t)
