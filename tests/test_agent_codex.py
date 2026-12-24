@@ -337,6 +337,7 @@ def test_parser_maps_a_full_turn():
     u = out[-1]
     assert (u.input_tokens, u.cache_read_tokens, u.output_tokens, u.reasoning_tokens, u.turns) == (
         9, 4, 2, 1, 1)
+    assert (u.cache_in_input, u.cache_write_tokens, u.model) == (True, None, None)
     done = p.finish(0)
     assert done.type == "run.completed" and done.final_text == "done"
 

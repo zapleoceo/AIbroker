@@ -362,6 +362,17 @@ and `request_id` (the `usage_log` row id — match your own logs against the
 broker's).
 `/v1/deep` poll responses carry the same two fields; `cache_write_tokens` is additive and may be `null`.
 
+For a completed subscription job, `GET /v1/jobs/{id}` and `GET /v1/deep/{id}` also return
+`cache_in_input`, and `cache_write_tokens` is now filled; it was always `null` for subscription
+jobs before. `tokens_in`, `cache_read_tokens` and the other fields keep their meaning: raw sums
+of what the CLI reported. `cache_in_input` is `true` when `tokens_in` already holds the cache
+counts (Codex), `false` when cache reads and writes are apart from `tokens_in` (Claude), and
+`null` for an API job, an older job, or a job whose summed attempts counted differently (it
+moved between Claude and Codex, or an attempt came from a worker older than this field).
+`cache_write_tokens` is `null` when Codex answered, when a summed Claude attempt did not report it,
+or when `cache_in_input` is `null`. Failed and cancelled jobs carry `null` for both fields.
+No migration: older jobs keep `null`.
+
 ### Async jobs — `/v1/jobs` (submit + poll)
 
 Same request body as `/v1/chat` (incl. `response_format`), but the broker
@@ -389,6 +400,7 @@ GET /v1/jobs/123
   → 200 {"job_id":123,"status":"pending","poll_after_s":5}      # keep polling
   → 200 {"job_id":123,"status":"done","text":"…","provider":…,  # done
          "tokens_in":…,"tokens_out":…,"cache_read_tokens":…,"cache_write_tokens":…,
+         "cache_in_input":…,
          "cost_usd":…,"request_id":…}
   → 200 {"job_id":123,"status":"error","error":"…"}             # failed
   → 200 {"job_id":123,"status":"cancelled"}                     # cancelled by the client

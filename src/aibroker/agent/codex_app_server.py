@@ -165,7 +165,7 @@ def _spent(thread_usage: dict[str, Any] | None) -> list[ev.Usage]:
         ("reasoning_tokens", "reasoningOutputTokens"))}
     if all(value is None for value in counts.values()):
         return []
-    return [ev.Usage(**counts, turns=1, source="codex_app_server")]
+    return [ev.Usage(**counts, turns=1, source="codex_app_server", cache_in_input=True)]
 
 
 async def run_tool_turn(adapter: Any, run: AgentRunSpec) -> AsyncIterator[StreamEvent]:

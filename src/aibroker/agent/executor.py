@@ -706,6 +706,7 @@ async def _stream(run_id: int, adapter: AgentCLI, spec: AgentRunSpec,
     """`limited`: the workspace is a project's persistent one, so its disk limits apply."""
     q: asyncio.Queue[ev.AnyEvent | None] = asyncio.Queue()
     changed: list[str] = []
+    answered: set[str] = set()      # models read off API responses since the last usage
 
     async def pump() -> None:
         try:
@@ -766,7 +767,14 @@ async def _stream(run_id: int, adapter: AgentCLI, spec: AgentRunSpec,
             if isinstance(item, ev.RunCompleted | ev.RunFailed | ev.RunCancelled):
                 terminal = item
                 break
+            if isinstance(item, ev.ModelObserved) and item.kind == "response":
+                answered.add(item.model)
             if isinstance(item, ev.Usage):
+                # Several models share one count: naming one of them would be a guess.
+                item = item.model_copy(update={
+                    "model": next(iter(answered)) if len(answered) == 1 else None,
+                    "account_id": spec.account_id})
+                answered.clear()
                 for key in ("input_tokens", "output_tokens", "total_tokens",
                             "cache_read_tokens", "reasoning_tokens", "turns"):
                     val = getattr(item, key)

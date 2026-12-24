@@ -116,6 +116,25 @@ async def test_run_completes_with_ordered_events_and_usage_without_cost(cfg):
     assert run.usage_source == "cli_reported" and run.cost_usd is None
 
 
+async def test_usage_event_names_the_account_and_only_the_model_that_answered(cfg):
+    def seen(model, kind="response"):
+        return ev.ModelObserved(model=model, kind=kind, source="test")
+
+    rid = await _run(model="requested")
+    _use(FakeAgentCLI([
+        seen("configured", "thread_config"), ev.Usage(input_tokens=1),
+        seen("model-a"), seen("model-a"),
+        ev.Usage(input_tokens=2, cache_read_tokens=9, cache_write_tokens=30, cache_in_input=False),
+        seen("model-a"), seen("model-b"), ev.Usage(input_tokens=3),
+        ev.RunCompleted(final_text="done")]))
+    assert await execute_run(rid, cfg) == "completed"
+    spent = [e.payload for e in await list_events(rid) if e.type == "usage"]
+    assert [(p["model"], p["account_id"]) for p in spent] == [(None, "acc"), ("model-a", "acc"), (None, "acc")]
+    assert (spent[1]["cache_write_tokens"], spent[1]["cache_in_input"]) == (30, False)
+    run, _ = await _row(rid)
+    assert (run.usage_input_tokens, run.usage_cache_read_tokens) == (6, 9)      # the old counts keep their meaning
+
+
 async def test_run_without_usage_has_null_usage_source(cfg):
     rid = await _run()
     _use(FakeAgentCLI([ev.RunCompleted(final_text="x")]))

@@ -324,13 +324,24 @@ reported - never dollars. Text is clipped to `MAX_TEXT_CHARS` on store.
 | `message.delta` | `MessageDelta` | text |
 | `tool.call` / `tool.result` | `ToolCall` / `ToolResult` | call_id, name, input / ok, output |
 | `file.changed` | `FileChanged` | path, action (created/modified/deleted) |
-| `usage` | `Usage` | input_tokens, output_tokens, cache_read_tokens, turns |
+| `usage` | `Usage` | input_tokens, output_tokens, total_tokens, cache_read_tokens, reasoning_tokens, turns, source, cache_write_tokens, cache_in_input, model, account_id |
 | `run.completed` | `RunCompleted` | final_text, files (`FileRef`) |
 | `run.failed` | `RunFailed` | error_class, message |
 | `run.cancelled` | `RunCancelled` | - |
 | `run.timed_out` | `RunTimedOut` | limit (wall/idle) |
 | `billing.attested` | `BillingAttested` | auth_method, api_provider, paid_continuation_verified_off, fallback (`none`), project_daily_cap_usd |
 | `run.failover` | `RunFailover` | from_capability, from_account_id, from_model, to_capability, to_account_id, to_model, reason, paused_until (non-terminal; see [Quota failover](#quota-failover)) |
+
+`cache_write_tokens` is the prompt-cache write count (Claude `usage.cache_creation_input_tokens`;
+`null` for Codex, which does not report it). `cache_in_input` is `true` when `input_tokens`
+already include the cache counts (Codex exec and App Server), `false` when cache reads and writes
+are counted apart from `input_tokens` (Claude), and `null` when unknown (events stored before this
+change lack the field). `model` is the model read off API responses (`model.observed`, kind
+`response`) since the previous `usage` event; it is `null` when none was seen or when several
+different models answered, and it never holds the requested or configured model, so it is `null`
+for Codex. `account_id` is the short login label, the same value as in `run.started`. To get the
+full input count, a client adds `input_tokens + cache_read_tokens + cache_write_tokens` when
+`cache_in_input` is `false`, and uses `input_tokens` alone when it is `true`.
 
 Exactly one terminal event ends a run (`TERMINAL_TYPES`).
 
