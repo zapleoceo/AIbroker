@@ -20,6 +20,7 @@ from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from aibroker.agent.offered_models import Offers, current_offers
 from aibroker.config import get_settings
 from aibroker.crypto import decrypt
 from aibroker.db import get_session
@@ -125,14 +126,16 @@ def _probeable(spec: ModelSpec) -> bool:
         spec.capabilities & (CHAT_FAMILY | {"embedding"})))
 
 
-def model_view(row: BrokerModelRow) -> dict[str, Any]:
-    """One row for the console."""
+def model_view(row: BrokerModelRow, offers: Offers) -> dict[str, Any]:
+    """One row for the console. `offered`: whether a signed-in account offers a subscription model
+    now; null when unknown and for every other model."""
     spec = spec_for(as_model_row(row))
     caps = spec.capabilities
     price = price_info(spec)
     return {
         "id": row.id, "provider": row.provider, "source": row.source,
         "enabled": row.enabled, "usable": row.enabled and row.verified,
+        "offered": offers.offered(row.id) if row.provider in SUBSCRIPTIONS else None,
         "price": {**price, "known": price["kind"] != "unknown"},
         "abilities": {"text": bool(caps & CHAT_FAMILY), "vision": "vision" in caps, "tools": row.tools,
                       "embeddings": "embedding" in caps, "context_tokens": row.context_tokens},
@@ -140,6 +143,13 @@ def model_view(row: BrokerModelRow) -> dict[str, Any]:
         "probe": {"status": row.probe_status, "reason": row.probe_error, "at": _iso(row.probed_at)},
         "note": row.note,
     }
+
+
+def _offered_row(model_id: str, source: str) -> BrokerModelRow:
+    """A model an account offers and the table does not have: off, nothing proven."""
+    return BrokerModelRow(
+        id=model_id, provider=model_id.partition("/")[0], source=source, pricing="subscription",
+        capabilities=sorted(_CHAT_LANES), enabled=False, verified=False, probe_status="never", note="")
 
 
 def _provider_view(name: str, row: BrokerProviderRow | None) -> dict[str, Any]:
@@ -158,13 +168,17 @@ def _addable(provider: str) -> bool:
 
 
 async def list_models() -> dict[str, Any]:
+    """The table, and the models the accounts offer that are not in it (`source: account`). Those are
+    only shown: no row is written until the owner probes one."""
+    offers = await current_offers()
     async with get_session() as db:
-        rows = list(await db.scalars(select(BrokerModelRow).order_by(
-            BrokerModelRow.provider, BrokerModelRow.id)))
+        rows = list(await db.scalars(select(BrokerModelRow)))
         providers = {p.name: p for p in await db.scalars(select(BrokerProviderRow))}
+    rows += [_offered_row(m, "account") for m in offers.models - {r.id for r in rows}]
+    rows.sort(key=lambda r: (r.provider, r.id))
     from aibroker.providers.registry import REGISTRY
     names = sorted({*providers, *SUBSCRIPTIONS, *(n for n in REGISTRY if _addable(n))})
-    return {"models": [model_view(r) for r in rows],
+    return {"models": [model_view(r, offers) for r in rows],
             "providers": [_provider_view(n, providers.get(n)) for n in names]}
 
 
@@ -250,10 +264,13 @@ async def add_model(body: ModelIn, ip: str | None) -> dict[str, Any]:
     return await probe_model(model_id, ip)
 
 
-async def _locked(db: AsyncSession, model_id: str) -> BrokerModelRow:
+async def _locked(db: AsyncSession, model_id: str, offers: Offers) -> BrokerModelRow:
     row = await db.get(BrokerModelRow, model_id, with_for_update=True)
     if row is None:
-        raise HTTPException(404, "Model not found")
+        if model_id not in offers.models:
+            raise HTTPException(404, "Model not found")
+        row = _offered_row(model_id, "owner")       # the owner acts on a model only listed so far
+        db.add(row)
     return row
 
 
@@ -261,8 +278,9 @@ async def edit_model(body: ModelPatch, ip: str | None) -> dict[str, Any]:
     fields = body.model_fields_set - {"id"}
     if not fields or any(getattr(body, f) is None for f in fields - {"price"}):
         raise HTTPException(422, "Provide at least one field to change")
+    offers = await current_offers()
     async with get_session() as db:
-        row = await _locked(db, body.id)
+        row = await _locked(db, body.id, offers)
         if "abilities" in fields:
             _set_abilities(row, body.abilities)
         if "price" in fields:
@@ -279,7 +297,7 @@ async def edit_model(body: ModelPatch, ip: str | None) -> dict[str, Any]:
             action = "model.enable" if body.enabled else "model.disable"
         db.add(_audit(action, row.id, ip, fields=sorted(fields)))
         await db.flush()
-        view = model_view(row)
+        view = model_view(row, offers)
     await refresh()
     return view
 
@@ -360,8 +378,9 @@ async def probe_model(model_id: str, ip: str | None) -> dict[str, Any]:
     model that already worked keeps its switch. A subscription model is probed by its own worker
     within seconds: the answer is then `queued`."""
     await refresh()
+    offers = await current_offers()
     async with get_session() as db:
-        row = await _locked(db, model_id)
+        row = await _locked(db, model_id, offers)
         spec = spec_for(as_model_row(row))
         if not _probeable(spec):
             raise HTTPException(422, "Only text and embedding models can be probed")
@@ -369,12 +388,12 @@ async def probe_model(model_id: str, ip: str | None) -> dict[str, Any]:
             row.probe_status, row.probe_error = "queued", None
             db.add(_audit("model.probe", model_id, ip, result="queued"))
             await db.flush()
-            view = model_view(row)
+            view = model_view(row, offers)
     if queued:
         return view
     reason = await _probe_api(spec)
     async with get_session() as db:
-        row = await _locked(db, model_id)
+        row = await _locked(db, model_id, offers)
         row.probe_status, row.probe_error = ("ok", None) if reason is None else ("failed", reason)
         row.probed_at = _now()
         if reason is None:
@@ -384,7 +403,7 @@ async def probe_model(model_id: str, ip: str | None) -> dict[str, Any]:
             row.enabled = False
         db.add(_audit("model.probe", model_id, ip, result=row.probe_status))
         await db.flush()
-        view = model_view(row)
+        view = model_view(row, offers)
     await refresh()
     return view
 

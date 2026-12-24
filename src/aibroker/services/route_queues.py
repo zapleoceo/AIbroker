@@ -22,12 +22,15 @@ from sqlalchemy import select
 from aibroker.config import get_settings
 from aibroker.db.engine import get_session
 from aibroker.db.queue_models import RouteQueueRow, RouteQueueVersionRow
+from aibroker.providers.model_table import OWNER_OFF
 from aibroker.providers.registry import disabled_reason
+from aibroker.providers.subscriptions import subscription_model
 from aibroker.routing import shared_state
 from aibroker.routing.queues import (
     CAPABILITY_SYSTEM_QUEUE,
     NIGHTLY,
     QueueInvalid,
+    QueueStep,
     QueueVersion,
     builtin_system_version,
     is_system,
@@ -56,13 +59,20 @@ def clear_cache() -> None:
     _cache.clear()
 
 
+def _switched_off(step: QueueStep, queue: str) -> bool:
+    """A queue with its own verified model (video.recognize) does not wait for that model's general
+    probe: only the owner's switch takes the step out."""
+    off = disabled_reason(step.model)
+    return off is not None and (off == OWNER_OFF or subscription_model(step.model, queue=queue) is None)
+
+
 def _from_rows(q: RouteQueueRow, v: RouteQueueVersionRow) -> QueueVersion:
     try:
         steps = parse_steps(v.steps)
     except QueueInvalid as e:
         raise QueueInvalid(q.name, e.problems) from e
     # Switching a model off must not break the queues that name it: its step is left out.
-    if left := tuple(s for s in steps if s.follow_latest or not disabled_reason(s.model)):
+    if left := tuple(s for s in steps if s.follow_latest or not _switched_off(s, q.name)):
         if len(left) < len(steps):
             log.info("route queue %s: %d step(s) skipped, model switched off", q.name,
                      len(steps) - len(left))

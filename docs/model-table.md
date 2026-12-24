@@ -34,7 +34,8 @@ A `PATCH` with `enabled: false` takes the model out of what the process serves:
 - **Default lane.** If the model was the default of a lane, the next model of that lane's rotation
   becomes the default. If none is left, the lane has no default.
 - **Queues.** A queue step that names a switched-off model is left out when the queue is read. A
-  `follow_latest` subscription step is kept. If every step would be left out, the queue is
+  `follow_latest` subscription step is kept. `video.recognize` has its own verified model, so its step
+  is left out only when the owner switched that model off, not while its general probe is pending or failed. If every step would be left out, the queue is
   refused as invalid, with the reason of each step.
 - **Pins.** A request that pins the model gets HTTP 400 with the reason, for example
   `model 'x' is switched off: switched off by the owner`. An embedding or decision call for a
@@ -101,8 +102,11 @@ or wrong key: 401. Scope missing: 403. Management not configured: 503.
   embeddings must be ticked); `note` (max 500). Unknown fields are refused.
 - **`ModelPatch`**: `id` (required) and at least one of `enabled`, `price`, `abilities`. An edit of
   `price` or `abilities` makes the row `source = owner`.
-- **Model view**: `id`, `provider`, `source` (`code` or `owner`), `enabled`, `usable` (enabled and
-  verified), `price` (`kind`, `known`, the rates), `abilities` (`text`, `vision`, `tools`,
+- **Model view**: `id`, `provider`, `source` (`code`, `owner`, or `account` for a model that a
+  subscription account offers and the table does not have; probing it creates the row), `enabled`,
+  `usable` (enabled and verified), `offered` (whether a signed-in subscription account offers it now;
+  null when unknown and for API models, see
+  [subscription-models.md](subscription-models.md#what-a-chooser-sees)), `price` (`kind`, `known`, the rates), `abilities` (`text`, `vision`, `tools`,
   `embeddings`, `context_tokens`), `capabilities`, `can_probe`, `probe` (`status`, `reason`, `at`),
   `note`.
 - **Provider view**: `name`, `kind` (`builtin`, `subscription` or `openai_compatible`), `base_url`,

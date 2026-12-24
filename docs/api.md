@@ -1618,7 +1618,9 @@ guess. Wherever a score is shown, the attribution `Benchmarks: Artificial Analys
 Subscription rows also carry two informational fields: `tested` (bool) and `evidence`
 (object mapping a capability to a job id or a short note, or `null`). `tested: true` means
 a live test proved that route; it never decides selection, which is still `available`.
-Non-subscription rows have neither field. See [subscription-models.md](subscription-models.md).
+Non-subscription rows have neither field. `offered` (`true`, `false` or `null` for unknown) says
+whether a signed-in account lists the model now. Use it only to leave a model out of a new choice: it
+changes neither `available` nor whether a request is accepted. See [subscription-models.md](subscription-models.md#what-a-chooser-sees).
 
 `modalities` lists input types accepted on this route's configured Broker lanes:
 `["text", "image"]` for a vision lane, `["audio"]` for transcription and live, and
@@ -2138,6 +2140,8 @@ Video generation remains gated on the provider quote and receipt integration.
   this account does not offer. The field is null when there is no list, including after a
   sign-out. See
   [subscription-models.md](subscription-models.md#models-an-account-offers).
+  `shares_limits_with` lists the other accounts of the provider that are the same real subscription
+  and spend the same limits; null when that is unknown.
 - `console_subscription_login` serves `GET /management/subscriptions/{provider}/{account_id}/login`
   for polling one account. The `LoginPanel` is null if no sign-in is visible. It provides
   the state, activity flags and, while awaiting owner input, the vendor `auth_url` and

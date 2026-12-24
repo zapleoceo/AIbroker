@@ -17,7 +17,7 @@ from aibroker.agent.login_status import (
     ModelEvidence,
     account_logins,
 )
-from aibroker.agent.model_listing import LISTING_CURRENT_FOR
+from aibroker.agent.model_listing import listing_current
 from aibroker.agent.model_runs import account_run_proofs
 from aibroker.auth import client_ip
 from aibroker.config import get_settings
@@ -84,6 +84,9 @@ class SubscriptionAccount(BaseModel):
     login: LoginPanel | None
     model_evidence: ModelEvidence | None = None
     account_models: AccountModels | None = None
+    # Other accounts of this provider that are the same real subscription, so they spend the same
+    # limits. Null: whose subscription this login is, is unknown.
+    shares_limits_with: list[str] | None = None
 
 
 class Subscriptions(BaseModel):
@@ -141,15 +144,19 @@ def _account_models(account: AccountLogin, runs: dict[str, datetime],
     offered = {f"{provider}/{model}": model for model in listing.models}
     return AccountModels(
         checked_at=listing.checked_at.replace(tzinfo=UTC),
-        # a list read while the mailbox was unknown may be another subscription's
-        current=(account.state == OK and now - listing.checked_at <= LISTING_CURRENT_FOR
-                 and account.identity_since is not None
-                 and listing.checked_at >= account.identity_since),
+        current=account.state == OK and listing_current(listing, account.identity_since, now),
         models=[ListedModel(id=mid, proven_at=proven_at(model),
                             catalog="verified" if mid in verified else
                             "unverified" if mid in catalog else "absent")
                 for mid, model in offered.items()],
         missing=sorted(catalog - offered.keys()))
+
+
+def _shares_limits_with(account: AccountLogin, logins: list[AccountLogin]) -> list[str] | None:
+    if account.subject is None:
+        return None
+    return [other.account_id for other in logins if other.key != account.key
+            and (other.provider, other.subject) == (account.provider, account.subject)]
 
 
 def _now() -> datetime:
@@ -179,6 +186,7 @@ async def console_subscriptions() -> Subscriptions:
             reason="Not signed in" if account.state == LOGGED_OUT else account.reason,
             checked_at=account.checked_at.replace(tzinfo=UTC) if account.checked_at else None,
             login=_panel(row, now), model_evidence=account.model_evidence,
+            shares_limits_with=_shares_limits_with(account, logins),
             account_models=_account_models(
                 account, proofs.get((account.provider, account.account_id), {}), now)))
     return Subscriptions(accounts=accounts)

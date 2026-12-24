@@ -153,8 +153,8 @@ separate facts. Do not merge them.
   does not offer.
 - **Catalog.** `catalog` is `verified`, `unverified` (in the catalog, no passed probe) or `absent`
   (not in the catalog). This is the Broker-wide status. It says nothing about this account.
-  An `absent` model is not added automatically: the owner adds it with a probe, which is a real
-  subscription call.
+  An `absent` model is shown in the model list but not admitted: the owner probes it there, which
+  is a real subscription call.
 - **Proven.** `proven_at` (UTC, or null) is the last time this very account answered with the model.
   It is the later of two proofs:
   - the worker's own proof (`ModelEvidence`), which counts only if it is not older than the
@@ -196,6 +196,41 @@ A changed mailbox is seen at the next login check (every 5 minutes). Until then 
 shows the old login.
 
 Performance: the proof query took about 65 ms on production on 2026-12-23 (67k events, 7k runs).
+
+### What a chooser sees
+
+`current_offers()` (`agent/offered_models.py`) joins the current lists of all signed-in accounts
+into `Offers`. `offered(id)` answers per model:
+
+- `true`: at least one account offers it.
+- `false`: every signed-in account of the provider has a current list (`listing_current`) and none
+  names the model.
+- `null`: unknown. Nobody is signed in, or a list is missing or older than 3 h.
+
+It is computed when a page is read, so the screens follow the accounts without an edit of the
+settings or of the model table:
+
+- `GET /v1/models`: a subscription row has `offered`. It does not change `available`: clients refuse
+  a saved model by `available`, and one incomplete list must not stop them. A client leaves models
+  with `offered: false` out where a person or a program picks a new model.
+- `GET /management/models`: a subscription row has `offered`. A model that an account offers and the
+  table does not have is added to the answer with `source: "account"`, off and not probed. No row is
+  written. The owner's first action on it (the probe) creates the row.
+
+It is display only. Submit, queues, `follow_latest`, project grants and the worker do not read it: a
+chain or a saved setting with a model that is no longer offered keeps running it. New models are not
+written to the table by themselves, because an enabled row, even unverified, is a candidate
+that a project with the `*` grant may run directly.
+
+`shares_limits_with` of an account in `GET /management/subscriptions` names the other accounts of the
+provider that are the same real subscription (equal `subject` of the current quota reading, see
+[Which subscription a login is](subscription-logins.md#which-subscription-a-login-is)). They spend the
+same limits. `[]` means no other; null means the identity is unknown.
+
+Read-only check on production, 2026-12-24: the model table is in effect (17 subscription rows).
+Both Claude logins offer the same 14 ids, now with claude-opus-5-6 and claude-sonnet-5-6, which the
+owner added and probed on 2026-12-23. The two logins are one subscription. Codex offers
+gpt-6.3-astra, which is not in the table, and does not offer gpt-5.6-sol and gpt-5.6-terra.
 
 Being offered is not proof that a run completes. The list depends on the CLI version as well as
 on the login, so a model released after the pinned CLI is missing until the pin moves.
