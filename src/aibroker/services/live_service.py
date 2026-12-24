@@ -35,7 +35,7 @@ from aibroker.providers.registry import model_for
 from aibroker.providers.transport import open_live
 from aibroker.routing import chain_for, pick_and_reserve, scope_for
 from aibroker.services.attempt import Attempt, Flow, run_attempt
-from aibroker.services.llm_service import _failure_text, _max_keys, cap_message
+from aibroker.services.llm_service import _failure_text, _max_keys
 
 log = logging.getLogger(__name__)
 
@@ -266,7 +266,7 @@ async def run_live(*, project: ProjectRow, req: LiveRequest,
             )
         last_error = _failure_text(res)
         if res.flow is Flow.BUDGET_EXHAUSTED:
-            raise LiveFailed(cap_message(getattr(res.error, "window", "daily")))
+            raise LiveFailed(last_error)
     if not any_key_seen:
         return None
     raise LiveFailed(last_error or "all keys failed")

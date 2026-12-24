@@ -77,6 +77,7 @@ from aibroker.services.llm_service import (
     _BudgetExhausted,
     _exhausted_for,
     cap_message,
+    free_only,
     run_chat,
     run_transcribe,
 )
@@ -964,12 +965,16 @@ async def _execute(row: DeepJobRow) -> None:  # pragma: no cover
         # so give up immediately with an honest message (not "no provider
         # available"). Alert the owner once per day so a silently-capped project
         # is visible, not just invisibly stalled until 00:00 UTC.
+        no_paid = free_only(project, outcome.window)
         await _finish(row.id, status="error",
-                       error_message=cap_message(outcome.window),
+                       error_message=cap_message(outcome.window, free_only=no_paid),
                        result_meta={"error_class": "budget_exhausted",
                                     **({"route": _route_meta(queue, trace)} if custom_queue else {})},
                        expect_started_at=row.started_at)
         await alert(f"budget:{row.project_id}",
+                    f"project <b>{project.name}</b>: paid models are not allowed "
+                    f"({outcome.window} cap is $0) and no free model answered — job failed"
+                    if no_paid else
                     f"project <b>{project.name}</b> hit its {outcome.window} budget cap — "
                     + ("jobs paused until 00:00 UTC" if outcome.window == "daily"
                        else "jobs paused until the 1st of next month, 00:00 UTC"),

@@ -410,7 +410,7 @@ per audio-minute (`whisper_cost`; the pre-call reservation uses
 the provider-reported duration, or a bitrate estimate when it is absent. Free
 keys are unchanged: $0, no reservation. Live calls reserve `estimate_live_cost` for the whole session ceiling and book `live_cost` after the call ends, from the larger of Google-reported usage and a local PCM-byte estimate (see `/v1/live` Constraints). With `CONSERVATIVE_RESERVATIONS` on (the default), the holds for transcription (16 kbps audio assumed), chat and live (system instruction and tool declarations included) are larger; they are described in [budget-reservations.md](budget-reservations.md#conservative-pre-call-holds). Booked cost is unchanged.
 
-**Monthly caps (2026-10-13).** `monthly_cost_cap_usd`, on the project and on its keys, is enforced on every reserving endpoint (`/v1/jobs`, `/v1/embed`, `/v1/transcribe`, `/v1/decisions`) over the current UTC calendar month. It was stored but ignored before. `0` means the same as for the daily cap: free providers only at project level, and that key is excluded at key level. A spent monthly cap returns `monthly budget cap reached — retry after the 1st of next month, 00:00 UTC` (a spent daily cap still returns `daily budget cap reached — retry after 00:00 UTC`). On the monthly text, stop resubmitting until the first day of the next UTC month.
+**Monthly caps (2026-10-13).** `monthly_cost_cap_usd`, on the project and on its keys, is enforced on every reserving endpoint (`/v1/jobs`, `/v1/embed`, `/v1/transcribe`, `/v1/decisions`) over the current UTC calendar month. It was stored but ignored before. `0` means the same as for the daily cap: free providers only at project level, and that key is excluded at key level. A spent monthly cap returns `monthly budget cap reached — retry after the 1st of next month, 00:00 UTC` (a spent daily cap still returns `daily budget cap reached — retry after 00:00 UTC`). On the monthly text, stop resubmitting until the first day of the next UTC month. With a cap of exactly `0`, the text is `monthly budget cap reached: the cap is $0, so paid models are not allowed for this project, and no free model answered right now`, with no reset time (see below).
 
 **Budget-cap error is honest + terminal (2026-07-16).** When a job fails
 because the project's (or the global) daily cost cap is spent, the `error`
@@ -418,7 +418,7 @@ field reads exactly `daily budget cap reached — retry after 00:00 UTC` — NOT
 the generic `no provider available`. This is a **terminal** `error` (the broker
 burns no further retries — more retries can't create budget), so the client
 contract is: on that message, **stop resubmitting and retry after the next UTC
-midnight**, when daily caps reset. The owner also gets a 24h-throttled alert, so
+midnight**, when daily caps reset. With a daily cap of exactly `0` the text is `daily budget cap reached: the cap is $0, so paid models are not allowed for this project, and no free model answered right now` (no reset time; match the prefix `daily budget cap reached`), and the client may retry later without waiting for midnight. The owner also gets a 24h-throttled alert, so
 a silently-capped project is visible rather than invisibly stalled.
 
 **Provider rejected the request (2026-11-22).** When every provider the job tried refuses the request

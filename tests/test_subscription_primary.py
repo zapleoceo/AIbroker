@@ -545,7 +545,8 @@ async def test_a_returned_job_with_no_free_key_ends_in_the_normal_budget_refusal
     await _add_keys(api_walk, *_PAID)
     await _returned_job(990932, monkeypatch, **{cap: 0})
     job = await _dispatch_claimed(990932, retry_count=job_queue._MAX_RETRIES)
-    assert (job.status, job.error_message) == ("error", llm_service.cap_message(window))
+    assert (job.status, job.error_message) == (
+        "error", llm_service.cap_message(window, free_only=True))
     assert api_walk.sent == []
 
 

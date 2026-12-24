@@ -145,8 +145,17 @@ _CAP_MESSAGES = {
 _CAP_MESSAGE = _CAP_MESSAGES["daily"]
 
 
-def cap_message(window: str) -> str:
-    """Client-facing text for a spent budget window (daily | monthly)."""
+def free_only(project: ProjectRow, window: str) -> bool:
+    """A project cap of 0 allows no paid model at all: nothing was spent, nothing resets."""
+    return getattr(project, f"{window}_cost_cap_usd", None) == 0
+
+
+def cap_message(window: str, *, free_only: bool = False) -> str:
+    """Client-facing text for a spent budget window (daily | monthly), or for a
+    project whose cap is 0. Clients match the "<window> budget cap reached" prefix."""
+    if free_only:
+        return (f"{window} budget cap reached: the cap is $0, so paid models are not allowed "
+                "for this project, and no free model answered right now")
     return _CAP_MESSAGES.get(window, _CAP_MESSAGE)
 
 
@@ -1006,7 +1015,8 @@ def _failure_text(res: AttemptResult) -> str:
     """Client-facing message for a failed attempt: the cap message for any cap block,
     else the safe summary of the provider error (the log has the full text)."""
     if isinstance(res.error, CostGuardError):
-        return cap_message(res.error.window)
+        return cap_message(res.error.window,
+                           free_only=res.error.kind == "project" and res.error.limit == 0)
     return public_error(res.error, res.provider) if res.error else "attempt failed"
 
 
@@ -1098,7 +1108,7 @@ async def run_decision(
                 last_error = _failure_text(fb)
         if res.flow is not Flow.SUCCESS:
             if res.flow is Flow.BUDGET_EXHAUSTED:
-                raise DecisionFailed(cap_message(getattr(res.error, "window", "daily")))
+                raise DecisionFailed(_failure_text(res))
             continue
         meta = res.meta
         return DecisionOutcome(
@@ -1142,8 +1152,8 @@ class TranscribeBudgetExhausted(TranscribeFailed):
     """A project/global cap is spent and no free key served. `retryable`: a free key
     exists and may serve a later attempt."""
 
-    def __init__(self, window: str, *, retryable: bool) -> None:
-        super().__init__(cap_message(window))
+    def __init__(self, window: str, *, retryable: bool, free_only: bool = False) -> None:
+        super().__init__(cap_message(window, free_only=free_only))
         self.window = window
         self.retryable = retryable
 
@@ -1181,7 +1191,8 @@ async def run_transcribe(
         if capped is None:
             return TranscribeFailed(reason)
         retryable = key_tier != "paid" and await has_free_key(chain_for("transcription"), scope)
-        return TranscribeBudgetExhausted(capped, retryable=retryable)
+        return TranscribeBudgetExhausted(capped, retryable=retryable,
+                                         free_only=free_only(project, capped))
 
     for provider in chain_for("transcription"):
         # Rotate KEYS within the provider before moving on — one transient 429/

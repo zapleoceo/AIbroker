@@ -1514,9 +1514,10 @@ see **Schema migrations** in [deploy-ops.md](deploy-ops.md).
 A project can read the spend these caps are checked against, split by capability and by day, from `GET /v1/usage` (see [api.md](api.md)).
 
 **Which window blocked.** `CostGuardError.window` is `"daily"` or `"monthly"` (global is
-daily). `llm_service.cap_message(window)` turns it into the client text: daily is
+daily). `llm_service.cap_message(window, free_only=)` turns it into the client text: daily is
 `daily budget cap reached — retry after 00:00 UTC`, monthly is `monthly budget cap
-reached — retry after the 1st of next month, 00:00 UTC`. `run_chat` returns
+reached — retry after the 1st of next month, 00:00 UTC`; with `free_only=True` (a cap of
+exactly `0`) the text is the `$0` variant with no reset time (see api.md). `run_chat` returns
 `BUDGET_EXHAUSTED` or `BUDGET_EXHAUSTED_MONTHLY` accordingly. `run_transcribe`
 raises `TranscribeBudgetExhausted` (a `TranscribeFailed` subclass) with the same
 text and a `retryable` flag, set when `selector.has_free_key` finds a free key

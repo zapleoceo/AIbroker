@@ -95,6 +95,37 @@ async def test_execute_budget_exhausted_finishes_without_burning_retries():
     assert alert_mock.await_args.kwargs["throttle_min"] == 24 * 60
 
 
+@pytest.mark.parametrize("cap", [0.0, 5.0])
+async def test_execute_budget_message_tells_zero_cap_from_spent_cap(cap):
+    """Cap 0 = no paid models: nothing was spent and midnight changes nothing."""
+    from aibroker.services.llm_service import BUDGET_EXHAUSTED
+
+    pid = 990204
+    async with get_session() as s:
+        s.add(ProjectRow(id=pid, name="cap-zero", project_key_hash="h",
+                         project_key_prefix="pk_z", allowed_scopes=["llm:chat"],
+                         daily_cost_cap_usd=cap))
+    with patch.object(job_queue, "run_chat", AsyncMock(return_value=BUDGET_EXHAUSTED)), \
+         patch.object(job_queue, "_finish", AsyncMock()) as finish, \
+         patch.object(job_queue, "_requeue_or_fail", AsyncMock()) as requeue, \
+         patch.object(job_queue, "alert", AsyncMock()) as alert_mock:
+        await job_queue._execute(_unclaimed_row(pid, retry_count=0))
+    requeue.assert_not_called()
+    done, (key, text) = finish.await_args.kwargs, alert_mock.await_args.args
+    assert done["status"] == "error" and key == f"budget:{pid}"
+    assert done["result_meta"]["error_class"] == "budget_exhausted"
+    # Sniffer and Vera recognise the refusal by this exact substring.
+    assert "daily budget cap reached" in done["error_message"]
+    if cap:
+        assert done["error_message"] == "daily budget cap reached — retry after 00:00 UTC"
+        assert text == ("project <b>cap-zero</b> hit its daily budget cap — "
+                        "jobs paused until 00:00 UTC")
+    else:
+        for said in (done["error_message"], text):
+            assert "paid models are not allowed" in said and "no free model answered" in said
+            assert "00:00 UTC" not in said and "paused" not in said
+
+
 async def test_execute_monthly_budget_exhausted_says_monthly():
     """A spent MONTHLY cap must not tell clients to retry at 00:00 UTC."""
     from aibroker.services.llm_service import BUDGET_EXHAUSTED_MONTHLY
