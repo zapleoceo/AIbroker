@@ -11,8 +11,10 @@ from unittest.mock import AsyncMock
 import pytest
 from sqlalchemy import select
 
+from aibroker import monitor
 from aibroker.agent import failover, worker
 from aibroker.agent.project_access import refresh_access
+from aibroker.agent.runs import park_for_quota
 from aibroker.config import get_settings
 from aibroker.db import get_session
 from aibroker.db.models import (
@@ -134,6 +136,25 @@ async def test_codex_out_of_quota_moves_to_a_free_claude_account(setup):
                                 .order_by(AgentRunEventRow.seq.desc()))).scalars().first()
     assert last.type == "run.failover" and last.seq == run.last_seq
     failover.wake_worker.assert_awaited_once_with("agent:claude", 1)
+
+
+@pytest.mark.parametrize("status", ["pending", "running"])
+async def test_a_moved_run_that_hangs_raises_the_queue_alert(setup, monkeypatch, status):
+    """The old quota wait stays in the event log after the move and must not hide the hang."""
+    alert = AsyncMock()
+    monkeypatch.setattr(monitor, "alert", alert)
+    monkeypatch.setattr(monitor, "recover", AsyncMock())
+    await _job(1, quota_wait=False)
+    async with get_session() as s:
+        (await s.get(DeepJobRow, 1)).created_at = _now() - timedelta(hours=2)
+    await park_for_quota(1, _now() + timedelta(hours=5), reset_reported=True)
+    await monitor.check_queue_backlog()
+    alert.assert_not_awaited()                       # it waits for the reset
+    assert await failover.failover_waiting_runs() == 1
+    async with get_session() as s:
+        (await s.get(DeepJobRow, 1)).status = status
+    await monitor.check_queue_backlog()
+    alert.assert_awaited_once()
 
 
 async def test_claude_out_of_quota_moves_to_codex(setup):

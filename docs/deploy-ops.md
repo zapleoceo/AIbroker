@@ -1101,11 +1101,24 @@ in the codebase was the one written for `deep_jobs` after it reached 1.6GB.
 
 | check | alert key | why |
 |---|---|---|
-| `check_queue_backlog` — jobs pending/running past `MONITOR_QUEUE_STUCK_MIN` (30) | `queue:backlog` | a wedged dispatcher was invisible until a client complained |
+| `check_queue_backlog` — pending/running jobs created over `MONITOR_QUEUE_STUCK_MIN` (30) min ago, except a run waiting for its subscription usage limit (see below) | `queue:backlog` | a wedged dispatcher was invisible until a client complained |
 | `check_backup_freshness` — **not active once this change is deployed**: the monitor service in `docker-compose.yml` no longer sets `MONITOR_BACKUP_DIR` (owner request of 2026-10-25), so it returns immediately. When `MONITOR_BACKUP_DIR` is set, it checks the newest `*.dump` under that directory against `MONITOR_BACKUP_MAX_AGE_H` (36h); the age decision is the pure `backup_is_fresh` | `backup:stale` (not raised once deployed) | see below |
 
 Each is an alert/recover pair, so a fix clears itself; a failing check never
 stops the others.
+
+`queue:backlog` does not count a run that is parked for a subscription usage
+limit. A pending or running job is counted only if it was created more than 30
+minutes ago and is not waiting now: `agent_runs.quota_waits` above 0 together
+with a `deep_jobs.run_after` later than 30 minutes ago. So a run waiting for its
+limit stays quiet while the wait lasts and for 30 minutes after it ends, which
+also covers the short attempts between two half-hour waits. A run whose
+`run_after` passed more than 30 minutes ago is still reported, because no worker
+took it or it hangs after waking. The check reads the current state, not the
+event log: moving a job to another subscription (`agent/failover.py`) or to the
+batch lane (`scripts/reroute_to_batch.py`) resets `quota_waits`, so a moved job is
+judged by its age like every other job, also while a subscription is paused. No
+new setting is added.
 
 ### Backups are made by vera3, not by this stack
 
