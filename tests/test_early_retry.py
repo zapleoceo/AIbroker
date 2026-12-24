@@ -14,7 +14,7 @@ from sqlalchemy import Engine, event
 from aibroker.config import get_settings
 from aibroker.db import get_session
 from aibroker.db.models import ApiKeyModelCooldownRow, ApiKeyRow, DeepJobRow, ProjectRow
-from aibroker.routing.chains import chain_for
+from aibroker.routing.chains import chain_for, scope_for
 from aibroker.routing.queues import QueueStep, QueueVersion
 from aibroker.services import early_retry, job_queue, llm_service, route_queues
 from aibroker.services.attempt import AttemptResult, Flow
@@ -131,7 +131,8 @@ async def _recovered_gemini(capability: str, queue: str | None = None) -> None:
     await _seed({"capability": capability, "retry_count": 3, "run_after": _now() + timedelta(seconds=10)},
                 cooldown=timedelta(seconds=-1))
     async with get_session() as s:
-        (await s.get(ApiKeyRow, PID)).provider = "gemini"
+        key = await s.get(ApiKeyRow, PID)
+        key.provider, key.scopes = "gemini", [scope_for(capability)]
         if queue:
             job = await s.get(DeepJobRow, PID)
             job.request = {**job.request, "queue": queue}
@@ -159,7 +160,7 @@ def _record_calls(calls: list[tuple[str, str]]):
 
 @pytest.mark.parametrize(("capability", "queue"), [
     ("chat:sales", None), ("chat:smart", None), ("chat:batch", None), ("chat:code", None),
-    ("chat:edit", None), ("chat:smart", "with-paid")])
+    ("chat:edit", None), ("structured", None), ("chat:smart", "with-paid")])
 async def test_an_early_attempt_never_calls_a_paid_key(capability, queue):
     """The regular attempt of the same job does reach a paid key; the early one must not."""
     steps = QueueVersion(name="with-paid", version=1, capability="chat:smart", deadline_ms=60_000,
