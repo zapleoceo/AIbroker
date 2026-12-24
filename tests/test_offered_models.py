@@ -66,7 +66,7 @@ async def test_one_account_is_enough_and_a_silent_one_leaves_the_rest_unknown(db
     assert await _offered(haiku) is False
 
 
-def test_the_catalog_marks_a_model_no_account_offers(monkeypatch):
+def test_a_saved_model_stays_available_when_no_account_offers_it(monkeypatch):
     monkeypatch.setattr(get_settings(), "AGENT_SUBSCRIPTION_CODEX_ENABLED", True)
     monkeypatch.setattr(get_settings(), "AGENT_SUBSCRIPTION_MODELS",
                         '{"codex-sub":["gpt-6.1-sol","gpt-5.6-sol","gpt-6-sol"]}')
@@ -79,7 +79,7 @@ def test_the_catalog_marks_a_model_no_account_offers(monkeypatch):
 
     offers = Offers(frozenset({SOL, "codex-sub/gpt-6-sol"}), frozenset({"codex-sub"}))
     # offered is not proven: the third model stays unavailable until it is verified
-    assert shown(offers) == [(True, True), (False, False), (True, False)]
+    assert shown(offers) == [(True, True), (False, True), (True, False)]
     assert shown(Offers()) == [(None, True), (None, True), (None, False)]
 
 

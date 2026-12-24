@@ -209,7 +209,8 @@ def listing(project_id: int | None = None,
             codex_auth_available: bool = True,
             offered: Callable[[str], bool | None] = lambda _: None) -> list[dict[str, object]]:
     """The GET /v1/models payload rows (OpenAI-style `data` entries). `offered`: whether an account
-    offers a subscription model now (agent/offered_models.py), None when unknown."""
+    offers a subscription model now (agent/offered_models.py), None when unknown. It never changes
+    `available`: clients refuse saved settings by that field."""
     rows = []
     evidence = subscription_model_evidence()
     for m in pinnable_models():
@@ -236,7 +237,7 @@ def listing(project_id: int | None = None,
             "also_served_by": also,
             "price": price_info(m),
             **({"offered": offered(m.id),
-                "available": subscription_model_verified(m.id) and offered(m.id) is not False and
+                "available": subscription_model_verified(m.id) and
                (m.provider != "codex-sub" or
                 (get_settings().AGENT_SUBSCRIPTION_CODEX_ENABLED and codex_auth_available))}
                if m.pricing == "subscription" else {}),

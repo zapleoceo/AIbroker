@@ -1619,8 +1619,8 @@ Subscription rows also carry two informational fields: `tested` (bool) and `evid
 (object mapping a capability to a job id or a short note, or `null`). `tested: true` means
 a live test proved that route; it never decides selection, which is still `available`.
 Non-subscription rows have neither field. `offered` (`true`, `false` or `null` for unknown) says
-whether a signed-in account lists the model now; `false` also makes `available` false. It never stops
-a request. See [subscription-models.md](subscription-models.md#what-a-chooser-sees).
+whether a signed-in account lists the model now. Use it only to leave a model out of a new choice: it
+changes neither `available` nor whether a request is accepted. See [subscription-models.md](subscription-models.md#what-a-chooser-sees).
 
 `modalities` lists input types accepted on this route's configured Broker lanes:
 `["text", "image"]` for a vision lane, `["audio"]` for transcription and live, and

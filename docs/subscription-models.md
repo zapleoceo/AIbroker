@@ -16,8 +16,7 @@ separately approved worker route enabled. A client merging catalogs should key b
 bare `name`: an API model and subscription model can have different billing.
 
 Two lists, two meanings. `AGENT_SUBSCRIPTION_VERIFIED_MODELS` is the allow-list: only its IDs
-are allowed to select, and that is what `available` reports (it is also `false` for a model no
-signed-in account offers now, see [What a chooser sees](#what-a-chooser-sees)). `AGENT_SUBSCRIPTION_TESTED_MODELS`
+are allowed to select, and that is what `available` reports. `AGENT_SUBSCRIPTION_TESTED_MODELS`
 is the proof: a JSON object from catalog id to evidence (`{"capability": "job id or note"}`),
 surfaced as `tested` and `evidence` on the row. It is informational only and never gates
 selection, so a tested ID missing from the verified list stays unavailable. Vision evidence
@@ -211,8 +210,9 @@ into `Offers`. `offered(id)` answers per model:
 It is computed when a page is read, so the screens follow the accounts without an edit of the
 settings or of the model table:
 
-- `GET /v1/models`: a subscription row has `offered`, and `available` is `false` when `offered` is
-  `false`. An unknown answer does not change `available`.
+- `GET /v1/models`: a subscription row has `offered`. It does not change `available`: clients refuse
+  a saved model by `available`, and one incomplete list must not stop them. A client leaves models
+  with `offered: false` out where a person or a program picks a new model.
 - `GET /management/models`: a subscription row has `offered`. A model that an account offers and the
   table does not have is added to the answer with `source: "account"`, off and not probed. No row is
   written. The owner's first action on it (the probe) creates the row.
