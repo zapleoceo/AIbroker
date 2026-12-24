@@ -316,6 +316,29 @@ async def test_a_list_read_before_the_current_sign_in_is_dropped(listed):
     assert (await listed.read("owner"))["account_models"] is None
 
 
+async def _measured(listed, account, subject, *, age=timedelta(0)):
+    async with get_session() as db:
+        row = await db.get(AgentLoginStatusRow, ("claude-sub", account))
+        row.quota_reading = {"measured_at": (listed.now - age).isoformat(), "windows": [],
+                             **({"subject": subject} if subject else {})}
+
+
+async def test_two_labels_of_one_subscription_name_each_other(listed):
+    await listed.add("owner")
+    await listed.add("claude-2")
+    assert (await listed.read("owner"))["shares_limits_with"] is None      # no measurement yet
+    await _measured(listed, "owner", "digest-1")
+    await _measured(listed, "claude-2", "digest-1")
+    owner, second = await listed.read("owner"), await listed.read("claude-2")
+    assert (owner["shares_limits_with"], second["shares_limits_with"]) == (["claude-2"], ["owner"])
+    assert "digest-1" not in str(owner)
+    await _measured(listed, "claude-2", "digest-2")
+    assert (await listed.read("owner"))["shares_limits_with"] == []
+    await _measured(listed, "claude-2", None)
+    assert (await listed.read("claude-2"))["shares_limits_with"] is None
+    assert (await listed.read("owner", "codex-sub"))["shares_limits_with"] is None
+
+
 async def test_vivix_keeps_paid_credentials_separate_from_generation(owner, probe_calls, monkeypatch):
     response = await owner.get(PROVIDERS)
     entries = response.json()["catalogue"]

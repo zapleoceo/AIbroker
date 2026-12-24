@@ -15,7 +15,7 @@ from typing import Any
 from aibroker.agent.lock import check_fence, session_lock
 from aibroker.agent.login_gate import login_pending
 from aibroker.agent.login_probe import probe_codex_models
-from aibroker.agent.login_status import LISTING_KEY, stored_listing
+from aibroker.agent.login_status import LISTING_KEY, ModelListing, stored_listing
 from aibroker.agent.quota_probe import claude_session
 from aibroker.db import get_session
 from aibroker.db.models import AgentLoginStatusRow
@@ -28,6 +28,13 @@ LISTING_REFRESH = timedelta(hours=1)
 LISTING_CURRENT_FOR = 3 * LISTING_REFRESH
 LISTING_TIMEOUT_S = 40.0
 _CLAUDE_ID = re.compile(r"claude-[a-z0-9]+(?:-[a-z0-9]+)*")
+
+
+def listing_current(listing: ModelListing, identity: datetime | None, now: datetime) -> bool:
+    """The list says what the account offers now. One read while the mailbox was unknown may be
+    another subscription's."""
+    return (now - listing.checked_at <= LISTING_CURRENT_FOR
+            and identity is not None and listing.checked_at >= identity)
 
 
 def parse_claude_models(answer: dict[str, Any]) -> tuple[str, ...]:
@@ -57,7 +64,7 @@ async def probe_models(provider: str) -> tuple[str, ...]:
 
 async def refresh_listing(provider: str, account_id: str) -> None:
     """Read the list when the last one is older than LISTING_REFRESH. A failed read keeps the
-    last list with its own date. Informational: selection and queues never read it."""
+    last list with its own date. Shown to people (offered_models.py): selection and queues never read it."""
     # The keys of model discovery: Codex may rotate its credentials during any backend call.
     key = (("__codex_auth__", "refresh") if provider == "codex-sub" else
            ("__model_discovery__", f"{provider}:{account_id}"))

@@ -42,6 +42,7 @@ from aibroker.agent.client_tools import (
 from aibroker.agent.constants import AGENT_SCOPE, AgentProjectNotAllowed, project_allowed
 from aibroker.agent.job_files import live_files as resolve_live_files
 from aibroker.agent.job_status import error_code, job_timing, pending_detail
+from aibroker.agent.offered_models import current_offers
 from aibroker.agent.policy import AgentPolicyViolation, policy_for, policy_violation
 from aibroker.agent.rpc import wake_worker
 from aibroker.agent.runs import RunRejected, create_run, served_model_meta
@@ -2127,7 +2128,8 @@ async def list_models(ctx: ProjectCtx = Depends(require_project)) -> ModelsRespo
     then fixed provider rank)."""
     auth_available = (await codex_auth_available()
                       if get_settings().AGENT_SUBSCRIPTION_CODEX_ENABLED else False)
-    data = catalog.listing(ctx.project.id, codex_auth_available=auth_available)
+    offers = await current_offers()
+    data = catalog.listing(ctx.project.id, codex_auth_available=auth_available, offered=offers.offered)
     for record in data:
         if record.get("owned_by") == "gemini" and video_queue_eligible("gemini", str(record["id"])):
             record.update(video_queue_eligible=True, video_queue_active=True)

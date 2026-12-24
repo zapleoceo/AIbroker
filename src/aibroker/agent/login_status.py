@@ -16,6 +16,7 @@ from aibroker.agent.account_choices import ACCOUNT_CHOICES, CAPABILITY_PROVIDER
 from aibroker.agent.accounts import ACCOUNT_DOWN_CODES, QUOTA_LOOKBACK
 from aibroker.agent.job_status import STATUS_ERROR, error_code
 from aibroker.agent.login_identity import APP_LABEL, LoginReport, display_name
+from aibroker.agent.quota_reading import current_reading
 from aibroker.db import get_session
 from aibroker.db.models import AgentLoginStatusRow, AgentRunEventRow, AgentRunRow
 from aibroker.providers.subscription_families import subscription_family
@@ -65,6 +66,7 @@ class AccountLogin:
     model_evidence: ModelEvidence | None = None
     model_listing: ModelListing | None = None
     identity_since: datetime | None = None      # naive UTC; None = whose login it is, is unknown
+    subject: str | None = None      # equal for two logins of one real subscription; never shown
 
     @property
     def key(self) -> str:
@@ -240,6 +242,7 @@ async def account_logins(now: datetime | None = None) -> list[AccountLogin]:
         row = rows.get(key)
         state, reason = verdict(row, down.get(key), ok.get(key), now)
         email = row.email if row else None
+        quota = current_reading(row, now) if row is not None and row.logged_in else None
         out.append(AccountLogin(
             provider=choice.provider, account_id=choice.account_id,
             name=display_name(choice.provider, email, choice.account_id),
@@ -248,7 +251,8 @@ async def account_logins(now: datetime | None = None) -> list[AccountLogin]:
             checked_at=row.checked_at if row else None,
             model_evidence=_model_evidence(row, now) if row is not None and state == OK else None,
             model_listing=stored_listing(row) if row is not None and row.logged_in else None,
-            identity_since=identity_since(row) if row is not None else None))
+            identity_since=identity_since(row) if row is not None else None,
+            subject=quota.subject if quota else None))
     return out
 
 

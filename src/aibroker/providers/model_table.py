@@ -150,9 +150,12 @@ def _compatible_spec(provider: CompatibleProvider, position: int) -> ProviderSpe
         rank=_CUSTOM_RANK + position)
 
 
+OWNER_OFF = "switched off by the owner"
+
+
 def _off_reason(row: ModelRow) -> str:
     if row.verified:
-        return "switched off by the owner"
+        return OWNER_OFF
     return f"its probe failed: {row.probe_error}" if row.probe_error else "it has not passed a probe yet"
 
 
