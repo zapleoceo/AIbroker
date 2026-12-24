@@ -772,6 +772,10 @@ async def run_chat(
                     pool, key.id, (rotation_base + attempt_in_provider) % len(pool))
             if not use_model:
                 break  # provider can't serve this capability → next step
+            if own_time and (key.tier != "free" or provider in paid_providers()
+                             or bills_on_free_key(use_model)):
+                # a paid call also ends by the stored deadline, as it did before
+                call_timeout = min(call_timeout, max(paid_until - _now(), _MIN_QUEUE_CALL_S))
             ck = cache_key_for(project.id, workflow or "", capability, model or "", prefix)
             started = _now()
             res = await run_attempt(Attempt(

@@ -262,14 +262,39 @@ async def test_no_vision_step_or_an_unknown_capability_is_refused(query, message
     assert reply.status_code == 400, reply.text
 
 
-async def test_an_image_brings_no_new_paid_call_to_a_chain_that_took_images():
-    paid = {"provider": "gemini", "tier": "paid", "timeout_ms": 1000}
-    await _store("agent.t", [{"provider": "gemini", "timeout_ms": 1000}, paid])
+PAID_GEMINI = {"provider": "gemini", "tier": "paid", "timeout_ms": 50_000}
+CODEX_STEP = {"provider": "codex-sub", "model": TERRA, "timeout_ms": 50_000}
+
+
+@pytest.mark.parametrize("sub_sees", [False, True])
+@pytest.mark.parametrize("before,accepted", [
+    ([], False),                                             # the paid tail alone is left: 400
+    ([{"provider": "gemini", "tier": "free", "timeout_ms": 50_000}], True),
+    ([{"provider": "gemini", "timeout_ms": 50_000}], True)])
+async def test_an_image_on_a_text_chain_never_reaches_a_paid_key(
+        subscriptions, monkeypatch, before, accepted, sub_sees):  # noqa: F811
+    """On master: "deadline elapsed" at 205 s, one pass and an error, a free key. No new paid call."""
+    if sub_sees:
+        real = subscription_model
+        monkeypatch.setattr("aibroker.providers.subscriptions.subscription_model", lambda m, **kw: (
+            replace(spec, capabilities=spec.capabilities | {"vision"}) if (spec := real(m, **kw)) else None))
+    await _store("agent.t", [*before, CODEX_STEP, PAID_GEMINI], deadline_ms=200_000)
     reply, row = await _submit("queue=agent.t", {"messages": IMAGE})
-    assert reply.status_code == 202 and "no_paid" not in row.request     # the same steps as before
-    await _store("agent.u", [{"provider": "groq", "model": BLIND, "timeout_ms": 1000}, paid])
-    refused, _ = await _submit("queue=agent.u", {"messages": IMAGE})
-    assert refused.status_code == 400 and "only paid" in refused.json()["detail"]
+    assert reply.status_code == (202 if accepted or sub_sees else 400), reply.text
+    paid, _ = await _submit("queue=agent.t", {"messages": IMAGE, "key_tier": "paid"})
+    assert paid.status_code == 400
+    if row is None:
+        return
+    assert row.request["no_paid"] is True
+    monkeypatch.setattr(get_settings(), "ROUTE_QUEUES_ENABLED", True)
+    monkeypatch.setattr(subscription_primary, "hand_off", AsyncMock(return_value=False))
+    monkeypatch.setattr(job_queue, "_requeue_or_fail", AsyncMock())
+    calls = _tiers(monkeypatch, free_works=False)
+    for age in (0, 205):                                      # the first pass and a late retry
+        row = await _claimed(row.id)
+        row.created_at = datetime.now(UTC).replace(tzinfo=None) - timedelta(seconds=age)
+        await job_queue._execute(row)
+    assert {tier for _, tier in calls} <= {"free"} and bool(calls) is accepted
 
 
 async def test_two_chains_do_not_share_the_answer_to_one_image(monkeypatch):
@@ -508,6 +533,17 @@ async def test_a_mixed_order_does_not_hide_the_paid_limit(subscriptions, monkeyp
         calls = _tiers(monkeypatch)
         await job_queue._execute(row)
         assert bool(calls) is started
+
+
+@pytest.mark.parametrize("tier,expected", [("paid", 20), ("free", 50)])
+async def test_a_paid_call_is_cut_at_the_stored_deadline_and_a_free_one_is_not(monkeypatch, tier, expected):
+    _tiers(monkeypatch)
+    timeouts = []
+    real = svc._chat_call
+    monkeypatch.setattr(svc, "_chat_call", lambda **kw: timeouts.append(kw["timeout"]) or real(**kw))
+    chain = replace(MEMORY, steps=(QueueStep("gemini", tier=tier, timeout_ms=50_000),))
+    await _walk(chain, [], deadline_at=time.monotonic() + 50, paid_until=time.monotonic() + 20)
+    assert timeouts == [pytest.approx(expected, abs=1)]
 
 
 async def test_after_the_stored_deadline_an_open_tier_step_uses_only_free_keys(monkeypatch):
