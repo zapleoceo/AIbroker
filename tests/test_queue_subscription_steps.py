@@ -69,7 +69,7 @@ async def _job(job_id: int, request=None, capability="chat:smart"):
                              allowed_scopes=["llm:chat", "llm:agent"]))
     async with get_session() as s:   # the project is committed first: Postgres enforces the foreign key
         s.add(DeepJobRow(id=job_id, project_id=PID, capability=capability, status="running",
-                         retry_count=0, request=dict(request or REQ), started_at=datetime(2026, 12, 19, 13, 0)))
+                         retry_count=0, request=dict(request or REQ), started_at=datetime.now(UTC).replace(tzinfo=None)))
     async with get_session() as s:
         return await s.get(DeepJobRow, job_id), await s.get(ProjectRow, PID)
 

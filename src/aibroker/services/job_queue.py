@@ -49,7 +49,12 @@ from aibroker.providers.catalog import UnknownModel
 from aibroker.providers.subscriptions import VIDEO_MODEL, VIDEO_QUEUE
 from aibroker.routing.chains import has_paid_tail
 from aibroker.routing.key_tier import normalize as normalize_key_tier
-from aibroker.routing.queues import NIGHTLY, NO_RETRY_DEADLINE_MS, SUBSCRIPTION_PROVIDERS, QueueVersion
+from aibroker.routing.queues import (
+    NIGHTLY,
+    NO_RETRY_DEADLINE_MS,
+    SUBSCRIPTION_PROVIDERS,
+    QueueVersion,
+)
 from aibroker.services import (
     early_retry,
     queue_quota,
