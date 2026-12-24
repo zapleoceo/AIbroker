@@ -1109,12 +1109,16 @@ stops the others.
 
 `queue:backlog` does not count a run that is parked for a subscription usage
 limit. A pending or running job is counted only if it was created more than 30
-minutes ago and has no `run.waiting_quota` event whose `not_before` is later than
-30 minutes ago. So a run waiting for its limit stays quiet while the wait lasts
-and for 30 minutes after it ends. A run whose `not_before` passed more than 30
-minutes ago is still reported, because no worker took it or it hangs after
-waking, and every other old job is reported too, also while a subscription is
-paused. No new setting is added.
+minutes ago and is not waiting now: `agent_runs.quota_waits` above 0 together
+with a `deep_jobs.run_after` later than 30 minutes ago. So a run waiting for its
+limit stays quiet while the wait lasts and for 30 minutes after it ends, which
+also covers the short attempts between two half-hour waits. A run whose
+`run_after` passed more than 30 minutes ago is still reported, because no worker
+took it or it hangs after waking. The check reads the current state, not the
+event log: moving a job to another subscription (`agent/failover.py`) or to the
+batch lane (`scripts/reroute_to_batch.py`) resets `quota_waits`, so a moved job is
+judged by its age like every other job, also while a subscription is paused. No
+new setting is added.
 
 ### Backups are made by vera3, not by this stack
 

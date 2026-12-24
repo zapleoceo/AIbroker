@@ -9,7 +9,7 @@ import pytest
 
 from aibroker import monitor
 from aibroker.db import get_session
-from aibroker.db.models import AgentRunEventRow, DeepJobRow, ProjectRow
+from aibroker.db.models import AgentRunRow, DeepJobRow, ProjectRow
 
 
 def test_backup_is_fresh_decision():
@@ -52,20 +52,19 @@ async def test_check_backup_freshness_disabled_when_unset(monkeypatch):
 
 
 async def _queued(job_id: int, status: str = "pending", age_min: int = 120,
-                  not_before_min: tuple[int, ...] = ()) -> None:
-    """A job of `age_min`; each `not_before_min` is a quota wait that ends that far from now."""
-    now = datetime.now(UTC)
+                  due_min: int | None = None, waits: int = 0) -> None:
+    """A subscription run of `age_min`, due `due_min` from now after `waits` quota waits."""
+    now = datetime.now(UTC).replace(tzinfo=None)
     async with get_session() as s:
         if await s.get(ProjectRow, 1) is None:
             s.add(ProjectRow(id=1, name="queue-check", project_key_hash="h", project_key_prefix="p"))
             await s.flush()
         s.add(DeepJobRow(id=job_id, project_id=1, capability="agent:codex", status=status, request={},
-                         created_at=now.replace(tzinfo=None) - timedelta(minutes=age_min)))
+                         created_at=now - timedelta(minutes=age_min),
+                         run_after=None if due_min is None else now + timedelta(minutes=due_min)))
         await s.flush()
-        for seq, wait in enumerate(not_before_min, 1):
-            s.add(AgentRunEventRow(
-                run_id=job_id, seq=seq, ts=now.replace(tzinfo=None), type="run.waiting_quota",
-                payload={"not_before": (now + timedelta(minutes=wait)).isoformat()}))
+        s.add(AgentRunRow(run_id=job_id, project_id=1, capability="agent:codex", task_id="jobs",
+                          account_id="owner", quota_waits=waits))
 
 
 async def _backlog() -> str | None:
@@ -77,9 +76,10 @@ async def _backlog() -> str | None:
 
 
 @pytest.mark.parametrize("job", [
-    {"not_before_min": (-60, 20)},                        # parked again and again until the reset
-    {"not_before_min": (3 * 24 * 60,)},                   # the CLI named a reset days ahead
-    {"not_before_min": (-1,), "status": "running"},       # woke up a moment ago to ask again
+    {"waits": 6, "due_min": 29},                          # just parked again, half an hour at a time
+    {"waits": 6, "due_min": -1},                          # its time came, the worker is about to take it
+    {"waits": 6, "due_min": -1, "status": "running"},     # the short attempt between two waits
+    {"waits": 1, "due_min": 3 * 24 * 60},                 # the CLI named a reset days ahead
     {"age_min": 10},
     {"status": "done"},
 ])
@@ -91,11 +91,12 @@ async def test_queue_backlog_is_silent_about_a_known_wait(job):
 @pytest.mark.parametrize("job", [
     {},
     {"status": "running"},
-    {"not_before_min": (-90, -40)},                       # its time came, no worker took it
-    {"not_before_min": (-40,), "status": "running"},      # it hangs after the wait
+    {"waits": 2, "due_min": -40},                         # its time came, no worker took it
+    {"waits": 1, "due_min": -40, "status": "running"},    # it hangs after the wait
+    {"due_min": 20},                                      # postponed, but not for a quota
 ])
 async def test_queue_backlog_alerts_on_a_stuck_job_during_a_subscription_pause(job):
-    await _queued(1, not_before_min=(20,))                # the pause: this one only waits
+    await _queued(1, waits=1, due_min=20)                 # the pause: this one only waits
     await _queued(2, **job)
     assert "1 job(s) stuck" in (await _backlog() or "")
 

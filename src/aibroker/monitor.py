@@ -27,7 +27,7 @@ from sqlalchemy import case, func, select, update
 from aibroker.agent.login_alerts import check_subscription_logins
 from aibroker.crypto import decrypt
 from aibroker.db import close_engine, get_session, init_engine
-from aibroker.db.models import AgentRunEventRow, ApiKeyRow, DeepJobRow
+from aibroker.db.models import AgentRunRow, ApiKeyRow, DeepJobRow
 from aibroker.logging_setup import configure_logging
 from aibroker.providers.health_probes import probe_all
 from aibroker.providers.provider_errors import is_billing_error
@@ -351,16 +351,17 @@ async def check_backup_freshness() -> None:
 async def check_queue_backlog() -> None:
     """Alert when jobs sit pending/running past _QUEUE_STUCK_MIN — a wedged
     dispatcher is otherwise invisible until a client complains. A run parked for a
-    subscription limit names the time it waits for (`run.waiting_quota`): its age counts
-    from that time, so a worker that never takes it back still raises the alert."""
-    since = datetime.now(UTC) - timedelta(minutes=_QUEUE_STUCK_MIN)
-    parked = select(AgentRunEventRow.run_id).where(
-        AgentRunEventRow.run_id == DeepJobRow.id, AgentRunEventRow.type == "run.waiting_quota",
-        AgentRunEventRow.payload["not_before"].as_string() > since.isoformat())
+    subscription limit (`quota_waits`) is due at `run_after`: its age counts from that time,
+    so a worker that never takes it back still raises the alert. A move to another
+    subscription or lane clears `quota_waits`: a moved job is judged like any other."""
+    since = datetime.now(UTC).replace(tzinfo=None) - timedelta(minutes=_QUEUE_STUCK_MIN)
+    parked = select(AgentRunRow.run_id).where(
+        AgentRunRow.run_id == DeepJobRow.id, AgentRunRow.quota_waits > 0,
+        DeepJobRow.run_after > since)
     async with get_session() as s:
         stuck = (await s.execute(select(func.count()).select_from(DeepJobRow).where(
             DeepJobRow.status.in_(("pending", "running")),
-            DeepJobRow.created_at < since.replace(tzinfo=None), ~parked.exists()))).scalar() or 0
+            DeepJobRow.created_at < since, ~parked.exists()))).scalar() or 0
     if stuck:
         await alert("queue:backlog",
                     f"{stuck} job(s) stuck pending/running for over {_QUEUE_STUCK_MIN} min",
