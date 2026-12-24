@@ -16,10 +16,22 @@ from aibroker.db.models import DeepJobRow
 from aibroker.main import app
 from aibroker.routing.queues import NIGHTLY, QueueStep, QueueVersion, on_lane, problems
 from aibroker.services import job_queue, route_queues, subscription_primary
-from tests.test_early_retry import _clean_state, _early_row, _record_calls, _recovered_gemini  # noqa: F401
+from tests.test_early_retry import (  # noqa: F401
+    _clean_state,
+    _early_row,
+    _record_calls,
+    _recovered_gemini,
+)
 from tests.test_queue_admin import PATH, _save_body, console  # noqa: F401
 from tests.test_queue_subscription_steps import _job, subscriptions  # noqa: F401
-from tests.test_route_queues import MSGS, PROJECT, _fresh_cache, _pool, _store, _stub_attempts  # noqa: F401
+from tests.test_route_queues import (  # noqa: F401
+    MSGS,
+    PROJECT,
+    _fresh_cache,
+    _pool,
+    _store,
+    _stub_attempts,
+)
 from tests.test_routes_proxy import _make_project
 
 TERRA, HAIKU = "codex-sub/gpt-6.1-terra", "claude-sub/claude-haiku-5-5"
