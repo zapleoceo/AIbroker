@@ -74,6 +74,7 @@ from aibroker.services.job_meta import log_tag
 from aibroker.services.llm_service import (
     CANCELLED,
     CONTENT_FAILED,
+    ChatOutcome,
     RequestRejected,
     TranscribeBudgetExhausted,
     _BudgetExhausted,
@@ -370,7 +371,7 @@ async def _claim_early() -> list[DeepJobRow]:
     """At most one interactive job whose key came back during its backoff. Never raises:
     a failure here must not stop the regular claim."""
     try:
-        row = await early_retry.claim(_backoff_s, _MAX_RETRIES)
+        row = await early_retry.claim(_backoff_s)
     except Exception as e:  # noqa: BLE001
         log.warning("early retry skipped: %s", e)
         return []
@@ -1050,6 +1051,11 @@ async def _execute(row: DeepJobRow) -> None:  # pragma: no cover
                               + (f" with a {key_tier} key (key_tier={key_tier})"
                                  if key_tier != "auto" else ""))
         return
+    await _finish_answered(row, req, outcome, skipped, queue, trace)
+
+
+async def _finish_answered(row: DeepJobRow, req: dict[str, Any], outcome: Any, skipped: list[str],
+                           queue: QueueVersion | None, trace: list[dict[str, Any]]) -> None:
     # getattr-with-default: a TranscribeOutcome carries no token/cache counters
     # (there is nothing to count for audio), so the shared shape stays uniform
     # for pollers instead of the transcription branch needing its own writer.
@@ -1085,6 +1091,57 @@ async def _execute(row: DeepJobRow) -> None:  # pragma: no cover
     )
 
 
+async def _execute_early(row: DeepJobRow) -> None:
+    """One extra walk of a chat job in backoff, over free API keys only (services/early_retry.py).
+    Anything but an answer or a cancel puts the job back on its regular schedule: the verdicts of a
+    free-only walk (budget, content, rejection) say nothing about the paid steps still ahead."""
+    async with get_session() as s:
+        project = await s.get(ProjectRow, row.project_id)
+    if is_disabled(project):
+        await _end_disabled(row)
+        return
+    req = row.request
+    trace: list[dict[str, Any]] = []
+    outcome: Any = None
+    queue: QueueVersion | None = None
+    log.info("job %d running early: a free key came back%s", row.id, log_tag(row.trace_id, row.labels))
+    with request_scope(job_request_id(row.id)), queued_job() as walk:
+        try:
+            queue, error = await _job_queue_version(row, req)
+            if error is None:
+                if queue is not None and not queue.legacy:
+                    queue = replace(queue, steps=tuple(
+                        st for st in queue.steps if st.provider not in SUBSCRIPTION_PROVIDERS))
+                outcome = await _walk_on_queue(
+                    queue, trace, project=project, capability=row.capability, messages=req["messages"],
+                    model=req.get("model"), max_tokens=req["max_tokens"], temperature=req["temperature"],
+                    response_format=req.get("response_format"), workflow=req.get("workflow"),
+                    tools=req.get("tools"), tool_choice=req.get("tool_choice"),
+                    should_stop=lambda: cancel_flag(row.id), paid_only=False, key_tier="free", no_paid=True)
+        except ProjectDisabled:
+            await _end_disabled(row, call_sent=walk.call_sent)
+            return
+        except Exception as e:  # noqa: BLE001 — the regular attempt decides what an error means
+            log.warning("job %d early attempt failed: %s", row.id, e)
+    if outcome is CANCELLED:
+        await _finish(row.id, status="cancelled", expect_started_at=row.started_at)
+    elif isinstance(outcome, ChatOutcome):
+        await _finish_answered(row, req, outcome, [], queue, trace)
+    elif not await _ended_after_send(row, walk):
+        await _requeue_or_fail(row.id, row.retry_count, "early attempt: no free key answered",
+                               expect_started_at=row.started_at)
+
+
+async def _run_claimed(row: DeepJobRow) -> None:
+    if early_retry.due(row.id) is None:
+        await _execute(row)
+        return
+    try:
+        await _execute_early(row)
+    finally:
+        early_retry.finished(row.id)
+
+
 async def _execute_guarded(row: DeepJobRow) -> None:  # pragma: no cover
     """_execute, but a failure of its own bookkeeping (_finish/_requeue during a
     DB blip) is logged here instead of escaping as an unretrieved task
@@ -1094,7 +1151,7 @@ async def _execute_guarded(row: DeepJobRow) -> None:  # pragma: no cover
     _PAID_CALLS[row.id] = mark = PaidCall()
     paid_call.set(mark)    # this task's context only: one task per claimed job
     try:
-        await _execute(row)
+        await _run_claimed(row)
     except asyncio.CancelledError:
         # Keep the _CLAIMED entry: shutdown returns this job to the queue. A paid
         # call that succeeded but whose _finish did not commit is re-run (the outcome
@@ -1103,8 +1160,6 @@ async def _execute_guarded(row: DeepJobRow) -> None:  # pragma: no cover
     except Exception:  # noqa: BLE001
         log.exception("job %d: could not record its outcome - left for stale-running "
                       "reclaim", row.id)
-    finally:
-        early_retry.finished(row.id)
     _CLAIMED.pop(row.id, None)
     _PAID_CALLS.pop(row.id, None)
 
@@ -1182,13 +1237,13 @@ async def drain_once(limit: int = _MAX_CONCURRENCY) -> int:  # pragma: no cover
     await _sweep_subscription_first()
     await _sweep_quota_failover()
     await _sweep_disabled_agent_runs()
-    early = await _claim_early()
-    claimed = early + await _claim_batch(limit - len(early))
-    if claimed:
-        await asyncio.gather(*(_execute(r) for r in claimed), return_exceptions=True)
-    for row in early:
-        early_retry.finished(row.id)
-    return len(claimed)
+    # The early job starts before the claim: a failed claim must not leave it running with no executor.
+    tasks = [asyncio.create_task(_run_claimed(r)) for r in await _claim_early()]
+    try:
+        tasks += [asyncio.create_task(_run_claimed(r)) for r in await _claim_batch(limit - len(tasks))]
+    finally:
+        await asyncio.gather(*tasks, return_exceptions=True)
+    return len(tasks)
 
 
 def _listen_dsn(database_url: str) -> str:
@@ -1318,6 +1373,15 @@ async def _dispatch(stop: asyncio.Event,
     missed NOTIFY can never stall jobs. On SQLite (tests) no listener starts
     and the loop degrades to the plain `_POLL_INTERVAL_S` poll, as before."""
     wake = asyncio.Event()
+
+    def start(row: DeepJobRow) -> None:
+        t = asyncio.create_task(_execute_guarded(row))
+        inflight.add(t)
+        t.add_done_callback(inflight.discard)
+        # A finished job frees a slot: wake the loop now instead
+        # of waiting for the next NOTIFY / idle poll.
+        t.add_done_callback(lambda _t: wake.set())
+
     listener: asyncio.Task[None] | None = None
     # Retention runs on a slow counter rather than every tick: it is pure
     # housekeeping and the tick fires up to once a second. Both workers running
@@ -1359,15 +1423,13 @@ async def _dispatch(stop: asyncio.Event,
         try:
             free = _MAX_CONCURRENCY - len(inflight)
             if free > 0:
-                early = await _claim_early()
-                for row in early + await _claim_batch(free - len(early)):
+                # Started before the claim: a failed claim must not leave it without an executor.
+                for row in await _claim_early():
                     claimed += 1
-                    t = asyncio.create_task(_execute_guarded(row))
-                    inflight.add(t)
-                    t.add_done_callback(inflight.discard)
-                    # A finished job frees a slot: wake the loop now instead
-                    # of waiting for the next NOTIFY / idle poll.
-                    t.add_done_callback(lambda _t: wake.set())
+                    start(row)
+                for row in await _claim_batch(free - claimed):
+                    claimed += 1
+                    start(row)
             failures.ok()
         except Exception as e:  # noqa: BLE001 — a bad tick must not kill the loop
             extra_wait, full = failures.failed()

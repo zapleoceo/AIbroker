@@ -347,8 +347,10 @@ broker finishes its fallback chain). See `docs/api.md`.
   - *Interactive jobs wake when a key recovers.* The backoff is the same for both priorities, so
     before each claim `services/early_retry.py` (`claim`, `due`, `finished`, `Due`) looks for one interactive chat job in backoff whose
     free key stopped cooling after its last attempt, and runs it at once. One early attempt at a
-    time and one per recovery; it spends no retry and does not move the regular schedule or the
-    final paid attempt. While every key is cooling nothing runs early.
+    time per API process (there are two; one job never runs twice at once) and one per recovery.
+    It walks free keys only, no paid step and no subscription, whatever the job's `key_tier`; only an
+    answer ends the job. It spends no retry and does not move the regular schedule. While every key
+    is cooling nothing runs early.
   - *Content failures.* If every provider returned a billed EmptyBody /
     InvalidJSON and nothing transient happened, `run_chat` returns
     `CONTENT_FAILED` and the job gets only `JOB_MAX_CONTENT_RETRIES` (default 1)
