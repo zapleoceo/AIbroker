@@ -182,11 +182,13 @@ git config core.hooksPath scripts/hooks
 checkout differs) and stops the push on an error.
 
 - Gates, the same scripts CI runs: docs, docs name-sync, `ci_gate_ruff.sh`, `ci_gate_vulture.sh`.
-- Then `scripts/affected_tests.py`: the tests that import the changed modules, the most related first, one file at a
-  time, until the first failure or for 50 seconds (`PREFLIGHT_TEST_LIMIT`), on SQLite. A test that fails the same way on
-  the base commit does not stop the push.
+- Then `scripts/affected_tests.py`: the tests that import the changed modules: `test_<module name>.py` first, then the
+  most related, one file at a time, until the first failure or for 50 seconds (`PREFLIGHT_TEST_LIMIT`), on SQLite.
+  A test that fails the same way on the base commit does not stop the push.
 - Whatever was not checked is printed as `НЕ ПРОВЕРЕНО` and the push goes on. CI has the last word.
 - uv and the environment of `uv.lock` live in `~/.cache/aibroker-ci`. The first run takes about a minute.
+  After that only `git fetch` needs the network. It waits at most 30 seconds and the setup at most 150. With no network
+  the hook names what it skipped.
 - Tags, branch deletions, commits of `origin/master` and `release/*` branches start nothing. The server executor
   pushes with `--no-verify`, so only CI checks its branches.
 

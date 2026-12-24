@@ -21,6 +21,7 @@ def test_own_tests_go_first_then_the_most_related() -> None:
         f"{UNIT}test_new.py": "",
         f"{UNIT}test_both.py": "from app.office import (\n    queue,\n    waits,\n)\n",
         f"{UNIT}test_slow.py": "import app.office.waits\n",
+        f"{UNIT}test_waits.py": "import app.office.waits\n",
         f"{UNIT}test_fast.py": 'monkeypatch.setattr("app.office.waits.now", 1)\n',
         f"{UNIT}test_same_word.py": "waits = 1\nfrom gateway import waits\n",
         f"{UNIT}test_script.py": 'SCRIPTS / "train.sh"\n',
@@ -28,7 +29,8 @@ def test_own_tests_go_first_then_the_most_related() -> None:
     changed = [f"{UNIT}test_new.py", "src/app/office/waits.py",
                "src/app/office/queue.py", "scripts/train.sh", "docs/office.md"]
     names = [p.removeprefix(UNIT) for p in ranked(changed, tests)]
-    assert names == ["test_new.py", "test_both.py", "test_fast.py", "test_script.py", "test_slow.py"]
+    assert names == ["test_new.py", "test_waits.py", "test_both.py", "test_fast.py", "test_script.py",
+                     "test_slow.py"]
 
 
 def test_a_test_helper_leads_to_its_tests() -> None:

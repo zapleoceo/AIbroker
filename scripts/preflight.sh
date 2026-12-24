@@ -4,7 +4,7 @@
 # Код: 1 — есть ошибка, 0 — ошибок нет, непроверенное перечислено. Итог даёт CI.
 set -uo pipefail
 cd "$(git rev-parse --show-toplevel)" || exit 2
-git fetch -q origin master || echo "WARN: origin/master не обновлён, база может быть старой"
+timeout 30 git fetch -q origin master || echo "WARN: origin/master не обновлён, база может быть старой"
 HEAD="$(git rev-parse HEAD)"
 BASE="$(git merge-base origin/master HEAD)" || exit 2
 
@@ -12,13 +12,19 @@ BASE="$(git merge-base origin/master HEAD)" || exit 2
 CACHE="${XDG_CACHE_HOME:-$HOME/.cache}/aibroker-ci"
 PY=python; "$PY" -c '' 2>/dev/null || PY=python3
 if ! command -v uv >/dev/null; then
-  [ -d "$CACHE/uv" ] || "$PY" -m pip install -q --disable-pip-version-check --target "$CACHE/uv" uv
+  [ -d "$CACHE/uv" ] || timeout 150 "$PY" -m pip install -q --disable-pip-version-check --target "$CACHE/uv" uv \
+    || rm -rf "$CACHE/uv"
   PATH="$CACHE/uv/bin:$PATH"
 fi
 export UV_PROJECT_ENVIRONMENT="$CACHE/env-$(git rev-parse HEAD:uv.lock | cut -c1-12)"
 READY=0
-if uv sync -q --locked --extra dev --no-install-project; then
+# Сначала из кэша, без сети. Не вышло — скачать, но не дольше предела.
+TOOLS='uv sync -q --locked --extra dev --no-install-project &&
+  grep -ohE "(ruff|vulture)@[0-9.]+" scripts/ci_gate_*.sh |
+  while read -r tool; do uvx --python 3.12 "$tool" --version </dev/null || exit 1; done'
+if UV_OFFLINE=1 bash -c "$TOOLS" >/dev/null 2>&1 || timeout 150 bash -c "$TOOLS" >/dev/null; then
   READY=1
+  export UV_OFFLINE=1
   touch "$UV_PROJECT_ENVIRONMENT"
   find "$CACHE" -maxdepth 1 -name 'env-*' -mtime +30 -exec rm -rf {} +
   PATH="$UV_PROJECT_ENVIRONMENT/bin:$UV_PROJECT_ENVIRONMENT/Scripts:$PATH"

@@ -43,7 +43,7 @@ def references(text: str) -> set[str]:
 
 
 def ranked(changed: list[str], tests: dict[str, str]) -> list[str]:
-    """Сначала изменённые тесты, затем те, что называют больше изменённых файлов; при равенстве по имени."""
+    """Изменённые тесты, затем `test_<имя модуля>.py`, затем самые связанные."""
     modules, files = set(), set()
     for path in changed:
         if TEST.match(path) or path.endswith(".md"):
@@ -53,9 +53,12 @@ def ranked(changed: list[str], tests: dict[str, str]) -> list[str]:
             modules |= {name, f"tests.{name}"} if path.startswith("tests/") else {name}
         else:
             files.add(path.rsplit("/", 1)[-1])
+    own = {f"test_{name.rsplit('.', 1)[-1]}.py" for name in modules}
     score: Counter[str] = Counter()
     for path, text in tests.items():
         score[path] = len(references(text) & modules) + sum(name in text for name in files)
+        if path.rsplit("/", 1)[-1] in own:
+            score[path] += 100
         if path in changed:
             score[path] += 1000
     return sorted((p for p in tests if score[p]),
