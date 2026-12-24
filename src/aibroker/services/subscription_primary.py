@@ -562,6 +562,9 @@ def revert_to_api(job: DeepJobRow, client_job: dict[str, Any], outcome: str,
                                                      "outcome": outcome,
                                                      "error": (error or "")[:300]},
                    "subscription_tried_models": [*tried, client_job.get("model")]}
+    if (error or "").startswith("quota_exhausted:"):     # read by services/queue_quota.py
+        job.request["subscription_quota_models"] = [*(original.get("subscription_quota_models") or []),
+                                                    client_job.get("model")]
     job.status = "pending"
     job.started_at = None
     job.completed_at = None

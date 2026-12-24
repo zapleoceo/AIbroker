@@ -54,6 +54,13 @@ class Readings:
             return False
         return any(_below_limit(measured, window, self.now) for measured in reading.windows)
 
+    def exhausted_until(self, account: str) -> datetime | None:
+        """The latest reset (naive UTC) among the windows this account has used up."""
+        reading = self.by_account.get(account)
+        resets = [at for measured in (reading.windows if reading else ())
+                  if (at := _spent_until(measured, self.now)) is not None]
+        return max(resets, default=None)
+
 
 def _below_limit(measured: Any, window: Window, now: datetime) -> bool:
     """False for a stored value that cannot be read: broken data must not end a pause."""
@@ -68,6 +75,22 @@ def _below_limit(measured: Any, window: Window, now: datetime) -> bool:
     except (KeyError, TypeError, ValueError):
         return False
     return resets_at.tzinfo is not None and resets_at > now.replace(tzinfo=UTC)
+
+
+def _spent_until(measured: Any, now: datetime) -> datetime | None:
+    if not isinstance(measured, dict):
+        return None
+    percent = measured.get("percent_used")
+    if isinstance(percent, bool) or not isinstance(percent, int | float) or percent < 100:
+        return None
+    try:
+        resets_at = datetime.fromisoformat(measured["resets_at"])
+    except (KeyError, TypeError, ValueError):
+        return None
+    if resets_at.tzinfo is None:
+        return None
+    resets_at = resets_at.astimezone(UTC).replace(tzinfo=None)
+    return resets_at if resets_at > now else None
 
 
 async def current_readings(s: Any, accounts: list[str], capability: str, now: datetime) -> Readings:

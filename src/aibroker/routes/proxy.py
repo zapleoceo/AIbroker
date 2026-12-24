@@ -797,8 +797,9 @@ class DeepJobResponse(BaseModel):
         None, description="status=pending only: queued | running | tool_wait | waiting_quota | "
                           "capacity_busy")
     retry_at: datetime | None = Field(
-        None, description="waiting_quota / capacity_busy: when the job becomes runnable again "
-                          "(UTC, with offset)")
+        None, description="waiting_quota / capacity_busy: when the job becomes runnable again; "
+                          "error_code=quota_exhausted of a queue job: the earliest quota reset, "
+                          "null when unknown (UTC, with offset)")
 
 
 def _require_image_access(ctx: ProjectCtx, messages: list[dict[str, Any]], *,
@@ -926,6 +927,7 @@ def _job_response(row: Any, files: Any = _SYNC_FILES) -> DeepJobResponse:
     if row.status == "error":
         return DeepJobResponse(job_id=row.id, status="error", error=row.error_message,
                                requested_model=requested_model, account_id=account_id,
+                               retry_at=meta.get("quota_resets_at"),
                                evidence=_job_evidence(row.result_meta or {}, request, "failed"),
                                route=meta.get("route") or named_video_route, **tags)
     if row.status == "cancelled":

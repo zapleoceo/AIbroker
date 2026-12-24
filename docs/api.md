@@ -576,7 +576,8 @@ lacks `llm:agent`. No new scope or key is needed — the ordinary `X-Project-Key
   waiting for your `POST /v1/jobs/{id}/tool-results`), `waiting_quota` (the subscription hit its
   usage limit; `retry_at` = the reported reset), `capacity_busy` (requeued, e.g. the Codex start-up auth
   gate; `retry_at` = when it is runnable again).
-  `retry_at` is UTC with an explicit offset (`...+00:00`).
+  `retry_at` is UTC with an explicit offset (`...+00:00`). It is also set on `status: "error"` with
+  `error_code: "quota_exhausted"` of a queue job, see below.
 - `error_code` (status `error` or `cancelled`): a stable, machine-readable reason next to the free-text
   `error`, which is unchanged. Agent runs store their `error_class` (`result_meta.error_class`); older
   rows fall back to the `<class>: ` prefix of `error`.
@@ -585,7 +586,7 @@ lacks `llm:agent`. No new scope or key is needed — the ordinary `X-Project-Key
 |---|---|
 | `subscription_disabled` | the provider account's organisation disabled subscription access (owner action needed) |
 | `auth_refresh_failed` | the CLI could not refresh its login token (transient; retry) |
-| `quota_exhausted` | usage limit hit and the reset is past the job's deadline |
+| `quota_exhausted` | usage limit hit and the reset is past the job's deadline; or no subscription of the job could answer because all of them are out of quota (see below) |
 | `project_disabled` | the project is inactive or missing; a pending subscription-first run ends here instead of going back to the API walk |
 | `tool_call_expired` | no tool result arrived within `AGENT_TOOL_WAIT_S` |
 | `tool_not_called` | `tool_choice` required a tool, the model answered without one (after the reminders) |
@@ -596,6 +597,21 @@ lacks `llm:agent`. No new scope or key is needed — the ordinary `X-Project-Key
 | `cancelled` | cancelled by the client |
 | `internal_error` | an unclassified failure |
 | any other | the run's own error class as is, e.g. `cli_error`, `route_disabled`, `model_unavailable`, `invalid_json`, `client_tool_protocol` |
+
+**A queue job whose subscriptions are all out of quota (2026-12-24)** (`services/queue_quota.py`: `spent_quota`,
+`SpentQuota`). When such a job ends without an answer (queue deadline, no step answered, last retry), it carries `error_code: "quota_exhausted"`
+and `retry_at`, the earliest reset among its subscriptions. `retry_at` is `null` when the reset of any of them is unknown.
+`error` keeps the earlier reason and adds that every subscription of the job is out of quota, with the reset time.
+
+- It applies to any `key_tier: "subscription"` job, which never walks the API steps, and to any other job only when its
+  queue has only subscription steps. A queue with an API step keeps its earlier errors, because that step could have answered.
+- Every configured subscription has to be paused by its quota or to have refused this very job for it. If one of them was
+  free, busy, logged out or failed for another reason, the error stays as before.
+- The time is the reset confirmed by the CLI or the reset of a used up window in the login's latest fresh quota measurement
+  (`accounts.exhausted_until`), whichever is later. The end of an unconfirmed pause is not reported: Codex prints local
+  time without a zone, so with `AGENT_CLI_TZ` unset its pauses are backoffs of up to 30 minutes, not the reset.
+- Routing, model order, deadlines, pauses and budgets are unchanged. `agent.office.nightly` keeps its own refusal
+  `subscriptions unavailable`.
 
 **Queued jobs of a disabled project (2026-12-14).** A queued job of a project with `is_active` false, or of a deleted project, no longer executes. Request auth
 checks the flag only at submit; the job dispatcher checks it at claim (chat and the other lanes, transcription,
@@ -1753,7 +1769,8 @@ weaker: it still allows free providers.
   paid models after submit therefore ends the job; it never moves the payload.
 - While an allowed, untried model is only busy or out of quota, the job waits with the normal retry backoff, within the
   queue deadline. A queue with a deadline of 60 s or less does not wait. When nothing is left, the job ends with
-  `status: "error"`, `error_code: "subscription_only_unavailable"` and the reason in `error`.
+  `status: "error"`, `error_code: "subscription_only_unavailable"` and the reason in `error`. When the reason is only the
+  spent quota of all its subscriptions, `error_code` is `quota_exhausted` with `retry_at`.
 - Both fields are stored with the job and are part of the payload hash. `max_tokens` is accepted but not stored,
   because subscriptions ignore it.
 - The result names what ran: `provider`, `model` (the exact id the Broker started) and `route.chosen`. `model_served`

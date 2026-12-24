@@ -51,6 +51,7 @@ from aibroker.routing.chains import has_paid_tail
 from aibroker.routing.key_tier import normalize as normalize_key_tier
 from aibroker.routing.queues import NIGHTLY, SUBSCRIPTION_PROVIDERS, QueueVersion
 from aibroker.services import (
+    queue_quota,
     route_queues,
     speech_jobs,
     subscription_chain,
@@ -365,7 +366,8 @@ async def _claim_batch(limit: int) -> list[DeepJobRow]:  # pragma: no cover
 
 async def _requeue_or_fail(job_id: int, retry_count: int, reason: str,
                             expect_started_at: datetime | None = None,
-                            max_retries: int | None = None) -> None:  # pragma: no cover
+                            max_retries: int | None = None,
+                            result_meta: dict[str, Any] | None = None) -> None:  # pragma: no cover
     """A job attempt didn't produce a result (no capacity, or an error). Retry
     with backoff until `_MAX_RETRIES`, then give up and mark it error. Covered
     by test_job_queue.py's Postgres tests (test_drain_once_requeues_when_no_
@@ -393,6 +395,7 @@ async def _requeue_or_fail(job_id: int, retry_count: int, reason: str,
     if retry_count + 1 > (_MAX_RETRIES if max_retries is None else max_retries):
         await _finish(job_id, status="error",
                        error_message=f"{reason} (gave up after {retry_count} retries)",
+                       result_meta=result_meta,
                        expect_started_at=expect_started_at)
         return
     if reconcile:
@@ -699,6 +702,26 @@ async def _walk_ordered(row, queue, req, trace, skipped, deadline_at, **chat):
     return failure
 
 
+async def _finish_unserved(row: DeepJobRow, project: ProjectRow, req: dict[str, Any],
+                           queue: QueueVersion | None, reason: str, meta: dict[str, Any]) -> None:
+    """End a job nobody answered. Spent subscription quotas are named with their reset."""
+    if spent := await queue_quota.spent_quota(project, row.capability, req, queue):
+        reason, meta = spent.message(reason), {**meta, **spent.meta}
+    await _finish(row.id, status="error", error_message=reason, result_meta=meta,
+                  expect_started_at=row.started_at)
+
+
+async def _retry_unserved(row: DeepJobRow, project: ProjectRow, req: dict[str, Any],
+                          queue: QueueVersion | None, reason: str) -> None:
+    """Requeue a job nobody could take now. The last attempt names spent quotas like `_finish_unserved`."""
+    if row.retry_count >= _MAX_RETRIES and (
+            spent := await queue_quota.spent_quota(project, row.capability, req, queue)):
+        await _requeue_or_fail(row.id, row.retry_count, spent.message(reason),
+                               expect_started_at=row.started_at, result_meta=spent.meta)
+        return
+    await _requeue_or_fail(row.id, row.retry_count, reason, expect_started_at=row.started_at)
+
+
 async def _run_subscription_only(row: DeepJobRow, project: ProjectRow, req: dict[str, Any],
                                  queue: QueueVersion | None, trace: list[dict[str, Any]]) -> None:
     """Hand a `key_tier: "subscription"` job to an allowed subscription, wait for one, or end it.
@@ -716,18 +739,16 @@ async def _run_subscription_only(row: DeepJobRow, project: ProjectRow, req: dict
     tried = subscription_chain.tried_models(req)
     left = [] if tried is None else [m for m in models if m not in tried]
     if left and (queue is None or queue.deadline_ms > _QUEUE_NO_RETRY_DEADLINE_MS):
-        await _requeue_or_fail(
-            row.id, row.retry_count,
+        await _retry_unserved(
+            row, project, req, queue,
             f"{subscription_only.UNAVAILABLE}: no subscription can take the job now "
-            f"({'; '.join(skipped)[:300]})", expect_started_at=row.started_at)
+            f"({'; '.join(skipped)[:300]})")
         return
     reason = "; ".join(skipped)[:300] or (
         "every allowed model was tried" if models else "no allowed subscription step")
-    await _finish(row.id, status="error",
-                  error_message=f"{subscription_only.UNAVAILABLE}: {reason}",
-                  result_meta={"error_class": subscription_only.UNAVAILABLE,
-                               **({"route": route} if route else {})},
-                  expect_started_at=row.started_at)
+    await _finish_unserved(row, project, req, queue, f"{subscription_only.UNAVAILABLE}: {reason}",
+                           {"error_class": subscription_only.UNAVAILABLE,
+                            **({"route": route} if route else {})})
 
 
 async def _execute(row: DeepJobRow) -> None:  # pragma: no cover
@@ -843,10 +864,10 @@ async def _execute(row: DeepJobRow) -> None:  # pragma: no cover
             age = (datetime.now(UTC).replace(tzinfo=None) - row.created_at).total_seconds()
             deadline_at = time.monotonic() + subscription_deadline_s - max(age, 0)
             if time.monotonic() >= deadline_at:
-                await _finish(row.id, status="error", error_message=f"route queue {queue.name}: deadline elapsed",
-                              result_meta={"route": _route_meta(queue, trace),
-                                           **({"error_class": subscription_only.UNAVAILABLE} if only else {})},
-                              expect_started_at=row.started_at)
+                await _finish_unserved(
+                    row, project, req, queue, f"route queue {queue.name}: deadline elapsed",
+                    {"route": _route_meta(queue, trace),
+                     **({"error_class": subscription_only.UNAVAILABLE} if only else {})})
                 return
         if ((not custom_queue or models) and not only
                 and subscription_primary.wants_subscription(row.project_id, row.capability, req, models)
@@ -997,19 +1018,17 @@ async def _execute(row: DeepJobRow) -> None:  # pragma: no cover
     if outcome is None and custom_queue and (
             ordered or video or queue.deadline_ms <= _QUEUE_NO_RETRY_DEADLINE_MS
             or (deadline_at is not None and time.monotonic() >= deadline_at)):
-        await _finish(row.id, status="error",
-                      error_message=f"route queue {queue.name}: no step answered within "
-                                    f"{queue.deadline_ms} ms",
-                      result_meta={"route": _route_meta(queue, trace)},
-                      expect_started_at=row.started_at)
+        await _finish_unserved(
+            row, project, req, queue,
+            f"route queue {queue.name}: no step answered within {queue.deadline_ms} ms",
+            {"route": _route_meta(queue, trace)})
         return
     if outcome is None:
         # No provider available right now — retry as capacity frees up.
-        await _requeue_or_fail(row.id, row.retry_count,
-                                f"no provider available for {row.capability}"
-                                + (f" with a {key_tier} key (key_tier={key_tier})"
-                                   if key_tier != "auto" else ""),
-                                expect_started_at=row.started_at)
+        await _retry_unserved(row, project, req, queue if custom_queue else None,
+                              f"no provider available for {row.capability}"
+                              + (f" with a {key_tier} key (key_tier={key_tier})"
+                                 if key_tier != "auto" else ""))
         return
     # getattr-with-default: a TranscribeOutcome carries no token/cache counters
     # (there is nothing to count for audio), so the shared shape stays uniform
