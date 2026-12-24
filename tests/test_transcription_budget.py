@@ -91,6 +91,14 @@ async def test_spent_budget_without_any_free_key_is_final():
     assert err.value.retryable is False and err.value.window == "daily"
 
 
+async def test_zero_cap_says_paid_models_are_not_allowed():
+    project = ProjectRow(id=PROJECT.id, name="zero", daily_cost_cap_usd=0.0)
+    with _Walk(), pytest.raises(TranscribeBudgetExhausted) as err:
+        await run_transcribe(project=project, audio=b"x", filename="a.ogg", workflow=None)
+    assert "daily budget cap reached" in str(err.value)
+    assert "paid models are not allowed" in str(err.value) and "UTC" not in str(err.value)
+
+
 async def test_spent_budget_with_a_busy_free_key_is_retryable():
     await _add_key(2, "free")
     with _Walk(window="monthly"), \

@@ -148,6 +148,18 @@ async def test_blocked_window_is_reported():
     assert "1st of next month" in cap_message("monthly")
 
 
+@pytest.mark.parametrize(("kind", "limit", "no_paid"), [
+    ("project", 0, True), ("project", 1.0, False), ("api_key", 0, False), ("global", 0, False)])
+def test_sync_failure_text_names_a_zero_project_cap(kind, limit, no_paid):
+    from types import SimpleNamespace
+
+    from aibroker.services.llm_service import _failure_text
+    text = _failure_text(SimpleNamespace(error=CostGuardError(kind, limit, limit, 0.1)))
+    assert text.startswith("daily budget cap reached")
+    assert ("paid models are not allowed" in text) is no_paid
+    assert ("00:00 UTC" in text) is not no_paid
+
+
 async def test_monthly_used_resets_at_month_boundary():
     key = await _add_key(monthly_cost_cap_usd=1.0, monthly_cost_used_usd=999.0,
                          monthly_reset_at=month_start_utc() - timedelta(days=31))

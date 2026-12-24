@@ -18,7 +18,7 @@ from aibroker.providers.transport import synthesize
 from aibroker.routing import chain_for, pick_and_reserve, scope_for
 from aibroker.routing.chains import speech_pin_providers
 from aibroker.services.attempt import Attempt, Flow, run_attempt
-from aibroker.services.llm_service import _failure_text, _max_keys, cap_message
+from aibroker.services.llm_service import _failure_text, _max_keys
 
 CAPABILITY = "speech"
 
@@ -103,7 +103,7 @@ async def run_speech(
             )
         last_error = _failure_text(res)
         if res.flow is Flow.BUDGET_EXHAUSTED:
-            raise SpeechFailed(cap_message(getattr(res.error, "window", "daily")))
+            raise SpeechFailed(last_error)
         if provider == ELEVENLABS and (
             res.flow in (Flow.NEXT_PROVIDER, Flow.REQUEST_REJECTED)
             or getattr(res.error, "may_still_bill", False)
