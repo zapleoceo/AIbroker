@@ -1063,7 +1063,7 @@ the last 30 log lines of each offending service. Exit 11.
 
 - **ruff runs the SAME rules locally and in CI.** `pyproject.toml`'s
   `[tool.ruff.lint]` now equals the explicit `--select/--ignore` in
-  `deploy.yml`'s quality job (`E,F,W,I,B,UP,SIM,C4,RET`, ignoring
+  `scripts/ci_gate_ruff.sh`, run by `deploy.yml` (`E,F,W,I,B,UP,SIM,C4,RET`, ignoring
   `E501,E402,B008`). They had drifted in both directions — the config selected
   `S`/`ASYNC`/`RUF` that CI never ran, CI ran `W`/`SIM`/`C4`/`RET` the config
   never selected — so an editor showed a different verdict than the deploy

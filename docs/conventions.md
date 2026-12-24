@@ -170,26 +170,31 @@ split.
   `SELECT current_database()` ends in `_test` before the first `drop_all`.
 - **Least-privilege app role**: migration 013 + `docs/runbooks/db-roles.md` (prepared, applied by hand).
 
-## Pre-commit hooks
+## Pre-push hook
 
-Optional but recommended — same checks CI runs:
+Enable once per repository; it then works in every worktree:
 
 ```bash
-pip install pre-commit
-pre-commit install            # ruff + format on every commit
-pre-commit install -t pre-push  # plus pytest on push
+git config core.hooksPath scripts/hooks
 ```
 
-`.pre-commit-config.yaml` is in the repo root. Hooks: trailing whitespace,
-EOL fixer, YAML syntax, large-file guard, merge-conflict markers,
-`detect-private-key` (blocks accidental .pem / id_rsa commits), `ruff
---fix`, `ruff format`, `pytest -x` on push.
+`scripts/hooks/pre-push` runs `scripts/preflight.sh` on the commit being pushed (a temporary copy of it when the
+checkout differs) and stops the push on an error.
+
+- Gates, the same scripts CI runs: docs, docs name-sync, `ci_gate_ruff.sh`, `ci_gate_vulture.sh`.
+- Then `scripts/affected_tests.py`: the tests that import the changed modules, the most related first, one file at a
+  time, until the first failure or for 50 seconds (`PREFLIGHT_TEST_LIMIT`), on SQLite. A test that fails the same way on
+  the base commit does not stop the push.
+- Whatever was not checked is printed as `НЕ ПРОВЕРЕНО` and the push goes on. CI has the last word.
+- uv and the environment of `uv.lock` live in `~/.cache/aibroker-ci`. The first run takes about a minute.
+- Tags, branch deletions, commits of `origin/master` and `release/*` branches start nothing. The server executor
+  pushes with `--no-verify`, so only CI checks its branches.
 
 ## Docs gate locally
 
 `bash scripts/docs_gate.sh [BASE] [HEAD]` (defaults `origin/master` `HEAD`, diff from their merge-base; any `origin/...`
 base is fetched first; `--offline` must be the first argument) approximates the CI docs-check: if anything under `src/`, `infra/`, `services/` or `monitor/` changed and nothing
-under `docs/` did — and no commit message contains `docs-not-needed` — it fails. Run it before
-every push. The docs jobs in `docs-check.yml` and `deploy.yml` enforce the rule in CI.
+under `docs/` did — and no commit message contains `docs-not-needed` — it fails. The pre-push
+hook runs it. The docs jobs in `docs-check.yml` and `deploy.yml` enforce the rule in CI.
 The local check is equivalent to CI for a fast-forward push to `master`; a failed fetch makes it exit 2 ("stale base: fetch failed,
 gate not evaluated") instead of passing. `--offline` skips the fetch and is non-gating.

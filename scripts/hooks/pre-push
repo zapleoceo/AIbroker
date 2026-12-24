@@ -1,0 +1,52 @@
+#!/usr/bin/env bash
+# Быстрая проверка перед отправкой: preflight.sh --fast на отправляемом коммите, а не на файлах с диска.
+# Включить: git config core.hooksPath scripts/hooks
+set -uo pipefail
+exec 1>&2
+cd "$(git rev-parse --show-toplevel)" || exit 0
+# git передаёт хуку GIT_DIR и другое; с ними тесты со своими репозиториями писали бы в этот.
+# shellcheck disable=SC2046
+unset $(git rev-parse --local-env-vars)
+
+SHAS=""
+while read -r _ sha remote_ref _; do
+  case "$remote_ref" in
+    refs/heads/release/*) continue ;;   # пакет собран из уже проверенных PR
+    refs/heads/*) ;;
+    *) continue ;;                      # теги
+  esac
+  [[ "$sha" =~ [1-9a-f] ]] || continue  # удаление ветки
+  git merge-base --is-ancestor "$sha" origin/master 2>/dev/null && continue
+  [[ "$SHAS" == *"$sha"* ]] || SHAS="$SHAS $sha"
+done
+
+TMP=""
+cleanup() { [ -z "$TMP" ] || { git worktree remove --force "$TMP/w" 2>/dev/null; rm -rf "$TMP"; }; TMP=""; }
+trap cleanup EXIT
+trap 'exit 1' INT TERM
+
+for sha in $SHAS; do
+  echo "pre-push: проверяю ${sha:0:10}, обычно до минуты"
+  DIR="$PWD"
+  if [ "$sha" != "$(git rev-parse HEAD)" ] || [ -n "$(git status --porcelain)" ]; then
+    TMP="$(mktemp -d)"
+    DIR="$TMP/w"
+    git worktree add -q --detach "$DIR" "$sha" || { echo "pre-push: НЕ ПРОВЕРЕНО, не создалась копия коммита"; cleanup; continue; }
+  fi
+  LOG="$(cd "$DIR" && bash scripts/preflight.sh --fast 2>&1)"
+  code=$?
+  cleanup
+  if [ "$code" -eq 1 ]; then
+    tail -n 120 <<< "$LOG"
+    echo "pre-push: отправка остановлена, исправьте ошибки выше"
+    exit 1
+  fi
+  if [ "$code" -eq 0 ]; then
+    grep -E 'НЕ ПРОВЕРЕНО|SKIP\(|^WARN|^тесты:|^связанных тестов нет|^падало' <<< "$LOG"
+    echo "pre-push: ошибок нет, отправляю"
+  else
+    tail -n 20 <<< "$LOG"
+    echo "pre-push: НЕ ПРОВЕРЕНО, проверка сама сломалась (код $code)"
+  fi
+done
+exit 0
