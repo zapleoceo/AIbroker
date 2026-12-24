@@ -692,7 +692,7 @@ unavailable steps before continuing the queue.
   for queue jobs only, so capability jobs keep their hashes.
 - The worker reads the queue fresh before the walk and runs the version active now. A retired or unknown queue fails the job (`unknown route queue`). The queue wait counts against the run deadline (`deadline_ms`, or `run_deadline_ms` for an agent chain); with no
   free slot before it the `route` trace records `queue_busy`. For an agent chain the slot wait ends earlier, once its API steps no longer fit (see routing.md, "Agent chains").
-- The `202` submit answer has `wait_s`. It is `null` for capability jobs, and for a `queue=` that is not an agent chain (`agent.office.nightly` included). For an agent chain it is `ceil(longest_run_ms / 1000)`: one pass of the chain ends within this many seconds, every step at its full timeout. A client that waits less may leave before the last model answers.
+- The `202` submit answer (`ChatJobSubmitResponse`) has `wait_s`. It is `null` for capability jobs, and for a `queue=` that is not an agent chain (`agent.office.nightly` included). For an agent chain it is `ceil(longest_run_ms / 1000)`: one pass of the chain ends within this many seconds, every step at its full timeout. A client that waits less may leave before the last model answers.
 
 Poll responses of chat jobs carry a `route` object:
 

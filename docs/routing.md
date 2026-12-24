@@ -2373,7 +2373,7 @@ at that moment), `for_capability` (the system queue of `chat:fast` / `chat:smart
 `services/job_queue.py` `_walk_on_queue` runs
 the walk under the lease and under the one deadline (for an agent chain the slot wait ends earlier, see "Agent chains").
 `services/llm_service.py` `run_chat(queue=, trace=, deadline_at=)` walks a queue; `routes/proxy.py` and
-`services/job_queue.py` take `queue=` on submit and set `route` on the job. For a request to an agent chain, `routes/proxy.py` `_on_agent_chain` chooses the lane, and the submit answer carries `wait_s`.
+`services/job_queue.py` take `queue=` on submit and set `route` on the job. For a request to an agent chain, `routes/proxy.py` `_on_agent_chain` chooses the lane, and the submit answer (`ChatJobSubmitResponse`) carries `wait_s`. The worker applies the same lane through `route_queues.for_job`.
 
 For subscription steps, `services/subscription_primary.py` records the handoff time.
 At the terminal event, `subscription_route` appends the selected provider, routing model,
