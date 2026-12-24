@@ -49,7 +49,7 @@ from aibroker.providers.catalog import UnknownModel
 from aibroker.providers.subscriptions import VIDEO_MODEL, VIDEO_QUEUE
 from aibroker.routing.chains import has_paid_tail
 from aibroker.routing.key_tier import normalize as normalize_key_tier
-from aibroker.routing.queues import NIGHTLY, SUBSCRIPTION_PROVIDERS, QueueVersion
+from aibroker.routing.queues import NIGHTLY, NO_RETRY_DEADLINE_MS, SUBSCRIPTION_PROVIDERS, QueueVersion
 from aibroker.services import (
     early_retry,
     queue_quota,
@@ -72,6 +72,7 @@ from aibroker.services.image_unknown import end_unknown_image
 from aibroker.services.job_control import cancel_flag
 from aibroker.services.job_meta import log_tag
 from aibroker.services.llm_service import (
+    _CHAT_WALL_DEADLINE_S,
     CANCELLED,
     CONTENT_FAILED,
     ChatOutcome,
@@ -621,10 +622,7 @@ def routing_meta(req: dict[str, Any], skipped: list[str]) -> dict[str, Any] | No
             "skipped": "; ".join(skipped)[:600] or None}
 
 
-# A queue job whose deadline is at most this short fails at once when no step answered in
-# time: its caller (the server dispatcher) has a seconds-long SLA and its own fallback, so a
-# retry minutes later is worse than an honest error. Longer queues retry like any job.
-_QUEUE_NO_RETRY_DEADLINE_MS = 60_000
+_QUEUE_NO_RETRY_DEADLINE_MS = NO_RETRY_DEADLINE_MS
 
 
 async def _job_queue_version(row: DeepJobRow, req: dict[str, Any]):
@@ -640,25 +638,37 @@ async def _job_queue_version(row: DeepJobRow, req: dict[str, Any]):
     queue = await route_queues.resolve(name, fresh=True)
     if queue is None:
         return None, f"unknown route queue {name!r}"
-    return route_queues.for_job(queue, row.capability), None
+    served = route_queues.for_job(queue, row.capability, req.get("messages") or [])
+    return served, None if served else f"route queue {name!r} has no model for {row.capability}"
 
 
-async def _walk_on_queue(queue, trace: list[dict[str, Any]], *,
+def _wall_at(row: DeepJobRow) -> float:
+    """When this claim must stop calling providers: one limit for all its API blocks and slot
+    waits, well before `_STALE_RUNNING_S` lets another worker run the job a second time."""
+    now = datetime.now(UTC).replace(tzinfo=None)
+    age = (now - row.started_at).total_seconds() if row.started_at else 0.0
+    return time.monotonic() + _CHAT_WALL_DEADLINE_S - max(age, 0.0)
+
+
+async def _walk_on_queue(queue, trace: list[dict[str, Any]], *, wall_at: float | None = None,
                          deadline_at: float | None = None, **chat: Any):
     """run_chat under the queue's concurrency cap and ONE deadline: the clock starts before the
     slot wait, and the walk gets only what is left of it. An agent chain waits for a slot only as
     long as its steps still fit. No queue (or no cap) = plain run_chat."""
     if queue is None or queue.legacy:
         return await run_chat(queue=queue, trace=trace, **chat)
+    if wall_at is None:
+        wall_at = time.monotonic() + _CHAT_WALL_DEADLINE_S
     if deadline_at is None:
         deadline_at = time.monotonic() + queue.run_deadline_ms / 1000
     walk_s = (sum(s.timeout_ms for s in queue.steps if s.provider not in SUBSCRIPTION_PROVIDERS) / 1000
               if queue.is_agent else 0.0)
     # The lease outlives the wait by the steps and one more step started at the last moment.
-    async with route_queues.queue_slot(queue, deadline_at - walk_s, 2 * walk_s) as slot:
+    async with route_queues.queue_slot(queue, min(deadline_at - walk_s, wall_at), 2 * walk_s) as slot:
         if slot:
             if time.monotonic() < deadline_at:
-                return await run_chat(queue=queue, trace=trace, deadline_at=deadline_at, **chat)
+                return await run_chat(queue=queue, trace=trace, deadline_at=deadline_at,
+                                      wall_at=wall_at, **chat)
             trace.append({"provider": None, "model": None, "ms": 0, "outcome": "deadline"})
             return None
     trace.append({"provider": None, "model": None, "ms": 0, "outcome": "queue_busy"})
@@ -951,6 +961,7 @@ async def _execute(row: DeepJobRow) -> None:  # pragma: no cover
                     "tools": req.get("tools"), "tool_choice": req.get("tool_choice"),
                     "should_stop": lambda: cancel_flag(row.id),
                     "key_tier": key_tier,
+                    **({"wall_at": _wall_at(row)} if custom_queue else {}),
                     **({"no_paid": True} if no_paid else {}),
                 }
                 if ordered:
@@ -1120,7 +1131,7 @@ async def _execute_early(row: DeepJobRow) -> None:
                     queue = replace(queue, steps=tuple(
                         st for st in queue.steps if st.provider not in SUBSCRIPTION_PROVIDERS))
                 outcome = await _walk_on_queue(
-                    queue, trace, project=project, capability=row.capability, messages=req["messages"],
+                    queue, trace, wall_at=_wall_at(row), project=project, capability=row.capability, messages=req["messages"],
                     model=req.get("model"), max_tokens=req["max_tokens"], temperature=req["temperature"],
                     response_format=req.get("response_format"), workflow=req.get("workflow"),
                     tools=req.get("tools"), tool_choice=req.get("tool_choice"),

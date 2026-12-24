@@ -22,6 +22,7 @@ from sqlalchemy import select
 from aibroker.config import get_settings
 from aibroker.db.engine import get_session
 from aibroker.db.queue_models import RouteQueueRow, RouteQueueVersionRow
+from aibroker.providers.media_inputs import media_kinds
 from aibroker.providers.model_table import OWNER_OFF
 from aibroker.providers.registry import disabled_reason
 from aibroker.providers.subscriptions import subscription_model
@@ -141,11 +142,12 @@ async def for_capability(capability: str, *, pinned: bool = False) -> QueueVersi
     return await resolve(name)
 
 
-def for_job(queue: QueueVersion, capability: str) -> QueueVersion:
-    """`queue` for a job stored on lane `capability`: an inline video or PDF sent to an agent
-    chain waits on `vision` (routes/proxy.py) and runs the steps that read it."""
+def for_job(queue: QueueVersion, capability: str, messages: list[dict[str, Any]]) -> QueueVersion | None:
+    """`queue` for a job stored on lane `capability`: an image, inline video or PDF sent to an agent
+    chain waits on `vision` (routes/proxy.py) and runs the steps that read it. None when the chain
+    active now has no such step."""
     if queue.is_agent and capability == "vision":
-        return on_lane(queue, "vision") or queue
+        return on_lane(queue, "vision", inline_media=bool(media_kinds(messages)))
     return queue
 
 

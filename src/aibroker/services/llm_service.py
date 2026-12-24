@@ -527,7 +527,7 @@ async def run_chat(
     key_tier: str = "auto",
     queue: QueueVersion | None = None,
     trace: list[dict[str, Any]] | None = None,
-    deadline_at: float | None = None,
+    deadline_at: float | None = None, wall_at: float | None = None,
     no_paid: bool = False,
 ) -> ChatOutcome | _BudgetExhausted | _ContentFailed | _Cancelled | None:
     """Walk the capability chain; return the first provider that succeeds, else None.
@@ -653,6 +653,8 @@ async def run_chat(
     # job's stale-reclaim window and get re-executed by another worker.
     finish_by = _now() + (
         _DEEP_FINISH_BY_S if capability == "chat:deep" else _CHAT_WALL_DEADLINE_S)
+    if wall_at is not None:     # the job's own limit: several walks of one claim share it
+        finish_by = min(finish_by, wall_at)
     wall_end = finish_by
     if custom:
         finish_by = min(finish_by, deadline_at if deadline_at is not None

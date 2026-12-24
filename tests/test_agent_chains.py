@@ -14,6 +14,7 @@ from aibroker.config import get_settings
 from aibroker.db import get_session
 from aibroker.db.models import DeepJobRow
 from aibroker.main import app
+from aibroker.providers.subscriptions import subscription_model
 from aibroker.routing.queues import NIGHTLY, QueueStep, QueueVersion, on_lane, problems
 from aibroker.services import job_queue, route_queues, subscription_primary
 from tests.test_early_retry import (  # noqa: F401
@@ -41,6 +42,12 @@ SNIFFER = QueueVersion(
     steps=(QueueStep("codex-sub", TERRA, timeout_ms=90_000),
            QueueStep("claude-sub", HAIKU, timeout_ms=60_000),
            QueueStep("gemini", LITE, tier="free", timeout_ms=30_000)))
+PNG = ("data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA"
+       "60e6kgAAAABJRU5ErkJggg==")
+BLIND = "groq/openai/gpt-oss-120b"
+IMAGE = [{"role": "user", "content": [
+    {"type": "text", "text": "read"},
+    {"type": "image_url", "image_url": {"url": PNG}}]}]
 PDF = [{"role": "user", "content": [
     {"type": "text", "text": "read"},
     {"type": "file", "file": {"file_data": "data:application/pdf;base64,JVBERi0xLjQK"}}]}]
@@ -173,16 +180,16 @@ async def test_another_capability_runs_the_chain_without_paid_steps():
     """This request ended with 400 before: the chain decides now, and nothing billed may answer."""
     await _store("agent.t", [{"provider": "groq", "timeout_ms": 1000},
                              {"provider": "gemini", "tier": "paid", "timeout_ms": 1000}])
-    reply, row = await _submit("queue=agent.t&capability=vision")
+    reply, row = await _submit("queue=agent.t&capability=chat:smart")
     assert reply.status_code == 202, reply.text
     assert row.capability == "chat:fast" and row.request["no_paid"] is True
-    paid, _ = await _submit("queue=agent.t&capability=vision", {"key_tier": "paid"})
+    paid, _ = await _submit("queue=agent.t&capability=chat:smart", {"key_tier": "paid"})
     assert paid.status_code == 400
 
 
 async def test_a_paid_only_chain_still_refuses_another_capability():
     await _store("agent.t", [{"provider": "gemini", "tier": "paid", "timeout_ms": 1000}])
-    reply, _ = await _submit("queue=agent.t&capability=vision")
+    reply, _ = await _submit("queue=agent.t&capability=chat:smart")
     assert reply.status_code == 400 and "serves chat:fast" in reply.json()["detail"]
 
 
@@ -226,6 +233,77 @@ async def test_media_without_a_model_that_reads_it_is_refused():
     assert on_lane(SNIFFER, "chat:sales") is SNIFFER
 
 
+@pytest.mark.parametrize("query,messages,no_paid", [
+    ("queue=agent.t&capability=vision", IMAGE, True),        # 400 before: stays unpaid
+    ("queue=agent.t&capability=vision", MSGS, True),
+    ("queue=agent.t&capability=chat:smart", IMAGE, True),
+    ("queue=agent.t&capability=chat:fast", IMAGE, None),     # 202 before: its rules stay
+    ("queue=agent.t", IMAGE, None)])
+async def test_an_image_runs_only_on_the_steps_with_vision(query, messages, no_paid):
+    await _store("agent.t", [{"provider": "groq", "model": BLIND, "timeout_ms": 1000},
+                             {"provider": "gemini", "timeout_ms": 1000}])
+    reply, row = await _submit(query, {"messages": messages})
+    assert reply.status_code == 202, reply.text
+    assert row.capability == "vision" and row.request.get("no_paid") is no_paid
+    queue, error = await job_queue._job_queue_version(row, row.request)
+    assert error is None and [s.provider for s in queue.steps] == ["gemini"]
+
+
+@pytest.mark.parametrize("query,messages", [
+    ("queue=agent.t&capability=vision", IMAGE), ("queue=agent.t&capability=vision", MSGS),
+    ("queue=agent.t", IMAGE), ("queue=agent.t&capability=nonsense", MSGS),
+    ("queue=agent.t&capability=nonsense", IMAGE)])
+async def test_no_vision_step_or_an_unknown_capability_is_refused(query, messages):
+    await _store("agent.t", [{"provider": "groq", "model": BLIND, "timeout_ms": 1000}])
+    reply, _ = await _submit(query, {"messages": messages})
+    assert reply.status_code == 400, reply.text
+
+
+async def test_a_waiting_image_job_is_not_sent_to_a_chain_that_lost_its_vision_step():
+    await _store("agent.t", [{"provider": "groq", "model": BLIND, "timeout_ms": 1000}])
+    row = DeepJobRow(id=1, capability="vision", request={"queue": "agent.t", "messages": IMAGE})
+    queue, error = await job_queue._job_queue_version(row, row.request)
+    assert queue is None and "no model for vision" in error
+
+
+def test_a_subscription_with_vision_reads_images_but_not_a_pdf(monkeypatch):
+    spec = replace(subscription_model(TERRA), capabilities=frozenset({"chat:sales", "vision"}))
+    monkeypatch.setattr("aibroker.providers.subscriptions.subscription_model",
+                        lambda model, **_: spec if model == TERRA else None)
+    assert [s.model for s in on_lane(SNIFFER, "vision").steps] == [TERRA, LITE]
+    assert [s.model for s in on_lane(SNIFFER, "vision", inline_media=True).steps] == [LITE]
+
+
+# ─── one time limit for the whole claim ─────────────────────────────────────
+
+
+async def test_all_api_blocks_of_a_claim_share_one_wall(subscriptions, monkeypatch):  # noqa: F811
+    """API 900 s, an unavailable subscription, API 900 s: the claim ends before it counts as stale."""
+    real, spent, calls = time.monotonic, [], []
+    monkeypatch.setattr(time, "monotonic", lambda: real() + sum(spent))
+    chain = QueueVersion("agent.t", 1, "chat:smart", kind="agent", deadline_ms=1_860_000, steps=(
+        QueueStep("groq", timeout_ms=900_000), QueueStep("codex-sub", TERRA, timeout_ms=60_000),
+        QueueStep("gemini", tier="paid", timeout_ms=900_000)))
+    row, project = await _job(991104)
+    row.started_at = datetime.now(UTC).replace(tzinfo=None) - timedelta(seconds=30)
+
+    async def hang(**kw):
+        calls.append(kw["model"])
+        spent.append(kw["timeout"])
+        raise TimeoutError
+
+    _stub_attempts(monkeypatch, hanging=set())
+    monkeypatch.setattr(svc, "call_llm", hang)
+    monkeypatch.setattr(subscription_primary, "hand_off", AsyncMock(return_value=False))
+    start = time.monotonic()
+    await job_queue._walk_ordered(
+        row, chain, {}, [], [], start + chain.run_deadline_ms / 1000, wall_at=job_queue._wall_at(row),
+        project=project, capability="chat:smart", messages=MSGS, model=None, max_tokens=64,
+        temperature=0.2, response_format=None, workflow="t", should_stop=AsyncMock(return_value=False))
+    assert len(calls) == 2 and spent[0] > 890
+    assert sum(spent) + 30 <= svc._CHAT_WALL_DEADLINE_S + 1 < job_queue._STALE_RUNNING_S
+
+
 # ─── saving a chain ─────────────────────────────────────────────────────────
 
 
@@ -256,6 +334,23 @@ async def test_a_saved_chain_keeps_its_lane_and_its_model_checks(console):  # no
     blind = await console.post(f"{path}/save", json=_chain(2, {"provider": "groq", "timeout_ms": 9000}))
     assert blind.status_code == 422
     assert any("no model for vision" in p for p in blind.json()["detail"]["problems"])
+
+
+@pytest.mark.parametrize("stored,old,new,kept", [
+    (300_000, 150_000, 150_000, 300_000),    # a deadline above the steps is not cut
+    (65_000, 65_000, 50_000, 60_001),        # agent.triage keeps its retries
+    (150_000, 150_000, 100_000, 100_000),    # a deadline equal to the steps follows them
+    (300_000, 150_000, 400_000, 400_000),
+    (50_000, 50_000, 40_000, 40_000)])       # it had no retries before either
+async def test_a_save_does_not_take_away_the_deadline_or_the_retries(console, stored, old, new, kept):  # noqa: F811
+    path = f"{PATH}/agent.t/save"
+    first = await console.post(path, json=_save_body(
+        None, capability="chat:smart", deadline_ms=stored, steps=[{"provider": "gemini", "timeout_ms": old}]))
+    assert first.status_code == 200, first.text
+    saved = await console.post(path, json=_chain(1, {"provider": "gemini", "timeout_ms": new}))
+    assert saved.status_code == 200, saved.text
+    version = saved.json()["versions"][-1]
+    assert version["deadline_ms"] == kept and version["run_deadline_ms"] == max(kept, new + 30_000)
 
 
 async def test_only_an_agent_may_leave_them_out(console):  # noqa: F811

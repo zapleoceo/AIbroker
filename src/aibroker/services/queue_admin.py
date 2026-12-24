@@ -26,6 +26,7 @@ from aibroker.routing.queues import (
     AGENT_LANES,
     MAX_SYSTEM_STEPS,
     NAME_RE,
+    NO_RETRY_DEADLINE_MS,
     QueueInvalid,
     QueueVersion,
     builtin_system_version,
@@ -218,13 +219,29 @@ async def _locked_queue(db: AsyncSession, name: str, body: VersionIn) -> RouteQu
                              .with_for_update())).scalar_one()
 
 
-def _agent_lane(name: str, body: VersionIn, versions: list[RouteQueueVersionRow],
-                active: int | None) -> str:
+def _saved(versions: list[RouteQueueVersionRow], active: int | None) -> RouteQueueVersionRow | None:
+    """The version a save replaces: the active one, else the latest."""
+    return next((v for v in versions if v.version == active), versions[-1] if versions else None)
+
+
+def _agent_deadline_ms(steps: list[StepIn], saved: RouteQueueVersionRow | None) -> int:
+    """The stored deadline of an agent chain saved without one: the sum of its timeouts. The save
+    does not take away what the saved chain had: a deadline set above its own steps, and retries
+    (a deadline over NO_RETRY_DEADLINE_MS)."""
+    total = sum(s.timeout_ms for s in steps)
+    if saved is None:
+        return total
+    if saved.deadline_ms > sum(s.timeout_ms for s in parse_steps(saved.steps)):
+        total = max(total, saved.deadline_ms)
+    return max(total, NO_RETRY_DEADLINE_MS + 1) if saved.deadline_ms > NO_RETRY_DEADLINE_MS else total
+
+
+def _agent_lane(name: str, body: VersionIn, saved: RouteQueueVersionRow | None) -> str:
     """The lane of an agent chain saved without one. A saved chain keeps its own, so an agent that
     reads images cannot lose them to a model that does not; a new chain gets the first lane all
     its steps serve (the plain text lane when none fits: the save then names the bad step)."""
-    if versions:
-        return next((v for v in versions if v.version == active), versions[-1]).capability
+    if saved is not None:
+        return saved.capability
     for lane in AGENT_LANES:
         if not _problems(name, "agent", body.model_copy(update={"capability": lane}), 1):
             return lane
@@ -238,10 +255,9 @@ def _completed(q: RouteQueueRow, body: VersionIn, versions: list[RouteQueueVersi
         return body
     if q.kind != "agent":
         raise HTTPException(422, {"problems": [f"{f} is required" for f in missing]})
-    body = body.model_copy(update={
-        "deadline_ms": body.deadline_ms or sum(s.timeout_ms for s in body.steps)})
-    return body.model_copy(update={
-        "capability": body.capability or _agent_lane(q.name, body, versions, q.active_version)})
+    saved = _saved(versions, q.active_version)
+    body = body.model_copy(update={"deadline_ms": body.deadline_ms or _agent_deadline_ms(body.steps, saved)})
+    return body.model_copy(update={"capability": body.capability or _agent_lane(q.name, body, saved)})
 
 
 def _new_version(q: RouteQueueRow, body: VersionIn, versions: list[RouteQueueVersionRow],

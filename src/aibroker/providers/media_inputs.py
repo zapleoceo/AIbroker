@@ -75,6 +75,11 @@ def media_kinds(messages: list[dict[str, Any]]) -> frozenset[str]:
     return frozenset(k for b in _blocks(messages) if (k := block_kind(b)) is not None)
 
 
+def has_image(messages: list[dict[str, Any]]) -> bool:
+    """True when a message carries an `image_url` block."""
+    return any(isinstance(b, dict) and b.get("type") == "image_url" for b in _blocks(messages))
+
+
 def media_chars(block: dict[str, Any]) -> int:
     """Character proxy of one media block for estimate_prompt_tokens (4 chars/token)."""
     kind = block_kind(block) or "pdf"

@@ -56,6 +56,9 @@ KINDS = frozenset({"request_type", "agent", "system"})
 AGENT_SERVICE_MS = 30_000
 # The lane of a new agent chain whose owner did not name one: the first that every step serves.
 AGENT_LANES = ("chat:smart", "vision", "structured", "translate", "prefilter")
+# A queue whose stored deadline is at most this short fails at once when no step answered in time:
+# its caller has a seconds-long SLA and its own fallback. Longer queues retry like any job.
+NO_RETRY_DEADLINE_MS = 60_000
 DATA_POLICIES = frozenset({"personal_ok", "no_personal"})
 TIERS = frozenset({"free", "paid"})
 
@@ -149,17 +152,22 @@ def builtin_system_version(name: str) -> QueueVersion:
     )
 
 
-def on_lane(v: QueueVersion, capability: str) -> QueueVersion | None:
-    """Chain `v` for a request of another lane: the API steps that serve it, in the same order.
-    None when no step does. Subscriptions have no route for such input (inline video, PDF)."""
+def on_lane(v: QueueVersion, capability: str, *, inline_media: bool = False) -> QueueVersion | None:
+    """Chain `v` for a request of another lane: the steps that serve it, in the same order; None
+    when no step does. A subscription reads images, but not an inline video or PDF (`inline_media`)."""
     if capability == v.capability:
         return v
-    steps = tuple(s for s in v.steps
-                  if s.provider not in SUBSCRIPTION_PROVIDERS and _step_serves(s, capability))
+    steps = tuple(s for s in v.steps if _step_serves(s, capability)
+                  and not (inline_media and s.provider in SUBSCRIPTION_PROVIDERS))
     return replace(v, capability=capability, steps=steps) if steps else None
 
 
 def _step_serves(s: QueueStep, capability: str) -> bool:
+    if s.provider in SUBSCRIPTION_PROVIDERS:
+        from aibroker.providers.subscriptions import subscription_model
+
+        spec = subscription_model(s.model)
+        return spec is not None and capability in spec.capabilities
     if not s.model:
         return model_for(s.provider, capability) is not None
     try:

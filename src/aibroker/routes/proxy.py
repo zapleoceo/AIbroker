@@ -74,7 +74,7 @@ from aibroker.providers.job_contract import (
     subscription_request_problem,
     text_only_problem,
 )
-from aibroker.providers.media_inputs import media_kinds
+from aibroker.providers.media_inputs import has_image, media_kinds
 from aibroker.providers.provider_specs.heygen import HEYGEN_MODEL, HEYGEN_SCOPE
 from aibroker.providers.registry import paid_providers, reads_media
 from aibroker.providers.subscriptions import (
@@ -818,10 +818,8 @@ def _require_image_access(ctx: ProjectCtx, messages: list[dict[str, Any]], *,
     inline_media_problem (400); unless `check_decode` is off, an inline image must be
     one some provider can decode (400)."""
     media = media_kinds(messages)
-    has_image = any(isinstance(m.get("content"), list) and any(
-        isinstance(b, dict) and b.get("type") == "image_url" for b in m["content"])
-        for m in messages)
-    if not has_image and not media:
+    image = has_image(messages)
+    if not image and not media:
         return
     _require_capability_scope(ctx, scope_for("vision"))
     if media:
@@ -830,7 +828,7 @@ def _require_image_access(ctx: ProjectCtx, messages: list[dict[str, Any]], *,
                                      "require capability=vision")
         if problem := inline_media_problem(messages):
             raise HTTPException(400, problem)
-    if has_image and check_decode and (problem := inline_image_problem(messages)):
+    if image and check_decode and (problem := inline_image_problem(messages)):
         # A file no provider can decode must fail HERE, permanently — not walk
         # the chain, retry eight times and be resubmitted by the client (see
         # services/vision_payload.py for the 8-passes-in-24h case behind this).
@@ -1235,7 +1233,8 @@ async def _queue_capability(name: str, capability: str | None, model: str | None
     if name == NIGHTLY_QUEUE and version != NIGHTLY:
         raise HTTPException(503, "nightly route changed")
     if (capability is not None and capability != version.capability
-            and (not version.is_agent or name == NIGHTLY_QUEUE)):   # an agent chain decides itself
+            and (not version.is_agent or name == NIGHTLY_QUEUE or capability not in _JOB_CAPABILITIES)):
+        # an agent chain decides itself, see `_on_agent_chain`
         raise _other_lane(name, version.capability, capability)
     if version.capability == "video":
         raise HTTPException(400, "Use POST /v1/video/jobs?queue=... for a video queue")
@@ -1257,15 +1256,20 @@ def _never_bills(step: QueueStep) -> bool:
 def _on_agent_chain(chain: QueueVersion, asked: str | None,
                     body: ChatRequest) -> tuple[str, ChatRequest]:
     """The lane and the body of a request to agent chain `chain`. A caller need not know the
-    chain's lane: another `capability`, or an inline video / PDF, runs on the steps that can serve
-    it. Such a request used to end with 400, so it must not start to spend: it runs as `no_paid`,
-    and a chain with nothing but paid steps for it still answers 400."""
-    media = media_kinds([m.model_dump(exclude_unset=True) for m in body.messages])
-    served = on_lane(chain, "vision") if media else chain
+    chain's lane. An image, an inline video / PDF or `capability=vision` runs only on the steps with
+    vision; no such step = 400. A request that used to end with 400 (another `capability`, an inline
+    video / PDF) must not start to spend: it runs as `no_paid`, and a chain with nothing but paid
+    steps for it still answers 400."""
+    messages = [m.model_dump(exclude_unset=True) for m in body.messages]
+    media = media_kinds(messages)
+    sees = bool(media) or asked == "vision" or has_image(messages)
+    served = on_lane(chain, "vision", inline_media=bool(media)) if sees else chain
     if served is None:
-        return chain.capability, body      # _require_image_access names the reason
-    if served is chain and asked in (None, chain.capability):
-        return chain.capability, body
+        if media:
+            return chain.capability, body      # _require_image_access names the reason
+        raise HTTPException(400, f"queue {chain.name!r} has no model with vision")
+    if asked in (None, chain.capability) and (served is chain or not media):
+        return served.capability, body
     if body.key_tier == "paid" or not any(_never_bills(s) for s in served.steps):
         if asked in (None, chain.capability):
             return chain.capability, body
