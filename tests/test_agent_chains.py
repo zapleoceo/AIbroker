@@ -353,6 +353,31 @@ async def test_a_save_does_not_take_away_the_deadline_or_the_retries(console, st
     assert version["deadline_ms"] == kept and version["run_deadline_ms"] == max(kept, new + 30_000)
 
 
+async def test_saving_agent_triage_from_the_console_keeps_its_retries(console, monkeypatch):  # noqa: F811
+    """65 s is deliberate there: at 60 s and less an unanswered job ends with an error at once."""
+    def steps(*seconds):
+        return [{"provider": p, "timeout_ms": s * 1000} for p, s in zip(("gemini", "groq"), seconds, strict=True)]
+
+    path = f"{PATH}/agent.triage/save"
+    first = await console.post(path, json=_save_body(None, capability="chat:fast", deadline_ms=65_000,
+                                                     json_required=True, steps=steps(40, 25)))
+    assert first.status_code == 200, first.text
+    saved = await console.post(path, json=_chain(1, *steps(30, 20), json_required=True))
+    assert saved.status_code == 200, saved.text
+
+    row, _ = await _job(991105, {
+        "messages": MSGS, "model": None, "max_tokens": 64, "temperature": 0.2,
+        "response_format": None, "workflow": "t", "queue": "agent.triage"}, "chat:fast")
+    monkeypatch.setattr(get_settings(), "ROUTE_QUEUES_ENABLED", True)
+    monkeypatch.setattr(job_queue, "run_chat", AsyncMock(return_value=None))
+    requeue, finish = AsyncMock(), AsyncMock()
+    monkeypatch.setattr(job_queue, "_requeue_or_fail", requeue)
+    monkeypatch.setattr(job_queue, "_finish", finish)
+    await job_queue._execute(row)
+    requeue.assert_awaited_once()
+    finish.assert_not_awaited()
+
+
 async def test_only_an_agent_may_leave_them_out(console):  # noqa: F811
     body = _chain(None, {"provider": "gemini", "timeout_ms": 9000}, kind="request_type")
     reply = await console.post(f"{PATH}/plain/save", json=body)
