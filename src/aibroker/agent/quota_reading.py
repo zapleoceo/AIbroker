@@ -13,6 +13,7 @@ from typing import Any
 from aibroker.agent.lock import check_fence, session_lock
 from aibroker.agent.login_gate import login_pending
 from aibroker.agent.quota_probe import probe_quota
+from aibroker.agent.subscription_identity import read_subject
 from aibroker.db import get_session
 from aibroker.db.models import AgentLoginStatusRow
 from aibroker.providers.subscriptions import PROVIDERS
@@ -25,9 +26,11 @@ QUOTA_STALE_AFTER = timedelta(hours=1)
 
 @dataclass(frozen=True)
 class QuotaReading:
-    """`measured_at` is naive UTC; `windows` as quota_probe.probe_quota returned them."""
+    """`measured_at` is naive UTC; `windows` as quota_probe.probe_quota returned them.
+    `subject`: subscription_identity.read_subject at that moment; None = whose it is, is unknown."""
     measured_at: datetime
     windows: list[dict[str, Any]]
+    subject: str | None = None
 
 
 def _now() -> datetime:
@@ -42,7 +45,8 @@ def stored_reading(row: AgentLoginStatusRow) -> QuotaReading | None:
         measured_at = datetime.fromisoformat(raw.get("measured_at") or "")
     except (TypeError, ValueError):
         return None
-    return QuotaReading(measured_at, raw["windows"])
+    subject = raw.get("subject")
+    return QuotaReading(measured_at, raw["windows"], subject if isinstance(subject, str) else None)
 
 
 def current_reading(row: AgentLoginStatusRow, now: datetime) -> QuotaReading | None:
@@ -72,15 +76,19 @@ async def refresh_quota(provider: str, account_id: str) -> None:
             if last is not None and now - last.measured_at < QUOTA_REFRESH:
                 return
             identity = (login.changed_at, login.email)
+        subject = read_subject(provider)
         windows = await probe_quota(provider)
         if windows is None:
             log.warning("no quota measurement for %s/%s", provider, account_id)
             return
         if lease.lost.is_set():
             return
+        if read_subject(provider) != subject:  # signed in anew: whose windows are these?
+            subject = None
         async with get_session() as db:
             await check_fence(db, lease)
             login = await db.get(AgentLoginStatusRow, (provider, account_id), with_for_update=True)
             if (login is not None and login.logged_in
                     and identity == (login.changed_at, login.email)):
-                login.quota_reading = {"measured_at": now.isoformat(), "windows": windows}
+                login.quota_reading = {"measured_at": now.isoformat(), "windows": windows,
+                                       **({"subject": subject} if subject else {})}

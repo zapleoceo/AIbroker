@@ -1,6 +1,6 @@
 """The subscription login behind one agent-executor capability, for the capacity answer: account
-id, plan and the quota windows its worker measured or a limit message proved. Never the mailbox or a
-credential."""
+id, plan, a fingerprint of the real subscription and the quota windows its worker measured or a limit
+message proved. Never the mailbox, the provider's account id or a credential."""
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass
@@ -15,6 +15,7 @@ from aibroker.agent.executor_profile import CLAUDE_EXECUTOR_ACCOUNT, ExecutorPro
 from aibroker.agent.login_status import STALE_AFTER
 from aibroker.agent.quota_reading import QuotaReading, current_reading
 from aibroker.agent.quota_recovery import Window, limit_window
+from aibroker.agent.subscription_identity import account_fingerprint
 from aibroker.db import get_session
 from aibroker.db.models import AgentLoginStatusRow, AgentRunEventRow, AgentRunRow
 
@@ -36,9 +37,14 @@ class ExecutorAccount:
     plan: str | None
     quota_windows: list[QuotaWindow]
     quota_unknown: QuotaUnknown | None = None
+    #: equal for two logins of one real subscription; None = not known, and the API omits the field
+    account_fingerprint: str | None = None
 
     def as_dict(self) -> dict[str, Any]:
-        return asdict(self)
+        data = asdict(self)
+        if self.account_fingerprint is None:
+            del data["account_fingerprint"]
+        return data
 
 
 def executor_account_id(capability: str) -> str | None:
@@ -97,10 +103,13 @@ def newest_windows(windows: list[QuotaWindow]) -> list[QuotaWindow]:
 
 def _account(account_id: str, plan: str | None, windows: list[QuotaWindow],
              reading: QuotaReading | None) -> ExecutorAccount:
+    known = reading.subject if reading is not None else None
+    fingerprint = account_fingerprint(known) if known else None
     if windows:
-        return ExecutorAccount(account_id, plan, windows)
+        return ExecutorAccount(account_id, plan, windows, None, fingerprint)
     empty = reading is not None and not reading.windows
-    return ExecutorAccount(account_id, plan, [], "provider_no_data" if empty else "not_measured")
+    return ExecutorAccount(account_id, plan, [], "provider_no_data" if empty else "not_measured",
+                           fingerprint)
 
 
 async def executor_account(cfg: ExecutorProfileConfig, capability: str, project_id: int,

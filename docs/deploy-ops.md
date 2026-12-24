@@ -1348,7 +1348,7 @@ Obsolete `SIGNUP_*` variables (settings of the removed public registration) may 
 
 - `ADMIN_KEY`: edit `.env`, `docker compose up -d --force-recreate api`.
 - `TOKEN_SECRET`: don't rotate without a re-encryption migration — every
-  row in `api_keys.token_encrypted` will become unreadable.
+  row in `api_keys.token_encrypted` will become unreadable. Rotation also changes every `account_fingerprint` in the capacity answer.
 - `SESSION_SECRET`: rotate freely; users will be logged out once.
 - `TELEGRAM_BOT_TOKEN`: rotate in BotFather, paste new token in `.env`,
   `up -d --force-recreate api monitor`.
