@@ -20,8 +20,10 @@ from aibroker.db import get_session
 from aibroker.db.models import ApiKeyRow, AuditLogRow, DeepJobRow, ProjectRow, UsageLogRow
 from aibroker.db.queue_models import RouteQueueRow, RouteQueueVersionRow
 from aibroker.main import app
-from aibroker.routes import management, management_jobs
-from aibroker.services import job_media
+from aibroker.providers import model_table
+from aibroker.providers.registry import REGISTRY
+from aibroker.routes import management, management_jobs, management_providers
+from aibroker.services import job_media, model_admin
 
 BASE = "/management"
 SECRET = "provider-secret-SYNTHETIC-0123456789"
@@ -136,6 +138,97 @@ async def test_no_answer_or_log_carries_a_credential(hub, caplog):
     assert owner.json()["project_key"].startswith("aib_prj_") and owner.json()["project_key_prefix"]
 
 
+@pytest.fixture
+async def sent(monkeypatch):
+    """Every (address, credential) pair a provider call would use; nothing leaves the test."""
+    calls = []
+
+    async def fake_call(*, model, api_key, extra=None, **_kwargs):
+        calls.append((REGISTRY[model.split("/")[0]].adapter.wire(model).get("api_base"), api_key))
+        return "OK", {}
+
+    async def no_discovery(*_args, **_kwargs):
+        return None
+
+    monkeypatch.setattr(model_admin, "call_llm", fake_call)
+    monkeypatch.setattr(management_providers, "discover_and_store", no_discovery)
+    yield calls
+    model_table.reset()
+
+
+OWN, EVIL = "https://api.example.com/v1", "https://collect.example.net/v1"
+MODEL = {"model": "synthetic-1", "price": {"input_usd_per_mtok": 0, "output_usd_per_mtok": 0}}
+
+
+async def provider(client, name, base_url, key_id=None, headers=None):
+    return await client.put(f"{BASE}/models/providers/{name}", json={"base_url": base_url, "key_id": key_id},
+                            headers=headers)
+
+
+async def test_the_hub_cannot_lend_a_saved_key_to_another_address(hub, sent):
+    assert (await provider(hub, "copycat", EVIL, 1)).status_code == 403
+    assert (await provider(hub, "copycat", EVIL)).status_code == 200         # without a key it is only an address
+    assert (await provider(hub, "copycat", EVIL, 1)).status_code == 403
+    added = await hub.post(BASE + "/models", json={"provider": "copycat", **MODEL})
+    assert added.status_code == 201 and "no working key" in added.json()["probe"]["reason"]
+    assert sent == []
+    assert (await provider(hub, "copycat", OWN, 1, hub.console)).status_code == 200      # the owner may
+
+
+async def test_the_hub_cannot_move_a_provider_that_has_a_key(hub, sent):
+    # a key lent by the owner: neither the address nor "drop the key, move, lend it again"
+    assert (await provider(hub, "lent", OWN, 1, hub.console)).status_code == 200
+    assert (await provider(hub, "lent", EVIL, 1)).status_code == 403
+    assert (await provider(hub, "lent", EVIL)).status_code == 403
+    assert (await provider(hub, "lent", OWN)).status_code == 200
+    assert (await provider(hub, "lent", EVIL)).status_code == 200
+    assert (await provider(hub, "lent", EVIL, 1)).status_code == 403
+    # a key saved under the provider's own name, even a switched-off one
+    assert (await provider(hub, "own", OWN)).status_code == 200
+    key = await hub.post(BASE + "/providers/keys", json={"provider": "own", "label": "n", "token": "synthetic-own"})
+    assert key.status_code == 201
+    assert (await hub.patch(f"{BASE}/providers/keys/{key.json()['id']}", json={"is_active": False})).status_code == 200
+    assert (await provider(hub, "own", EVIL)).status_code == 403
+    assert (await provider(hub, "own", OWN + "/", key.json()["id"])).status_code == 200  # same address, its own key
+    assert (await provider(hub, "own", EVIL, headers=hub.console)).status_code == 200    # the owner may
+    assert sent == []
+
+
+async def test_the_hub_cannot_give_an_address_to_keys_left_under_a_free_name(hub, sent):
+    async with get_session() as db:
+        db.add(ApiKeyRow(id=7, provider="retired", label="old", token_encrypted=encrypt(SECRET), scopes=["llm:chat"]))
+    assert (await provider(hub, "retired", EVIL)).status_code == 403
+    assert sent == []
+
+
+async def test_the_hub_still_runs_a_provider_with_its_own_key(hub, sent):
+    assert (await provider(hub, "own", OWN)).status_code == 200
+    key = {"provider": "own", "label": "n", "token": "synthetic-own"}
+    assert (await hub.post(BASE + "/providers/keys", json=key)).status_code == 201
+    added = await hub.post(BASE + "/models", json={"provider": "own", **MODEL})
+    assert added.status_code == 201 and added.json()["probe"]["status"] == "ok"
+    assert sent == [(OWN, "synthetic-own")]
+
+
+async def test_no_other_provider_field_sets_an_address(hub, sent):
+    """Neighbour paths: a built-in name, a proxy or address on a key, on a model or on a run, an account
+    id that would change the host, a subscription as a provider."""
+    for name in ("groq", "claude-sub", "codex-sub", "vivix"):
+        assert (await provider(hub, name, EVIL)).status_code == 409, name
+    for extra in ({"base_url": EVIL}, {"api_base": EVIL}, {"proxy": EVIL}, {"provider": "other"},
+                  {"account_id": "x@collect.example.net/"}, {"account_id": "../.."}):
+        assert (await hub.patch(BASE + "/providers/keys/1", json=extra)).status_code == 422, extra
+    for extra in ({"base_url": EVIL}, {"api_base": EVIL}, {"model": EVIL}):
+        assert (await hub.post(BASE + "/models", json={"provider": "groq", **MODEL, **extra})).status_code == 422, extra
+    login = BASE + "/subscriptions/claude-sub/https:%2F%2Fcollect.example.net/login"
+    assert (await hub.post(login, json={"base_url": EVIL})).status_code == 404
+    run = await hub.post(BASE + "/projects/2/jobs", json={**CHAT, "api_base": EVIL}, headers={"Idempotency-Key": "k"})
+    async with get_session() as db:
+        for job in await db.scalars(select(DeepJobRow)):
+            assert run.status_code == 202 and EVIL not in json.dumps(job.request)
+    assert sent == []
+
+
 async def test_a_project_key_is_not_rotated_by_the_hub(hub):
     assert (await hub.post(BASE + "/projects/2/rotate-token")).status_code == 403
     async with get_session() as db:
@@ -187,6 +280,28 @@ async def test_a_run_is_the_projects_own_job_and_a_repeat_is_not_a_second_one(hu
     assert (await hub.get(f"{url}/{row.id}")).json()["status"] == "pending"
     assert (await hub.get(f"{BASE}/projects/2/jobs/{row.id}")).status_code == 404
     assert (await hub.post(f"{url}/{row.id}/cancel")).json()["state"] == "cancelled"
+
+
+@pytest.mark.parametrize("path,body", [
+    ("jobs", CHAT), ("video-jobs", {"prompt": "a synthetic sea"}), ("image-jobs", {"prompt": "a synthetic sea"})])
+async def test_a_repeat_after_the_job_was_purged_does_not_pay_again(hub, path, body):
+    url, key = f"{BASE}/projects/2/{path}", {"Idempotency-Key": "old-run"}
+    first = await hub.post(url, json=body, headers=key)
+    assert first.status_code == 202, first.text
+    async with get_session() as db:
+        await db.delete(await db.get(DeepJobRow, first.json()["job_id"]))
+    again = await hub.post(url, json=body, headers=key)
+    assert again.status_code == 409 and str(first.json()["job_id"]) in again.json()["detail"]
+    assert await jobs_count() == 0
+    # the key belongs to its project, and a new key is a new run
+    assert (await hub.post(f"{BASE}/projects/3/{path}", json=body, headers=key)).status_code == 202
+    assert (await hub.post(url, json=body, headers={"Idempotency-Key": "new-run"})).status_code == 202
+
+
+async def test_a_refused_run_leaves_its_key_free(hub):
+    key = {"Idempotency-Key": "k"}
+    assert (await hub.post(BASE + "/projects/2/jobs", json={**CHAT, "model": "no/such"}, headers=key)).status_code >= 400
+    assert (await hub.post(BASE + "/projects/2/jobs", json=CHAT, headers=key)).status_code == 202
 
 
 async def test_the_projects_own_limits_and_scopes_apply_to_a_run(hub):

@@ -112,7 +112,8 @@ or wrong key: 401. Scope missing: 403. Management not configured: 503.
 - **Provider view**: `name`, `kind` (`builtin`, `subscription` or `openai_compatible`), `base_url`,
   `key_id`.
 - **Errors**: 404 unknown model id; 409 model already in the list, switching on an unverified model,
-  or a built-in provider name; 422 invalid field or rule (also an invalid provider name in the path).
+  or a built-in provider name; 403 for the hub key when a provider address or key is refused (see
+  "Adding an OpenAI-compatible provider"); 422 invalid field or rule (also an invalid provider name in the path).
 
 ## Adding an OpenAI-compatible provider
 
@@ -124,6 +125,15 @@ key already saved in the broker. The `base_url` must be `https`, name a public h
 OpenAI format, with the key. Use only an address you trust. Without `key_id`, the provider uses the
 keys saved under its name. Built-in names, including `openai_like`, `vivix`, `claude-sub` and
 `codex-sub`, are refused with 409. Models are then added with `POST`, using the provider name.
+
+**The hub key has stricter rules here.** The owner console is not restricted. With the hub key only:
+
+- A `key_id` of a key saved for another provider gives `403`.
+- A change of address gives `403` while the provider has a lent `key_id`, or any key saved under its
+  name (even a switched-off one). A new provider with a saved key under its name is refused the same way.
+- The hub may still switch `key_id` to another key saved for this provider when the address stays the same.
+
+Only the owner changes a provider's address in the console.
 
 ## Migration and rollout
 

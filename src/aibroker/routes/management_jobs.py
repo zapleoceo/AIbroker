@@ -10,6 +10,7 @@ from typing import Annotated, Any
 
 from fastapi import APIRouter, Header, HTTPException, Path, Query, Response
 from fastapi.responses import JSONResponse
+from sqlalchemy import select
 from sqlalchemy.exc import SQLAlchemyError
 
 from aibroker.auth import ProjectCtx
@@ -28,6 +29,7 @@ from aibroker.routes.proxy import (
     video_submit,
 )
 from aibroker.routing.queues import NAME_RE
+from aibroker.services.deep_jobs import find_by_idempotency_key
 from aibroker.services.job_media import link_valid, load_media, media_url
 from aibroker.telemetry.management_actor import management_actor
 
@@ -59,10 +61,24 @@ async def _journal(action: str, target: str, **metadata: Any) -> None:
         db.add(AuditLogRow(actor=management_actor(), action=action, target=target, metadata_=metadata))
 
 
+async def _forgotten_job(project_id: int, key: str) -> str | None:
+    """The journal target of a job this key already started and the queue has since deleted (a
+    finished job is kept JOB_RETENTION_DAYS, the journal a year). None: no such job, or it is there."""
+    async with get_session() as db:
+        target = await db.scalar(select(AuditLogRow.target).where(
+            AuditLogRow.action == "job.accepted", AuditLogRow.target.like(f"project:{project_id} job:%"),
+            AuditLogRow.metadata_["idempotency_key"].as_string() == key).limit(1))
+    return target if target and await find_by_idempotency_key(project_id, key) is None else None
+
+
 async def _start(project_id: int, kind: str, key: str, **details: Any) -> ProjectCtx:
     """The project to launch for. Journaled before the submit: no paid job without a record."""
     ctx = await _project(project_id, launch=True)
     try:
+        forgotten = await _forgotten_job(project_id, key)
+        if forgotten is not None:
+            raise HTTPException(409, f"This Idempotency-Key already started a run ({forgotten}) and its "
+                                     "result is no longer stored. Nothing was started: a new run needs a new key")
         await _journal("job.submit", f"project:{project_id}", kind=kind, idempotency_key=key[:128],
                        **{k: v for k, v in details.items() if v is not None})
     except SQLAlchemyError as exc:
@@ -70,12 +86,13 @@ async def _start(project_id: int, kind: str, key: str, **details: Any) -> Projec
     return ctx
 
 
-async def _accepted(ctx: ProjectCtx, submitted: JobSubmitResponse | JSONResponse) -> dict[str, Any]:
+async def _accepted(ctx: ProjectCtx, key: str, submitted: JobSubmitResponse | JSONResponse) -> dict[str, Any]:
     """The job id. A replayed key answers with the job as it is now."""
     replayed = isinstance(submitted, JSONResponse)
     job_id = json.loads(submitted.body)["job_id"] if replayed else submitted.job_id
     try:
-        await _journal("job.accepted", f"project:{ctx.project.id} job:{job_id}", replayed=replayed)
+        await _journal("job.accepted", f"project:{ctx.project.id} job:{job_id}", replayed=replayed,
+                       idempotency_key=key)
     except SQLAlchemyError:     # the job exists: an error here would invite a second paid launch
         log.exception("job %d was accepted but not journaled", job_id)
     if replayed:
@@ -102,7 +119,7 @@ async def console_job_run(project_id: _ProjectId, body: ChatRequest, response: R
                           capability: Annotated[str | None, Query(max_length=30)] = None,
                           queue: _Queue = None) -> dict[str, Any]:
     ctx = await _start(project_id, "chat", key, capability=capability, queue=queue, model=body.model)
-    return await _accepted(ctx, await jobs_submit(body, response, capability, queue, key, None, ctx))
+    return await _accepted(ctx, key, await jobs_submit(body, response, capability, queue, key, None, ctx))
 
 
 @router.post("/video-jobs", status_code=202, dependencies=[_require("jobs:run")])
@@ -111,14 +128,14 @@ async def console_video_run(project_id: _ProjectId,
                             response: Response, key: _Key, queue: _Queue = None) -> dict[str, Any]:
     ctx = await _start(project_id, "video", key, queue=queue, provider=body.provider,
                        model=getattr(body, "model", None))
-    return await _accepted(ctx, await video_submit(body, response, ctx, key, queue))
+    return await _accepted(ctx, key, await video_submit(body, response, ctx, key, queue))
 
 
 @router.post("/image-jobs", status_code=202, dependencies=[_require("jobs:run")])
 async def console_image_run(project_id: _ProjectId, body: ImageJobRequest, response: Response,
                             key: _Key) -> dict[str, Any]:
     ctx = await _start(project_id, "image", key, model=body.model)
-    return await _accepted(ctx, await images_submit(body, response, key, None, ctx))
+    return await _accepted(ctx, key, await images_submit(body, response, key, None, ctx))
 
 
 @router.get("/jobs/{job_id}", dependencies=[_require("jobs:read")])

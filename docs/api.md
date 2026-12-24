@@ -1942,6 +1942,9 @@ Every scope must be one of the known scopes listed in [deploy-ops](deploy-ops.md
   (1 to 32 characters: letters, digits, `.`, `_` or `-`, starting with a letter or digit)
   is journaled as `hub`. The console keeps its own names: `console:owner` for projects,
   limits, queues and models, and `vera-console` for providers and subscriptions.
+- Provider addresses are limited for the hub. It may not set a `key_id` saved for another provider, and it may
+  not change a provider's address while the provider has a lent or saved key. Only the owner console does that.
+  See [model-table](model-table.md#adding-an-openai-compatible-provider).
 - The hub never receives a project key. Its project views have `project_key_prefix: null`,
   creating a project returns the project without a key, and `rotate-token` answers `403`.
   Provider key values are never returned to any client.
@@ -1970,6 +1973,12 @@ unchanged. The project key is neither needed nor returned. Routes live under
 A repeat with the same key and request returns the job as it is now, with `"replayed": true`,
 and starts nothing new. The same key with another request gives `409`.
 
+A finished job is deleted `JOB_RETENTION_DAYS` days after it finishes (default 7). A repeat of its key
+after that answers `409` with the old job id and starts nothing. The check reads the `job.accepted`
+journal rows, which carry the key and are kept `AUDIT_RETENTION_DAYS` days (default 365). If that row
+could not be written, the check cannot see the run. Once its job is deleted, a repeat of that key can
+start a second run. A refused submit writes no `job.accepted` row, so its key stays free.
+
 **Journal.** A run writes a `job.submit` row before the submit (target `project:<id>`, with the
 kind and the key). If that row cannot be written, the answer is `503` and nothing starts.
 After the job is accepted, a `job.accepted` row is written (target `project:<id> job:<job_id>`).
@@ -1993,7 +2002,7 @@ The `projects:manage` scope gives the owner console and the hub access to projec
 and credential lifecycle. It is separate from the existing `projects:read`
 and `limits:write` scopes. All successful responses use `Cache-Control: no-store`.
 
-The hub differs from the console in three ways:
+The hub differs from the console in these ways:
 
 - `POST /management/projects` returns the project without its key, and `project_key_prefix` is `null` in every view.
 - `POST /management/projects/{id}/rotate-token` answers `403`. Only the owner console issues a project key.

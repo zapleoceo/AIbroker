@@ -46,7 +46,7 @@ from aibroker.providers.transport import call_llm, embed
 from aibroker.routing.chains import CHAT_FAMILY, scope_for
 from aibroker.routing.selector import record_usage
 from aibroker.services.model_refresh import as_model_row, refresh
-from aibroker.telemetry.management_actor import management_actor
+from aibroker.telemetry.management_actor import is_hub, management_actor
 
 log = logging.getLogger(__name__)
 PROBE_TIMEOUT_S = 40.0
@@ -429,6 +429,21 @@ def _base_url(raw: str) -> str:
     return f"https://{host}{f':{port}' if port else ''}{url.path.rstrip('/')}"
 
 
+async def _keep_keys_home(db: AsyncSession, name: str, row: BrokerProviderRow | None, base_url: str,
+                          key_id: int | None) -> None:
+    """An agent of the hub may not point a saved key at an address of its choice: the next call would
+    send the key there. The owner in the console may."""
+    key = await db.get(ApiKeyRow, key_id) if key_id is not None else None
+    if key is not None and key.provider != name:
+        raise HTTPException(403, "The hub may only use a key saved for this provider")
+    if row is not None and row.base_url == base_url:
+        return
+    if (row is not None and row.key_id is not None) or await db.scalar(
+            select(ApiKeyRow.id).where(ApiKeyRow.provider == name).limit(1)) is not None:
+        raise HTTPException(403, "The provider has a saved key: only the owner changes its address, "
+                                 "in the console")
+
+
 async def save_provider(name: str, body: ProviderIn, ip: str | None) -> dict[str, Any]:
     """Add an OpenAI-compatible provider or change its address or key. After a change its models
     are off until they pass a new probe: they would otherwise call an address nobody checked."""
@@ -439,6 +454,8 @@ async def save_provider(name: str, body: ProviderIn, ip: str | None) -> dict[str
         if body.key_id is not None and await db.get(ApiKeyRow, body.key_id) is None:
             raise HTTPException(422, "There is no saved key with this key_id")
         row = await db.get(BrokerProviderRow, name, with_for_update=True)
+        if is_hub():
+            await _keep_keys_home(db, name, row, base_url, body.key_id)
         if row is None:
             row = BrokerProviderRow(name=name, base_url=base_url, key_id=body.key_id)
             db.add(row)
