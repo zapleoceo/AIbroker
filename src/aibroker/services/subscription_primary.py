@@ -216,7 +216,7 @@ async def hand_off(row: DeepJobRow, project: ProjectRow, req: dict[str, Any],
                    notes: list[str] | None = None, *, models: tuple[str, ...] | None = None,
                    budgets: dict[str, int] | None = None,
                    proofs: subscription_chain.AccountProofs | None = None,
-                   queue_deadline_s: float | None = None,
+                   queue_deadline_s: float | None = None, full_step: bool = False,
                    route: dict[str, Any] | None = None) -> bool:
     """Turn the claimed chat job into a subscription run in place, on the first listed model
     that can serve now (subscription_chain.choose). True when the job left the API path: handed
@@ -272,7 +272,7 @@ async def hand_off(row: DeepJobRow, project: ProjectRow, req: dict[str, Any],
             if await subscription_chain.account_block(provider, "owner") or not await has_room(candidate.capability):
                 continue
             return await _move(row, project, req, candidate, prompt, [], notes, (budgets or {})[model],
-                               queue_deadline_s=queue_deadline_s, route=route)
+                               queue_deadline_s=queue_deadline_s, full_step=full_step, route=route)
         return _skip(row, notes, "no available nightly subscription")
     if video:
         if problem := await subscription_chain.account_block("codex-sub", "owner", video=True):
@@ -288,7 +288,8 @@ async def hand_off(row: DeepJobRow, project: ProjectRow, req: dict[str, Any],
         return _skip(row, notes, "; ".join(choice.skipped) or "no subscription listed")
     budget_s = (budgets or {}).get(choice.candidate.model_id)
     return await _move(row, project, req, choice.candidate, prompt, attachments, notes, budget_s,
-                       queue_deadline_s=queue_deadline_s, native_tools=native_tools, route=route)
+                       queue_deadline_s=queue_deadline_s, full_step=full_step,
+                       native_tools=native_tools, route=route)
 
 
 def _skip(row: DeepJobRow, notes: list[str] | None, reason: str) -> bool:
@@ -369,7 +370,7 @@ async def _fresh_run(s: Any, run_id: int, project_id: int, cand: Candidate) -> N
 async def _move(row: DeepJobRow, project: ProjectRow, req: dict[str, Any], cand: Candidate,
                 prompt: str, attachments: list[Any], notes: list[str] | None,
                 budget_s: int | None = None, *, queue_deadline_s: float | None = None,
-                native_tools: bool = False, route: dict[str, Any] | None = None) -> bool:
+                full_step: bool = False, native_tools: bool = False, route: dict[str, Any] | None = None) -> bool:
     wall, idle, deadline = _limits(row, budget_s)
     wait_s = queue_timeout_s(project.id, row.capability)
     if budget_s:
@@ -379,7 +380,9 @@ async def _move(row: DeepJobRow, project: ProjectRow, req: dict[str, Any], cand:
         remaining_s = int(queue_deadline_s - max(age, 0))
         if remaining_s <= 0:
             return _skip(row, notes, "queue deadline elapsed or less than one second remains")
-        wall, idle, wait_s = min(wall, remaining_s), min(idle, remaining_s), min(wait_s, remaining_s)
+        wait_s = min(wait_s, remaining_s)
+        if not full_step:       # an agent chain's step, once started, keeps its own timeout
+            wall, idle = min(wall, remaining_s), min(idle, remaining_s)
         deadline = min(deadline, int(queue_deadline_s))
     request = {
         # Short limits: a slow or queued subscription must fall back to the API walk quickly

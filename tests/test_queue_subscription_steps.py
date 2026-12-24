@@ -69,7 +69,7 @@ async def _job(job_id: int, request=None, capability="chat:smart"):
                              allowed_scopes=["llm:chat", "llm:agent"]))
     async with get_session() as s:   # the project is committed first: Postgres enforces the foreign key
         s.add(DeepJobRow(id=job_id, project_id=PID, capability=capability, status="running",
-                         retry_count=0, request=dict(request or REQ), started_at=datetime(2026, 12, 19, 13, 0)))
+                         retry_count=0, request=dict(request or REQ), started_at=datetime.now(UTC).replace(tzinfo=None)))
     async with get_session() as s:
         return await s.get(DeepJobRow, job_id), await s.get(ProjectRow, PID)
 
@@ -356,7 +356,7 @@ async def test_api_fallback_respects_tiers_budget_and_original_deadline(
         prior = _office(version=2) if case == "paid" else queue
         row.result_meta = {"route": job_queue._route_meta(prior, [failed])}
     if expired:
-        row.created_at = datetime.now(UTC).replace(tzinfo=None) - timedelta(seconds=queue.deadline_ms / 1000 + 1)
+        row.created_at = datetime.now(UTC).replace(tzinfo=None) - timedelta(seconds=queue.run_deadline_ms / 1000 + 1)
     calls = []
     async with get_session() as s:
         on_postgres = s.get_bind().dialect.name == "postgresql"

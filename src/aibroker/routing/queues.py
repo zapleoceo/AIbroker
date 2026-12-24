@@ -15,7 +15,7 @@ JSON and deepseek reshaping, affinity), so `capability=` callers see no change.
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 from aibroker.providers.catalog import UnknownModel, resolve_pin
@@ -52,6 +52,13 @@ SUBSCRIPTION_MIN_DEADLINE_MS = 30_000
 QUEUE_CAPABILITIES = frozenset((JOB_CAPABILITIES - {"chat:deep"}) | {"video"})
 
 KINDS = frozenset({"request_type", "agent", "system"})
+# What an agent chain may spend outside its steps: a free slot, the hand-off to a subscription.
+AGENT_SERVICE_MS = 30_000
+# The lane of a new agent chain whose owner did not name one: the first that every step serves.
+AGENT_LANES = ("chat:smart", "vision", "structured", "translate", "prefilter")
+# A queue whose stored deadline is at most this short fails at once when no step answered in time:
+# its caller has a seconds-long SLA and its own fallback. Longer queues retry like any job.
+NO_RETRY_DEADLINE_MS = 60_000
 DATA_POLICIES = frozenset({"personal_ok", "no_personal"})
 TIERS = frozenset({"free", "paid"})
 
@@ -100,6 +107,37 @@ class QueueVersion:
     # Built-in system version: run the capability walk unchanged (see module docstring).
     legacy: bool = False
     note: str | None = field(default=None, compare=False)
+    # Set by `on_lane` for one request of another lane than the chain's own; never stored.
+    rerouted: bool = field(default=False, compare=False)
+
+    @property
+    def is_agent(self) -> bool:
+        """An agent chain: the owner sets each step's timeout, the total follows from them."""
+        return self.kind == "agent"
+
+    @property
+    def steps_ms(self) -> int:
+        return sum(s.timeout_ms for s in self.steps)
+
+    @property
+    def run_deadline_ms(self) -> int:
+        """The deadline a job really runs under. An agent chain: its steps plus a bounded service
+        time, never less than the stored value; until then a step may START, and a started step
+        always gets its own timeout. Every other queue: the stored `deadline_ms`."""
+        if not self.is_agent:
+            return self.deadline_ms
+        return max(self.deadline_ms, self.steps_ms + AGENT_SERVICE_MS)
+
+    @property
+    def paid_grace_ms(self) -> int:
+        """How much later than the stored `deadline_ms` the run ends. A paid attempt may not start
+        in that extra time: it was added for the free steps and subscriptions, not to spend more."""
+        return self.run_deadline_ms - self.deadline_ms
+
+    @property
+    def longest_run_ms(self) -> int:
+        """The upper bound of one pass of an agent chain: a step started at the last moment."""
+        return self.run_deadline_ms + max((s.timeout_ms for s in self.steps), default=0)
 
 
 NIGHTLY = QueueVersion(
@@ -120,6 +158,31 @@ def builtin_system_version(name: str) -> QueueVersion:
         steps=tuple(QueueStep(p) for p in chain_for(capability)),  # type: ignore[arg-type]
         deadline_ms=LEGACY_DEADLINE_MS,
     )
+
+
+def on_lane(v: QueueVersion, capability: str, *, inline_media: bool = False) -> QueueVersion | None:
+    """Chain `v` for a request of another lane: the steps that serve it, in the same order; None
+    when no step does. A subscription reads images, but not an inline video or PDF (`inline_media`)."""
+    if capability == v.capability:
+        return v
+    steps = tuple(s for s in v.steps if _step_serves(s, capability)
+                  and not (inline_media and s.provider in SUBSCRIPTION_PROVIDERS))
+    return replace(v, capability=capability, steps=steps, rerouted=True) if steps else None
+
+
+def _step_serves(s: QueueStep, capability: str) -> bool:
+    if s.provider in SUBSCRIPTION_PROVIDERS:
+        from aibroker.providers.subscriptions import subscription_model
+
+        spec = subscription_model(s.model)
+        return spec is not None and capability in spec.capabilities
+    if not s.model:
+        return model_for(s.provider, capability) is not None
+    try:
+        resolve_pin(s.model, capability, [s.provider])
+    except UnknownModel:
+        return False
+    return True
 
 
 def parse_steps(raw: Any) -> tuple[QueueStep, ...]:
@@ -150,7 +213,7 @@ def _subscription_step_problems(i: int, s: QueueStep, v: QueueVersion) -> list[s
     from aibroker.services.subscription_primary import PRIMARY_CAPABILITIES
 
     out: list[str] = []
-    if i == 1 and v.deadline_ms < SUBSCRIPTION_MIN_DEADLINE_MS:
+    if i == 1 and v.run_deadline_ms < SUBSCRIPTION_MIN_DEADLINE_MS:
         out.append(f"step {i}: a subscription step cannot lead a queue with a deadline "
                    f"under {SUBSCRIPTION_MIN_DEADLINE_MS} ms")
     if v.capability not in PRIMARY_CAPABILITIES and v.name != VIDEO_QUEUE:
@@ -263,7 +326,7 @@ def problems(v: QueueVersion) -> list[str]:
             out.append(f"step {i}: provider {s.provider} has no model for {v.capability}")
         if v.json_required and s.provider in incapable:
             out.append(f"step {i}: provider {s.provider} cannot return JSON")
-    if sum(s.timeout_ms for s in v.steps) > v.deadline_ms:
+    if not v.is_agent and v.steps_ms > v.deadline_ms:
         out.append("sum of step timeout_ms exceeds deadline_ms")
     return out
 

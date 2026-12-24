@@ -94,7 +94,7 @@ cannot accept instructions and Whisper's spelling hint has a different meaning.
 |---|---|---|---|
 | `POST` | `/v1/chat?capability=<cap>` | — | **`410 Gone`** — sync chat removed 2026-07-10; use `/v1/jobs` |
 | `POST` | `/v1/jobs?capability=<cap>` | `ChatRequest` (+ `key_tier`) | `JobSubmitResponse` (async — `202` + `job_id`). **The way to do chat.** `capability` defaults to `chat:fast`. |
-| `POST` | `/v1/jobs?queue=<name>` | `ChatRequest` (+ `key_tier`), no `model` | `JobSubmitResponse`. Runs the chat job on a route queue (see "Route queues" below); `capability`, if given, must match the queue |
+| `POST` | `/v1/jobs?queue=<name>` | `ChatRequest` (+ `key_tier`), no `model` | `JobSubmitResponse` (plus `wait_s`). Runs the chat job on a route queue (see "Route queues" below); `capability`, if given, must match the queue, except for an agent chain, which decides its own lane |
 | `GET` | `/v1/jobs/{job_id}` | — | `DeepJobResponse` (poll: `pending`\|`done`\|`error`\|`cancelled`; also `trace_id`, `labels`) |
 | `GET` | `/v1/jobs/{job_id}?wait=<seconds>` | — | same `DeepJobResponse` as the plain poll; long poll: returns as soon as the job is terminal, else the pending state after `wait` s (optional, number ≥ 0, clamped to 25; default 0 = immediate). See "Long-poll job results" |
 | `POST` | `/v1/jobs/wait` | `{"ids": [int \| numeric string, 1..100], "wait": number ≥ 0 (default 25, clamped to 25)}` | `{done, pending, unknown, deferred}`: batch long poll, returns as soon as ANY listed job is terminal. See "Long-poll job results" |
@@ -662,7 +662,7 @@ endpoints.
 **Route queues: `queue=<name>` and `route` (2026-12-18).** `POST /v1/jobs?queue=<name>` runs a
 chat job on a named route queue instead of `capability=`. The queue fixes the lane and the models:
 
-- `capability`, if also given, must equal the queue's capability, else `400`.
+- `capability`, if also given, must equal the queue's capability, else `400`. An agent chain decides its own lane, so another known chat `capability` is not refused and runs on the chain's own lane; an unknown value is `400`. An image, an inline video or PDF, or `capability=vision` runs on lane `vision`, only on the steps with vision (subscription steps verified for image input included, but not for a video or PDF); a chain without such a step answers `400`. Another `capability` and an inline video or PDF used to end with `400`, so they run as `no_paid: true`; a chain with only paid steps for them, or `key_tier: "paid"`, still answers `400`. An image sent to a chain of another lane runs as `no_paid: true` too, with the same `400`. `agent.office.nightly` still refuses another capability (`400`).
 - A body `model` with `queue` is `400` (the queue chooses the models).
 - An unknown queue is `404`. `owner_project_id` is stored for the console (B2) and is not enforced in B1: any project with the lane's scope may submit to any queue. With `ROUTE_QUEUES_ENABLED=false` (the default until the owner turns it on), `queue=` answers `503`, and capability calls keep their built-in route.
 - A queue has 1..6 steps (`steps` JSONB; see [routing.md](routing.md#route-queues-2026-12-18)). A step may be a subscription step (`codex-sub` or `claude-sub` with its own `model`), placed anywhere among API steps. The dispatcher respects the saved order. A failed subscription resumes at the following step under the same deadline. Different models or tiers of one provider may occupy consecutive positions.
@@ -673,7 +673,7 @@ chat job on a named route queue instead of `capability=`. The queue fixes the la
   503 {"detail": "route queues are switched off", "error": {"type": "queues_off", "stage": "before_job"}}
   ```
 
-  Only `queue_absent` and `queues_off` mean "no route queue here": a client may retry once on its old `capability=` route. Every other refusal (`400` model with `queue`, capability mismatch, `403`, `429`) is final and must not fall back. The body is built by `QueueRefused` (`routes/queue_refusal.py`), an `HTTPException` that keeps `detail` and adds `error`.
+  Only `queue_absent` and `queues_off` mean "no route queue here": a client may retry once on its old `capability=` route. Every other refusal (`400` model with `queue`, capability mismatch as described above, `403`, `429`) is final and must not fall back. The body is built by `QueueRefused` (`routes/queue_refusal.py`), an `HTTPException` that keeps `detail` and adds `error`.
 
 Before switching on a dispatcher, call `GET /v1/queues/{name}/readiness?require_subscription=true`
 with its `X-Project-Key`. The response includes `ready`, `reason`, `queue`, and `version`.
@@ -690,8 +690,9 @@ unavailable steps before continuing the queue.
 
 - The queue name is stored in the job request (`request.queue`) and is part of the payload hash
   for queue jobs only, so capability jobs keep their hashes.
-- The worker reads the queue fresh before the walk and runs the version active now. A retired or unknown queue fails the job (`unknown route queue`). The queue wait counts against `deadline_ms`; with no
-  free slot before the deadline the `route` trace records `queue_busy`.
+- The worker reads the queue fresh before the walk and runs the version active now. A retired or unknown queue fails the job (`unknown route queue`). The queue wait counts against the run deadline (`deadline_ms`, or `run_deadline_ms` for an agent chain); with no
+  free slot before it the `route` trace records `queue_busy`. For an agent chain the slot wait ends earlier, once its API steps no longer fit (see routing.md, "Agent chains").
+- The `202` submit answer (`ChatJobSubmitResponse`) has `wait_s`. It is `null` for capability jobs, and for a `queue=` that is not an agent chain (`agent.office.nightly` included). For an agent chain it is `ceil(longest_run_ms / 1000)`: one pass of the chain ends within this many seconds, every step at its full timeout. A client that waits less may leave before the last model answers. A client with its own shorter budget should cancel the job (`POST /v1/jobs/{id}/cancel`): no further model starts. A repeat with the same `Idempotency-Key` returns the same job, never a second one.
 
 Poll responses of chat jobs carry a `route` object:
 
@@ -2025,7 +2026,7 @@ and `Cache-Control: no-store` as above. Viewing and validating (the reads and `c
 - `GET /management/queues` lists every queue. `chat-fast` and `chat-smart` always appear, with
   their built-in version 0 when no row is active. The queue view includes `editable: true`
   for clients that can edit versioned queues.
-- `GET /management/queues/{name}` returns one queue with its versions, status and `problems`.
+- `GET /management/queues/{name}` returns one queue with its versions, status and `problems`. Each version view, here and in the list, carries `deadline_ms` (stored) and `run_deadline_ms` (read-only: the time a job of that version runs under, see routing.md "Deadline"). For a row whose steps do not parse, `run_deadline_ms` shows the stored `deadline_ms`. The built-in version 0 carries it too.
   Unknown non-system names give 404.
 - `GET /management/queues/{name}/stats?hours=` (1 to 168, default 24) gives jobs, `spend_usd`
   (summed by `chosen.usage_id`), each step's answer share and the attempt outcomes per step.
@@ -2037,7 +2038,7 @@ and `Cache-Control: no-store` as above. Viewing and validating (the reads and `c
   stale configuration gives 409, with no changes to the active configuration or existing drafts.
   Repeating an applied operation ID returns the current view without writing another snapshot.
 - `POST /management/queues/{name}/versions` saves a new draft (the queue is created on the first
-  save). The body is the version shape of `routing/queues.py`. A draft that breaks a rule gives
+  save). The body is the version shape of `routing/queues.py`. For an agent chain `capability` and `deadline_ms` may be left out (the same in `save`): a saved chain keeps its own lane, a new chain gets the first of `chat:smart`, `vision`, `structured`, `translate` and `prefilter` that all its steps serve (`chat:smart` when none does, and the save then reports the step that breaks), and an omitted `deadline_ms` is the sum of the step timeouts. A save does not take away what the replaced version had: a `deadline_ms` above the sum of its own steps is kept, and a chain that retried (`deadline_ms` over 60000) keeps its retries, so it is stored with at least 60001. Other kinds answer `422` with `{"detail": {"problems": ["capability is required"]}}` or `deadline_ms is required`. A draft that breaks a rule gives
   422 with `{"detail": {"problems": [...]}}` and nothing is saved.
 - `POST /management/queues/{name}/versions/{v}/check` is a static check. It applies the rules of
   `routing/queues.py` and lists the steps. It makes no provider call, costs nothing, bills no project
