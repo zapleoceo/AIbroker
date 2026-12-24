@@ -295,7 +295,7 @@ In both, a window without a reset time (it has not started) is left out, and `pe
 the old reading ages out by itself.
 
 The result is stored in `agent_login_status.quota_reading` as `QuotaReading`: `measured_at` (naive UTC)
-and `windows` as `{window, percent_used, resets_at}`. `stored_reading` reads it. `current_reading` returns
+and `windows` as `{window, percent_used, resets_at}`, and `subject` when it is known (a digest of the account id; see [Which subscription a login is](#which-subscription-a-login-is)). `stored_reading` reads it. `current_reading` returns
 it only while it is at most `QUOTA_STALE_AFTER` (1 h) old and not from before the current sign-in. A
 changed login clears it (`record_status`). The capacity answer uses it; see Capacity in
 [agent-runs.md](agent-runs.md). It also ends a pause early (`agent/quota_recovery.py`): providers
@@ -323,7 +323,21 @@ Both use `claude_session` / `ClaudeSession` in `agent/quota_probe.py`, the share
 control session. The model list it reads is described in
 [Models an account offers](subscription-models.md#models-an-account-offers).
 
+### Which subscription a login is
+
+`agent/subscription_identity.py` tells whether two logins are the same real subscription, without storing whose it is. `read_subject(provider)` reads the provider's own account id from the worker's files and keeps only a SHA-256 digest of it:
+
+- Claude: `accountUuid` and `organizationUuid` of `oauthAccount` in `$CLAUDE_CONFIG_DIR/.claude.json`. Both are needed, because one account can sit in several organizations, each with its own limits.
+- Codex: `account_id` of `tokens` in `$CODEX_HOME/auth.json`, the workspace id. No token is decoded.
+
+Only real UUIDs are accepted. A missing or unreadable file, or a missing id, gives no digest. The worker reads the ids before and after the usage probe; if they differ (a sign-in happened in between), that reading gets no digest. The JSON field names come from knowledge of the CLIs and are NOT verified against a real login yet.
+
+The digest is stored as the optional key `subject` of `quota_reading` (no migration). The API turns it into `account.account_fingerprint` in the capacity answer (see [agent-runs.md](agent-runs.md)). The fingerprint is 16 hex characters, HMAC-SHA256 with the existing `TOKEN_SECRET` and a domain-separation label. Workers hold only a placeholder secret, so only the API computes it. Two logins of one real subscription get the same value. Two members of one ChatGPT workspace get the same value too: the caller then counts them as one, which is the careful side. The value changes if `TOKEN_SECRET` is rotated.
+
+After the deploy the value appears with the first new measurement, up to about 15 minutes later. Deploy workers and API together. An old worker or an old reading simply gives no field.
+
 ## Model discovery for Office
+
 
 The worker's `refresh_worker_models` runs alongside its login check and attempts discovery
 at most once every 12 hours per login. Set `AGENT_CODEX_DISCOVERY_ENABLED`,

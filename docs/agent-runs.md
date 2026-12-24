@@ -1056,7 +1056,7 @@ start, the run fails; nothing bypasses it).
 - **Billing probe.** `CodexCLI.billing_mode` reports a subscription only if BOTH `codex login -c ... status`
   states a ChatGPT login (`parse_codex_login_status`; wording unverified, anything else is "unknown")
   AND `$CODEX_HOME/auth.json` says `auth_mode == "chatgpt"`. The auth file is read for that ONE key
-  (`read_auth_mode`); tokens are never read into a variable, returned or logged. Otherwise the run is
+  (`read_auth_mode`); tokens are never read into a variable, returned or logged. `agent/subscription_identity.py` reads the account id separately and keeps only a digest of it. Otherwise the run is
   refused (`billing_mode_refused`). Attestation: `auth_method="chatgpt"`,
   `api_provider="openai-chatgpt-subscription"`, plus the same five `billing.attested` fields.
 - **Events** (`CodexParser`, doc-derived, UNVERIFIED against a real run): `thread.started` ->
@@ -1562,7 +1562,7 @@ Failures before the CLI starts end the run with `run.failed` and
 - `account`: the subscription login behind this capability (`executor_account`), or null when the executor
   is off for the capability, serves no repo of the caller's project, or has no single login
   (`executor_account_id`). A Claude executor that is only not ready still has it. Shape:
-  `{account_id, plan, quota_windows, quota_unknown}`, each window
+  `{account_id, plan, quota_windows, quota_unknown, account_fingerprint}`, each window
   `{window: "5h"|"week", percent_used, resets_at, measured_at}` with ISO UTC times.
   - `account_id` is the broker's worker id: `claude-2` for `agent:claude`, `owner` for `agent:codex`
     (`executor_account_id`). The mailbox is stored in `agent_login_status` and is never returned.
@@ -1571,6 +1571,7 @@ Failures before the CLI starts end the run with `run.failed` and
     containing `@`. `plan` is null when the login row is missing, not confirmed within `STALE_AFTER` (20 min),
     or logged out; `quota_windows` is then empty too, and `quota_unknown` is `login_unconfirmed`. The
     `account` object itself stays.
+  - `account_fingerprint`: 16 hex characters, the same for two logins of one real subscription (and for two members of one ChatGPT workspace). Absent when unknown, never null. It changes if `TOKEN_SECRET` is rotated. See [subscription-logins.md](subscription-logins.md#which-subscription-a-login-is).
   - `quota_windows` holds the two account windows, `5h` and `week`, that the worker measured itself
     ([subscription-logins.md](subscription-logins.md#quota-measurement)), or that a limit message proved.
     A measurement is left out when it is older than `QUOTA_STALE_AFTER` (1 h), was taken before the
@@ -1629,7 +1630,7 @@ base in the run note). `agent/run_workspace.py`: `RunWorkspace`,
 `open_run_workspace`, `prepare_run_workspace`, `close_run_workspace`. `agent/executor_capacity.py`:
 `ExecutorCapacity`, `project_key_in_flight`, `executor_capacity`. `agent/executor_account.py`:
 `ExecutorAccount`, `QuotaWindow`, `executor_account`, `executor_account_id`, `public_plan`,
-`spent_windows`, `measured_windows`, `newest_windows`, `QuotaUnknown`. `agent/quota_reading.py`:
+`spent_windows`, `measured_windows`, `newest_windows`, `QuotaUnknown`. `agent/subscription_identity.py`: `read_subject`, `account_fingerprint`. `agent/quota_reading.py`:
 `QuotaReading`, `QUOTA_REFRESH`, `QUOTA_STALE_AFTER`, `stored_reading`, `current_reading`, `refresh_quota`.
 `agent/quota_recovery.py`: `limit_window`, `Readings`, `current_readings`, `RECOVERED_BELOW_PERCENT`, `CLOCK_SLACK`.
 `agent/quota_probe.py`: `QUOTA_TIMEOUT_S`, `probe_quota`, `parse_codex_limits`, `parse_claude_usage`.

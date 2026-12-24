@@ -16,7 +16,8 @@ Safety, by construction (mirrors ClaudeCLI):
 - `-m` / `--model=<id>` exactly as given; resume ONLY with the exact thread id (a UUID): the CLI
   would also resolve a "thread name", so anything else is refused, and never `--last`;
 - the prompt goes on stdin (`-`); CLI and probe get a minimal environment (CODEX_HOME, no keys);
-- auth is read for TWO non-secret fields only: `auth_mode` and `last_refresh` of $CODEX_HOME/auth.json - never a token.
+- auth is read here for TWO non-secret fields only: `auth_mode` and `last_refresh` of $CODEX_HOME/auth.json - never a token
+  (subscription_identity.py reads a third one, the account id, and keeps only its digest).
 """
 from __future__ import annotations
 
