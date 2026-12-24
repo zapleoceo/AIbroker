@@ -34,6 +34,7 @@ from aibroker.routing.queues import (
     QueueVersion,
     builtin_system_version,
     is_system,
+    on_lane,
     parse_steps,
     validated,
 )
@@ -140,6 +141,14 @@ async def for_capability(capability: str, *, pinned: bool = False) -> QueueVersi
     return await resolve(name)
 
 
+def for_job(queue: QueueVersion, capability: str) -> QueueVersion:
+    """`queue` for a job stored on lane `capability`: an inline video or PDF sent to an agent
+    chain waits on `vision` (routes/proxy.py) and runs the steps that read it."""
+    if queue.is_agent and capability == "vision":
+        return on_lane(queue, "vision") or queue
+    return queue
+
+
 def _slot_key(name: str) -> str:
     return f"aib:qslot:{name}"
 
@@ -168,18 +177,20 @@ async def _give_back(name: str, holder: str) -> None:
 
 
 @contextlib.asynccontextmanager
-async def queue_slot(queue: QueueVersion | None, deadline_at: float) -> AsyncIterator[bool]:
+async def queue_slot(queue: QueueVersion | None, deadline_at: float,
+                     walk_s: float = 0.0) -> AsyncIterator[bool]:
     """Hold one of the queue's `max_concurrency` leases for the walk; yields False when none
     freed before `deadline_at` (time.monotonic(): the SAME deadline the walk then runs under, so
     waiting for a slot eats into the queue's deadline instead of adding to it). A queue without
-    a cap always yields True. Leases are shared across workers through Redis (atomic, one per
+    a cap always yields True. `walk_s`: how long the walk may run past `deadline_at` (an agent
+    chain, whose wait ends earlier than its steps), added to the lease. Leases are shared across workers through Redis (atomic, one per
     holder, each with its own expiry); with Redis off or failing they are per process."""
     limit = queue.max_concurrency if queue is not None else None
     if not limit or queue is None:
         yield True
         return
     holder = uuid.uuid4().hex
-    ttl_s = max(0.0, deadline_at - time.monotonic()) + _LEASE_MARGIN_S
+    ttl_s = max(0.0, deadline_at - time.monotonic()) + walk_s + _LEASE_MARGIN_S
     taken = await _try_take(queue.name, limit, holder, ttl_s)
     while not taken and time.monotonic() + _SLOT_POLL_S < deadline_at:
         await asyncio.sleep(_SLOT_POLL_S)

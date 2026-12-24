@@ -624,18 +624,22 @@ async def _job_queue_version(row: DeepJobRow, req: dict[str, Any]):
     queue = await route_queues.resolve(name, fresh=True)
     if queue is None:
         return None, f"unknown route queue {name!r}"
-    return queue, None
+    return route_queues.for_job(queue, row.capability), None
 
 
 async def _walk_on_queue(queue, trace: list[dict[str, Any]], *,
                          deadline_at: float | None = None, **chat: Any):
     """run_chat under the queue's concurrency cap and ONE deadline: the clock starts before the
-    slot wait, and the walk gets only what is left of it. No queue (or no cap) = plain run_chat."""
+    slot wait, and the walk gets only what is left of it. An agent chain waits for a slot only as
+    long as its steps still fit. No queue (or no cap) = plain run_chat."""
     if queue is None or queue.legacy:
         return await run_chat(queue=queue, trace=trace, **chat)
     if deadline_at is None:
-        deadline_at = time.monotonic() + queue.deadline_ms / 1000
-    async with route_queues.queue_slot(queue, deadline_at) as slot:
+        deadline_at = time.monotonic() + queue.run_deadline_ms / 1000
+    walk_s = (sum(s.timeout_ms for s in queue.steps if s.provider not in SUBSCRIPTION_PROVIDERS) / 1000
+              if queue.is_agent else 0.0)
+    # The lease outlives the wait by the steps and one more step started at the last moment.
+    async with route_queues.queue_slot(queue, deadline_at - walk_s, 2 * walk_s) as slot:
         if slot:
             if time.monotonic() < deadline_at:
                 return await run_chat(queue=queue, trace=trace, deadline_at=deadline_at, **chat)
@@ -697,7 +701,8 @@ async def _walk_ordered(row, queue, req, trace, skipped, deadline_at, **chat):
                 and await subscription_primary.hand_off(
                     row, project, {**req, "_queue_next": pos, "_queue_version": queue.version},
                     skipped, models=models, budgets=budgets, proofs=proofs,
-                    queue_deadline_s=queue.deadline_ms / 1000, route=_route_meta(queue, trace))):
+                    queue_deadline_s=queue.run_deadline_ms / 1000, full_step=queue.is_agent,
+                    route=_route_meta(queue, trace))):
             return _HANDED_OFF
         trace.append({"provider": step.provider, "model": step.model, "ms": 0, "outcome": "skipped:subscription"})
     return failure
@@ -734,7 +739,8 @@ async def _run_subscription_only(row: DeepJobRow, project: ProjectRow, req: dict
     if (subscription_primary.wants_subscription(row.project_id, row.capability, req, models)
             and await subscription_primary.hand_off(
                 row, project, req, skipped, models=models, budgets=budgets, proofs=proofs,
-                queue_deadline_s=queue.deadline_ms / 1000 if queue is not None else None,
+                queue_deadline_s=queue.run_deadline_ms / 1000 if queue is not None else None,
+                full_step=queue is not None and queue.is_agent,
                 route=route)):
         return
     tried = subscription_chain.tried_models(req)
@@ -861,7 +867,7 @@ async def _execute(row: DeepJobRow) -> None:  # pragma: no cover
         if models or ordered:
             # A subscription hand-off can give the same job back to this worker.
             # Count from creation so waiting and earlier legs cannot reset the clock.
-            subscription_deadline_s = queue.deadline_ms / 1000
+            subscription_deadline_s = queue.run_deadline_ms / 1000
             age = (datetime.now(UTC).replace(tzinfo=None) - row.created_at).total_seconds()
             deadline_at = time.monotonic() + subscription_deadline_s - max(age, 0)
             if time.monotonic() >= deadline_at:
@@ -875,6 +881,7 @@ async def _execute(row: DeepJobRow) -> None:  # pragma: no cover
                 and await subscription_primary.hand_off(row, project, req, skipped, models=models,
                                                         budgets=budgets, proofs=proofs,
                                                         queue_deadline_s=subscription_deadline_s,
+                                                        full_step=custom_queue and queue.is_agent,
                                                         route=_route_meta(queue, trace) if custom_queue else None)):
             return
     if only:
@@ -1025,7 +1032,7 @@ async def _execute(row: DeepJobRow) -> None:  # pragma: no cover
             or (deadline_at is not None and time.monotonic() >= deadline_at)):
         await _finish_unserved(
             row, project, req, queue,
-            f"route queue {queue.name}: no step answered within {queue.deadline_ms} ms",
+            f"route queue {queue.name}: no step answered within {queue.run_deadline_ms} ms",
             {"route": _route_meta(queue, trace)})
         return
     if outcome is None:

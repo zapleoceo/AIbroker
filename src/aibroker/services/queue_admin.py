@@ -23,6 +23,7 @@ from aibroker.db.models import ApiKeyRow, AuditLogRow, DeepJobRow, UsageLogRow
 from aibroker.db.queue_models import RouteQueueRow, RouteQueueVersionRow
 from aibroker.providers.subscriptions import VIDEO_PROJECT, VIDEO_QUEUE
 from aibroker.routing.queues import (
+    AGENT_LANES,
     MAX_SYSTEM_STEPS,
     NAME_RE,
     QueueInvalid,
@@ -52,9 +53,11 @@ class VersionIn(BaseModel):
     """A new draft version. Rules beyond the shape are checked by routing.queues.problems."""
     model_config = ConfigDict(extra="forbid", strict=True, allow_inf_nan=False)
     kind: Literal["request_type", "agent", "system"] | None = None   # used when the queue is new
-    capability: str = Field(min_length=1, max_length=30)
+    # An agent chain may omit both: its lane and its total time then follow from the chain
+    # (`_completed`). Every other kind must name them.
+    capability: str | None = Field(default=None, min_length=1, max_length=30)
     steps: list[StepIn] = Field(min_length=1, max_length=MAX_SYSTEM_STEPS)
-    deadline_ms: int = Field(gt=0, le=3_600_000)
+    deadline_ms: int | None = Field(default=None, gt=0, le=3_600_000)
     max_concurrency: int | None = Field(default=None, gt=0, le=1000)
     budget_usd_day: float | None = Field(default=None, ge=0)
     data_policy: Literal["personal_ok", "no_personal"] = "personal_ok"
@@ -91,9 +94,18 @@ def _problems(name: str, kind: str, v: RouteQueueVersionRow | VersionIn, version
         return e.problems
 
 
+def _run_deadline_ms(name: str, kind: str, v: RouteQueueVersionRow) -> int:
+    """The time a job of this version runs under; a row with broken steps shows the stored one."""
+    try:
+        return _candidate(name, kind, v, v.version).run_deadline_ms
+    except QueueInvalid:
+        return v.deadline_ms
+
+
 def _version_view(name: str, kind: str, v: RouteQueueVersionRow) -> dict[str, Any]:
     return {"version": v.version, "status": v.status, "capability": v.capability, "steps": v.steps,
-            "deadline_ms": v.deadline_ms, "max_concurrency": v.max_concurrency,
+            "deadline_ms": v.deadline_ms, "run_deadline_ms": _run_deadline_ms(name, kind, v),
+            "max_concurrency": v.max_concurrency,
             "budget_usd_day": float(v.budget_usd_day) if v.budget_usd_day is not None else None,
             "data_policy": v.data_policy, "json_required": v.json_required, "note": v.note,
             "created_by": v.created_by, "created_at": v.created_at.isoformat() if v.created_at else None,
@@ -104,7 +116,8 @@ def _builtin_view(name: str) -> dict[str, Any]:
     b = builtin_system_version(name)
     return {"version": 0, "status": "builtin", "capability": b.capability,
             "steps": [{"provider": s.provider, "timeout_ms": s.timeout_ms} for s in b.steps],
-            "deadline_ms": b.deadline_ms, "max_concurrency": None, "budget_usd_day": None,
+            "deadline_ms": b.deadline_ms, "run_deadline_ms": b.run_deadline_ms,
+            "max_concurrency": None, "budget_usd_day": None,
             "data_policy": b.data_policy, "json_required": False, "note": "built-in capability chain",
             "created_by": None, "created_at": None, "problems": []}
 
@@ -205,9 +218,36 @@ async def _locked_queue(db: AsyncSession, name: str, body: VersionIn) -> RouteQu
                              .with_for_update())).scalar_one()
 
 
+def _agent_lane(name: str, body: VersionIn, versions: list[RouteQueueVersionRow],
+                active: int | None) -> str:
+    """The lane of an agent chain saved without one. A saved chain keeps its own, so an agent that
+    reads images cannot lose them to a model that does not; a new chain gets the first lane all
+    its steps serve (the plain text lane when none fits: the save then names the bad step)."""
+    if versions:
+        return next((v for v in versions if v.version == active), versions[-1]).capability
+    for lane in AGENT_LANES:
+        if not _problems(name, "agent", body.model_copy(update={"capability": lane}), 1):
+            return lane
+    return AGENT_LANES[0]
+
+
+def _completed(q: RouteQueueRow, body: VersionIn, versions: list[RouteQueueVersionRow]) -> VersionIn:
+    """`body` with the lane and the total time an agent chain may leave out."""
+    missing = [f for f in ("capability", "deadline_ms") if getattr(body, f) is None]
+    if not missing:
+        return body
+    if q.kind != "agent":
+        raise HTTPException(422, {"problems": [f"{f} is required" for f in missing]})
+    body = body.model_copy(update={
+        "deadline_ms": body.deadline_ms or sum(s.timeout_ms for s in body.steps)})
+    return body.model_copy(update={
+        "capability": body.capability or _agent_lane(q.name, body, versions, q.active_version)})
+
+
 def _new_version(q: RouteQueueRow, body: VersionIn, versions: list[RouteQueueVersionRow],
                  status: Literal["draft", "active"]) -> RouteQueueVersionRow:
     version = versions[-1].version + 1 if versions else 1
+    body = _completed(q, body, versions)
     found = _problems(q.name, q.kind, body, version)
     if found:
         raise HTTPException(422, {"problems": found})

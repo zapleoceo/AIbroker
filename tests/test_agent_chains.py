@@ -1,0 +1,282 @@
+"""Agent chains: the owner sets models, order and timeouts; the total time and the lane follow."""
+from __future__ import annotations
+
+import time
+from dataclasses import replace
+from datetime import UTC, datetime, timedelta
+from unittest.mock import AsyncMock
+
+import pytest
+from fastapi.testclient import TestClient
+
+import aibroker.services.llm_service as svc
+from aibroker.db import get_session
+from aibroker.db.models import DeepJobRow
+from aibroker.main import app
+from aibroker.routing.queues import NIGHTLY, QueueStep, QueueVersion, on_lane, problems
+from aibroker.services import job_queue, route_queues, subscription_primary
+from tests.test_queue_admin import PATH, _save_body, console  # noqa: F401
+from tests.test_queue_subscription_steps import _job, subscriptions  # noqa: F401
+from tests.test_route_queues import MSGS, PROJECT, _fresh_cache, _pool, _store, _stub_attempts  # noqa: F401
+from tests.test_routes_proxy import _make_project
+
+TERRA, HAIKU = "codex-sub/gpt-6.1-terra", "claude-sub/claude-haiku-5-5"
+LITE = "gemini/gemini-3.1-flash-lite"
+SNIFFER = QueueVersion(
+    name="agent.sniffer", version=6, capability="chat:sales", kind="agent", deadline_ms=180_000,
+    steps=(QueueStep("codex-sub", TERRA, timeout_ms=90_000),
+           QueueStep("claude-sub", HAIKU, timeout_ms=60_000),
+           QueueStep("gemini", LITE, tier="free", timeout_ms=30_000)))
+PDF = [{"role": "user", "content": [
+    {"type": "text", "text": "read"},
+    {"type": "file", "file": {"file_data": "data:application/pdf;base64,JVBERi0xLjQK"}}]}]
+
+
+# ─── the total time ─────────────────────────────────────────────────────────
+
+
+def test_total_time_is_the_steps_plus_bounded_service_time():
+    assert SNIFFER.run_deadline_ms == 210_000 and SNIFFER.deadline_ms == 180_000
+    assert SNIFFER.longest_run_ms == 300_000            # still bounded by the chain
+    assert replace(SNIFFER, deadline_ms=400_000).run_deadline_ms == 400_000   # never below the row
+    assert replace(SNIFFER, deadline_ms=1).run_deadline_ms == 210_000
+    assert not problems(replace(SNIFFER, deadline_ms=1))
+    lane = replace(SNIFFER, kind="request_type", deadline_ms=100_000)
+    assert lane.run_deadline_ms == 100_000
+    assert "sum of step timeout_ms exceeds deadline_ms" in problems(lane)
+    assert NIGHTLY.deadline_ms == 480_000 and not problems(NIGHTLY)
+
+
+@pytest.mark.parametrize("kind,wall", [("agent", 60), ("request_type", 50)])
+async def test_a_started_subscription_step_keeps_its_own_timeout(subscriptions, kind, wall):  # noqa: F811
+    row, project = await _job(991101)
+    row.created_at = datetime.now(UTC).replace(tzinfo=None) - timedelta(seconds=160)
+    queue = replace(SNIFFER, kind=kind)
+    assert await subscription_primary.hand_off(
+        row, project, dict(row.request), models=(HAIKU,), budgets={HAIKU: 60},
+        queue_deadline_s=210, full_step=queue.is_agent)
+    async with get_session() as s:
+        job = await s.get(DeepJobRow, row.id)
+    assert abs(job.request["wall_timeout_s"] - wall) <= 1
+    assert abs(job.request["idle_timeout_s"] - wall) <= 1
+    assert job.request["deadline_s"] <= 211        # the START is still bounded
+    assert job.request["client_job"]["queue_timeout_s"] <= 20
+
+
+async def test_no_step_starts_after_the_chain_time(subscriptions):  # noqa: F811
+    row, project = await _job(991102)
+    row.created_at = datetime.now(UTC).replace(tzinfo=None) - timedelta(seconds=211)
+    assert not await subscription_primary.hand_off(
+        row, project, dict(row.request), models=(HAIKU,), budgets={HAIKU: 60},
+        queue_deadline_s=210, full_step=True)
+
+
+async def _walk(queue, trace, **kw):
+    return await svc.run_chat(
+        project=PROJECT, capability=queue.capability, messages=MSGS, model=None, max_tokens=64,
+        temperature=0.2, response_format=None, workflow="t", queue=queue, trace=trace, **kw)
+
+
+@pytest.mark.parametrize("kind,outcomes", [
+    ("agent", ["timeout", "ok"]), ("request_type", ["timeout", "deadline"])])
+async def test_the_last_step_is_not_cut_by_the_outer_deadline(monkeypatch, kind, outcomes):
+    """The first step used up the time: the last one of an agent chain still gets all of its own."""
+    _stub_attempts(monkeypatch, hanging=_pool("groq"))
+    timeouts = {}
+    real = svc._chat_call
+
+    def spy(**kw):
+        timeouts[kw["provider"]] = kw["timeout"]
+        return real(**kw)
+
+    monkeypatch.setattr(svc, "_chat_call", spy)
+    queue = QueueVersion("agent.t", 1, "chat:fast", kind=kind, deadline_ms=30_000, steps=(
+        QueueStep("groq", timeout_ms=300), QueueStep("gemini", timeout_ms=90_000)))
+    trace: list[dict] = []
+    await _walk(queue, trace, deadline_at=time.monotonic() + (0.4 if kind == "agent" else 0.3))
+    assert [t["outcome"] for t in trace] == outcomes
+    if kind == "agent":
+        assert timeouts["gemini"] == pytest.approx(90, abs=1)       # above the 60 s general cap
+
+
+async def test_an_agent_walk_stops_starting_steps_after_the_deadline(monkeypatch):
+    _stub_attempts(monkeypatch, hanging=_pool("groq"))
+    queue = QueueVersion("agent.t", 1, "chat:fast", kind="agent", deadline_ms=1000, steps=(
+        QueueStep("groq", timeout_ms=300), QueueStep("gemini", timeout_ms=300)))
+    trace: list[dict] = []
+    assert await _walk(queue, trace, deadline_at=time.monotonic() + 0.1) is None
+    assert [t["outcome"] for t in trace] == ["timeout", "deadline"]
+
+
+async def test_the_slot_wait_leaves_the_steps_their_time(monkeypatch):
+    """A full queue: the wait ends while every API step still fits, then says `queue_busy`."""
+    waits = []
+
+    async def busy(name, limit, holder, ttl_s):
+        waits.append(ttl_s)
+        return False
+
+    monkeypatch.setattr(route_queues, "_try_take", busy)
+    monkeypatch.setattr("aibroker.routing.queues.AGENT_SERVICE_MS", 300)
+    queue = QueueVersion("agent.t", 1, "chat:fast", kind="agent", deadline_ms=1, max_concurrency=1,
+                         steps=(QueueStep("groq", timeout_ms=60_000),))
+    trace: list[dict] = []
+    t0 = time.monotonic()
+    assert await job_queue._walk_on_queue(queue, trace, project=PROJECT) is None
+    assert time.monotonic() - t0 < 5
+    assert trace[-1]["outcome"] == "queue_busy"
+    assert waits[0] >= 120                                  # a lease outlives the walk it guards
+
+
+# ─── the lane of a request ──────────────────────────────────────────────────
+
+
+async def _submit(query, body=None, scopes=("llm:chat", "llm:vision")):
+    key, _ = await _make_project(list(scopes))
+    reply = TestClient(app).post(f"/v1/jobs?{query}", headers={"X-Project-Key": key},
+                                 json={"messages": MSGS, "max_tokens": 64, **(body or {})})
+    row = None
+    if reply.status_code == 202:
+        async with get_session() as s:
+            row = await s.get(DeepJobRow, reply.json()["job_id"])
+    return reply, row
+
+
+async def test_queue_alone_runs_the_chain_and_says_how_long_to_wait():
+    await _store("agent.t", [{"provider": "groq", "timeout_ms": 90_000},
+                             {"provider": "gemini", "timeout_ms": 60_000}])
+    reply, row = await _submit("queue=agent.t")
+    assert reply.status_code == 202, reply.text
+    assert row.capability == "chat:fast" and "no_paid" not in row.request
+    assert reply.json()["wait_s"] == 150 + 30 + 90
+    same, row = await _submit("queue=agent.t&capability=chat:fast")
+    assert same.status_code == 202 and "no_paid" not in row.request
+    plain, _ = await _submit("capability=chat:fast")
+    assert plain.json()["wait_s"] is None
+
+
+async def test_another_capability_runs_the_chain_without_paid_steps():
+    """This request ended with 400 before: the chain decides now, and nothing billed may answer."""
+    await _store("agent.t", [{"provider": "groq", "timeout_ms": 1000},
+                             {"provider": "gemini", "tier": "paid", "timeout_ms": 1000}])
+    reply, row = await _submit("queue=agent.t&capability=vision")
+    assert reply.status_code == 202, reply.text
+    assert row.capability == "chat:fast" and row.request["no_paid"] is True
+    paid, _ = await _submit("queue=agent.t&capability=vision", {"key_tier": "paid"})
+    assert paid.status_code == 400
+
+
+async def test_a_paid_only_chain_still_refuses_another_capability():
+    await _store("agent.t", [{"provider": "gemini", "tier": "paid", "timeout_ms": 1000}])
+    reply, _ = await _submit("queue=agent.t&capability=vision")
+    assert reply.status_code == 400 and "serves chat:fast" in reply.json()["detail"]
+
+
+async def test_the_no_paid_walk_never_calls_a_paid_step(monkeypatch):
+    calls = []
+    _stub_attempts(monkeypatch, hanging=set())
+    real = svc.pick_and_reserve
+
+    async def pick(provider, **kw):
+        calls.append((provider, kw["require_tier"]))
+        return None if provider == "groq" else await real(provider, **kw)
+
+    monkeypatch.setattr(svc, "pick_and_reserve", pick)
+    queue = QueueVersion("agent.t", 1, "chat:fast", kind="agent", deadline_ms=1000, steps=(
+        QueueStep("groq", timeout_ms=300), QueueStep("gemini", tier="paid", timeout_ms=300)))
+    trace: list[dict] = []
+    assert await _walk(queue, trace, no_paid=True) is None
+    assert calls == [("groq", "free")]
+    assert [(t["provider"], t["outcome"]) for t in trace] == [("gemini", "skipped:tier"),
+                                                             ("groq", "no_key")]
+
+
+async def test_inline_media_runs_on_the_steps_that_read_it():
+    chain = [{"provider": "codex-sub", "model": TERRA, "timeout_ms": 1000},
+             {"provider": "groq", "timeout_ms": 1000}, {"provider": "gemini", "timeout_ms": 1000}]
+    await _store("agent.t", chain)
+    reply, row = await _submit("queue=agent.t", {"messages": PDF})
+    assert reply.status_code == 202, reply.text
+    assert row.capability == "vision" and row.request["no_paid"] is True
+    queue, error = await job_queue._job_queue_version(row, row.request)
+    assert error is None and queue.capability == "vision"
+    assert [s.provider for s in queue.steps] == ["gemini"]
+    refused, _ = await _submit("queue=agent.t", {"messages": PDF}, scopes=("llm:chat",))
+    assert refused.status_code == 403                       # project access is still checked
+
+
+async def test_media_without_a_model_that_reads_it_is_refused():
+    await _store("agent.t", [{"provider": "groq", "timeout_ms": 1000}])
+    reply, _ = await _submit("queue=agent.t", {"messages": PDF})
+    assert reply.status_code == 400
+    assert on_lane(SNIFFER, "chat:sales") is SNIFFER
+
+
+# ─── saving a chain ─────────────────────────────────────────────────────────
+
+
+def _chain(expected, *steps, **over):
+    body = _save_body(expected, steps=list(steps), **over)
+    del body["capability"], body["deadline_ms"]
+    return body
+
+
+async def test_an_agent_chain_is_saved_from_models_and_timeouts_alone(console):  # noqa: F811
+    path = f"{PATH}/agent.new"
+    made = await console.post(f"{path}/save", json=_chain(
+        None, {"provider": "codex-sub", "model": TERRA, "timeout_ms": 90_000},
+        {"provider": "gemini", "model": LITE, "timeout_ms": 30_000}))
+    assert made.status_code == 200, made.text
+    version = made.json()["versions"][-1]
+    assert version["capability"] == "chat:smart" and version["deadline_ms"] == 120_000
+    assert version["run_deadline_ms"] == 150_000 and version["problems"] == []
+
+
+async def test_a_saved_chain_keeps_its_lane_and_its_model_checks(console):  # noqa: F811
+    path = f"{PATH}/agent.pictures"
+    first = await console.post(f"{path}/save", json=_save_body(
+        None, capability="vision", steps=[{"provider": "gemini", "timeout_ms": 8000}]))
+    assert first.status_code == 200, first.text
+    again = await console.post(f"{path}/save", json=_chain(1, {"provider": "gemini", "timeout_ms": 9000}))
+    assert again.json()["versions"][-1]["capability"] == "vision"
+    blind = await console.post(f"{path}/save", json=_chain(2, {"provider": "groq", "timeout_ms": 9000}))
+    assert blind.status_code == 422
+    assert any("no model for vision" in p for p in blind.json()["detail"]["problems"])
+
+
+async def test_only_an_agent_may_leave_them_out(console):  # noqa: F811
+    body = _chain(None, {"provider": "gemini", "timeout_ms": 9000}, kind="request_type")
+    reply = await console.post(f"{PATH}/plain/save", json=body)
+    assert reply.status_code == 422
+    assert reply.json()["detail"]["problems"] == ["capability is required", "deadline_ms is required"]
+
+
+async def test_a_saved_row_is_read_and_never_rewritten(console):  # noqa: F811
+    await _store("agent.old", [{"provider": "groq", "timeout_ms": 90_000}], deadline_ms=90_000)
+    before = (await console.get(f"{PATH}/agent.old")).json()["versions"][0]
+    assert before["deadline_ms"] == 90_000 and before["run_deadline_ms"] == 120_000
+    queue = await route_queues.resolve("agent.old", fresh=True)
+    assert queue.deadline_ms == 90_000 and queue.run_deadline_ms == 120_000
+    assert (await console.get(f"{PATH}/agent.old")).json()["versions"] == [before]
+
+
+async def test_subscription_to_reserve_gives_every_step_its_time(subscriptions, monkeypatch):  # noqa: F811
+    """90 + 60 + 30: both subscriptions timed out, the free reserve starts and runs its full 30 s."""
+    row, _ = await _job(991103, {
+        "messages": MSGS, "model": None, "max_tokens": 64, "temperature": 0.2,
+        "response_format": None, "workflow": "t", "queue": "agent.sniffer",
+        "subscription_tried_models": [TERRA, HAIKU]}, "chat:sales")
+    row.created_at = datetime.now(UTC).replace(tzinfo=None) - timedelta(seconds=185)
+    seen = {}
+
+    async def walk(**kw):
+        seen["left"], seen["steps"] = kw["deadline_at"] - time.monotonic(), kw["queue"].steps
+        return svc.ChatOutcome(text="ok", provider="gemini", model=LITE, tokens_in=1, tokens_out=1,
+                               cost_usd=0.0, latency_ms=1, key_label="k", request_id=1)
+
+    monkeypatch.setattr(job_queue, "_job_queue_version", AsyncMock(return_value=(SNIFFER, None)))
+    monkeypatch.setattr(job_queue, "run_chat", walk)
+    await job_queue._execute(row)
+    async with get_session() as s:
+        assert (await s.get(DeepJobRow, row.id)).status == "done"
+    assert seen["left"] > 0 and seen["steps"][-1].timeout_ms == 30_000

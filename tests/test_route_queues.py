@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import json
 import time
+from dataclasses import replace
 from datetime import UTC, datetime
 from types import SimpleNamespace
 
@@ -124,7 +125,9 @@ def test_subscription_step_rules():
     wrong = QueueStep("codex-sub", model="claude-sub/claude-sonnet-5-5", timeout_ms=20_000)
     assert any("needs a model" in p for p in problems(_office(steps=(wrong, api))))
     assert any("no subscription route" in p for p in problems(_office(capability="vision")))
-    assert any("deadline under 30000" in p for p in problems(_office(deadline_ms=20_000)))
+    short = _office(steps=(sub,), deadline_ms=20_000)
+    assert any("deadline under 30000" in p for p in problems(replace(short, kind="request_type")))
+    assert not problems(short)      # an agent chain's own time includes the service time
 
 
 async def test_the_api_walk_skips_subscription_steps_and_says_so(monkeypatch):
@@ -330,8 +333,9 @@ async def test_submit_checks_queue_capability_and_model(monkeypatch):
 
     await _store("agent.triage", [{"provider": "groq", "timeout_ms": 1000}])
     assert await _queue_capability("agent.triage", None, None) == "chat:fast"
+    assert await _queue_capability("agent.triage", "chat:smart", None) == "chat:fast"
     assert await _queue_capability("chat-smart", None, None) == "chat:smart"
-    for args, code in [(("nope", None, None), 404), (("agent.triage", "chat:smart", None), 400),
+    for args, code in [(("nope", None, None), 404), (("chat-smart", "chat:fast", None), 400),
                        (("agent.triage", None, "gemini-3.1-flash-lite"), 400)]:
         with pytest.raises(HTTPException) as e:
             await _queue_capability(*args)

@@ -98,7 +98,8 @@ async def test_draft_activate_rollback_cycle(console):
 
 
 async def test_invalid_draft_lists_every_problem_and_saves_nothing(console):
-    bad = _body(steps=[{"provider": "gemini", "timeout_ms": 20_000}, {"provider": "gemini", "timeout_ms": 20_000}])
+    bad = _body(kind="request_type", steps=[{"provider": "gemini", "timeout_ms": 20_000},
+                                            {"provider": "gemini", "timeout_ms": 20_000}])
     reply = await console.post(f"{PATH}/agent.bad/versions", json=bad)
     assert reply.status_code == 422
     found = reply.json()["detail"]["problems"]
@@ -138,7 +139,7 @@ async def test_save_rejects_stale_and_invalid_changes_and_rolls_back_failed_writ
     path = f"{PATH}/agent.t"
     before = (await console.post(f"{path}/save", json=_save_body(None))).json()
     assert (await console.post(f"{path}/save", json=_save_body(None))).status_code == 409
-    bad = _save_body(1, steps=[{"provider": "gemini", "timeout_ms": 40_000}])
+    bad = _save_body(1, steps=[{"provider": "gemini", "timeout_ms": 100}])
     result = await console.post(f"{path}/save", json=bad)
     assert result.status_code == 422 and result.json()["detail"]["problems"]
     assert (await console.post(f"{PATH}/agent.new/save", json={**bad, "expected_current": None})).status_code == 422

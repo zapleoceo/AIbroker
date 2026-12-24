@@ -2361,7 +2361,7 @@ the core (B1) plus the owner console API under `/management/queues` (B2, `servic
 see "Owner console route queues" in [api.md](api.md)).
 
 **Code map.** `routing/queues.py` is policy only: `QueueVersion` (one version: steps, deadline,
-concurrency cap, `legacy` flag), `QueueStep` (provider, optional exact model, tier, `timeout_ms`),
+concurrency cap, `legacy` flag; an agent chain also has `run_deadline_ms`, `longest_run_ms`, and `on_lane` for the chain of another lane), `QueueStep` (provider, optional exact model, tier, `timeout_ms`),
 `QueueInvalid` (carries every broken rule in `problems`), `parse_steps` (stored JSON to steps),
 `problems` (every rule the version breaks) and `validated` (raises `QueueInvalid` or returns the
 version). `is_system` and `builtin_system_version` describe the system queues. `db/queue_models.py`
@@ -2369,11 +2369,11 @@ holds `RouteQueueRow` (name, kind, `active_version`) and `RouteQueueVersionRow` 
 version). `services/route_queues.py` reads and runs them: `resolve(name, fresh=)` (the version a job runs now:
 cached at submit, read fresh by the worker; `QueueUnavailable` when a non-system queue cannot be read
 at that moment), `for_capability` (the system queue of `chat:fast` / `chat:smart`), `clear_cache`,
-`queue_slot(queue, deadline_at)` (the concurrency lease) and `route_payload` (the `route` object of a job).
+`queue_slot(queue, deadline_at, walk_s)` (the concurrency lease) and `route_payload` (the `route` object of a job).
 `services/job_queue.py` `_walk_on_queue` runs
-the walk under the lease and under the one deadline.
+the walk under the lease and under the one deadline (for an agent chain the slot wait ends earlier, see "Agent chains").
 `services/llm_service.py` `run_chat(queue=, trace=, deadline_at=)` walks a queue; `routes/proxy.py` and
-`services/job_queue.py` take `queue=` on submit and set `route` on the job.
+`services/job_queue.py` take `queue=` on submit and set `route` on the job. For a request to an agent chain, `routes/proxy.py` `_on_agent_chain` chooses the lane, and the submit answer carries `wait_s`.
 
 For subscription steps, `services/subscription_primary.py` records the handoff time.
 At the terminal event, `subscription_route` appends the selected provider, routing model,
@@ -2392,36 +2392,22 @@ version: no active row means unknown (404).
 
 **Steps.** A non-system version has 1..6 steps (`MAX_STEPS`, so queues can copy the 6-step vision and `chat:fast` chains), walked in the owner's order with no reshaping and no
 affinity. Each step has its own `timeout_ms` (at least 200): a call gets what is left of the step
-budget, and a timed-out step moves to the next step at once. The first three steps (`DISTINCT_HEAD`) must use
+budget, and a timed-out step moves to the next step at once. In an agent chain a call gets its whole step budget (see "Agent chains"). The first three steps (`DISTINCT_HEAD`) must use
 distinct provider/model/tier/follow-latest combinations. A provider may serve multiple models. A step may pin a
 `model`, which must serve the capability (or the provider must have a model for it); `tier` is
 `free`, `paid` or any key. When `json_required` is set, every provider must return JSON.
 
-**Deadline.** `deadline_ms` bounds the whole walk, and the sum of the step timeouts may not exceed
-it. A queue job with a deadline of 60 s or less fails at once with no retry, with the error `route queue <name>: no step answered within <N> ms`. Longer queues may requeue unless they interleave API and subscription steps. The queue's clock starts before the slot wait: `_walk_on_queue`
-sets one `deadline_at` (monotonic, now + `deadline_ms`); `queue_slot(queue, deadline_at)` waits only
-until it, and `run_chat(..., deadline_at=)` gets only what is left. Waiting for a slot eats into
-`deadline_ms`, it does not add to it. If no slot frees before the deadline, the trace records
-`queue_busy` and there is no walk.
+**Deadline.** `deadline_ms` is the stored value. For a `request_type` or `system` queue it bounds the whole walk, and the sum of the step timeouts may not exceed it. An `agent` chain has a run deadline instead, `run_deadline_ms`: the larger of `deadline_ms` and the sum of its step timeouts plus `AGENT_SERVICE_MS` (30 s). It is computed on read; stored rows are not rewritten. `_walk_on_queue` sets one `deadline_at` (monotonic, now + `run_deadline_ms`) before the slot wait, and `run_chat(..., deadline_at=)` gets only what is left of it. Waiting for a slot eats into the deadline, it does not add to it. A queue job whose stored `deadline_ms` is 60 s or less fails at once with no retry, with the error `route queue <name>: no step answered within <N> ms` (`N` is `run_deadline_ms`). Longer queues may requeue unless they interleave API and subscription steps.
 
-**Concurrency.** `max_concurrency` is the number of leases a queue hands out at once, shared across
-workers in Redis: one sorted set per queue (`aib:qslot:<name>`), member = holder id, score = that
-holder's own expiry in Redis server time. `lease_acquire` (`routing/shared_state.py`) is one Lua script
-(drop expired leases, check the limit, add the holder), so two workers cannot both take the last slot.
-`lease_release` removes only the caller's own lease, so a late release after expiry never frees a slot
-another holder took. A worker that dies holding a lease frees it when its own lease expires (remaining
-deadline + 30 s). With Redis off or failing, leases are kept per process.
+**Agent chains.** A step of an `agent` chain may start until the run deadline, and a started step gets its whole `timeout_ms`. An API step is not cut by the run deadline or by the 60 s general per-call timeout (`_call_timeout`); the 18-minute walk limit (`_CHAT_WALL_DEADLINE_S`) still applies. A subscription step keeps its own wall and idle limits (`full_step` in `subscription_primary.hand_off`). Its `deadline_s` is capped at the run deadline, which only stops a run no worker has claimed by then: the executor checks it before the start, never during the run. One pass ends within `longest_run_ms` (run deadline plus the longest step); the submit answer reports it, rounded up to seconds, as `wait_s` (see [api.md](api.md)).
+
+**Concurrency.** `max_concurrency` is the number of leases a queue hands out at once, shared across workers in Redis: one sorted set per queue (`aib:qslot:<name>`), member = holder id, score = that holder's own expiry in Redis server time. `lease_acquire` (`routing/shared_state.py`) is one Lua script (drop expired leases, check the limit, add the holder), so two workers cannot both take the last slot. `lease_release` removes only the caller's own lease, so a late release after expiry never frees a slot another holder took. For an agent chain, `_walk_on_queue` ends the slot wait at the run deadline minus `walk_s` (the total time of its API steps), so a chain that gets a slot still has the time of all its API steps. The lease then lasts the remaining run deadline plus `walk_s` and the 30 s margin. If no slot frees before that point, the trace records `queue_busy` and there is no walk. A worker that dies holding a lease frees it when its own lease expires (the remaining deadline, plus `walk_s` for an agent chain, plus 30 s). With Redis off or failing, leases are kept per process.
 
 **Owner.** `owner_project_id` is stored for the console (B2) and is not enforced in B1: any project with the lane's scope may submit to any queue, and the worker does not check it either. NULL = shared.
 
-**Rules checked on read.** A version is refused when any rule fails: name pattern (lowercase, digits,
-`.`, `_`, `-`, at most 64), capability in the job lanes except `chat:deep`, steps 1..6, steps 2-3
-distinct providers, models that serve the capability, JSON-capable providers when `json_required`,
-`timeout_ms` at least 200, and sum(`timeout_ms`) at most `deadline_ms`. `hedge_after_ms` is refused
-(not executed yet). `data_policy` and `budget_usd_day` are stored but not enforced by the B1 walk. Subscription steps (`codex-sub`, `claude-sub`) are checked by `_subscription_step_problems` (see "Subscription steps" below). A refused active row makes a non-system queue unknown; a system
-queue falls back to its built-in version (logged as an error).
+**Rules checked on read.** A version is refused when any rule fails: name pattern (lowercase, digits, `.`, `_`, `-`, at most 64), capability in the job lanes except `chat:deep`, steps 1..6, steps 2-3 distinct providers, models that serve the capability, JSON-capable providers when `json_required`, `timeout_ms` at least 200, and sum(`timeout_ms`) at most `deadline_ms` for a `request_type` or `system` queue (an agent chain has no such check: its run deadline includes its steps). `hedge_after_ms` is refused (not executed yet). `data_policy` and `budget_usd_day` are stored but not enforced by the B1 walk. Subscription steps (`codex-sub`, `claude-sub`) are checked by `_subscription_step_problems` (see "Subscription steps" below). A refused active row makes a non-system queue unknown; a system queue falls back to its built-in version (logged as an error).
 
-**Subscription steps.** A step with provider `codex-sub` or `claude-sub` must carry a `model` of its own subscription (for example `codex-sub/gpt-6.2-astra` or `claude-sub/claude-sonnet-5-5`). `_subscription_step_problems` (`routing/queues.py`) enforces these rules: the queue's capability must have a subscription route (`subscription_primary.PRIMARY_CAPABILITIES`); and a queue whose first step is a subscription step needs `deadline_ms` of at least 30000.
+**Subscription steps.** A step with provider `codex-sub` or `claude-sub` must carry a `model` of its own subscription (for example `codex-sub/gpt-6.2-astra` or `claude-sub/claude-sonnet-5-5`). `_subscription_step_problems` (`routing/queues.py`) enforces these rules: the queue's capability must have a subscription route (`subscription_primary.PRIMARY_CAPABILITIES`); and a queue whose first step is a subscription step needs a run deadline of at least 30000 ms (`run_deadline_ms`, which is `deadline_ms` for a queue that is not an agent chain). An agent chain's run deadline includes 30 s of service time, so this rule never binds there.
 
 **Owner order.** The dispatcher runs steps in saved order. If `_interleaved` sees a subscription after an API,
 `_walk_ordered` walks each contiguous API block under the shared deadline, then evaluates the next subscription
@@ -2429,7 +2415,7 @@ with its original account, scope, quota and timeout checks. An unavailable subsc
 falls through to the following step. A successful handoff stores the next step index and queue version in the
 private fallback request. If the subscription fails, the worker resumes there, retaining the route trace.
 A changed queue version stops the job. Exhaustion ends the job without replaying earlier API blocks.
-Leading-only subscription chains still use the original subscription rotation and step budgets. A queue without subscription steps never uses the hand-off, the project's `SUBSCRIPTION_PRIMARY` list is not used for queue jobs, and capability jobs without a queue are unchanged. For queues with subscription steps, the configured `deadline_ms` starts when the job is created and covers worker wait, subscription steps, and the API walk. The dispatcher forwards the remaining time to each phase. When the deadline is spent, the job ends without starting another provider. This also applies if the queue acquires a concurrency slot after the deadline.
+Leading-only subscription chains still use the original subscription rotation and step budgets. A queue without subscription steps never uses the hand-off, the project's `SUBSCRIPTION_PRIMARY` list is not used for queue jobs, and capability jobs without a queue are unchanged. For queues with subscription steps, the run deadline (`run_deadline_ms`, which is `deadline_ms` for a queue that is not an agent chain) starts when the job is created and covers worker wait, subscription steps, and the API walk. The dispatcher forwards the remaining time to each phase. When the deadline is spent, the job ends without starting another provider. This also applies if the queue acquires a concurrency slot after the deadline. In an agent chain a step that started before the deadline keeps its own time (see "Agent chains").
 
 **Tables and rollout.** Migration 039 creates `route_queues`, migration 040 `route_queue_versions`
 (036-038 are reserved by open PRs). Apply both before deploying the code; see

@@ -356,7 +356,7 @@ async def test_api_fallback_respects_tiers_budget_and_original_deadline(
         prior = _office(version=2) if case == "paid" else queue
         row.result_meta = {"route": job_queue._route_meta(prior, [failed])}
     if expired:
-        row.created_at = datetime.now(UTC).replace(tzinfo=None) - timedelta(seconds=queue.deadline_ms / 1000 + 1)
+        row.created_at = datetime.now(UTC).replace(tzinfo=None) - timedelta(seconds=queue.run_deadline_ms / 1000 + 1)
     calls = []
     async with get_session() as s:
         on_postgres = s.get_bind().dialect.name == "postgresql"

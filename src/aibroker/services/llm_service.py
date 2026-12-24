@@ -556,6 +556,8 @@ async def run_chat(
     deadline); `capability` must be the queue's and `model` is ignored.
     `trace`, when given, receives one entry per attempt or skipped step:
     {provider, model, ms, outcome} — the job's `route.steps`.
+    An agent chain (`queue.is_agent`): the deadline stops new steps only, and a started step has
+    its whole `timeout_ms`, also above the general per-call timeout.
     """
     custom = queue is not None and not queue.legacy
     if custom:
@@ -651,9 +653,13 @@ async def run_chat(
     # job's stale-reclaim window and get re-executed by another worker.
     finish_by = _now() + (
         _DEEP_FINISH_BY_S if capability == "chat:deep" else _CHAT_WALL_DEADLINE_S)
+    wall_end = finish_by
     if custom:
         finish_by = min(finish_by, deadline_at if deadline_at is not None
-                        else _now() + queue.deadline_ms / 1000)
+                        else _now() + queue.run_deadline_ms / 1000)
+    own_time = custom and queue.is_agent
+    if not own_time:
+        wall_end = finish_by
     attempts = 0
     content_failures = 0     # attempts that came back EmptyBody / InvalidJSON
     rejected: RequestRejected | None = None   # first provider 400 on the request itself
@@ -669,7 +675,13 @@ async def run_chat(
         # quota first, then advancing by attempt_in_provider guarantees consecutive
         # attempts hit DIFFERENT models.
         rotation_base: int | None = None
-        step_finish_by = (min(finish_by, _now() + step.timeout_s)
+        if own_time and _now() >= finish_by:
+            if trace is not None:
+                trace.append({"provider": provider, "model": step.model, "ms": 0,
+                              "outcome": "deadline"})
+            log.info("chat:%s queue %s deadline reached", capability, queue.name)
+            return None
+        step_finish_by = (min(wall_end, _now() + step.timeout_s)
                           if step.timeout_s is not None else finish_by)
         tried = False
         for attempt_in_provider in range(
@@ -684,12 +696,13 @@ async def run_chat(
             call_timeout = _call_timeout(capability)
             if step.timeout_s is not None:
                 # Queue step: the call gets what is left of the step (and of the deadline).
-                call_timeout = min(call_timeout, step_finish_by - _now())
+                left = step_finish_by - _now()
+                call_timeout = left if own_time else min(call_timeout, left)
                 if call_timeout < _MIN_QUEUE_CALL_S:
                     if trace is not None and not tried:
                         trace.append({"provider": provider, "model": step.model, "ms": 0,
                                       "outcome": "deadline"})
-                    if step_finish_by >= finish_by:
+                    if step_finish_by >= wall_end:
                         log.info("chat:%s queue %s deadline reached", capability, queue.name)
                         return None
                     break   # this step's budget is spent: next step

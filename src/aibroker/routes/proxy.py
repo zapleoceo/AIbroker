@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import logging
+import math
 from datetime import UTC, date, datetime
 from typing import Annotated, Any, Literal
 from uuid import UUID
@@ -56,6 +57,7 @@ from aibroker.auth import ProjectCtx, require_project
 from aibroker.config import get_settings
 from aibroker.providers import catalog
 from aibroker.providers.catalog import UnknownModel
+from aibroker.providers.cost import bills_on_free_key
 from aibroker.providers.decisions import DecisionRequestInvalid, validate_questions
 from aibroker.providers.elevenlabs_tts import is_elevenlabs_pin, valid_elevenlabs_voice
 from aibroker.providers.gemini_tts import is_replicated_voice
@@ -74,7 +76,7 @@ from aibroker.providers.job_contract import (
 )
 from aibroker.providers.media_inputs import media_kinds
 from aibroker.providers.provider_specs.heygen import HEYGEN_MODEL, HEYGEN_SCOPE
-from aibroker.providers.registry import reads_media
+from aibroker.providers.registry import paid_providers, reads_media
 from aibroker.providers.subscriptions import (
     NIGHTLY_MODELS,
     NIGHTLY_QUEUE,
@@ -95,7 +97,9 @@ from aibroker.routing.queues import (
     NAME_RE,
     NIGHTLY,
     SUBSCRIPTION_PROVIDERS,
+    QueueStep,
     QueueVersion,
+    on_lane,
     video_queue_eligible,
 )
 from aibroker.services import (
@@ -1060,6 +1064,12 @@ class JobSubmitResponse(BaseModel):
     labels: dict[str, str] | None = None
 
 
+class ChatJobSubmitResponse(JobSubmitResponse):
+    wait_s: int | None = Field(default=None, description=(
+        "agent queues: one pass of the chain ends within this many seconds, every step at its "
+        "full timeout; a client that waits less may leave before the last model answers"))
+
+
 def _client_request(body: ChatRequest, queue: str | None = None) -> dict[str, Any]:
     """The client payload as the plain path stores it (== the plain payload_hash input). Subscription
     jobs hash THIS too, with or without an Idempotency-Key: the broker-picked account must neither
@@ -1224,14 +1234,43 @@ async def _queue_capability(name: str, capability: str | None, model: str | None
         raise QueueRefused(404, f"unknown route queue {name!r}", QUEUE_ABSENT)
     if name == NIGHTLY_QUEUE and version != NIGHTLY:
         raise HTTPException(503, "nightly route changed")
-    if capability is not None and capability != version.capability:
-        raise HTTPException(400, f"queue {name!r} serves {version.capability}, "
-                                 f"not capability={capability}")
+    if (capability is not None and capability != version.capability
+            and (not version.is_agent or name == NIGHTLY_QUEUE)):   # an agent chain decides itself
+        raise _other_lane(name, version.capability, capability)
     if version.capability == "video":
         raise HTTPException(400, "Use POST /v1/video/jobs?queue=... for a video queue")
     if model:
         raise HTTPException(400, "model and queue are exclusive: the queue chooses the models")
     return version.capability
+
+
+def _other_lane(name: str, serves: str, asked: str) -> HTTPException:
+    return HTTPException(400, f"queue {name!r} serves {serves}, not capability={asked}")
+
+
+def _never_bills(step: QueueStep) -> bool:
+    return step.provider in SUBSCRIPTION_PROVIDERS or (
+        step.tier != "paid" and step.provider not in paid_providers()
+        and not bills_on_free_key(step.model))
+
+
+def _on_agent_chain(chain: QueueVersion, asked: str | None,
+                    body: ChatRequest) -> tuple[str, ChatRequest]:
+    """The lane and the body of a request to agent chain `chain`. A caller need not know the
+    chain's lane: another `capability`, or an inline video / PDF, runs on the steps that can serve
+    it. Such a request used to end with 400, so it must not start to spend: it runs as `no_paid`,
+    and a chain with nothing but paid steps for it still answers 400."""
+    media = media_kinds([m.model_dump(exclude_unset=True) for m in body.messages])
+    served = on_lane(chain, "vision") if media else chain
+    if served is None:
+        return chain.capability, body      # _require_image_access names the reason
+    if served is chain and asked in (None, chain.capability):
+        return chain.capability, body
+    if body.key_tier == "paid" or not any(_never_bills(s) for s in served.steps):
+        if asked in (None, chain.capability):
+            return chain.capability, body
+        raise _other_lane(chain.name, chain.capability, asked)
+    return served.capability, body.model_copy(update={"no_paid": True})
 
 
 async def _admit_subscription_only(ctx: ProjectCtx, capability: str, queue: str | None,
@@ -1339,7 +1378,7 @@ async def _queue_readiness(name: str, require_subscription: bool, ctx: ProjectCt
     return result
 
 
-@router.post("/jobs", response_model=JobSubmitResponse, status_code=status.HTTP_202_ACCEPTED,
+@router.post("/jobs", response_model=ChatJobSubmitResponse, status_code=status.HTTP_202_ACCEPTED,
              responses={200: {"model": DeepJobResponse,
                               "description": "Idempotent-Replay: same Idempotency-Key + payload"},
                         409: {"description": "idempotency_key_conflict: key used with another payload"}})
@@ -1352,17 +1391,23 @@ async def jobs_submit(
         description="<=128 chars [A-Za-z0-9._:-]; same key + payload returns the same job")] = None,
     x_trace_id: Annotated[str | None, Header(description="alternative to body `trace_id`")] = None,
     ctx: ProjectCtx = Depends(require_project),
-) -> JobSubmitResponse | JSONResponse:
+) -> ChatJobSubmitResponse | JSONResponse:
     """Submit any chat `capability` as an async job. Returns a job_id
     immediately — poll GET /v1/jobs/{job_id}. Takes the same body shape as the
     removed sync chat (incl. response_format), but never holds the connection.
     `queue=<name>` runs the job on a route queue (routing/queues.py) instead: the queue fixes
-    the lane and the models, so `model` is refused and `capability`, if given, must match."""
+    the lane and the models, so `model` is refused and `capability`, if given, must match (an
+    agent chain decides itself, see `_on_agent_chain`)."""
     # A direct call (tests, internal callers) gets the Query() defaults themselves, not None.
     queue = queue if isinstance(queue, str) else None
     capability = capability if isinstance(capability, str) else None
+    wait_s = None
     if queue is not None:
-        capability = await _queue_capability(queue, capability, body.model)
+        asked, capability = capability, await _queue_capability(queue, capability, body.model)
+        chain = await route_queues.resolve(queue)
+        if chain is not None and chain.is_agent and queue != NIGHTLY_QUEUE:
+            capability, body = _on_agent_chain(chain, asked, body)
+            wait_s = math.ceil(chain.longest_run_ms / 1000)
         if queue == NIGHTLY_QUEUE:
             if not ctx.has_scope(AGENT_SCOPE) or not any(
                     subscription_chain.nightly_allowed(ctx.project, model) for model in NIGHTLY_MODELS):
@@ -1486,7 +1531,7 @@ async def jobs_submit(
             return await _replay(ctx, job_id)
         response.headers[REQUEST_ID_HEADER] = job_request_id(job_id)
         await wake_worker(PROVIDERS[subscription.provider], job_id)
-        return JobSubmitResponse(job_id=job_id, poll_url=f"/v1/jobs/{job_id}", poll_after_s=2,
+        return ChatJobSubmitResponse(job_id=job_id, poll_url=f"/v1/jobs/{job_id}", poll_after_s=2,
                                  trace_id=trace_id, labels=body.labels)
     if (known := await known_job_id(ctx.project.id, idempotency_key, client_hash)) is not None:
         return await _replay(ctx, known)
@@ -1532,9 +1577,9 @@ async def jobs_submit(
         return await _replay(ctx, outcome.job_id)
     job_id = outcome.job_id
     response.headers[REQUEST_ID_HEADER] = job_request_id(job_id)
-    return JobSubmitResponse(
+    return ChatJobSubmitResponse(
         job_id=job_id, poll_url=f"/v1/jobs/{job_id}", poll_after_s=2,
-        trace_id=trace_id, labels=body.labels,
+        trace_id=trace_id, labels=body.labels, wait_s=wait_s,
     )
 
 
