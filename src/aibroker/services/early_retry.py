@@ -26,7 +26,7 @@ from aibroker.db import get_session
 from aibroker.db.models import ApiKeyModelCooldownRow, ApiKeyRow, DeepJobRow
 from aibroker.providers.registry import paid_providers
 from aibroker.routing.chains import CHAT_FAMILY, chain_for, pin_chain_for, scope_for
-from aibroker.routing.key_tier import normalize as normalize_key_tier
+from aibroker.routing.key_tier import SUBSCRIPTION_ONLY
 from aibroker.services import route_queues
 from aibroker.services.deep_jobs import PRIORITY_INTERACTIVE
 
@@ -136,7 +136,7 @@ async def claim(backoff_s: Callable[[int], int]) -> DeepJobRow | None:
         if _observe((row.api_key_id, row.model), row.cooldown_until, now):
             cooled.setdefault(row.api_key_id, set()).add(row.model)
     for job in jobs:
-        if normalize_key_tier(job.key_tier) not in ("auto", "free"):
+        if job.key_tier in ("paid", SUBSCRIPTION_ONLY):   # no free key may serve it
             continue
         since = max(job.run_after - timedelta(seconds=backoff_s(job.retry_count)),
                     _tried.get(job.id, datetime.min))

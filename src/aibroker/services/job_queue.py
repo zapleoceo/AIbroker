@@ -440,7 +440,8 @@ async def _requeue_or_fail(job_id: int, retry_count: int, reason: str,
 
 async def _release_claim(job_id: int, started_at: datetime | None,
                          paid_sent: bool = False) -> bool:
-    """Hand a job this process claimed back to the queue, eligible immediately.
+    """Hand a job this process claimed back to the queue, eligible immediately (an early
+    attempt: at its regular time, so no paid step runs ahead of schedule).
     Guarded on status='running' AND the exact started_at we claimed with (the
     same claim guard as _requeue_or_fail/_finish): a job that finished, or was
     stale-reclaimed and re-claimed by another process, is left alone. retry_count
@@ -473,12 +474,14 @@ async def _release_claim(job_id: int, started_at: datetime | None,
                           error_message="gave up after repeated interruptions of a paid call",
                           expect_started_at=started_at)
             return True
+    early = early_retry.due(job_id)
+    early_retry.finished(job_id)
     async with get_session() as s:
         res = await s.execute(
             update(DeepJobRow)
             .where(*claim)
             .values(status="pending", started_at=None,
-                    run_after=func.now(),   # DB clock, like the claim's now()
+                    run_after=early.run_after if early else func.now(),   # DB clock, like the claim's now()
                     **counted)
         )
         return bool(res.rowcount)
@@ -1138,8 +1141,10 @@ async def _run_claimed(row: DeepJobRow) -> None:
         return
     try:
         await _execute_early(row)
-    finally:
+    except Exception:
         early_retry.finished(row.id)
+        raise
+    early_retry.finished(row.id)    # not on a cancel: _release_claim still needs the schedule
 
 
 async def _execute_guarded(row: DeepJobRow) -> None:  # pragma: no cover
