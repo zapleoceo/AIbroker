@@ -689,6 +689,7 @@ async def run_chat(
                               "outcome": "deadline"})
             log.info("chat:%s queue %s deadline reached", capability, queue.name)
             return None
+        step_started = _now()
         step_finish_by = (min(wall_end, _now() + step.timeout_s)
                           if step.timeout_s is not None else finish_by)
         tried = False
@@ -701,8 +702,11 @@ async def run_chat(
                 log.warning("chat:%s hit per-request attempt cap (%d) — 503",
                             capability, attempt_cap)
                 return None
-            # Past the stored deadline of an agent chain only what costs nothing may start.
-            unpaid = no_paid or (own_time and paid_until - _now() < _MIN_QUEUE_CALL_S)
+            # An agent chain: past its stored deadline, or past the general call timeout within a
+            # step (where a call used to be cut and the step left), only what costs nothing may start.
+            unpaid = no_paid or (own_time and (
+                paid_until - _now() < _MIN_QUEUE_CALL_S
+                or _now() - step_started >= _call_timeout(capability)))
             if unpaid and not no_paid:
                 if require_tier == "paid" or provider in paid_providers():
                     if trace is not None and not tried:
@@ -774,8 +778,8 @@ async def run_chat(
                 break  # provider can't serve this capability → next step
             if own_time and (key.tier != "free" or provider in paid_providers()
                              or bills_on_free_key(use_model)):
-                # a paid call also ends by the stored deadline, as it did before
-                call_timeout = min(call_timeout, max(paid_until - _now(), _MIN_QUEUE_CALL_S))
+                # a paid call keeps the general timeout and ends by the stored deadline, as before
+                call_timeout = min(call_timeout, _call_timeout(capability), max(paid_until - _now(), _MIN_QUEUE_CALL_S))
             ck = cache_key_for(project.id, workflow or "", capability, model or "", prefix)
             started = _now()
             res = await run_attempt(Attempt(

@@ -546,6 +546,41 @@ async def test_a_paid_call_is_cut_at_the_stored_deadline_and_a_free_one_is_not(m
     assert timeouts == [pytest.approx(expected, abs=1)]
 
 
+@pytest.mark.parametrize("tier,seconds,expected,first_s", [
+    (None, 120, [("gemini", "free"), ("groq", "free")], 70),    # not the paid key of the same step
+    ("paid", 120, [("gemini", "paid"), ("groq", "free")], 60),
+    ("paid", 60, [("gemini", "paid"), ("groq", "free")], 60)])
+async def test_a_long_step_makes_no_paid_call_after_the_general_timeout(
+        monkeypatch, tier, seconds, expected, first_s):
+    """The provider fails (503) at the 70th second. Before, every call was cut at 60 s and the walk
+    went to the next step; a free call may now last longer, a paid one may not."""
+    real, spent, calls, free_left = time.monotonic, [], [], ["gemini", "groq"]
+    _stub_attempts(monkeypatch, hanging=set())
+    monkeypatch.setattr(time, "monotonic", lambda: real() + sum(spent))
+
+    async def pick(provider, scope, require_tier=None, **_):
+        if require_tier != "paid" and provider in free_left:
+            free_left.remove(provider)
+            found = "free"
+        elif require_tier != "free" and provider == "gemini":
+            found = "paid"
+        else:
+            return None
+        calls.append((provider, found))
+        return SimpleNamespace(id=1, label="k", tier=found, provider=provider, token_encrypted="x", account_id=None)
+
+    async def fail(**kw):
+        spent.append(min(70, kw["timeout"]))
+        raise TimeoutError if kw["timeout"] <= 70 else RuntimeError("503 unavailable")
+
+    monkeypatch.setattr(svc, "pick_and_reserve", pick)
+    monkeypatch.setattr(svc, "call_llm", fail)
+    chain = QueueVersion("agent.t", 1, "chat:fast", kind="agent", deadline_ms=600_000, steps=(
+        QueueStep("gemini", tier=tier, timeout_ms=seconds * 1000), QueueStep("groq", timeout_ms=50_000)))
+    assert await _walk(chain, []) is None
+    assert calls == expected and spent[0] == pytest.approx(first_s, abs=1)
+
+
 async def test_after_the_stored_deadline_an_open_tier_step_uses_only_free_keys(monkeypatch):
     calls = _tiers(monkeypatch, free_works=False)
     chain = replace(MEMORY, steps=(QueueStep("gemini", timeout_ms=1000),))
