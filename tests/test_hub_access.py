@@ -11,7 +11,7 @@ from urllib.parse import parse_qs, urlsplit
 
 import httpx
 import pytest
-from sqlalchemy import func, select
+from sqlalchemy import func, select, text
 from sqlalchemy.exc import SQLAlchemyError
 
 from aibroker.config import get_settings
@@ -54,6 +54,9 @@ async def hub(writable_audit_log, monkeypatch):
         for i, pid, cost in ((1, 2, 0.25), (2, 3, 19.0)):
             db.add(UsageLogRow(id=i, project_id=pid, provider="groq", capability="chat:fast", status="ok",
                                created_at=now, cost_usd=cost))
+        if db.get_bind().dialect.name == "postgresql":   # rows above have fixed ids: sequences start past them
+            for table in ("projects", "api_keys"):
+                await db.execute(text(f"SELECT setval(pg_get_serial_sequence('{table}', 'id'), 100)"))
     headers = {"X-Console-Key": keys["HUB"], "X-Vera-Hub-Agent": "claude-duet"}
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="https://test",
                                  headers=headers) as client:
@@ -126,8 +129,8 @@ async def test_no_answer_or_log_carries_a_credential(hub, caplog):
         assert reply.status_code == 200, path
         texts.append(reply.text)
     raw = hub.headers["X-Console-Key"]
-    for text in (*texts, caplog.text):
-        assert SECRET not in text and "aib_prj_" not in text and raw not in text
+    for shown in (*texts, caplog.text):
+        assert SECRET not in shown and "aib_prj_" not in shown and raw not in shown
     # the console still receives both
     owner = await hub.post(BASE + "/projects", json={"name": "fourth", "daily_cost_cap_usd": 0}, headers=hub.console)
     assert owner.json()["project_key"].startswith("aib_prj_") and owner.json()["project_key_prefix"]
