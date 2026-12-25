@@ -11,10 +11,12 @@ import pytest
 from sqlalchemy import select
 
 from aibroker.agent import policy
+from aibroker.agent.adapter import AgentRunSpec
+from aibroker.agent.claude_tool_turn import build_tool_argv
 from aibroker.agent.client_tools import clear_pending_call, publish_call, submit_result, take_result
 from aibroker.agent.events import ModelObserved, RunCompleted, RunFailed, RunTimedOut
 from aibroker.agent.runs import append_event
-from aibroker.config import get_settings
+from aibroker.config import Settings, get_settings
 from aibroker.db import get_session
 from aibroker.db.models import ApiKeyRow, DeepJobRow, ProjectRow, UsageLogRow
 from aibroker.routing.queues import QueueStep, QueueVersion
@@ -133,6 +135,50 @@ async def test_sniffer_subscription_turn_keeps_tools_and_no_shell(subscriptions,
             assert job.status == "error"
 
 
+@pytest.mark.parametrize("accepted", [True, False])
+async def test_sniffer_tools_go_to_claude_after_a_failed_codex(subscriptions, monkeypatch, accepted):
+    monkeypatch.setattr(get_settings(), "SNIFFER_SUBSCRIPTION_PROJECT_ID", PID)
+    monkeypatch.setattr(subscription_primary, "subscription_tools_accepted",
+                        lambda model, project: project == PID and (model == CODEX or accepted))
+    request = _sniffer_request(subscription_tried_models=[CODEX])
+    row, project = await _job(990975, request, "chat:sales")
+    assert await subscription_primary.hand_off(row, project, request, models=MODELS) is accepted
+    if not accepted:
+        return
+    async with get_session() as s:
+        job = await s.get(DeepJobRow, row.id)
+        assert job.capability == "agent:claude"
+        client = job.request["client_job"]
+        assert client["model"] == CLAUDE and client["tools"] == request["tools"]
+        assert client["tool_choice"] == "required"
+        assert "sniffer_direct_tools" not in client
+        assert job.request["allowed_tools"] == []
+        spec = AgentRunSpec(
+            run_id=row.id, capability=job.capability, prompt=job.request["prompt"], workspace=".",
+            account_id="owner", client_tools=client["tools"], tool_choice=client["tool_choice"])
+    argv = build_tool_argv(spec)
+    assert argv[argv.index("--tools") + 1] == ""      # no shell, no files: only the two caller tools
+    assert "mcp__broker__catalog_search" in " ".join(argv)
+
+
+@pytest.mark.parametrize(("value", "ids"), [
+    ("2", {2}), (2, {2}), ("0", set()), ("2,7", {2, 7}), (" 2 , 7 ", {2, 7}),
+])
+def test_claude_handoff_setting_lists_projects(monkeypatch, value, ids):
+    admitted = Settings(CLAUDE_HANDOFF_PROJECT_ID=value).CLAUDE_HANDOFF_PROJECT_ID
+    monkeypatch.setattr(get_settings(), "CLAUDE_HANDOFF_PROJECT_ID", admitted)
+    refusal = "Claude subscription handoff is not enabled for this project"
+    open_to = {pid for pid in (2, 7, 27) if subscription_chain._route_closed(
+        ProjectRow(id=pid, name="p"), CLAUDE) != refusal}
+    assert open_to == ids
+
+
+@pytest.mark.parametrize("value", ["", "2,", "2;7", "-1", "two"])
+def test_claude_handoff_setting_refuses_junk(value):
+    with pytest.raises(ValueError):
+        Settings(CLAUDE_HANDOFF_PROJECT_ID=value)
+
+
 @pytest.mark.parametrize("override", [
     {"queue": "agent.office"}, {"key_tier": "paid"}, {"tools": []},
     {"tool_choice": "required"},
@@ -221,18 +267,18 @@ async def test_haiku_reserve_cannot_reset_the_queue_deadline_after_a_codex_attem
     assert 0 < job.request["wall_timeout_s"] <= 5
 
 
-@pytest.mark.parametrize("admitted", [0, PID + 1, PID])
+@pytest.mark.parametrize("admitted", [0, PID + 1, PID, f"{PID + 1},{PID}"])
 async def test_claude_handoff_project_scope_keeps_billing_checks(subscriptions, monkeypatch, admitted):
     _, project = await _job(990974)
     settings = get_settings()
     monkeypatch.setattr(settings, "CLAUDE_HANDOFF_PROJECT_ID", admitted)
     monkeypatch.setattr(subscription_chain, "policy_for", lambda _: policy.ProjectPolicy(
         models=frozenset({"claude-sonnet-5-5"}), accounts=frozenset({"owner"})))
-    assert subscription_chain.route_configured(project, CLAUDE) is (admitted == PID)
+    assert subscription_chain.route_configured(project, CLAUDE) is (str(PID) in str(admitted).split(","))
     assert subscription_chain.route_configured(project, CODEX)
     choice = await subscription_chain.choose(project, (CLAUDE,), frozenset(),
                                              has_room=AsyncMock(return_value=True))
-    assert bool(choice.candidate) is (admitted == PID)
+    assert bool(choice.candidate) is (str(PID) in str(admitted).split(","))
     monkeypatch.setattr(settings, "AGENT_PAID_CONTINUATION_VERIFIED_OFF", False)
     assert not subscription_chain.route_configured(project, CLAUDE)
 

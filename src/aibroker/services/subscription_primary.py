@@ -232,8 +232,7 @@ async def hand_off(row: DeepJobRow, project: ProjectRow, req: dict[str, Any],
     models = primary_models(project.id, row.capability) if models is None else models
     models = subscription_chain.allowed_models(req, models)
     if native_tools:
-        models = tuple(m for m in models if m.startswith("codex-sub/")
-                       and subscription_tools_accepted(m, project.id))
+        models = tuple(m for m in models if subscription_tools_accepted(m, project.id))
     tried = subscription_chain.tried_models(req) or frozenset()
     if not models:
         return False
@@ -398,7 +397,9 @@ async def _move(row: DeepJobRow, project: ProjectRow, req: dict[str, Any], cand:
                        "workflow": req.get("workflow"),
                        "tools": req["tools"] if native_tools else [],
                        "tool_choice": "required" if native_tools else None,
-                       **({"sniffer_direct_tools": True} if native_tools else {}),
+                       # the Codex App Server namespace; Claude gets the tools over its MCP channel
+                       **({"sniffer_direct_tools": True}
+                          if native_tools and cand.provider == "codex-sub" else {}),
                        "terminal_tools": [], "no_shell": True, "subscription_first": True,
                        "queue_timeout_s": wait_s,
                        "fallback_capability": row.capability, "fallback_request": req},

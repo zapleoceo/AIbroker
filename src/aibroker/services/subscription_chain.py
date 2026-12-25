@@ -150,7 +150,7 @@ def _route_closed(project: ProjectRow, model_id: str, *, worker_verified: bool =
         return "not a subscription model"
     if provider == "claude-sub":
         admitted = get_settings().CLAUDE_HANDOFF_PROJECT_ID
-        if admitted is not None and (not admitted or project.id != admitted):
+        if admitted is not None and project.id not in {int(part) for part in str(admitted).split(",")}:
             return "Claude subscription handoff is not enabled for this project"
     if provider == "codex-sub" and not get_settings().AGENT_SUBSCRIPTION_CODEX_ENABLED:
         return "codex subscription route is not enabled"
