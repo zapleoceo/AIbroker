@@ -2117,17 +2117,22 @@ needed. A missing configuration or failed transaction gives 503. The worker read
 version fresh before each walk. Submit reads are cached for 10 s per process, so a new active
 version can take up to that long to apply to new `queue=` submits.
 
-The operator may grant one project Codex subscription tool handoff on `agent.sniffer` via
+The operator may grant one project subscription tool handoff on `agent.sniffer` via
 `SNIFFER_SUBSCRIPTION_PROJECT_ID` (default `0`, disabled). The `chat:sales` job must supply exactly
 the no-argument `catalog_search` and `catalog_coverage` function schemas, with `tool_choice=auto`
-or omitted and `key_tier=free`. Only permitted and tools-enabled Codex subscription models are
-eligible. The two read tools use a dedicated direct-only namespace and the code-mode host and
-command tools remain disabled. Broker requires at least one catalogue callback before
-accepting a subscription answer. Poll the same job and submit each pending callback through
-`POST /v1/jobs/{job_id}/tool-results`. Free API fallback is available until a callback has been
-published. A failure after publication ends the job without replaying the turn elsewhere.
-The Broker's `sniffer_catalog_tools` validator checks the exact two schemas both at dispatch
-and before the App Server starts.
+or omitted and `key_tier=free`. The handoff goes to the queue's Codex and Claude subscription steps
+in queue order, each only when `subscription_tools_accepted` admits the model for this project
+(provider tools switch on, and the model is listed in `AGENT_SUBSCRIPTION_CODEX_TOOLS_VERIFIED_MODELS`
+or `AGENT_SUBSCRIPTION_CLAUDE_TOOLS_VERIFIED_MODELS`, or a project canary). A Claude step also needs
+the project in `CLAUDE_HANDOFF_PROJECT_ID`. The two read tools use a dedicated direct-only namespace,
+and the code-mode host and command tools remain disabled on Codex. On Claude the tools go over the
+stream-json MCP channel with built-in tools off (see `docs/subscription-tool-loop.md`, "Claude
+transport"). Broker requires at least one catalogue callback before accepting a subscription answer.
+Poll the same job and submit each pending callback through `POST /v1/jobs/{job_id}/tool-results`.
+Free API fallback is available until a callback has been published. A failure after publication
+ends the job without replaying the turn elsewhere. The Broker's `sniffer_catalog_tools` validator
+checks the exact two schemas both at dispatch (for both providers) and again before the Codex App
+Server starts.
 
 
 ## Owner console provider and subscription management

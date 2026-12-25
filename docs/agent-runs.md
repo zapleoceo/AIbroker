@@ -770,8 +770,10 @@ and marked **needs owner OK**. Smoke (no login): `claude --version` -> `2.1.354 
 4. Only after step 2, set `AGENT_PAID_CONTINUATION_VERIFIED_OFF=true` in the compose `.env`.
    The API and primary worker share this confirmation. Claude 2 keeps its separate gate.
    For Claude subscription handoff in Compose, set `CLAUDE_HANDOFF_PROJECT_ID` to the
-   authorized project ID. The default 0 disables these handoffs. The named project
-   must still pass its scope, model, account, and billing checks. Standalone deployments
+   authorized project ID, or several separated by commas (for example `2,5`); a single
+   number works as before. The default 0 disables these handoffs. Each named project
+   must still pass its scope, model, account, and billing checks, and a malformed value
+   stops the start. Standalone deployments
    without that variable retain their existing project policies. This setting affects
    both readiness and model selection and leaves Codex and direct agent runs unchanged.
    Until then `autonomous` / `exam` runs are refused (`billing_mode_refused`); a single manual
