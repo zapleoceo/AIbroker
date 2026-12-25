@@ -26,7 +26,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from aibroker.agent.executor_profile import ExecutorRepo
+from aibroker.agent.executor_profile import ContinuedBranch, ExecutorRepo
 
 log = logging.getLogger(__name__)
 
@@ -44,6 +44,15 @@ _CONFIG = (f"core.hooksPath={os.devnull}", "core.fsmonitor=false",
 
 class ExecutorRepoError(Exception):
     """The repo could not be synced; the message never carries a credential or git's output."""
+
+
+class ExecutorBaseMoved(ExecutorRepoError):
+    """The branch to continue is gone or not at the commit the caller named."""
+
+    @classmethod
+    def at(cls, branch: str, found: str | None, expected: str) -> ExecutorBaseMoved:
+        where = f"is at {found}" if found else "is not on the remote"
+        return cls(f"{branch} {where}, base_sha is {expected}")
 
 
 class ExecutorRepoTimeout(ExecutorRepoError):
@@ -242,10 +251,11 @@ async def refuse_submodules(store: Path, commit: str, timeout_s: float) -> None:
         raise ExecutorRepoError("the branch contains a submodule, which agent-executor does not support")
 
 
-async def _checkout(store: Path, workspace: Path, repo: ExecutorRepo, timeout_s: float) -> str:
-    """Make the files of origin/<branch> beside the store and put them in the workspace's place
+async def _checkout(store: Path, workspace: Path, repo: ExecutorRepo, timeout_s: float,
+                    commit: str | None = None) -> str:
+    """Make the files of origin/<branch> (or of `commit`) beside the store and put them in the workspace's place
     -> the base commit id. A process of an earlier run keeps only the directory that was moved away."""
-    env, ref = _git_env({}), f"refs/remotes/origin/{repo.branch}"
+    env, ref = _git_env({}), commit or f"refs/remotes/origin/{repo.branch}"
     await refuse_submodules(store, ref, timeout_s)
     tree = store.with_name(f"{workspace.name}.tree")
     await _in_thread(_new_dir, tree, store)
@@ -439,10 +449,21 @@ async def workspace_kept(workspace: Path, run_id: int, base_sha: str, timeout_s:
         project_git_dir(workspace), base_sha, timeout_s)
 
 
+async def _fetch_continued(store: Path, repo: ExecutorRepo, credentials_dir: str, timeout_s: float,
+                           base: ContinuedBranch) -> None:
+    """Bring the named commit into the store, only while the remote branch is exactly there."""
+    found = await remote_head(repo, base.branch, credentials_dir, store.parent, timeout_s)
+    if found != base.sha:
+        raise ExecutorBaseMoved.at(base.branch, found, base.sha)
+    await _git(["fetch", "--no-tags", "--", repo.url, f"refs/heads/{base.branch}"], store,
+               _git_env(ssh_env(credentials_dir, repo)), timeout_s, store=store)
+
+
 async def sync_project_repo(workspace: Path, repo: ExecutorRepo, credentials_dir: str,
-                            timeout_s: float) -> SyncedRepo:
+                            timeout_s: float, base: ContinuedBranch | None = None) -> SyncedRepo:
     """Fetch into the project's store, then replace the workspace with the files of origin/<branch>:
-    the run starts from the remote branch, never from leftovers.
+    the run starts from the remote branch, never from leftovers. With `base` it starts from that commit
+    of an earlier run's branch instead (ExecutorBaseMoved when the branch is elsewhere).
 
     Only a store that git finds damaged is rebuilt, once. A timeout or a network error is not
     retried and changes nothing."""
@@ -451,17 +472,23 @@ async def sync_project_repo(workspace: Path, repo: ExecutorRepo, credentials_dir
     fresh = not await _refresh_store(store, repo, env, timeout_s)
     if fresh:
         await _rebuild_store(store, repo, env, timeout_s)
+
+    async def place() -> str:
+        if base is not None:
+            await _fetch_continued(store, repo, credentials_dir, timeout_s, base)
+        return await _checkout(store, workspace, repo, timeout_s, base.sha if base else None)
+
     try:
-        head = await _checkout(store, workspace, repo, timeout_s)
-    except ExecutorRepoTimeout:
+        head = await place()
+    except (ExecutorRepoTimeout, ExecutorBaseMoved):
         raise
     except ExecutorRepoError:
         if fresh or not await _damaged(store, repo, timeout_s):
             raise
         await _rebuild_store(store, repo, env, timeout_s)
         fresh = True
-        head = await _checkout(store, workspace, repo, timeout_s)
-    return SyncedRepo(head_sha=head, branch=repo.branch, fresh_clone=fresh)
+        head = await place()
+    return SyncedRepo(head_sha=head, branch=base.branch if base else repo.branch, fresh_clone=fresh)
 
 
 async def remote_head(repo: ExecutorRepo, branch: str, credentials_dir: str, cwd: Path,

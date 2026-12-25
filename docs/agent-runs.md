@@ -592,11 +592,15 @@ the event carries `account_refused: true` and the retry is shared by all runs of
 lane (`agent/quota_wait.py`). Only one run checks at a time: it holds the lease
 `__quota_check__:<capability>` in `agent_session_leases` (180 s, no heartbeat). Check intervals start at
 60 s and double, capped at 30 min, and a check is never later than the announced reset + 5 s. The other
-runs wait without starting a CLI: they are woken 60 s after the next check (a backup, in case the checking
-run is gone), or look again after 20 s while a check is in flight. The first model answer of a run that
-began after the last refusal writes `run.quota_recovered` (`RunQuotaRecovered`: `pool_account_id`,
-`pool_capability`) and wakes all waiting runs. A waiting job whose deadline comes before the next check
-ends at once (`quota_exhausted`, the message says "the reset is expected at <estimate>"); the worker sweep
+runs wait without starting a CLI: a waiting run steps in 60 s after the next check, or halfway between that
+check and its own deadline when the deadline is nearer (a backup, in case the checking run is gone), or
+looks again after 20 s while a check is in flight. The first model answer lifts the limit unless a run that
+began later than the answered one was refused; a refusal of an older run that arrives during the check does
+not keep the limit (the start is read from the refused run's `run.started`). The lift writes
+`run.quota_recovered` (`RunQuotaRecovered`: `pool_account_id`, `pool_capability`) and wakes all waiting runs.
+A waiting job whose deadline comes before the next check ends at once (`quota_exhausted`, the message says
+"the reset is expected at 2026-12-27 10:40 (an estimate, the time zone is not confirmed)", without a UTC
+offset); the worker sweep
 (`expire_overdue_waiting`) does the same. A subscription-first job fails at once, without starting a CLI,
 while the account is limited and no check is due. The state lives in the run events: no migration, no
 setting, it survives restarts and is shared by all workers. Confirmed resets, limits of one model and
@@ -1373,6 +1377,19 @@ edits, the worker publishes them as a new branch (see Publish below). Opt-in: th
   collapsed and the text is cut to 200 characters; empty after that gives `office: agent-executor run <run_id>`.
   Sent with `ephemeral` it is a 422. Stored in the run request only when set, so existing payload
   hashes are unchanged.
+- `base_branch` and `base_sha` (optional, only together, agent-executor only): continue the branch of an
+  earlier run. `base_branch` must be `office/<project_key>/run-<run_id>` for the same `project_key`; it can
+  never be the repo's default branch. `base_sha` is the full commit id (40 or 64 lowercase hex) that
+  branch must be at. The check (`continued_branch` in `agent/executor_profile.py`, returns
+  `ContinuedBranch`) looks at the form of the name only; it does not look up that run in the database.
+  Stored in the run request only when set. Without them everything is as before.
+
+```json
+{"base_branch": "office/muai/run-123", "base_sha": "<40 hex>"}
+```
+
+A caller takes both values from `branch` and `head_sha` of the earlier run's `workspace.published`, or
+uses the current head of the branch if someone reviewed and pushed to it.
 
 **Submit rules** (agent-executor only, checked in this order; the ephemeral path has none of them). A repeat with an
 `idempotency_key` that already has a run (`idempotency_key_used`) skips the readiness 503 and the 409 below: it gets that run
@@ -1382,7 +1399,9 @@ also while agent-git restarts or another run holds the project.
 - 403: the broker project is in no repo's `project_ids`, or the `project_key`'s repo does not list it
   (`this project is not bound to that project_key`).
 - 422: unknown `project_key`; non-empty `allowed_tools` (the profile's list is used instead);
-  `project_key` or `publish_message` with the ephemeral profile; with the Claude executor on also a key the other CLI
+  `project_key`, `publish_message`, `base_branch` or `base_sha` with the ephemeral profile; `base_branch` or
+  `base_sha` alone, or one that fails `continued_branch` (not `office/<project_key>/run-<run_id>` of this
+  project, the default branch, or a `base_sha` that is not a full commit id); with the Claude executor on also a key the other CLI
   serves, and `agent:claude` with another `account_id` than `claude-2`.
 - 409 `project_workspace_busy`: an unfinished agent-executor run of any capability holds the
   project. The database enforces this: `ux_agent_runs_executor_project` (migration 036) is a unique
@@ -1440,7 +1459,7 @@ A store made for a different URL is refused (`workspace_sync_failed`), not repla
   `workspace_disk_full`. The size is measured once more before the publish. Between two measurements a run
   can still write more than the limit, so this is a guard, not a quota.
 - After each sync `prune_project_store` (`agent/executor_prune.py`) deletes run branches from the store when
-  the remote has the same commit or the default branch contains it, and damaged stores when the remote has
+  any run branch on the remote is at the same commit (not only one with the same name) or the default branch contains it, and damaged stores when the remote has
   every run branch they name (`run_refs_in_files`; one that names none is kept). A successful publish drops its branch from the store at once. What
   cannot be proven published is kept and named in the log: an operator pushes or deletes it. If the remote cannot
   be asked, everything is kept.
@@ -1463,10 +1482,15 @@ workspace check (`refuse_submodules`), because git would open whatever repositor
 (`publish_run_workspace` in `agent/run_workspace.py`, which calls `publish_project_changes` in
 `agent/executor_publish.py`) turns the final state of the workspace into ONE commit on top of the
 run's `base_sha` and pushes it as a NEW branch `office/<project_key>/run-<run_id>` (`run_branch`)
-with the repo's deploy key (same key as the sync). Commits the agent made in a repo of its own are not
+with the repo's deploy key (same key as the sync). With `base_branch` the run instead makes its one commit on
+`base_sha` and pushes it to that same branch, only while the branch is still exactly at `base_sha`
+(`--force-with-lease=<branch>:<base_sha>`: the remote compares and updates in one step, and the commit sits on
+`base_sha`, so nothing is overwritten). If the branch moved, was rolled back or deleted (for example after a merge)
+during the run, nothing is pushed: `workspace_base_moved`, and `message` says where the branch is; the commit stays in the store under `office/<project_key>/run-<run_id>`
+and pruning keeps it. Commits the agent made in a repo of its own are not
 lost: what counts is the files in the workspace at the end, compared with the base. Author "Vera Office executor
 <office-executor@users.noreply.github.com>"; the message is `publish_message` (see Request).
-Rules: no force push, the default branch is never pushed (a run branch equal to it is refused),
+Rules: no force push, except that a continued branch is pushed with a lease on `base_sha`, which never overwrites commits; the default branch is never pushed (a run branch equal to it is refused),
 the agent CLI has no git access, and the worker does the push. Review and merge stay with the
 caller (Office opens the pull request).
 The worker's git runs outside the agent's sandbox. It uses only the store's config (no global config,
@@ -1507,10 +1531,13 @@ worker's git, reach the key, or change the next run's files.
   (`link_leaves_project`). A link the base already has does not stop a publish.
 - The `message` of `workspace.published` says which rule and which path, at most 300 characters, with secrets redacted.
 - No edits: no branch; `branch` and `head_sha` null, `files` 0.
-- Edits pushed: `branch`, `head_sha` and `files` (changed paths) set.
+- Edits pushed: `branch`, `head_sha` and `files` (changed paths) set. With `base_branch`, `branch` in
+  `workspace.ready`, `workspace.publishing` and `workspace.published` is the continued branch, and `head_sha`
+  of `workspace.ready` equals `base_sha`.
 - Failure: the run outcome stays `completed`. `error_class` is `workspace_publish_failed` (git
   error or timeout; only the git exit code is kept, never git output) or `workspace_not_allowed`
-  (the broker project was removed from the repo's `project_ids` after submit).
+  (the broker project was removed from the repo's `project_ids` after submit). For a continued branch that moved,
+  was rolled back or was deleted, it is `workspace_base_moved`; the commit stays in the store under `office/<project_key>/run-<run_id>`.
 - Unknown push result: after a failed or timed-out push the worker asks the remote for exactly that branch
   (`remote_head`). The run's commit there means published. If the remote cannot be asked, `error_class` is
   `workspace_publish_unconfirmed` (`ExecutorPublishUnconfirmed`) and `branch`, `head_sha` and `files` name what
@@ -1526,6 +1553,13 @@ worker's git, reach the key, or change the next run's files.
   forever. The branch may still be on the remote or in the store: look before treating the edits as lost.
 - Cancel: checked right before the push, then nothing is pushed. A cancel during the push does not interrupt
   it: the result is recorded and the run ends `cancelled`.
+
+**Continued branch deleted or rolled back.**
+- Deleted (for example after a merge): before the start the run ends with `run.failed`; during the run the push is refused. In both cases `error_class` is `workspace_base_moved` and the message reads `<branch> is not on the remote, base_sha is <sha>`. The branch is not created again.
+- Rolled back to an older commit, or moved forward: same class, message `<branch> is at <found sha>, base_sha is <sha>`. The branch stays where it was put.
+- When the push is refused, the run outcome stays `completed`, `branch` and `head_sha` of `workspace.published` are null, and the commit is kept in the store under `office/<project_key>/run-<run_id>`; an operator can push it by hand.
+- What the caller does: submit a new run with a new `idempotency_key`, either with `base_branch` and the branch's new head as `base_sha`, or without both fields to start from the default branch.
+- Through agent-git the text travels as error kind `base_moved`, and `git_client` turns it back into `ExecutorBaseMoved`; the text is built by `ExecutorBaseMoved.at`.
 
 **Credentials.** `AGENT_EXECUTOR_REPOS` is JSON:
 `{"<key>": {"url": "git@github.com:owner/repo.git", "credential": "<name>", "branch": "master", "project_ids": [<broker project id>, ...]}}`.
@@ -1559,8 +1593,8 @@ mismatch; it is null on events stored before the field existed. The event carrie
 `workspace.published` (`WorkspacePublished`: `project_key`, `branch` (null when nothing changed),
 `base_sha` (the `head_sha` of `workspace.ready`), `head_sha` (null when nothing pushed), `files`,
 `error_class`, `message`) is written after the CLI's terminal completion and before the terminal event is
-stored. It is not terminal and carries no URL, credential or git output. `message` is set only with
-`workspace_path_refused`: why, and the path inside the repo (at most 300 characters). Otherwise it is null; events
+stored. It is not terminal and carries no URL, credential or git output. `message` is set with
+`workspace_path_refused` (why, and the path inside the repo) or `workspace_base_moved` (where the branch is now), at most 300 characters. Otherwise it is null; events
 stored before the field existed do not have it.
 
 Failures before the CLI starts end the run with `run.failed` and
@@ -1568,14 +1602,21 @@ Failures before the CLI starts end the run with `run.failed` and
 - `workspace_busy`: the in-process guard (`_BUSY`) already holds the project. It stays in the
   worker as defense in depth behind the database index and the submit pre-check.
 - `workspace_not_allowed`: the broker project was removed from the key's repo `project_ids` after submit. The
-  worker checks the pair again (`ExecutorProfileConfig.repo_for`), so the run fails before the CLI starts.
+  worker checks the pair again (`ExecutorProfileConfig.repo_for`), so the run fails before the CLI starts. It is
+  also `workspace_not_allowed` when the stored `base_branch` or `base_sha` do not pass `continued_branch`.
 - `workspace_unconfigured`: the key left `AGENT_EXECUTOR_REPOS` after submit.
 - `workspace_sync_failed`: git error or timeout (`ExecutorRepoTimeout`), unreadable or malformed
   credential, a different remote, or a workspace directory the worker cannot create or write.
+- `workspace_base_moved` (`ExecutorBaseMoved`): the branch of `base_branch` is not on the remote or not at
+  `base_sha`. The message names the branch and both commits. The model is not started and no usage limit is
+  spent; the caller reads the new head and submits a new run. The same class also appears in `workspace.published` when the push refuses it.
 - `workspace_not_allowed` also ends an `agent:claude` executor run that reached the queue while the Claude executor is
   off, and a run whose key the other CLI serves.
 - `workspace_disk_full`: too little free disk space (also possible while the CLI works). `workspace_lost`: the files of a
   run parked for quota are gone.
+
+Deploy: an agent-git older than the worker ignores `base_branch` and `base_sha`. The worker then sees another
+branch or commit and fails the run with `workspace_sync_failed` before the CLI starts.
 
 `workspace_too_large` ends a run while its CLI works or right after it. Nothing is published then.
 
@@ -1663,7 +1704,7 @@ base in the run note). `agent/run_workspace.py`: `RunWorkspace`,
 `spent_windows`, `measured_windows`, `newest_windows`, `QuotaUnknown`. `agent/subscription_identity.py`: `read_subject`, `account_fingerprint`. `agent/quota_reading.py`:
 `QuotaReading`, `QUOTA_REFRESH`, `QUOTA_STALE_AFTER`, `stored_reading`, `current_reading`, `refresh_quota`.
 `agent/quota_recovery.py`: `limit_window`, `one_model_limit`, `Readings`, `current_readings`, `RECOVERED_BELOW_PERCENT`, `CLOCK_SLACK`.
-`agent/quota_wait.py`: `Backoff`, `Refusal`, `PoolLimit`, `fold` (refusals -> state), `account_check`, `pool_limit`, `postpone_waiting`, `wake_if_lifted`, `note_answer`, `proves_quota`, `refuses_account`, `BACKUP_DELAY`, `IN_FLIGHT_DELAY`, `CHECK_LEASE_S` (one check per refused account and lane; see [Quota exhaustion = wait](#quota-exhaustion--wait)).
+`agent/quota_wait.py`: `Backoff`, `Refusal`, `PoolLimit`, `fold` (refusals -> state), `account_check`, `pool_limit`, `postpone_waiting`, `wake_if_lifted`, `note_answer`, `proves_quota`, `refuses_account`, `backup_at`, `estimate_text`, `BACKUP_DELAY`, `IN_FLIGHT_DELAY`, `CHECK_LEASE_S` (one check per refused account and lane; see [Quota exhaustion = wait](#quota-exhaustion--wait)).
 `Readings.exhausted_until` and `accounts.exhausted_until` (2026-12-24) only report the reset of a pool that is out of quota (`queue_quota`); pauses are unchanged, see [api.md](api.md).
 `agent/quota_probe.py`: `QUOTA_TIMEOUT_S`, `probe_quota`, `parse_codex_limits`, `parse_claude_usage`.
 `agent/accounts.py`: `ConfirmedLimit`, `confirmed_limits` (read by `reported_pause` too),

@@ -29,8 +29,10 @@ from aibroker.agent.executor_capacity import project_key_in_flight
 from aibroker.agent.executor_check import CheckReply, check_workspace, stop_checks
 from aibroker.agent.executor_disk import MIB, free_space_problem
 from aibroker.agent.executor_profile import (
+    ContinuedBranch,
     ExecutorProfileConfig,
     ExecutorRepo,
+    continued_branch,
     executor_profile_config,
     project_workspace_path,
     reserved_run_problem,
@@ -45,6 +47,7 @@ from aibroker.agent.executor_publish import (
     run_branch,
 )
 from aibroker.agent.executor_repo import (
+    ExecutorBaseMoved,
     ExecutorRepoError,
     _discard,
     _drop_leftovers,
@@ -93,6 +96,12 @@ class _Run:
     message: object
     repo: ExecutorRepo
     cfg: ExecutorProfileConfig
+    base: ContinuedBranch | None = None
+
+    @property
+    def target(self) -> str:
+        """The one branch this run may push."""
+        return self.base.branch if self.base else run_branch(self.repo.project_key, self.run_id)
 
     @property
     def staging(self) -> Path:
@@ -127,8 +136,13 @@ async def _running(run_id: int) -> _Run:
     if (repo is None or not cfg.enabled_for(run.capability) or not cfg.serves(run.capability, repo.project_key)
             or (run.capability == "agent:claude" and reserved_run_problem(run.account_id, key))):
         raise _Refused("the run may not use this project")
+    request = job.request or {}
+    try:
+        base = continued_branch(request, repo)
+    except ValueError as exc:
+        raise _Refused(str(exc)) from exc
     return _Run(run_id=run_id, project_id=run.project_id, capability=run.capability,
-                message=(job.request or {}).get("publish_message"), repo=repo, cfg=cfg)
+                message=request.get("publish_message"), repo=repo, cfg=cfg, base=base)
 
 
 async def _event(run_id: int, event_type: str) -> dict[str, Any] | None:
@@ -162,8 +176,7 @@ async def _base_of(run: _Run) -> str:
 async def _announced(run: _Run) -> dict[str, Any]:
     """The run's workspace.publishing event: its own project and branch, and real commit ids."""
     event = await _event(run.run_id, "workspace.publishing")
-    key = run.repo.project_key
-    if event is None or (event["project_key"], event["branch"]) != (key, run_branch(key, run.run_id)):
+    if event is None or (event["project_key"], event["branch"]) != (run.repo.project_key, run.target):
         raise _Refused("the run announced no push")
     _commit_id(event["base_sha"])
     _commit_id(event["head_sha"])
@@ -190,7 +203,8 @@ async def _sync(run: _Run) -> dict[str, Any]:
     problem = free_space_problem(Path(cfg.workspace_root), cfg.min_free_mb)
     if problem is not None:
         raise ExecutorRepoError(problem)
-    synced = await sync_project_repo(run.staging, run.repo, cfg.credentials_dir, cfg.git_timeout_s)
+    synced = await sync_project_repo(run.staging, run.repo, cfg.credentials_dir, cfg.git_timeout_s,
+                                     run.base)
     leave_out = is_claude_settings if run.for_claude else (lambda _parts: False)
     try:
         # the CLI's file tools follow links, so none in the workspace may lead out of the project
@@ -235,7 +249,7 @@ async def _commit(run: _Run) -> dict[str, Any]:
         await _in_thread(copy_project_tree, run.shared, run.staging, run.limit_bytes, leave_out)
         made = await commit_run_changes(
             run.staging, run.repo, run.cfg.git_timeout_s, run_id=run.run_id, base_sha=base,
-            message=run.message, leave_out=(CLAUDE_SETTINGS_SPEC,) if run.for_claude else ())
+            message=run.message, leave_out=(CLAUDE_SETTINGS_SPEC,) if run.for_claude else (), base=run.base)
     finally:
         await _drop_staging(run)
     if made is None:
@@ -262,14 +276,15 @@ async def _tracked(run: _Run) -> dict[str, Any]:
 
 async def _push(run: _Run) -> dict[str, Any]:
     announced = await _announced(run)
-    if announced["base_sha"] != await _base_of(run):
+    base = await _base_of(run)
+    if announced["base_sha"] != base:
         raise _Refused("the announced push starts from another commit than the run")
     if announced["head_sha"] != await _stored_head(run):
         raise _Refused("the announced commit is not the one agent-git made for the run")
     made = PublishedBranch(branch=str(announced["branch"]), head_sha=str(announced["head_sha"]),
                            files=int(announced["files"]))
     await push_run_branch(project_git_dir(run.staging), run.repo, run.cfg.credentials_dir,
-                          run.cfg.git_timeout_s, made)
+                          run.cfg.git_timeout_s, made, run.run_id, expected=base if run.base else None)
     return {"pushed": True}
 
 
@@ -296,6 +311,8 @@ async def _answer_run_call(name: str, run_id: int) -> CheckReply:
         return 502, {"error": str(exc), "kind": "unconfirmed"}
     except ExecutorPathRefused as exc:
         return 422, {"error": str(exc), "kind": "path_refused"}
+    except ExecutorBaseMoved as exc:
+        return 409, {"error": str(exc)[:300], "kind": "base_moved"}
     except FileExistsError:
         return 409, {"error": "the workspace path is not free", "kind": "in_the_way"}
     except ExecutorRepoError as exc:

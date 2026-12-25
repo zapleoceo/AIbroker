@@ -2,7 +2,8 @@
 
 The run starts from origin/<branch> (executor_repo.sync_project_repo). When the CLI finishes with
 edits, the final state of the workspace becomes ONE commit on top of that base, pushed as
-`office/<project_key>/run-<run_id>` with the same per-repo deploy key. Commits the agent made in a
+`office/<project_key>/run-<run_id>` with the same per-repo deploy key. A run that continues the branch
+of an earlier one (`ContinuedBranch`) starts from its commit and pushes to that branch instead. Commits the agent made in a
 repo of its own do not matter: their files are in the workspace, and the diff is taken against the
 base in the trusted store. The default branch is never pushed and no branch is force-pushed: review
 and merge stay with the caller (Office opens the pull request).
@@ -20,13 +21,14 @@ import re
 import stat
 import unicodedata
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 from aibroker.agent.attachments import INPUT_DIR
 from aibroker.agent.codex_cli import AGENT_HOME_DIR
-from aibroker.agent.executor_profile import ExecutorRepo
+from aibroker.agent.executor_profile import ContinuedBranch, ExecutorRepo
 from aibroker.agent.executor_repo import (
+    ExecutorBaseMoved,
     ExecutorRepoError,
     _discard,
     _git,
@@ -188,9 +190,11 @@ def _refused_link(outside: list[str], paths: list[str]) -> str | None:
 
 async def commit_run_changes(workspace: Path, repo: ExecutorRepo, timeout_s: float, *, run_id: int,
                              base_sha: str, message: object = None,
-                             leave_out: tuple[str, ...] = ()) -> PublishedBranch | None:
+                             leave_out: tuple[str, ...] = (),
+                             base: ContinuedBranch | None = None) -> PublishedBranch | None:
     """The workspace as one commit on `base_sha`, on the run's branch in the store only. None when
-    nothing changed. `leave_out`: exclude pathspecs whose paths stay as they are in the base."""
+    nothing changed. `leave_out`: exclude pathspecs whose paths stay as they are in the base. With
+    `base` the result names that branch as the one to push to; the store still uses the run's own."""
     branch = run_branch(repo.project_key, run_id)
     if branch == repo.branch:
         raise ExecutorRepoError("run branch equals the default branch")
@@ -198,18 +202,24 @@ async def commit_run_changes(workspace: Path, repo: ExecutorRepo, timeout_s: flo
     await refuse_submodules(store, base_sha, timeout_s)
     copy = store.with_name(f"{workspace.name}.publish")
     try:
-        return await _commit_changes(workspace, copy, store, timeout_s, branch, run_id, base_sha, message,
+        made = await _commit_changes(workspace, copy, store, timeout_s, branch, run_id, base_sha, message,
                                      leave_out)
+        return replace(made, branch=base.branch) if made and base else made
     finally:
         await _in_thread(_discard, copy, store)
 
 
 async def push_run_branch(store: Path, repo: ExecutorRepo, credentials_dir: str, timeout_s: float,
-                          made: PublishedBranch) -> None:
-    """Push that commit as that branch. Only the push and the question about its result get the deploy
-    key, and they read the store alone. Raises ExecutorPublishUnconfirmed when nobody knows."""
+                          made: PublishedBranch, run_id: int, *, expected: str | None = None) -> None:
+    """Push that commit as that branch. With `expected` (a continued branch) the remote takes it only
+    while the branch is still exactly at that commit, the parent of the pushed one: a branch that moved,
+    was rolled back or deleted stays as it is (ExecutorBaseMoved). Only the push and the question about
+    its result get the deploy key, and they read the store alone. Raises ExecutorPublishUnconfirmed when
+    nobody knows."""
+    # the remote compares and updates in one step; nothing is overwritten, the commit sits on `expected`
+    lease = [f"--force-with-lease=refs/heads/{made.branch}:{expected}"] if expected else []
     try:
-        await _git(["push", "--no-verify", "--", repo.url, f"{made.head_sha}:refs/heads/{made.branch}"],
+        await _git(["push", "--no-verify", *lease, "--", repo.url, f"{made.head_sha}:refs/heads/{made.branch}"],
                    store, _git_env(ssh_env(credentials_dir, repo)), timeout_s, store=store)
     except ExecutorRepoError:       # the remote may have taken it all the same (a timeout, a lost answer)
         try:
@@ -218,29 +228,33 @@ async def push_run_branch(store: Path, repo: ExecutorRepo, credentials_dir: str,
         except ExecutorRepoError as exc:
             raise ExecutorPublishUnconfirmed(made) from exc
         if found != made.head_sha:
+            if expected and found != expected:
+                raise ExecutorBaseMoved.at(made.branch, found, expected) from None
             raise
+    stored = run_branch(repo.project_key, run_id)
     try:                            # the remote has it now, so the store need not keep it
-        await _git(["update-ref", "-d", f"refs/heads/{made.branch}", made.head_sha], store, _git_env({}),
+        await _git(["update-ref", "-d", f"refs/heads/{stored}", made.head_sha], store, _git_env({}),
                    timeout_s, store=store)
     except ExecutorRepoError as exc:
-        log.warning("could not drop the published %s from the store: %s", made.branch, exc)
+        log.warning("could not drop the published %s from the store: %s", stored, exc)
 
 
 async def publish_project_changes(workspace: Path, repo: ExecutorRepo, credentials_dir: str,
                                   timeout_s: float, *, run_id: int, base_sha: str,
                                   message: object = None,
                                   before_push: Callable[[PublishedBranch], Awaitable[None]] | None = None,
-                                  ) -> PublishedBranch | None:
+                                  base: ContinuedBranch | None = None) -> PublishedBranch | None:
     """None when the run left the tree as it was at `base_sha`; raises ExecutorRepoError (exit code
     only), ExecutorPathRefused or ExecutorPublishUnconfirmed. `before_push` is awaited with the exact
     branch and commit right before the push; what it raises stops the push."""
     made = await commit_run_changes(workspace, repo, timeout_s, run_id=run_id, base_sha=base_sha,
-                                    message=message)
+                                    message=message, base=base)
     if made is None:
         return None
     if before_push is not None:
         await before_push(made)
-    await push_run_branch(project_git_dir(workspace), repo, credentials_dir, timeout_s, made)
+    await push_run_branch(project_git_dir(workspace), repo, credentials_dir, timeout_s, made, run_id,
+                          expected=base_sha if base else None)
     return made
 
 

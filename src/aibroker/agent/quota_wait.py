@@ -14,7 +14,8 @@ from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
-from sqlalchemy import or_, select, update
+from sqlalchemy import func, or_, select, update
+from sqlalchemy.orm import aliased
 
 from aibroker.agent import events as ev
 from aibroker.agent.accounts import QUOTA_LOOKBACK, QUOTA_RESET_MARGIN_S
@@ -51,26 +52,38 @@ class Backoff:
 
 @dataclass(frozen=True)
 class Refusal:
-    """The CLI refused the account at `at`; `next_check` is set when the reporting run was parked."""
+    """The CLI refused the account at `at`; `next_check` is set when the reporting run was parked,
+    `started` is when that attempt began (None: at the refusal)."""
     at: datetime
     estimate: str | None
     wording: str
     next_check: datetime | None = None
+    started: datetime | None = None
 
 
 @dataclass(frozen=True)
 class PoolLimit:
     """An unlifted limit of one account and agent lane; naive UTC."""
     next_check: datetime
-    last_refusal: datetime
+    last_started: datetime  # when the newest refused attempt began
     refusals: int           # failed checks in a row; refusals of runs already in flight do not count
     estimate: str | None
     wording: str
     in_flight: bool = False     # another run is checking right now
 
-    @property
-    def park_until(self) -> datetime:
-        return self.next_check if self.in_flight else self.next_check + BACKUP_DELAY
+    def park_until(self, deadline: datetime) -> datetime:
+        return self.next_check if self.in_flight else backup_at(self.next_check, deadline)
+
+
+def backup_at(next_check: datetime, deadline: datetime) -> datetime:
+    """When a waiting run steps in: BACKUP_DELAY after the check, but before its own deadline."""
+    return next_check + max(min(BACKUP_DELAY, (deadline - next_check) / 2), timedelta(0))
+
+
+def estimate_text(estimate: str) -> str:
+    """The announced reset for people, without the UTC offset it is only stored with."""
+    return (f"the reset is expected at {estimate[:16].replace('T', ' ')} "
+            "(an estimate, the time zone is not confirmed)")
 
 
 def refuses_account(failed: ev.RunFailed) -> bool:
@@ -94,8 +107,10 @@ def fold(refusals: Iterable[Refusal], backoff: Backoff) -> PoolLimit | None:
     """The state after these refusals (oldest first)."""
     limit: PoolLimit | None = None
     for seen in refusals:
+        started = seen.started or seen.at
         if limit is not None and seen.at < limit.next_check:
-            limit = replace(limit, last_refusal=seen.at)     # was in flight already: not a check
+            # was in flight already: not a check
+            limit = replace(limit, last_started=max(started, limit.last_started))
             continue
         count = limit.refusals + 1 if limit else 1
         at = seen.next_check
@@ -104,7 +119,7 @@ def fold(refusals: Iterable[Refusal], backoff: Backoff) -> PoolLimit | None:
             reset = _naive(seen.estimate)
             if reset is not None and reset > seen.at:
                 at = min(at, reset + timedelta(seconds=QUOTA_RESET_MARGIN_S))
-        limit = PoolLimit(at, seen.at, count, seen.estimate, seen.wording)
+        limit = PoolLimit(at, max(started, limit.last_started) if limit else started, count, seen.estimate, seen.wording)
     return limit
 
 
@@ -112,11 +127,15 @@ async def pool_limit(account: str, capability: str, backoff: Backoff,
                      report: Refusal | None = None) -> PoolLimit | None:
     """The account's limit that no answered run has lifted yet; `report` is a refusal not stored yet."""
     payload = AgentRunEventRow.payload
+    start = aliased(AgentRunEventRow)
+    started = select(func.max(start.ts)).where(
+        start.run_id == AgentRunEventRow.run_id, start.type == "run.started",
+        start.seq < AgentRunEventRow.seq).correlate(AgentRunEventRow).scalar_subquery()
     async with get_session() as s:
         rows = (await s.execute(
             select(AgentRunEventRow.type, AgentRunEventRow.ts, payload["reset_estimate"].as_string(),
                    payload["reason"].as_string(), payload["message"].as_string(),
-                   payload["not_before"].as_string())
+                   payload["not_before"].as_string(), started)
             .where(payload["pool_account_id"].as_string() == account,
                    payload["pool_capability"].as_string() == capability,
                    AgentRunEventRow.ts >= _now() - QUOTA_LOOKBACK,
@@ -125,11 +144,12 @@ async def pool_limit(account: str, capability: str, backoff: Backoff,
                        & payload["account_refused"].as_boolean().is_(True)))
             .order_by(AgentRunEventRow.ts))).all()
     refusals: list[Refusal] = []
-    for kind, ts, estimate, reason, message, not_before in rows:
+    for kind, ts, estimate, reason, message, not_before, began in rows:
         if kind == "run.quota_recovered":
             refusals.clear()
         else:
-            refusals.append(Refusal(ts, estimate, reason or message or "", _naive(not_before)))
+            refusals.append(Refusal(ts, estimate, reason or message or "", _naive(not_before),
+                                    began))
     if report is not None:
         refusals.append(report)
     return fold(refusals, backoff)
@@ -165,24 +185,35 @@ async def account_check(account: str, capability: str, run_id: int,
                 await release_lease(lease)
 
 
-async def _reschedule(account: str, capability: str, at: datetime, condition: Any) -> None:
-    waiting = select(AgentRunRow.run_id).where(
+async def _waiting(s: Any, account: str, capability: str) -> list[Any]:
+    """The account's parked runs, locked: (id, run_after, created_at, deadline_s)."""
+    parked = select(AgentRunRow.run_id).where(
         AgentRunRow.account_id == account, AgentRunRow.capability == capability,
         AgentRunRow.outcome.is_(None), AgentRunRow.quota_waits > 0)
-    async with get_session() as s:
-        ids = (await s.scalars(
-            select(DeepJobRow.id).where(DeepJobRow.status == "pending", DeepJobRow.id.in_(waiting),
-                                        condition)
-            .order_by(DeepJobRow.id).with_for_update(skip_locked=True))).all()
-        if ids:
-            await s.execute(update(DeepJobRow).where(DeepJobRow.id.in_(ids)).values(run_after=at)
-                            .execution_options(synchronize_session=False))
+    return list((await s.execute(
+        select(DeepJobRow.id, DeepJobRow.run_after, DeepJobRow.created_at,
+               DeepJobRow.request["deadline_s"])
+        .where(DeepJobRow.status == "pending", DeepJobRow.id.in_(parked),
+               DeepJobRow.run_after.is_not(None))
+        .order_by(DeepJobRow.id).with_for_update(skip_locked=True, of=DeepJobRow))).all())
+
+
+async def _move(s: Any, ids: list[int], at: datetime) -> None:
+    if ids:
+        await s.execute(update(DeepJobRow).where(DeepJobRow.id.in_(ids)).values(run_after=at)
+                        .execution_options(synchronize_session=False))
 
 
 async def postpone_waiting(account: str, capability: str, next_check: datetime) -> None:
     """After a refused check: the other waiting runs follow the new time without waking up."""
-    at = next_check + BACKUP_DELAY
-    await _reschedule(account, capability, at, DeepJobRow.run_after < at)
+    async with get_session() as s:
+        moves: dict[datetime, list[int]] = {}
+        for run_id, run_after, created_at, deadline_s in await _waiting(s, account, capability):
+            ends = created_at + timedelta(seconds=float(21600 if deadline_s is None else deadline_s))
+            if run_after < (at := backup_at(next_check, ends)):
+                moves.setdefault(at, []).append(run_id)
+        for at, ids in moves.items():
+            await _move(s, ids, at)
 
 
 async def wake_if_lifted(account: str, capability: str, backoff: Backoff) -> None:
@@ -193,7 +224,8 @@ async def wake_if_lifted(account: str, capability: str, backoff: Backoff) -> Non
 
 async def _wake(account: str, capability: str) -> None:
     now = _now()
-    await _reschedule(account, capability, now, DeepJobRow.run_after > now)
+    async with get_session() as s:
+        await _move(s, [row[0] for row in await _waiting(s, account, capability) if row[1] > now], now)
 
 
 def proves_quota(item: ev.AnyEvent) -> bool:
@@ -208,10 +240,11 @@ def proves_quota(item: ev.AnyEvent) -> bool:
 
 async def note_answer(run_id: int, account: str, capability: str, began: datetime,
                       backoff: Backoff, lease: Lease | None) -> None:
-    """The run that began at `began` got an answer: lift an older limit and wake every waiting run."""
+    """The run that began at `began` got an answer: lift the limit and wake every waiting run, unless
+    a run that began later was refused."""
     try:
         limit = await pool_limit(account, capability, backoff)
-        if limit is None or limit.last_refusal >= began:
+        if limit is None or limit.last_started >= began:
             return
         await append_event(run_id, ev.RunQuotaRecovered(
             pool_account_id=account, pool_capability=capability), lease)

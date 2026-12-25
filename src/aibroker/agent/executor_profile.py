@@ -9,8 +9,10 @@ from __future__ import annotations
 import json
 import logging
 import re
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 from aibroker.agent.tools import tool_problem
 from aibroker.config import get_settings
@@ -53,6 +55,30 @@ class ExecutorRepo:
     def slug(self) -> str:
         """owner/name of the remote (its last two path parts)."""
         return "/".join(re.split(r"[:/]", self.url.removesuffix(".git"))[-2:])
+
+
+@dataclass(frozen=True)
+class ContinuedBranch:
+    """The branch of an earlier run that this run goes on with, and the commit it must be at."""
+    branch: str
+    sha: str
+
+
+def continued_branch(request: Mapping[str, Any], repo: ExecutorRepo) -> ContinuedBranch | None:
+    """`base_branch` and `base_sha` of a run request; None without them, ValueError when refused. Only
+    branches the executor makes itself for this project (executor_publish.run_branch) are accepted.
+    Checked again wherever git gets them: the workers' database role can rewrite a request."""
+    branch, sha = request.get("base_branch"), request.get("base_sha")
+    if branch is None and sha is None:
+        return None
+    if not isinstance(branch, str) or not isinstance(sha, str):
+        raise ValueError("base_branch and base_sha must be given together")
+    if branch == repo.branch or not re.fullmatch(
+            rf"office/{re.escape(repo.project_key)}/run-[1-9][0-9]{{0,18}}", branch):
+        raise ValueError(f"base_branch must be a branch of an earlier run: office/{repo.project_key}/run-<run_id>")
+    if not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", sha):
+        raise ValueError("base_sha must be a full commit id")
+    return ContinuedBranch(branch, sha)
 
 
 @dataclass(frozen=True)

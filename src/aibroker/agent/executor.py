@@ -49,6 +49,7 @@ from aibroker.agent.quota_wait import (
     PoolLimit,
     Refusal,
     account_check,
+    estimate_text,
     note_answer,
     pool_limit,
     postpone_waiting,
@@ -490,13 +491,13 @@ async def _wait_for_quota(run: AgentRunRow, job: DeepJobRow, failed: ev.RunFaile
     if not_before >= deadline:
         when = f"reset {failed.reset_at}" if reset else f"next retry {not_before.isoformat()}Z"
         if failed.reset_estimate and not reset:
-            when = f"the reset is expected at {failed.reset_estimate}; {when}"
+            when = f"{estimate_text(failed.reset_estimate)}; {when}"
         return await _finish(run.run_id, ev.RunFailed(
             error_class="quota_exhausted", reset_at=failed.reset_at,
             reset_estimate=failed.reset_estimate, account_refused=refused,
             message=f"{failed.message} ({when} is past the job deadline)"), totals, mode, lease)
     await record_usage(run.run_id, totals, mode, lease)
-    await park_for_quota(run.run_id, not_before if refused or limit is None else limit.park_until,
+    await park_for_quota(run.run_id, not_before if refused or limit is None else limit.park_until(deadline),
                          reset_reported=reset is not None, lease=lease,
                          reason=failed.message[:300], reset_estimate=failed.reset_estimate,
                          account_refused=refused)
@@ -579,7 +580,7 @@ async def _drive_held_gate(run: AgentRunRow, job: DeepJobRow, adapter: AgentCLI,
                                  "unverified", lease)
         kept = None if ws.ephemeral else await stored_workspace_ready(run_id)
         prepared = await prepare_run_workspace(ws, project_id=job.project_id,
-                                               capability=run.capability, kept=kept)
+                                               capability=run.capability, kept=kept, request=req)
         if isinstance(prepared, ev.RunFailed):
             return await _finish(run_id, prepared, totals, "unverified", lease)
         if prepared is not None and kept is None:
@@ -690,7 +691,7 @@ async def _drive_held_gate(run: AgentRunRow, job: DeepJobRow, adapter: AgentCLI,
 
                 try:
                     published = await publish_run_workspace(
-                        ws, prepared, run_id, req.get("publish_message"), project_id=job.project_id,
+                        ws, prepared, run_id, req, project_id=job.project_id,
                         before_push=announce)
                 except _PublishCancelled:
                     return await _finish(run_id, ev.RunCancelled(), totals, mode, lease)
