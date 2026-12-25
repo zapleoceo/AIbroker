@@ -44,6 +44,18 @@ from aibroker.agent.lock import Lease, StaleLease, check_fence, run_ownership, s
 from aibroker.agent.login_status import current_model_proof
 from aibroker.agent.policy import policy_violation, worker_model_allowed
 from aibroker.agent.project_access import refresh_access
+from aibroker.agent.quota_wait import (
+    Backoff,
+    PoolLimit,
+    Refusal,
+    account_check,
+    note_answer,
+    pool_limit,
+    postpone_waiting,
+    proves_quota,
+    refuses_account,
+    wake_if_lifted,
+)
 from aibroker.agent.registry import make_adapter
 from aibroker.agent.run_scopes import run_has_queue_scopes
 from aibroker.agent.run_workspace import (
@@ -105,7 +117,7 @@ class ExecConfig:
     codex_refresh_proof_max_age_s: float = 6.5 * 24 * 3600
     refresh_proof: RefreshProof = field(default_factory=lambda: REFRESH_PROOF)
     quota_backoff_base_s: float = 60.0
-    quota_backoff_cap_s: float = 1800.0   # exponential backoff cap when no reset time is given
+    quota_backoff_cap_s: float = 1800.0   # exponential backoff cap when no confirmed reset is given
     env: Mapping[str, str] | None = None   # worker env the billing guard inspects (default os.environ)
 
 
@@ -299,7 +311,10 @@ async def execute_run(run_id: int, cfg: ExecConfig) -> str | None:
         paused = await _known_account_pause(run, job, cfg, owner)
         if paused is not None:
             return paused
-        return await _while_owned(owner, _execute_with_session(run, job, adapter, cfg))
+        async with account_check(run.account_id, run.capability, run_id, _backoff(cfg)) as limit:
+            if limit is not None:
+                return await _wait_for_check(run, job, limit, cfg, owner)
+            return await _while_owned(owner, _execute_with_session(run, job, adapter, cfg))
 
 
 async def _while_owned(owner: Lease, work: Coroutine[Any, Any, str | None]) -> str | None:
@@ -435,41 +450,68 @@ def _now() -> datetime:
     return datetime.now(UTC).replace(tzinfo=None)
 
 
+def _backoff(cfg: ExecConfig) -> Backoff:
+    return Backoff(cfg.quota_backoff_base_s, cfg.quota_backoff_cap_s)
+
+
 async def _wait_for_quota(run: AgentRunRow, job: DeepJobRow, failed: ev.RunFailed,
                           totals: dict[str, int | None], mode: str | None, cfg: ExecConfig,
-                          lease: Lease | None = None) -> str:
+                          lease: Lease | None = None, limit: PoolLimit | None = None) -> str:
     """Quota exhausted = WAIT: requeue until the reported reset time (+QUOTA_RESET_MARGIN_S), else
-    exponential backoff capped at quota_backoff_cap_s. Same account, same subscription
+    exponential backoff capped at quota_backoff_cap_s, counted per account when the CLI refused the
+    whole account with an estimated reset (agent/quota_wait.py). `limit`: this run's CLI was not
+    started, it waits for another run's check. Same account, same subscription
     route - never API/OpenRouter, never another account. Past the run's overall
     deadline it ends `run.failed` (quota_exhausted) carrying the CLI's wording and reset time -
     still no fallback, no retry on another account."""
+    now = _now()
+    refused = limit is None and refuses_account(failed)
+    if refused:
+        limit = await pool_limit(run.account_id, run.capability, _backoff(cfg), Refusal(
+            now, failed.reset_estimate, failed.message))
+        assert limit is not None
+        await postpone_waiting(run.account_id, run.capability, limit.next_check)
     if ((job.request or {}).get("client_job") or {}).get("subscription_first"):
         # Subscription-first job: never wait for the quota - fail now so the job goes back to
         # the project's API walk (services/subscription_primary.py).
         return await _finish(run.run_id, ev.RunFailed(
             error_class="quota_exhausted", reset_at=failed.reset_at,
-            reset_estimate=failed.reset_estimate,
+            reset_estimate=failed.reset_estimate, account_refused=refused,
             message=f"{failed.message} (subscription-first: back to the API walk)"),
             totals, mode, lease)
-    now = _now()
     reset = None
     if failed.reset_at:
         with contextlib.suppress(ValueError):
             reset = datetime.fromisoformat(failed.reset_at).astimezone(UTC).replace(tzinfo=None)
     delay = max(0.0, (reset - now).total_seconds()) + QUOTA_RESET_MARGIN_S if reset else min(
         cfg.quota_backoff_base_s * 2 ** run.quota_waits, cfg.quota_backoff_cap_s)
-    not_before = now + timedelta(seconds=delay)
+    not_before = limit.next_check if limit else now + timedelta(seconds=delay)
     deadline = job.created_at + timedelta(seconds=float(job.request.get("deadline_s", 21600)))
     if not_before >= deadline:
         when = f"reset {failed.reset_at}" if reset else f"next retry {not_before.isoformat()}Z"
+        if failed.reset_estimate and not reset:
+            when = f"the reset is expected at {failed.reset_estimate}; {when}"
         return await _finish(run.run_id, ev.RunFailed(
             error_class="quota_exhausted", reset_at=failed.reset_at,
-            reset_estimate=failed.reset_estimate,
+            reset_estimate=failed.reset_estimate, account_refused=refused,
             message=f"{failed.message} ({when} is past the job deadline)"), totals, mode, lease)
     await record_usage(run.run_id, totals, mode, lease)
-    await park_for_quota(run.run_id, not_before, reset_reported=reset is not None, lease=lease,
-                         reason=failed.message[:300], reset_estimate=failed.reset_estimate)
+    await park_for_quota(run.run_id, not_before if refused or limit is None else limit.park_until,
+                         reset_reported=reset is not None, lease=lease,
+                         reason=failed.message[:300], reset_estimate=failed.reset_estimate,
+                         account_refused=refused)
+    if limit is not None and not refused:
+        await wake_if_lifted(run.account_id, run.capability, _backoff(cfg))
     return "waiting_quota"
+
+
+async def _wait_for_check(run: AgentRunRow, job: DeepJobRow, limit: PoolLimit, cfg: ExecConfig,
+                          lease: Lease | None) -> str:
+    """The account is out of quota and another run checks when it is back."""
+    return await _wait_for_quota(run, job, ev.RunFailed(
+        error_class="quota_exhausted", reset_estimate=limit.estimate,
+        message=f"account {run.account_id} is out of quota{ADOPTED_CLI}{limit.wording[:200]})"),
+        {}, run.billing_mode, cfg, lease, limit)
 
 
 async def _known_account_pause(run: AgentRunRow, job: DeepJobRow, cfg: ExecConfig,
@@ -721,6 +763,7 @@ async def _stream(run_id: int, adapter: AgentCLI, spec: AgentRunSpec,
     task = asyncio.create_task(pump())
     size_watch = asyncio.create_task(watch_workspace(spec.workspace)) if limited else None
     t0 = last = last_poll = time.monotonic()
+    began, answer_noted = _now(), False
     terminal: ev.AnyEvent | None = None
     lease_lost = False
     stop_cli = False
@@ -764,6 +807,9 @@ async def _stream(run_id: int, adapter: AgentCLI, spec: AgentRunSpec,
                     cfg.refresh_proof.record(gate.last_refresh, adapter.last_refresh())
                 await gate.close()
                 gate = None
+            if not answer_noted and proves_quota(item):
+                answer_noted = True
+                await note_answer(run_id, spec.account_id, spec.capability, began, _backoff(cfg), lease)
             if isinstance(item, ev.RunCompleted | ev.RunFailed | ev.RunCancelled):
                 terminal = item
                 break

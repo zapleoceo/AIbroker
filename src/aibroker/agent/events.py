@@ -169,12 +169,23 @@ class RunWaitingQuota(_Event):
     reset_reported: bool = False
     reason: str = ""      # the CLI's limit wording (<=300 chars), kept for a deadline expiry
     # A reset time read from the wording but not confirmed (no zone, past time rolled forward,
-    # stale date): visible only, the wait used the backoff.
+    # stale date): never a pause by itself, the wait used the backoff.
     reset_estimate: str | None = None
+    # This run's CLI was refused for the whole account (agent/quota_wait.py); False for a run that
+    # only waits for another run's check.
+    account_refused: bool = False
     # The pool (account + agent lane) that hit the limit, fixed when the event is written: a run
     # whose row later moves to another pool (failover) never carries this pause along.
     pool_account_id: str | None = None
     pool_capability: str | None = None
+
+
+class RunQuotaRecovered(_Event):
+    """Non-terminal: the model answered this run after the account had been out of quota, so the
+    runs waiting for that account may start (agent/quota_wait.py)."""
+    type: Literal["run.quota_recovered"] = "run.quota_recovered"
+    pool_account_id: str
+    pool_capability: str
 
 
 class RunFailover(_Event):
@@ -216,6 +227,7 @@ class RunFailed(_Event):
     message: str = ""
     reset_at: str | None = None   # ISO UTC when a quota limit resets, if the CLI said
     reset_estimate: str | None = None    # read but unconfirmed reset (see RunWaitingQuota)
+    account_refused: bool = False        # see RunWaitingQuota
     pool_account_id: str | None = None   # the pool the failure belongs to (any error class)
     pool_capability: str | None = None
 
@@ -231,7 +243,7 @@ class RunTimedOut(_Event):
 
 AnyEvent = (RunStarted | WorkspaceReady | WorkspacePublishing | WorkspacePublished | SessionAssigned | ModelRerouted | ModelObserved | MessageDelta | ToolCall | ToolResult
             | FileChanged | Usage | RunCompleted | RunFailed | RunCancelled | RunTimedOut | RunWaitingQuota
-            | BillingAttested | RunFailover | CheckFinished)
+            | BillingAttested | RunFailover | RunQuotaRecovered | CheckFinished)
 AgentEvent = Annotated[AnyEvent, Field(discriminator="type")]
 _ADAPTER: TypeAdapter[AgentEvent] = TypeAdapter(AgentEvent)
 

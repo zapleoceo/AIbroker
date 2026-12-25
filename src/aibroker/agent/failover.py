@@ -83,7 +83,7 @@ SCAN_LIMIT = 200
 # Events an attempt may have left and still count as "did no work".
 LIFECYCLE_EVENTS = frozenset({"run.started", "billing.attested", "session.assigned",
                               "run.waiting_quota", "model.observed", "model.rerouted", "usage",
-                              "run.failover"})
+                              "run.failover", "run.quota_recovered"})
 Reason = Literal["quota_wait", "primary_paused"]
 _CAPABILITY_PROVIDER = {cap: provider for provider, cap in PROVIDERS.items()}
 

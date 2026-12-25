@@ -31,6 +31,7 @@ from aibroker.agent.executor_profile import (
 from aibroker.agent.git_client import confirm_push
 from aibroker.agent.lock import expired_owner_leases, owner_key
 from aibroker.agent.login_gate import login_pending
+from aibroker.agent.quota_wait import BACKUP_DELAY
 from aibroker.agent.real_cli import register_real_adapters
 from aibroker.agent.run_workspace import confirm_lost_publish, workspace_in_use
 from aibroker.agent.runs import RunConflict, append_event
@@ -286,18 +287,24 @@ async def _drain(runs: dict[asyncio.Task[None], int], drain_s: float | None) -> 
 
 
 async def expire_overdue_waiting() -> int:
-    """A run waiting for quota past its overall deadline ends `run.failed` (quota_exhausted) with
-    the limit wording the CLI gave (kept on its last `run.waiting_quota` event)."""
+    """A run waiting for quota past its overall deadline, or with no quota check left before it,
+    ends `run.failed` (quota_exhausted) with the limit wording the CLI gave (kept on its last
+    `run.waiting_quota` event)."""
     now = _now()
     async with get_session() as s:
         rows = (await s.execute(
-            select(DeepJobRow.id, DeepJobRow.created_at, DeepJobRow.request["deadline_s"])
+            select(DeepJobRow.id, DeepJobRow.created_at, DeepJobRow.request["deadline_s"],
+                   DeepJobRow.run_after)
             .join(AgentRunRow, AgentRunRow.run_id == DeepJobRow.id).where(
                 DeepJobRow.status == "pending", AgentRunRow.quota_waits > 0,
                 AgentRunRow.outcome.is_(None))
         )).all()
-        overdue = [run_id for run_id, created_at, deadline in rows if now >= created_at
-                   + timedelta(seconds=float(21600 if deadline is None else deadline))]
+        overdue = []
+        for run_id, created_at, deadline, run_after in rows:
+            ends = created_at + timedelta(seconds=float(21600 if deadline is None else deadline))
+            # a postponed run wakes BACKUP_DELAY after the account's next check
+            if now >= ends or (run_after is not None and run_after - BACKUP_DELAY >= ends):
+                overdue.append(run_id)
     done = 0
     for run_id in overdue:
         with contextlib.suppress(RunConflict):
@@ -307,16 +314,18 @@ async def expire_overdue_waiting() -> int:
                         AgentRunEventRow.run_id == run_id,
                         AgentRunEventRow.type == "run.waiting_quota")
                     .order_by(AgentRunEventRow.seq.desc()).limit(1))).scalar() or {}
+            expected = (f"; the reset is expected at {reason['reset_estimate']}"
+                        if reason.get("reset_estimate") else "")
             await append_event(run_id, ev.RunFailed(
                 error_class="quota_exhausted",
                 message=f"{reason.get('reason') or 'usage limit reached'} "
-                        "(quota wait is past the job deadline)",
+                        f"(quota wait is past the job deadline{expected})",
                 # the stored reset keeps the account paused for new-run selection (accounts.py)
                 reset_at=reason.get("not_before") if reason.get("reset_reported") else None,
                 reset_estimate=reason.get("reset_estimate"),
                 # the pool of the wait, not whatever the run row says now
                 pool_account_id=reason.get("pool_account_id"),
-                pool_capability=reason.get("pool_capability")))
+                pool_capability=reason.get("pool_capability")), only_if_pending=True)
             done += 1
     return done
 

@@ -31,6 +31,14 @@ _WINDOW = re.compile(r"\bhit your (weekly|session|5-hour) limit\b(?!\s+for\b)|"
 _ONE_MODEL = re.compile(r"\b(opus|sonnet|haiku|fable)\b", re.I)
 
 
+_FOR_ONE = re.compile(r"\blimit\s+(?:reached\s+)?for\b", re.I)
+
+
+def one_model_limit(wording: str) -> bool:
+    """The limit covers one model ("usage limit for X"), not the whole account."""
+    return bool(_ONE_MODEL.search(wording) or _FOR_ONE.search(wording))
+
+
 def limit_window(wording: str) -> Window | None:
     """The account window a CLI limit message names, or None when it names none."""
     found = _WINDOW.search(wording)
