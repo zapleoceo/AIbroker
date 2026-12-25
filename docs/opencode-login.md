@@ -60,7 +60,7 @@ Errors: `409` with a fixed code (`busy`, `policy`, `disk`, `not_ready`, `unknown
 - Network `opencode_egress`: a bridge with internet access only. No other service is on it.
 - No environment variables, secrets, database or Docker socket. The CLI gets its own environment, built from nothing: a fixed PATH and locale, home and XDG paths in scratch, autoupdate and model fetching off.
 - Read-only root filesystem. Scratch is a 128 MB tmpfs. All capabilities dropped, `no-new-privileges`.
-- Limits: 1 CPU, 768 MB memory (tmpfs included), 128 processes, 64 MB maximum file size, no core dumps.
+- Limits: 1 CPU, 512 MB memory (tmpfs included; in CI 14 MB idle and 317 MB at the peak), 128 processes, 64 MB maximum file size, no core dumps.
 - The login home may be at most 256 MB. The box checks this before each CLI start (`disk` otherwise).
 - Idle, the container is only the small Python server. The CLI runs only while a question is answered.
 
@@ -98,7 +98,7 @@ The budget also stops every other paid call of the workspace. The CLI does not s
 
 `OPENCODE_VERSION` and `OPENCODE_SHA256` are build arguments in `infra/opencode-worker/Dockerfile`. Change both together, using the release's SHA256SUMS. The build stops on a checksum mismatch.
 
-The workflow `.github/workflows/opencode-image.yml` builds the image, runs `infra/opencode-worker/check_image.py` (status, a sign-in link, then cancel; nobody signs in) and prints image size and idle memory. It runs on pull requests that touch these files. It is not a deploy gate.
+The workflow `.github/workflows/opencode-image.yml` builds the image, runs `infra/opencode-worker/check_image.py` (status, a sign-in link, then cancel; nobody signs in) checks that the CLI loaded every policy statement, and prints image size and memory. The image is about 410 MB unpacked: the CLI is 271 MB, the Python base is shared with the other images. It runs on pull requests that touch these files. It is not a deploy gate.
 
 ## Turning it on
 

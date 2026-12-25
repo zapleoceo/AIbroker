@@ -28,8 +28,8 @@ services:
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]
     cpus: 1
-    mem_limit: 768m
-    memswap_limit: 768m
+    mem_limit: 512m              # in CI: 14 MiB idle, 317 MiB at the peak with the CLI
+    memswap_limit: 512m
     pids_limit: 128
     stop_grace_period: 5s
     restart: unless-stopped

@@ -48,6 +48,7 @@ async def cli():
     assert [p for part in loaded for p in part.get("info", {}).get("policies", [])] == ob.POLICY["policies"]
     assert "Integration not found" in run_cli("--standalone", "auth", "login", "anthropic", "--method", "key")
 
+
 assert ob.policy_in_place(ob.POLICY_FILE)
 assert ask("GET", "/v1/status")["reason"] == "signed_out"
 asyncio.run(cli())
