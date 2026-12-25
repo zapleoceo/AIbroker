@@ -229,7 +229,7 @@ async def push_run_branch(store: Path, repo: ExecutorRepo, credentials_dir: str,
             raise ExecutorPublishUnconfirmed(made) from exc
         if found != made.head_sha:
             if expected and found != expected:
-                raise ExecutorBaseMoved(made.branch, found, expected) from None
+                raise ExecutorBaseMoved.at(made.branch, found, expected) from None
             raise
     stored = run_branch(repo.project_key, run_id)
     try:                            # the remote has it now, so the store need not keep it

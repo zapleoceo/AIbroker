@@ -49,9 +49,10 @@ class ExecutorRepoError(Exception):
 class ExecutorBaseMoved(ExecutorRepoError):
     """The branch to continue is gone or not at the commit the caller named."""
 
-    def __init__(self, branch: str, found: str | None, expected: str) -> None:
+    @classmethod
+    def at(cls, branch: str, found: str | None, expected: str) -> ExecutorBaseMoved:
         where = f"is at {found}" if found else "is not on the remote"
-        super().__init__(f"{branch} {where}, base_sha is {expected}")
+        return cls(f"{branch} {where}, base_sha is {expected}")
 
 
 class ExecutorRepoTimeout(ExecutorRepoError):
@@ -453,7 +454,7 @@ async def _fetch_continued(store: Path, repo: ExecutorRepo, credentials_dir: str
     """Bring the named commit into the store, only while the remote branch is exactly there."""
     found = await remote_head(repo, base.branch, credentials_dir, store.parent, timeout_s)
     if found != base.sha:
-        raise ExecutorBaseMoved(base.branch, found, base.sha)
+        raise ExecutorBaseMoved.at(base.branch, found, base.sha)
     await _git(["fetch", "--no-tags", "--", repo.url, f"refs/heads/{base.branch}"], store,
                _git_env(ssh_env(credentials_dir, repo)), timeout_s, store=store)
 
