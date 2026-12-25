@@ -6,6 +6,9 @@ Added 2026-11-11. Covers the three subscription worker slots in `ACCOUNT_CHOICES
 (e.g. `claude-2`: `billing_mode_refused: CLI did not positively report subscription mode`)
 and the only fix was SSH plus an interactive `/login` inside the container.
 
+OpenCode Go is not one of these slots: it has its own sign-in in a separate container. See
+[opencode-login.md](opencode-login.md).
+
 ## What the owner sees
 
 - **Dashboard → Subscriptions** (`/dashboard/subscriptions`): one card per slot with its

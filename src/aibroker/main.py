@@ -14,6 +14,7 @@ from starlette.types import ASGIApp, Receive, Scope, Send
 
 from aibroker import __version__
 from aibroker.agent.constants import AgentProjectNotAllowed
+from aibroker.agent.opencode_login import opencode_login_loop
 from aibroker.agent.policy import AgentPolicyViolation
 from aibroker.agent.project_access import access_refresh_loop, refresh_access
 from aibroker.agent.worker import agent_worker_loop
@@ -90,6 +91,8 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:  # pragma: no cover
     access = asyncio.create_task(access_refresh_loop(stop))
     agent_worker = (asyncio.create_task(agent_worker_loop(stop))
                     if get_settings().AGENT_WORKER_ENABLED else None)
+    opencode = (asyncio.create_task(opencode_login_loop(stop))
+                if get_settings().AGENT_OPENCODE_ENABLED else None)
     log.info("aibroker started", host=get_settings().PUBLIC_HOST)
     try:
         yield
@@ -109,6 +112,8 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:  # pragma: no cover
                 await asyncio.wait_for(agent_worker, timeout=30)
             except (TimeoutError, asyncio.CancelledError):
                 agent_worker.cancel()
+        if opencode is not None:
+            opencode.cancel()
         access.cancel()
         models.cancel()
         await job_wait.stop()

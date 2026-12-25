@@ -1,0 +1,47 @@
+# OpenCode Go sign-in (docs/opencode-login.md). Used on top of docker-compose.yml through COMPOSE_FILE.
+# Off until AGENT_OPENCODE_ENABLED=true. NEEDS OWNER OK before the first start.
+services:
+  api:
+    environment:
+      AGENT_OPENCODE_ENABLED: ${AGENT_OPENCODE_ENABLED:-false}
+    volumes:
+      - agent_opencode_rpc:/run/aibroker-agent-opencode:ro
+
+  # Has its own profile: the deploy script does not build, start or update it.
+  # No environment, secret, database, docker.sock or host path. The CLI runs only on demand.
+  agent-opencode:
+    profiles: ["opencode"]
+    build:
+      context: .
+      dockerfile: infra/opencode-worker/Dockerfile
+    image: aibroker-agent-opencode
+    container_name: aibroker-agent-opencode
+    networks: [opencode_egress]
+    volumes:
+      - agent_opencode_auth:/var/lib/opencode
+      - agent_opencode_rpc:/run/aibroker-agent-opencode
+    tmpfs:                       # counted in mem_limit
+      - /scratch:size=128m,uid=10003,gid=10001,mode=0700
+    ulimits: {fsize: 67108864, core: 0}      # opencode_box.py also refuses a login home over 256 MB
+    read_only: true
+    init: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    cpus: 1
+    mem_limit: 768m
+    memswap_limit: 768m
+    pids_limit: 128
+    stop_grace_period: 5s
+    restart: unless-stopped
+    logging: {driver: json-file, options: {max-size: 1m, max-file: 2}}
+
+networks:
+  # Internet only: no other service is on it.
+  opencode_egress:
+    driver: bridge
+
+volumes:
+  agent_opencode_auth:           # the subscription login; mounted here only
+    driver: local
+  agent_opencode_rpc:            # one socket
+    driver: local

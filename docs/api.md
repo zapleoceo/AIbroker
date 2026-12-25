@@ -2196,6 +2196,13 @@ Video generation remains gated on the provider quote and receipt integration.
   [subscription-models.md](subscription-models.md#models-an-account-offers).
   `shares_limits_with` lists the other accounts of the provider that are the same real subscription
   and spend the same limits; null when that is unknown.
+  `can_sign_out` (bool) is true for an OK OpenCode Go account. `notice` and `notice_url` (nullable) carry the
+  billing step the owner must do before signing in (OpenCode Go only, otherwise null). `LoginPanel.user_code`
+  (nullable) is the code the owner confirms on the OpenCode page while a sign-in is awaiting it; it is never
+  pasted back. See [opencode-login.md](opencode-login.md).
+- `console_subscription_logout` serves `POST /management/subscriptions/{provider}/{account_id}/logout` for the
+  OpenCode Go account (`opencode-sub/owner`). It returns 204. It returns 404 for any other account, and 409 while
+  a sign-in runs or the OpenCode container does not answer.
 - `console_subscription_login` serves `GET /management/subscriptions/{provider}/{account_id}/login`
   for polling one account. The `LoginPanel` is null if no sign-in is visible. It provides
   the state, activity flags and, while awaiting owner input, the vendor `auth_url` and

@@ -37,6 +37,7 @@ RUN useradd --create-home --uid 10001 app \
         /run/aibroker-agent-git/worker /run/aibroker-agent-git/api /run/aibroker-agent-checks \
     && chown -R app:app /app /var/lib/aibroker /run/aibroker-agent-rpc /run/aibroker-agent-git \
         /run/aibroker-agent-checks \
+    && install -d -o 10003 -g 10001 -m 0750 /run/aibroker-agent-opencode \
     && chmod 0700 /run/aibroker-agent-rpc/claude /run/aibroker-agent-rpc/codex \
         /run/aibroker-agent-git/worker /run/aibroker-agent-git/api /run/aibroker-agent-checks
 USER app
