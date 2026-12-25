@@ -8,7 +8,7 @@ from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 
 import pytest
-from sqlalchemy import func, insert, select
+from sqlalchemy import func, insert, select, update
 
 from aibroker.agent import accounts, executor, lock, quota_wait, runs, worker
 from aibroker.agent import events as ev
@@ -20,7 +20,7 @@ from aibroker.agent.registry import clear_adapters, register_adapter
 from aibroker.agent.runs import cancel_run, create_run, list_events
 from aibroker.auth import generate_project_key, hash_project_key
 from aibroker.db import get_session
-from aibroker.db.models import AgentRunRow, DeepJobRow, ProjectRow
+from aibroker.db.models import AgentRunRow, AgentSessionLeaseRow, DeepJobRow, ProjectRow
 
 CAP = "agent:claude"      # the lane without a billing setting; the logic does not depend on it
 _PID = itertools.count(9900)
@@ -244,7 +244,10 @@ async def test_a_worker_killed_during_its_check_blocks_nobody_for_long(clock):
     assert await lock.acquire_lease("owner", f"__quota_check__:{CAP}", 1, quota_wait.CHECK_LEASE_S)
     async with account_check("owner", CAP, 2, BACKOFF) as limit:
         assert limit.in_flight
-    clock.now += timedelta(seconds=quota_wait.CHECK_LEASE_S + 1)
+    async with get_session() as s:       # PostgreSQL judges a lease by its own clock, not by `clock`
+        await s.execute(update(AgentSessionLeaseRow).where(
+            AgentSessionLeaseRow.session_id == f"__quota_check__:{CAP}")
+            .values(lease_until=T0 - timedelta(days=30)))
     async with account_check("owner", CAP, 2, BACKOFF) as limit:
         assert limit is None
 
