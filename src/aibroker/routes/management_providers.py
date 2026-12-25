@@ -28,6 +28,7 @@ from aibroker.routes.dashboard_time import UTC_TZ
 from aibroker.routes.management import _require
 from aibroker.routes.management_secret import SecretManagementRoute
 from aibroker.routing.chains import usable_scopes_for_provider
+from aibroker.telemetry.management_actor import management_actor
 
 router = APIRouter(prefix="/management/providers", include_in_schema=False,
                    dependencies=[_require("providers:manage")], route_class=SecretManagementRoute)
@@ -248,7 +249,7 @@ def _token(value: SecretStr) -> str:
 
 
 def _audit(request: Request, action: str, row: ApiKeyRow, **metadata) -> AuditLogRow:
-    return AuditLogRow(actor="vera-console", action=action, target=f"id={row.id}",
+    return AuditLogRow(actor=management_actor("vera-console"), action=action, target=f"id={row.id}",
                        metadata_={"provider": row.provider, **metadata}, ip=client_ip(request))
 
 

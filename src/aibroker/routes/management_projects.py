@@ -20,6 +20,7 @@ from aibroker.routes.dashboard_agent_access import agent_form_values, known_mode
 from aibroker.routes.dashboard_scopes import _PROJECT_SCOPES, _validate_scope_list
 from aibroker.routes.management import _require
 from aibroker.services.project_credentials import new_project, rotate_project_key
+from aibroker.telemetry.management_actor import is_hub, management_actor
 
 router = APIRouter(prefix="/management", include_in_schema=False,
                    dependencies=[_require("projects:manage")])
@@ -72,7 +73,7 @@ class ConsoleProjectDetail(BaseModel):
     owner_email: str | None
     allowed_scopes: list[str]
     is_active: bool
-    project_key_prefix: str
+    project_key_prefix: str | None          # null for the MCP hub: no part of a key goes to an agent
     notes: str
     agent: ConsoleAgentAccess
     daily_cost_cap_usd: float | None
@@ -91,7 +92,7 @@ def _view(row: ProjectRow) -> ConsoleProjectDetail:
     account_only = row.agent_models == [ACCOUNT_ONLY]
     return ConsoleProjectDetail(
         id=row.id, name=row.name, owner_email=row.owner_email, allowed_scopes=row.allowed_scopes,
-        is_active=row.is_active, project_key_prefix=row.project_key_prefix, notes=row.notes,
+        is_active=row.is_active, project_key_prefix=None if is_hub() else row.project_key_prefix, notes=row.notes,
         agent=ConsoleAgentAccess(enabled=row.agent_enabled, account_only=account_only,
                                 models=[] if account_only else row.agent_models,
                                 accounts=[item for item in row.agent_accounts if item != NO_ACCOUNTS]),
@@ -115,7 +116,7 @@ def _scope_list(scopes: list[str]) -> list[str]:
 
 
 def _audit(db, action: str, project_id: int, **metadata: object) -> None:
-    db.add(AuditLogRow(actor="console:owner", action=action, target=f"project:{project_id}",
+    db.add(AuditLogRow(actor=management_actor(), action=action, target=f"project:{project_id}",
                        metadata_=metadata))
 
 
@@ -135,7 +136,8 @@ async def console_project_detail(project_id: _Id) -> ConsoleProjectDetail:
 
 
 @router.post("/projects", status_code=201)
-async def console_project_create(body: ConsoleProjectCreate) -> ConsoleProjectReceipt:
+async def console_project_create(body: ConsoleProjectCreate) -> ConsoleProjectReceipt | ConsoleProjectDetail:
+    """The hub gets the project without its key; the owner issues one in the console (rotate)."""
     data = body.model_dump()
     data["allowed_scopes"] = _scope_list(body.allowed_scopes)
     data["owner_email"] = body.owner_email or None
@@ -149,6 +151,8 @@ async def console_project_create(body: ConsoleProjectCreate) -> ConsoleProjectRe
             await db.flush()
     except IntegrityError as exc:
         raise HTTPException(409, "Could not create project with that name") from exc
+    if is_hub():
+        return detail
     return ConsoleProjectReceipt(**detail.model_dump(), project_key=plain)
 
 
@@ -207,6 +211,8 @@ async def console_project_agent(project_id: _Id, body: ConsoleAgentAccess) -> Co
 
 @router.post("/projects/{project_id}/rotate-token")
 async def console_project_rotate(project_id: _Id) -> ConsoleProjectReceipt:
+    if is_hub():        # the new key could not be shown, and the old one would stop working
+        raise HTTPException(403, "Only the owner console can issue a project key")
     async with get_session() as db:
         row = await _project(db, project_id, lock=True)
         plain = rotate_project_key(row)

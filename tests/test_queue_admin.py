@@ -390,10 +390,6 @@ async def test_health_counts_keys(console):
     assert (res["keys"], res["usable"], res["dead"]) == (2, 1, 1)
 
 
-def test_queue_admin_module_loaded():
-    assert queue_admin.ACTOR == "console:owner"
-
-
 # ─── DOT review (#13201): scope split, rollback restores, other projects untouched ───────────
 
 

@@ -36,6 +36,7 @@ src/aibroker/
     deep_jobs.py       submit/poll + payload-hash dedup + Idempotency-Key replay
     job_control.py     cancel one job / bulk cancel by trace_id or labels
     job_list.py        read-only list of a project's jobs by one label (keyset + watermark)
+    job_media.py       signed one-hour links to a finished clip or image — `media_url`, `link_valid`, `load_media`, `JobMedia`
     job_meta.py        trace_id / labels / Idempotency-Key validation
     response_cache.py  exact-match LRU+TTL for translate/prefilter
   providers/
@@ -62,10 +63,12 @@ src/aibroker/
     voice_reply.py     POST /v1/voice/reply (one spoken reply text, sync) — voice_reply_endpoint, VoiceReplyRequest, VoiceTurn, VoiceReplyResponse
     live.py            /v1/live (WebSocket) — live_endpoint
     jobs_control.py    GET /v1/jobs?label.k=v + /v1/jobs/{id}/cancel + /v1/jobs/cancel
+    management_jobs.py project job runs under /management/projects/{id}/jobs (console and hub keys), GET /media/jobs/{id} — `console_job_run`, `console_video_run`, `console_image_run`, `console_job_result`, `console_job_cancel`, `job_media`
     admin.py           /admin/* (X-Admin-Key)
     dashboard*.py      /login + /dashboard + /dashboard/* (templates and static files in web/)
   telemetry/
     audit.py           append-only audit_log writer
+    management_actor.py  who a management request is: `set_console`, `set_hub`, `is_hub`, `management_actor` (`hub:<agent>` or the console's own name)
     notifier.py        Telegram alert + throttle
   scripts/
     bootstrap.py       create admin-ops project
