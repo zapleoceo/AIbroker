@@ -219,10 +219,11 @@ async def test_unconfirmed_reset_is_an_estimate_with_the_short_backoff(cfg):
     assert (job.run_after - _now()).total_seconds() <= 60          # backoff, not 5 days
     last = (await list_events(rid))[-1].payload
     assert last["reset_reported"] is False and last["reset_estimate"] == est
-    nxt = await _run(deadline_s=3600)                 # an estimate never pauses the pool
+    nxt = await _run(deadline_s=3600)      # waits for the account's next check, not for the estimate
     fake = FakeAgentCLI([ev.RunCompleted(final_text="ok")])
     register_adapter("agent:claude", lambda: fake)
-    assert await execute_run(nxt, cfg) == "completed"
+    assert await execute_run(nxt, cfg) == "waiting_quota" and fake.started is None
+    assert ((await _row(nxt))[1].run_after - _now()).total_seconds() <= 120
 
 
 async def test_backoff_doubles_and_is_capped(cfg, monkeypatch):

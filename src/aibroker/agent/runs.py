@@ -613,7 +613,7 @@ async def requeue_run(run_id: int, delay_s: float) -> int:
 
 async def park_for_quota(run_id: int, not_before: datetime, reset_reported: bool = False,
                          lease: Lease | None = None, reason: str = "",
-                         reset_estimate: str | None = None) -> int:
+                         reset_estimate: str | None = None, account_refused: bool = False) -> int:
     """The CLI hit its usage limit: record `run.waiting_quota`, put the run back to pending
     until `not_before`, and resume THIS run's own session on the retry. Same account, same
     billing route -> number of quota waits so far. Fenced like append_event."""
@@ -630,7 +630,8 @@ async def park_for_quota(run_id: int, not_before: datetime, reset_reported: bool
         s.add(AgentRunEventRow(
             run_id=run_id, seq=run.last_seq, ts=now, type="run.waiting_quota",
             payload=_waiting_payload(not_before, run.quota_waits, reset_reported, reason,
-                                     reset_estimate, run.account_id, run.capability)))
+                                     reset_estimate, run.account_id, run.capability,
+                                     account_refused)))
         if run.session_id:
             run.resume_session_id = run.session_id
         job.status = "pending"
@@ -645,12 +646,14 @@ async def park_for_quota(run_id: int, not_before: datetime, reset_reported: bool
 def _waiting_payload(not_before: datetime, attempt: int, reset_reported: bool,
                      reason: str = "", reset_estimate: str | None = None,
                      account_id: str | None = None,
-                     capability: str | None = None) -> dict[str, Any]:
+                     capability: str | None = None,
+                     account_refused: bool = False) -> dict[str, Any]:
     return RunWaitingQuota(not_before=not_before.replace(tzinfo=UTC).isoformat(),
                            attempt=attempt, reset_reported=reset_reported,
                            reason=reason[:300], reset_estimate=reset_estimate,
                            pool_account_id=account_id,
-                           pool_capability=capability).model_dump(mode="json")
+                           pool_capability=capability,
+                           account_refused=account_refused).model_dump(mode="json")
 
 
 async def stored_workspace_ready(run_id: int) -> WorkspaceReady | None:

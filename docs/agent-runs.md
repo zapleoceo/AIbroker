@@ -326,11 +326,13 @@ reported - never dollars. Text is clipped to `MAX_TEXT_CHARS` on store.
 | `file.changed` | `FileChanged` | path, action (created/modified/deleted) |
 | `usage` | `Usage` | input_tokens, output_tokens, total_tokens, cache_read_tokens, reasoning_tokens, turns, source, cache_write_tokens, cache_in_input, model, account_id |
 | `run.completed` | `RunCompleted` | final_text, files (`FileRef`) |
-| `run.failed` | `RunFailed` | error_class, message |
+| `run.failed` | `RunFailed` | error_class, message, account_refused (`true` when this run's CLI was refused for the whole account; see [Quota exhaustion = wait](#quota-exhaustion--wait)) |
 | `run.cancelled` | `RunCancelled` | - |
 | `run.timed_out` | `RunTimedOut` | limit (wall/idle) |
 | `billing.attested` | `BillingAttested` | auth_method, api_provider, paid_continuation_verified_off, fallback (`none`), project_daily_cap_usd |
 | `run.failover` | `RunFailover` | from_capability, from_account_id, from_model, to_capability, to_account_id, to_model, reason, paused_until (non-terminal; see [Quota failover](#quota-failover)) |
+| `run.waiting_quota` | `RunWaitingQuota` | not_before, attempt, reset_reported, reason, reset_estimate, pool_account_id, pool_capability, account_refused (non-terminal; see [Quota exhaustion = wait](#quota-exhaustion--wait)) |
+| `run.quota_recovered` | `RunQuotaRecovered` | pool_account_id, pool_capability (non-terminal: the first model answer after a refused account's limit; the waiting runs of that account are woken) |
 
 `cache_write_tokens` is the prompt-cache write count (Claude `usage.cache_creation_input_tokens`;
 `null` for Codex, which does not report it). `cache_in_input` is `true` when `input_tokens`
@@ -558,11 +560,12 @@ wording: `hit your (weekly|session|5-hour|daily|opus|fable|sonnet) limit`, `week
 reached`, plus the older usage/quota/rate-limit words; `context limit`, "session limit of 10 MB" etc.
 stay `cli_error`; only the first 2000 chars are scanned; quota wording is checked first), `_wait_for_quota` does not fail the run: `park_for_quota` stores the non-terminal
 `run.waiting_quota` event (`RunWaitingQuota`: `not_before`, `attempt`, `reset_reported`, `reason` =
-the CLI's wording, max 300 chars, `reset_estimate`, `pool_account_id`, `pool_capability`), puts
+the CLI's wording, max 300 chars, `reset_estimate`, `pool_account_id`, `pool_capability`,
+`account_refused`), puts
 the job back to `pending` with `run_after = not_before`, and the API shows status
 `waiting_quota` with `not_before` and `quota_waits`. `not_before` is the confirmed reset time
 (+5 s) or, without one, exponential backoff 60 s x 2^n capped at 30 min
-(`quota_backoff_cap_s`).
+(`quota_backoff_cap_s`). For a refused account (see below) it is the account's next check.
 
 Reset parsing (`parsers.parse_reset(message, now, local_tz) -> (iso, confirmed)`): `parse_reset_at` returns
 only a CONFIRMED reset, `parse_reset_estimate` the read but unconfirmed one. Confirmed: `|<epoch>`; an ISO-8601
@@ -576,12 +579,28 @@ still ahead, else tomorrow; `Mon 12:00am` is the next such weekday; a past date 
 
 Estimate (read, not confirmed): no zone (Codex "try again at Dec 23rd, 2026 10:40 AM" while `AGENT_CLI_TZ` is
 empty; "resets Mon 12:00am" without zone), a time-only phrase (Codex "try again at 10:40 AM"; Claude "resets 8pm
-(UTC)" when already past), ISO without offset, or a rolled-forward far date. An estimate NEVER pauses: the run uses
-the normal exponential backoff and the estimate stays visible as `reset_estimate` on `run.waiting_quota` and
-`run.failed`. Prod check 2026-12-18 (read-only): all 1,948 stored quota events (1,144 `run.waiting_quota`, 804
+(UTC)" when already past), ISO without offset, or a rolled-forward far date. An estimate is never a pause by itself (its zone is unknown): the run uses
+the normal exponential backoff, or the shared per-account check below when the whole account was refused.
+The estimate stays visible as `reset_estimate` on `run.waiting_quota` and `run.failed`. Prod check 2026-12-18 (read-only): all 1,948 stored quota events (1,144 `run.waiting_quota`, 804
 `run.failed`, all `agent:codex`) carry the form "try again at Mon DDth, YYYY HH:MM AM" with no zone, so with
 `AGENT_CLI_TZ` empty they are all estimates; no Claude quota wording is stored. An unknown zone or invalid date
 gives no reset time, so the exponential backoff applies.
+
+**Refused account: one check at a time.** When the CLI refuses the whole account with an estimated reset
+(no confirmed reset, `reset_estimate` set, and not a limit of one model: `quota_recovery.one_model_limit`),
+the event carries `account_refused: true` and the retry is shared by all runs of that account and agent
+lane (`agent/quota_wait.py`). Only one run checks at a time: it holds the lease
+`__quota_check__:<capability>` in `agent_session_leases` (180 s, no heartbeat). Check intervals start at
+60 s and double, capped at 30 min, and a check is never later than the announced reset + 5 s. The other
+runs wait without starting a CLI: they are woken 60 s after the next check (a backup, in case the checking
+run is gone), or look again after 20 s while a check is in flight. The first model answer of a run that
+began after the last refusal writes `run.quota_recovered` (`RunQuotaRecovered`: `pool_account_id`,
+`pool_capability`) and wakes all waiting runs. A waiting job whose deadline comes before the next check
+ends at once (`quota_exhausted`, the message says "the reset is expected at <estimate>"); the worker sweep
+(`expire_overdue_waiting`) does the same. A subscription-first job fails at once, without starting a CLI,
+while the account is limited and no check is due. The state lives in the run events: no migration, no
+setting, it survives restarts and is shared by all workers. Confirmed resets, limits of one model and
+limits without any reset time are unchanged: each run keeps its own backoff.
 
 Pool binding: quota events carry `pool_account_id` and `pool_capability`, frozen when the event is written
 (`park_for_quota` stamps them from the run row; `append_event` stamps `run.failed` quota_exhausted; the worker's
@@ -606,7 +625,7 @@ error reply to `turn/start`; or, when the App Server closes before `turn/complet
 notification, else its stderr tail. Other turn failures stay `client_tool_protocol`. The frame shapes come
 from the public app-server protocol and are UNVERIFIED against a real run. Limitation (as for `codex exec`): when no reset
 confirmed time is parsed (`parse_reset_at`; an estimate only shows as `reset_estimate`), the wait
-uses the backoff, and a subscription-first job fails at once without a time pause on the account
+uses the shared check (when the whole account is refused, see above) or the run's own backoff, and a subscription-first job fails at once without a time pause on the account
 (`accounts._reset_of` returns no pause).
 
 ## Quota failover
@@ -625,7 +644,7 @@ quota takes the job. Implemented in `aibroker.agent.failover`.
 - a run that already moved 2 times (`MAX_HOPS`);
 - a run where an earlier attempt did work: any event other than lifecycle events (`run.started`,
   `billing.attested`, `session.assigned`, `run.waiting_quota`, `model.observed`, `model.rerouted`,
-  `usage`, `run.failover`), a client tool call, or a text/file change.
+  `usage`, `run.failover`, `run.quota_recovered`), a client tool call, or a text/file change.
 
 A moved run can move once more: `run.failover` is a lifecycle event, so a run that moved once still
 qualifies, up to `MAX_HOPS` = 2 hops.
@@ -877,7 +896,7 @@ email, no token): `ClaudeCLI` reads only `authMethod` / `apiProvider` from the p
   unfinished runs (`unfinished_runs`: pending, queued or running; ties keep the listed order, 2026-10-17).
   A pause is the latest
   `run.waiting_quota` / `run.failed quota_exhausted` signal whose stored reset time is still in the future
-  (every such signal counts; lookback 8 days, so a weekly limit that resets days ahead still pauses the
+  (every such signal counts, except an unconfirmed `run.waiting_quota` (`reset_reported` false) that is older than the account's latest `run.quota_recovered`; `quota_resets` ignores it; lookback 8 days, so a weekly limit that resets days ahead still pauses the
   account; a deadline-expired wait keeps its reset in `reset_at`). If every
   candidate is paused, the one whose reset comes first is picked, and the job waits honestly there.
   `quota_resets` counts a signal stamped with its pool (`pool_account_id`/`pool_capability`) for exactly that
@@ -1643,7 +1662,8 @@ base in the run note). `agent/run_workspace.py`: `RunWorkspace`,
 `ExecutorAccount`, `QuotaWindow`, `executor_account`, `executor_account_id`, `public_plan`,
 `spent_windows`, `measured_windows`, `newest_windows`, `QuotaUnknown`. `agent/subscription_identity.py`: `read_subject`, `account_fingerprint`. `agent/quota_reading.py`:
 `QuotaReading`, `QUOTA_REFRESH`, `QUOTA_STALE_AFTER`, `stored_reading`, `current_reading`, `refresh_quota`.
-`agent/quota_recovery.py`: `limit_window`, `Readings`, `current_readings`, `RECOVERED_BELOW_PERCENT`, `CLOCK_SLACK`.
+`agent/quota_recovery.py`: `limit_window`, `one_model_limit`, `Readings`, `current_readings`, `RECOVERED_BELOW_PERCENT`, `CLOCK_SLACK`.
+`agent/quota_wait.py`: `account_check`, `pool_limit`, `note_answer`, `proves_quota`, `refuses_account`, `BACKUP_DELAY`, `IN_FLIGHT_DELAY`, `CHECK_LEASE_S` (one check per refused account and lane; see [Quota exhaustion = wait](#quota-exhaustion--wait)).
 `Readings.exhausted_until` and `accounts.exhausted_until` (2026-12-24) only report the reset of a pool that is out of quota (`queue_quota`); pauses are unchanged, see [api.md](api.md).
 `agent/quota_probe.py`: `QUOTA_TIMEOUT_S`, `probe_quota`, `parse_codex_limits`, `parse_claude_usage`.
 `agent/accounts.py`: `ConfirmedLimit`, `confirmed_limits` (read by `reported_pause` too),

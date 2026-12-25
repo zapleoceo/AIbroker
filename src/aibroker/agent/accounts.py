@@ -95,12 +95,15 @@ async def quota_resets(accounts: list[str], capability: str,
     A signal stamped with its pool (pool_account_id, pool_capability) counts for exactly that
     pool, whatever the run row says now (a run that failed over keeps its old pool's pause
     there); an unstamped (older) one is judged by the run row. A usage limit that a later quota
-    measurement disproves (quota_recovery) pauses nothing. Every run.failed is stamped
+    measurement disproves (quota_recovery), or a wait without a confirmed reset that an answered
+    run ended (`run.quota_recovered`), pauses nothing. Every run.failed is stamped
     (runs.append_event), account-down failures included."""
     now = now or _now()
     stamped_account = AgentRunEventRow.payload["pool_account_id"].as_string()
     stamped_capability = AgentRunEventRow.payload["pool_capability"].as_string()
     paused: dict[str, datetime] = {}
+    guesses: list[tuple[str, datetime, datetime]] = []      # (account, seen at, ends at)
+    recovered: dict[str, datetime] = {}
     async with get_session() as s:
         # A busy pool can have thousands of signals. Never pass all those JSONB
         # payloads through asyncpg's JSON decoder on a worker's event loop.
@@ -114,20 +117,26 @@ async def quota_resets(accounts: list[str], capability: str,
         query = (
             select(stamped_account, AgentRunRow.account_id, AgentRunEventRow.type,
                    AgentRunEventRow.ts, field("not_before"), field("reset_at"),
-                   field("error_class"), field("message"), field("reason"))
+                   field("error_class"), field("message"), field("reason"),
+                   AgentRunEventRow.payload["reset_reported"].as_boolean())
             .join(AgentRunEventRow, AgentRunEventRow.run_id == AgentRunRow.run_id)
             .where(or_(and_(stamped_account.in_(accounts), stamped_capability == capability),
                        and_(stamped_account.is_(None), AgentRunRow.account_id.in_(accounts),
                             AgentRunRow.capability == capability)),
                    AgentRunEventRow.ts >= now - QUOTA_LOOKBACK,
-                   AgentRunEventRow.type.in_(("run.waiting_quota", "run.failed")))
+                   AgentRunEventRow.type.in_(("run.waiting_quota", "run.failed",
+                                              "run.quota_recovered")))
             .execution_options(yield_per=256)
         )
         readings = await current_readings(s, accounts, capability, now)
         result = await s.stream(query)
         async for batch in result.partitions(256):
-            for stamped, row_account, event_type, ts, before, at, failure, message, reason in batch:
+            for (stamped, row_account, event_type, ts, before, at, failure, message, reason,
+                 confirmed) in batch:
                 account = stamped or row_account
+                if event_type == "run.quota_recovered":
+                    recovered[account] = max(ts, recovered.get(account, ts))
+                    continue
                 reset = _reset_of(event_type, {"not_before": before, "reset_at": at,
                                                "error_class": failure, "message": message}, ts)
                 limit = event_type == "run.waiting_quota" or failure == "quota_exhausted"
@@ -136,9 +145,16 @@ async def quota_resets(accounts: list[str], capability: str,
                 if (down is not None and reset is not None and reset > now
                         and event_type == "run.failed" and failure != "quota_exhausted"):
                     down.add(account)
-                if reset is not None and reset > now and (account not in paused or reset > paused[account]):
-                    paused[account] = reset
+                if reset is None or reset <= now:
+                    continue
+                if event_type == "run.waiting_quota" and not confirmed:
+                    guesses.append((account, ts, reset))
+                else:
+                    paused[account] = max(reset, paused.get(account, reset))
             await asyncio.sleep(0)
+    for account, seen, reset in guesses:
+        if account not in recovered or seen > recovered[account]:
+            paused[account] = max(reset, paused.get(account, reset))
     return paused
 
 
