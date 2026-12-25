@@ -1554,6 +1554,13 @@ worker's git, reach the key, or change the next run's files.
 - Cancel: checked right before the push, then nothing is pushed. A cancel during the push does not interrupt
   it: the result is recorded and the run ends `cancelled`.
 
+**Continued branch deleted or rolled back.**
+- Deleted (for example after a merge): before the start the run ends with `run.failed`; during the run the push is refused. In both cases `error_class` is `workspace_base_moved` and the message reads `<branch> is not on the remote, base_sha is <sha>`. The branch is not created again.
+- Rolled back to an older commit, or moved forward: same class, message `<branch> is at <found sha>, base_sha is <sha>`. The branch stays where it was put.
+- When the push is refused, the run outcome stays `completed`, `branch` and `head_sha` of `workspace.published` are null, and the commit is kept in the store under `office/<project_key>/run-<run_id>`; an operator can push it by hand.
+- What the caller does: submit a new run with a new `idempotency_key`, either with `base_branch` and the branch's new head as `base_sha`, or without both fields to start from the default branch.
+- Through agent-git the text travels as error kind `base_moved`, and `git_client` turns it back into `ExecutorBaseMoved`; the text is built by `ExecutorBaseMoved.at`.
+
 **Credentials.** `AGENT_EXECUTOR_REPOS` is JSON:
 `{"<key>": {"url": "git@github.com:owner/repo.git", "credential": "<name>", "branch": "master", "project_ids": [<broker project id>, ...]}}`.
 `branch` defaults to `master`. `project_ids` is required and may be empty: the broker projects that may submit this key. `[]` means nobody (every submit gets 403). Revoke a binding by removing its project id or emptying the list. No HTTPS and no PAT: `url` is an SSH remote of github.com in that
