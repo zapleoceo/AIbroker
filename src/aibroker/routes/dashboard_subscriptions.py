@@ -2,7 +2,8 @@
 
 The page only reads what each worker reported (agent_login_status) and drives a re-login
 session (agent_login_sessions) that the account's own worker carries out. The api never
-touches a CLI or a credential. docs/subscription-logins.md.
+touches a CLI or a credential. OpenCode Go works through its container's socket instead
+(docs/opencode-login.md). docs/subscription-logins.md.
 """
 from __future__ import annotations
 
@@ -14,8 +15,9 @@ from fastapi import APIRouter, Depends, Form, Request
 from fastapi.responses import RedirectResponse, Response
 
 from aibroker.agent import login_sessions as ls
-from aibroker.agent.account_choices import ACCOUNT_CHOICES
+from aibroker.agent.account_choices import OPENCODE, login_choices
 from aibroker.agent.login_status import account_logins
+from aibroker.agent.opencode_login import sign_out
 from aibroker.auth import client_ip
 from aibroker.auth_session import OwnerSession, require_owner_session
 from aibroker.db.models import AgentLoginSessionRow
@@ -28,17 +30,19 @@ PAGE = "/dashboard/subscriptions"
 
 
 def _known(provider: str, account_id: str) -> bool:
-    return any(c.provider == provider and c.account_id == account_id for c in ACCOUNT_CHOICES)
+    return any(c.provider == provider and c.account_id == account_id for c in login_choices())
 
 
 def panel_view(provider: str, account_id: str,
                row: AgentLoginSessionRow | None) -> dict[str, Any]:
     """Template data of one account's sign-in panel."""
     state = row.state if row else None
+    device = provider == OPENCODE.provider      # the code goes to the vendor's page, not to us
     return {"provider": provider, "account_id": account_id, "row": row, "state": state,
             "active": state in ls.ACTIVE,
-            "polling": state in ls.POLLING,
-            "wants_code": state == ls.AWAITING,
+            "polling": state in ls.POLLING or (device and state == ls.AWAITING),
+            "wants_code": state == ls.AWAITING and not device,
+            "shows_code": state == ls.AWAITING and device,
             "url": f"{PAGE}/{provider}/{account_id}/login"}
 
 
@@ -79,7 +83,7 @@ async def subscription_login_start(
 ) -> RedirectResponse:
     if not _known(provider, account_id):
         return _back("!Unknown subscription account")
-    session_id = await ls.start_session(provider, account_id)
+    session_id = await ls.start_session(provider, account_id, reuse_active=provider == OPENCODE.provider)
     await audit(actor="dashboard", action="subscription.relogin",
                 target=f"{provider}/{account_id} session={session_id}", ip=client_ip(request))
     return _back(f"Sign-in started for {provider}/{account_id}",
@@ -107,3 +111,16 @@ async def subscription_login_cancel(
     await audit(actor="dashboard", action="subscription.relogin.cancel",
                 target=f"session={session_id}", ip=client_ip(request))
     return _back("Sign-in cancelled" if done else "!This sign-in had already finished")
+
+
+@router.post(PAGE + "/{provider}/{account_id}/logout")
+async def subscription_logout(
+    provider: str, account_id: str, request: Request,
+    _: OwnerSession = Depends(require_owner_session),
+) -> RedirectResponse:
+    if provider != OPENCODE.provider or not _known(provider, account_id):
+        return _back("!This account has no sign-out here")
+    problem = await sign_out()
+    await audit(actor="dashboard", action="subscription.logout",
+                target=f"{provider}/{account_id} ok={problem is None}", ip=client_ip(request))
+    return _back(f"!{problem}" if problem else "Signed out")

@@ -11,8 +11,8 @@ from dataclasses import dataclass
 from typing import Any
 from urllib.parse import urlsplit
 
-APP_LABEL = {"claude-sub": "Claude Code", "codex-sub": "Codex"}
-_NAME_PREFIX = {"claude-sub": "CLD", "codex-sub": "GPT"}
+APP_LABEL = {"claude-sub": "Claude Code", "codex-sub": "Codex", "opencode-sub": "OpenCode Go"}
+_NAME_PREFIX = {"claude-sub": "CLD", "codex-sub": "GPT", "opencode-sub": "OCG"}
 _NAME_LETTERS = 4
 _ANSI = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
 _URL = re.compile(r"https://[^\s\x1b'\"<>]+")

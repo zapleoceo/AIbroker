@@ -9,6 +9,12 @@
 {% if row is none %}
 {% elif p.state in ("requested", "starting") %}
   <p class="muted">⏳ {{ t("The worker is starting the sign-in…", "Воркер запускает вход…") }}</p>
+{% elif p.shows_code %}
+  <ol class="stack-sm">
+    <li><a class="btn btn-primary" href="{{ row.verify_url }}" target="_blank" rel="noopener noreferrer">{{ m.icon("link") }}{{ t("Open the sign-in page", "Открыть страницу входа") }}</a></li>
+    <li>{{ t("Check that the page shows this code and confirm it:", "Проверьте, что на странице тот же код, и подтвердите:") }} <strong class="mono">{{ row.user_code }}</strong></li>
+  </ol>
+  <p class="muted small">{{ t("Valid for about 10 minutes. This page updates by itself.", "Действует около 10 минут. Страница обновится сама.") }}</p>
 {% elif p.wants_code %}
   <ol class="stack-sm">
     <li><a class="btn btn-primary" href="{{ row.verify_url }}" target="_blank" rel="noopener noreferrer">{{ m.icon("link") }}{{ t("Open the sign-in page", "Открыть страницу входа") }}</a></li>

@@ -9,6 +9,7 @@ from datetime import UTC, datetime, timedelta
 
 from sqlalchemy import select, text, update
 
+from aibroker.agent.account_choices import OPENCODE
 from aibroker.agent.login_seal import seal
 from aibroker.db import get_session
 from aibroker.db.models import AgentLoginSessionRow
@@ -102,7 +103,10 @@ async def submit_code(session_id: int, code: str) -> str | None:
 
 
 async def cancel_session(session_id: int) -> bool:
-    return await _swap(session_id, ACTIVE, state=CANCELLED, code_sealed=None, user_code=None,
+    row = await get_login(session_id)
+    # OpenCode: `verifying` means the confirmed login is being put in place, too late to cancel
+    expect = (REQUESTED, STARTING, AWAITING) if row and row.provider == OPENCODE.provider else ACTIVE
+    return await _swap(session_id, expect, state=CANCELLED, code_sealed=None, user_code=None,
                        message="cancelled from the dashboard")
 
 

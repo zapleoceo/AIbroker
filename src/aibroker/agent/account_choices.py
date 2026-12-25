@@ -4,6 +4,8 @@ from __future__ import annotations
 from collections.abc import Iterable
 from dataclasses import dataclass
 
+from aibroker.config import get_settings
+
 # Stored in agent_models, never accepted by the legacy model form. Keeping a marker
 # distinguishes an explicit empty selection from an untouched legacy/env policy.
 ACCOUNT_ONLY = "@accounts-v1"
@@ -27,7 +29,14 @@ ACCOUNT_CHOICES = (
     AccountChoice("claude-sub", "owner", "Claude Code subscription"),
     AccountChoice("codex-sub", "owner", "Codex subscription"),
 )
+# Sign-in only: it runs no jobs, so it is not in ACCOUNT_CHOICES, which projects and queues choose from.
+OPENCODE = AccountChoice("opencode-sub", "owner", "OpenCode Go subscription")
 CAPABILITY_PROVIDER = {"agent:claude": "claude-sub", "agent:codex": "codex-sub"}
+
+
+def login_choices() -> tuple[AccountChoice, ...]:
+    """Accounts with a sign-in card."""
+    return (*ACCOUNT_CHOICES, OPENCODE) if get_settings().AGENT_OPENCODE_ENABLED else ACCOUNT_CHOICES
 
 
 def clean_account_choices(values: Iterable[str]) -> tuple[str, ...]:

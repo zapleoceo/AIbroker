@@ -239,6 +239,8 @@ class Settings(BaseSettings):
     AGENT_LOGIN_ENABLED: bool = True
     AGENT_LOGIN_PROBE_S: float = 300.0
     AGENT_LOGIN_CODE_WAIT_S: float = 600.0
+    # OpenCode Go: sign-in, status and sign-out only, it runs no jobs (docs/opencode-login.md).
+    AGENT_OPENCODE_ENABLED: bool = False
     AGENT_SUBSCRIPTION_DISCOVERY_ENABLED: bool = False
     # Claude accounts never picked for NEW /v1/jobs runs (comma-separated account ids, empty = none),
     # e.g. a login that is known broken until the owner signs in again (agent/accounts.py).

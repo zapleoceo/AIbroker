@@ -8,7 +8,7 @@ from fastapi import APIRouter, HTTPException, Path, Request
 from pydantic import BaseModel, ConfigDict, Field, SecretStr
 
 from aibroker.agent import login_sessions as ls
-from aibroker.agent.account_choices import ACCOUNT_CHOICES
+from aibroker.agent.account_choices import OPENCODE, login_choices
 from aibroker.agent.login_identity import parse_login_url
 from aibroker.agent.login_status import (
     LOGGED_OUT,
@@ -19,6 +19,8 @@ from aibroker.agent.login_status import (
 )
 from aibroker.agent.model_listing import listing_current
 from aibroker.agent.model_runs import account_run_proofs
+from aibroker.agent.opencode_box import clean_code, clean_link
+from aibroker.agent.opencode_login import sign_out
 from aibroker.auth import client_ip
 from aibroker.config import get_settings
 from aibroker.db.models import AgentLoginSessionRow
@@ -44,6 +46,11 @@ _MESSAGES = {
     ls.CANCELLED: "Sign-in cancelled",
 }
 
+CONSOLE_URL = "https://opencode.ai/console"
+_OPENCODE_NOTICE = (
+    "Before signing in, open the OpenCode Console: turn off Use balance on the Go subscription page and "
+    "set a $0 budget. The budget also stops every other paid call of the workspace.")
+
 
 class LoginPanel(BaseModel):
     id: int
@@ -52,6 +59,7 @@ class LoginPanel(BaseModel):
     polling: bool
     wants_code: bool
     auth_url: str | None
+    user_code: str | None = None        # to confirm on the auth_url page; nothing is pasted back
     expires_at: datetime | None
     message: str
     updated_at: datetime
@@ -88,6 +96,9 @@ class SubscriptionAccount(BaseModel):
     # Other accounts of this provider that are the same real subscription, so they spend the same
     # limits. Null: whose subscription this login is, is unknown.
     shares_limits_with: list[str] | None = None
+    can_sign_out: bool = False
+    notice: str | None = None           # what the owner has to do before signing in
+    notice_url: str | None = None
 
 
 class Subscriptions(BaseModel):
@@ -101,7 +112,7 @@ class LoginCode(BaseModel):
 
 def _check_account(provider: str, account_id: str) -> None:
     if not any(choice.provider == provider and choice.account_id == account_id
-               for choice in ACCOUNT_CHOICES):
+               for choice in login_choices()):
         raise HTTPException(404, "Unknown subscription account")
 
 
@@ -111,17 +122,22 @@ def _panel(row: AgentLoginSessionRow | None, now: datetime) -> LoginPanel | None
         return None
     updated_at = row.updated_at.replace(tzinfo=UTC)
     link = row.verify_url if row.state == ls.AWAITING else None
+    device = row.provider == OPENCODE.provider
     expires_at = None
-    if link and parse_login_url(link) == link:
+    if link and (clean_link(link) if device else parse_login_url(link)) == link:
         expires_at = updated_at + timedelta(seconds=get_settings().AGENT_LOGIN_CODE_WAIT_S)
     if expires_at is None or expires_at <= now.replace(tzinfo=UTC):
         link = None
     # CLI output and any secret fields stay with the worker. Only known owner-facing states cross.
     message = _MESSAGES.get(row.state, "Unknown sign-in state")
+    if device and row.state == ls.AWAITING:
+        message = "Confirm the code on the OpenCode page"
     if row.state in ls.ACTIVE and (row.message or "").startswith("waiting for running jobs"):
         message = "Waiting for running jobs to finish"
     return LoginPanel(id=row.id, state=row.state, active=row.state in ls.ACTIVE,
-                      polling=row.state in ls.POLLING, wants_code=bool(link), auth_url=link,
+                      polling=row.state in ls.POLLING or (device and row.state == ls.AWAITING),
+                      wants_code=bool(link) and not device, auth_url=link,
+                      user_code=clean_code(row.user_code) if device and link else None,
                       expires_at=expires_at, message=message, updated_at=updated_at)
 
 
@@ -188,6 +204,9 @@ async def console_subscriptions() -> Subscriptions:
             checked_at=account.checked_at.replace(tzinfo=UTC) if account.checked_at else None,
             login=_panel(row, now), model_evidence=account.model_evidence,
             shares_limits_with=_shares_limits_with(account, logins),
+            can_sign_out=account.provider == OPENCODE.provider and account.state == OK,
+            notice=_OPENCODE_NOTICE if account.provider == OPENCODE.provider else None,
+            notice_url=CONSOLE_URL if account.provider == OPENCODE.provider else None,
             account_models=_account_models(
                 account, proofs.get((account.provider, account.account_id), {}), now)))
     return Subscriptions(accounts=accounts)
@@ -207,6 +226,18 @@ async def console_subscription_login_start(provider: str, account_id: str,
     await audit(actor=management_actor("vera-console"), action="subscription.relogin",
                 target=f"{provider}/{account_id} session={session_id}", ip=client_ip(request))
     return _panel(await ls.get_login(session_id), _now())
+
+
+@router.post("/{provider}/{account_id}/logout", status_code=204)
+async def console_subscription_logout(provider: str, account_id: str, request: Request) -> None:
+    _check_account(provider, account_id)
+    if provider != OPENCODE.provider:
+        raise HTTPException(404, "This account has no sign-out here")
+    problem = await sign_out()
+    await audit(actor=management_actor("vera-console"), action="subscription.logout",
+                target=f"{provider}/{account_id} ok={problem is None}", ip=client_ip(request))
+    if problem:
+        raise HTTPException(409, problem)
 
 
 @router.post("/login/{session_id}/code")

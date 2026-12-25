@@ -12,7 +12,7 @@ from typing import Any
 
 from sqlalchemy import func, select
 
-from aibroker.agent.account_choices import ACCOUNT_CHOICES, CAPABILITY_PROVIDER
+from aibroker.agent.account_choices import CAPABILITY_PROVIDER, login_choices
 from aibroker.agent.accounts import ACCOUNT_DOWN_CODES, QUOTA_LOOKBACK
 from aibroker.agent.job_status import STATUS_ERROR, error_code
 from aibroker.agent.login_identity import APP_LABEL, LoginReport, display_name
@@ -230,14 +230,14 @@ async def _last_run_marks(since: datetime) -> tuple[dict[tuple[str, str], dateti
 
 
 async def account_logins(now: datetime | None = None) -> list[AccountLogin]:
-    """Every supported subscription account (ACCOUNT_CHOICES), judged by verdict()."""
+    """Every subscription account with a sign-in card (login_choices), judged by verdict()."""
     now = now or _now()
     async with get_session() as s:
         rows = {(r.provider, r.account_id): r
                 for r in (await s.execute(select(AgentLoginStatusRow))).scalars().all()}
     down, ok = await _last_run_marks(now - QUOTA_LOOKBACK)
     out = []
-    for choice in ACCOUNT_CHOICES:
+    for choice in login_choices():
         key = (choice.provider, choice.account_id)
         row = rows.get(key)
         state, reason = verdict(row, down.get(key), ok.get(key), now)

@@ -1,0 +1,48 @@
+name: opencode image
+
+# Builds the agent-opencode image, runs it with its compose limits and asks the real CLI for a sign-in link
+# (docs/opencode-login.md). Nobody signs in. Not a deploy gate.
+on:
+  pull_request:
+    paths:
+      - docker-compose.opencode.yml
+      - infra/opencode-worker/**
+      - src/aibroker/agent/opencode_box.py
+      - .github/workflows/opencode-image.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: opencode-image-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  image:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      COMPOSE_FILE: docker-compose.yml:docker-compose.opencode.yml
+      POSTGRES_PASSWORD: x      # compose reads the whole file; only agent-opencode is started
+      TOKEN_SECRET: x
+      ADMIN_KEY: x
+      INTERNAL_SECRET: x
+      SESSION_SECRET: x
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build and start
+        run: docker compose --profile opencode up -d --build --no-deps agent-opencode
+      - name: Size and idle memory
+        run: |
+          docker history --format '{{.Size}}\t{{.CreatedBy}}' aibroker-agent-opencode | cut -c1-120
+          docker image inspect --format 'image bytes: {{.Size}}' aibroker-agent-opencode
+          sleep 5
+          docker stats --no-stream --format 'idle memory: {{.MemUsage}}' aibroker-agent-opencode
+      - name: Status, sign-in link and cancel with the real CLI
+        run: docker exec -i aibroker-agent-opencode python -I - < infra/opencode-worker/check_image.py
+      - name: Log and memory afterwards
+        if: always()
+        run: |
+          docker logs aibroker-agent-opencode
+          docker stats --no-stream --format 'memory: {{.MemUsage}}' aibroker-agent-opencode
