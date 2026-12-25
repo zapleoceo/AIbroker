@@ -41,6 +41,7 @@ _PID = [9500]
 @pytest.fixture(autouse=True)
 def _adapters(monkeypatch):
     monkeypatch.setattr(get_settings(), "AGENT_SUBSCRIPTION_CODEX_ENABLED", True)
+    monkeypatch.setattr(get_settings(), "AGENT_OPENCODE_RUNS_ENABLED", True)
     clear_adapters()
     yield
     clear_adapters()
