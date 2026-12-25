@@ -10,6 +10,8 @@ home = pathlib.Path(os.environ["XDG_DATA_HOME"]) / "opencode"
 store = home / "store.json"
 assert args[:2] == ["--standalone", "auth"], args
 assert "OPENCODE_API_KEY" not in os.environ
+pathlib.Path(os.environ["TMPDIR"], "unpacked.so").write_bytes(b"x" * 1000)
+pathlib.Path(os.environ["XDG_CACHE_HOME"], "cache").write_bytes(b"x" * 1000)
 say = lambda text: print(text, flush=True)  # noqa: E731
 
 if args[2] == "login":

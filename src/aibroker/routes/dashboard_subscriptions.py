@@ -83,7 +83,7 @@ async def subscription_login_start(
 ) -> RedirectResponse:
     if not _known(provider, account_id):
         return _back("!Unknown subscription account")
-    session_id = await ls.start_session(provider, account_id)
+    session_id = await ls.start_session(provider, account_id, reuse_active=provider == OPENCODE.provider)
     await audit(actor="dashboard", action="subscription.relogin",
                 target=f"{provider}/{account_id} session={session_id}", ip=client_ip(request))
     return _back(f"Sign-in started for {provider}/{account_id}",

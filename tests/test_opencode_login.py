@@ -175,6 +175,52 @@ def test_a_sign_in_confirmed_after_the_cancel_is_revoked_not_installed(make, tmp
     assert _live(box) is None and not box.staging.exists()
 
 
+def test_a_cancel_right_after_the_confirmation_keeps_the_working_login(make) -> None:
+    async def go():
+        make("ok")
+        await _sign_in(ls.DONE)
+        box = make("ok2")
+        session_id = await ls.start_session(*ol.ACCOUNT)
+        await ol.Driver().step()
+        await box.task
+        assert box.login.state == ob.READY          # confirmed, the api has not seen it yet
+        assert await ls.cancel_session(session_id)
+        await ol.Driver().step()
+        return box, await ls.get_login(session_id)
+
+    box, row = ds.run(go())
+    assert row.state == ls.CANCELLED and box.login.state == ob.CANCELLED
+    assert "cred_ok\"" in _live(box) and not box.staging.exists()
+
+
+def test_a_login_being_put_in_place_cannot_be_cancelled_or_replaced(make) -> None:
+    make("wait")
+
+    async def go():
+        session_id = await ls.start_session(*ol.ACCOUNT)
+        assert await ls.advance(session_id, (ls.REQUESTED,), state=ls.VERIFYING)
+        return session_id, await ls.cancel_session(session_id)
+
+    session_id, cancelled = ds.run(go())
+    assert cancelled is False
+    client.cookies.update(ds.cookies())
+    client.post(f"{PAGE}/opencode-sub/owner/login", follow_redirects=False)
+    row = ds.run(ls.latest_session(*ol.ACCOUNT))
+    assert (row.id, row.state) == (session_id, ls.VERIFYING)
+
+
+def test_many_runs_leave_nothing_in_the_scratch_memory(make, tmp_path) -> None:
+    box = make()
+
+    async def go():
+        await _sign_in(ls.DONE)
+        for _ in range(4):
+            assert (await box.status())["logged_in"]
+            assert list((tmp_path / "scratch").iterdir()) == []
+
+    ds.run(go())
+
+
 def test_a_code_nobody_confirms_expires(make, monkeypatch) -> None:
     box = make("wait")
 

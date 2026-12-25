@@ -35,7 +35,10 @@ async def cli():
     started = time.monotonic()
     assert ob.account_status(await box._accounts(box.live))["reason"] == "signed_out"
     print(f"status by the CLI: {time.monotonic() - started:.1f} s, home {ob._size(box.live)} bytes")
+    assert not any(box.scratch.iterdir()), "files are left after a run"
     env, run = box._env(box.live), box.scratch / "run"
+    for folder in (run, box.scratch / "tmp"):
+        folder.mkdir()
 
     def run_cli(*args):
         done = subprocess.run(["opencode", *args], env=env, cwd=run, stdin=subprocess.DEVNULL, timeout=60,
@@ -63,5 +66,6 @@ assert login["state"] == ob.AWAITING and ob.clean_link(login["url"]) and ob.clea
 time.sleep(5)       # the memory of a waiting CLI is part of the peak
 assert ask("POST", "/v1/login/cancel", {"id": 1})["state"] == ob.CANCELLED
 assert ask("GET", "/v1/status")["reason"] == "signed_out"
+assert not any(Path("/scratch").iterdir()), "files are left after a sign-in"
 for name in ("memory.peak", "memory.current"):
     print(name, int(Path("/sys/fs/cgroup", name).read_text()) >> 20, "MiB")

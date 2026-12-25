@@ -186,6 +186,14 @@ class Box:
                 "XDG_CACHE_HOME": str(s / "cache"), "OPENCODE_DISABLE_AUTOUPDATE": "1",
                 "OPENCODE_DISABLE_MODELS_FETCH": "1", "OPENCODE_DISABLE_FREE_MODELS": "1"}
 
+    def _clear_scratch(self) -> None:
+        """The CLI unpacks files here on every start; this is memory. The mount itself stays."""
+        for left in self.scratch.iterdir() if self.scratch.exists() else ():
+            if left.is_dir() and not left.is_symlink():
+                shutil.rmtree(left, ignore_errors=True)
+            else:
+                left.unlink(missing_ok=True)
+
     @contextlib.asynccontextmanager
     async def _run(self, data: Path, *args: str) -> AsyncIterator[asyncio.subprocess.Process]:
         if not policy_in_place(self.policy):
@@ -193,9 +201,9 @@ class Box:
             raise Refused("policy")
         if data.exists() and _size(data) > HOME_LIMIT:
             raise Refused("disk")
-        shutil.rmtree(self.scratch / "run", ignore_errors=True)
+        self._clear_scratch()
         for name in ("home", "tmp", "config", "state", "cache", "run"):
-            (self.scratch / name).mkdir(parents=True, exist_ok=True)
+            (self.scratch / name).mkdir(parents=True)
         data.mkdir(mode=0o700, parents=True, exist_ok=True)
         try:
             proc = await asyncio.create_subprocess_exec(
@@ -210,6 +218,7 @@ class Box:
             _kill(proc)
             with contextlib.suppress(TimeoutError):
                 await asyncio.wait_for(proc.wait(), 5)
+            self._clear_scratch()
             shutil.rmtree(data / "opencode" / "log", ignore_errors=True)
 
     async def _answer(self, data: Path, *args: str) -> tuple[int, str]:

@@ -32,7 +32,7 @@ The api sits between the database and the box because the box has no database, n
 
 Other ends:
 
-- **Cancel**: the api calls `/v1/login/cancel`. A sign-in that was confirmed but is not wanted any more is signed out from staging.
+- **Cancel**: the api calls `/v1/login/cancel`. A sign-in that was confirmed but is not wanted any more is signed out from staging, and the working login stays. Once the session is `verifying` the new login is being put in place, and a cancel is refused.
 - **No link**: after 45 s without a link the sign-in fails (`no_link`).
 - **Expiry**: the box gives up 15 minutes after the link appeared. The api expires the code after `AGENT_LOGIN_CODE_WAIT_S` (600 s).
 - **Refused** on the OpenCode page: the sign-in fails (`denied`).
@@ -59,7 +59,7 @@ Errors: `409` with a fixed code (`busy`, `policy`, `disk`, `not_ready`, `unknown
 - The socket is in volume `agent_opencode_rpc`, owned by 10003 with group 10001 (the api), mode 0660.
 - Network `opencode_egress`: a bridge with internet access only. No other service is on it.
 - No environment variables, secrets, database or Docker socket. The CLI gets its own environment, built from nothing: a fixed PATH and locale, home and XDG paths in scratch, autoupdate and model fetching off.
-- Read-only root filesystem. Scratch is a 128 MB tmpfs. All capabilities dropped, `no-new-privileges`.
+- Read-only root filesystem. Scratch is a 128 MB tmpfs, emptied before and after every CLI run. All capabilities dropped, `no-new-privileges`.
 - Limits: 1 CPU, 512 MB memory (tmpfs included; in CI 14 MB idle and 317 MB at the peak), 128 processes, 64 MB maximum file size, no core dumps.
 - The login home may be at most 256 MB. The box checks this before each CLI start (`disk` otherwise).
 - Idle, the container is only the small Python server. The CLI runs only while a question is answered.
@@ -119,6 +119,11 @@ Set `AGENT_OPENCODE_ENABLED=false` in `.env`, recreate the api, and stop the con
 - No Telegram alert for this login. The subscription alerts do not cover it, because the monitor does not get `AGENT_OPENCODE_ENABLED`.
 - Sign-out deletes the token here even when the Console did not confirm the revocation.
 - The external console front end must show `user_code` and `notice`, and offer the sign-out action. The api only returns them.
+
+## Before it may run jobs
+
+- An automatic check that the spend comes from the subscription only. Today the protection is manual: Use balance off and a $0 budget.
+- A limit on the login volume while the CLI runs. Today the size is checked only before a start.
 
 ## Console API
 
