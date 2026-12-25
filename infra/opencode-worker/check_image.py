@@ -36,12 +36,17 @@ async def cli():
     assert ob.account_status(await box._accounts(box.live))["reason"] == "signed_out"
     print(f"status by the CLI: {time.monotonic() - started:.1f} s, home {ob._size(box.live)} bytes")
     env, run = box._env(box.live), box.scratch / "run"
-    for args in (("--version",), ("--standalone", "debug", "config"),
-                 ("--standalone", "auth", "login", "anthropic", "--method", "key")):
+
+    def run_cli(*args):
         done = subprocess.run(["opencode", *args], env=env, cwd=run, stdin=subprocess.DEVNULL, timeout=60,
                               capture_output=True, text=True)
-        print("$", *args, "->", done.returncode, ob._ANSI.sub("", done.stdout + done.stderr)[:3000])
+        return ob._ANSI.sub("", done.stdout)
 
+    print(run_cli("--version").strip())
+    # the CLI drops a policy statement it does not understand with only a warning
+    loaded = json.loads(run_cli("--standalone", "debug", "config"))
+    assert [p for part in loaded for p in part.get("info", {}).get("policies", [])] == ob.POLICY["policies"]
+    assert "Integration not found" in run_cli("--standalone", "auth", "login", "anthropic", "--method", "key")
 
 assert ob.policy_in_place(ob.POLICY_FILE)
 assert ask("GET", "/v1/status")["reason"] == "signed_out"
