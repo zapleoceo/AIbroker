@@ -21,7 +21,7 @@ from aibroker.agent.executor_publish import (
     ExecutorPublishUnconfirmed,
     PublishedBranch,
 )
-from aibroker.agent.executor_repo import ExecutorRepoError, SyncedRepo
+from aibroker.agent.executor_repo import ExecutorBaseMoved, ExecutorRepoError, SyncedRepo
 from aibroker.config import get_settings
 
 log = logging.getLogger(__name__)
@@ -50,7 +50,8 @@ class _Unconfirmed(ExecutorRepoError):
 
 
 _ERRORS: dict[object, type[ExecutorRepoError]] = {
-    "path_refused": ExecutorPathRefused, "in_the_way": WorkspaceInTheWay, "unconfirmed": _Unconfirmed}
+    "path_refused": ExecutorPathRefused, "in_the_way": WorkspaceInTheWay, "unconfirmed": _Unconfirmed,
+    "base_moved": ExecutorBaseMoved}
 
 
 async def _call(name: str, body: dict[str, Any] | None = None, *, socket: Path | None = None,

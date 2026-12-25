@@ -165,6 +165,7 @@ async def create_run(
     trace_id: str | None = None, labels: dict[str, str] | None = None,
     priority: int = PRIORITY_BATCH, charge_request: bool = False,
     executor_project_key: str | None = None, publish_message: str | None = None,
+    base_branch: str | None = None, base_sha: str | None = None,
 ) -> tuple[int, bool]:
     """Enqueue a run -> (run_id, created). created=False: an existing run was returned
     (same idempotency_key, or identical payload still in flight).
@@ -185,6 +186,8 @@ async def create_run(
         request |= {"profile": "agent-executor", "project_key": executor_project_key}
         if publish_message:
             request["publish_message"] = publish_message
+        if base_branch is not None:
+            request |= {"base_branch": base_branch, "base_sha": base_sha}
     phash = job_payload_hash or payload_hash(project.id, capability, request)
     if idempotency_key:
         hit = await _find_by_idempotency(project.id, idempotency_key)

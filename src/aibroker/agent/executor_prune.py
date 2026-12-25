@@ -82,13 +82,14 @@ async def _prune(store: Path, repo: ExecutorRepo, credentials_dir: str, timeout_
     merged = _pairs(await git("for-each-ref", listing, f"--merged=refs/remotes/origin/{repo.branch}",
                               _RUN_REFS))
     for ref, sha in local.items():
-        if remote.get(ref) == sha or ref in merged:
+        # under any name: a run may have pushed its commit to the branch of an earlier run
+        if sha in remote.values() or ref in merged:
             await git("update-ref", "-d", ref, sha)
         else:
             log.warning("%s is only in the git store: its push failed, it is kept", ref)
     for path in aside:
         refs = await asyncio.to_thread(run_refs_in_files, path)
-        if refs is not None and all(remote.get(ref) == sha for ref, sha in refs.items()):
+        if refs is not None and all(sha in remote.values() for sha in refs.values()):
             await _in_thread(_discard, path, store)
             log.info("deleted damaged store %s: the remote has all its run branches", path.name)
         else:

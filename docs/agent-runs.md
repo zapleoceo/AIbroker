@@ -1377,6 +1377,19 @@ edits, the worker publishes them as a new branch (see Publish below). Opt-in: th
   collapsed and the text is cut to 200 characters; empty after that gives `office: agent-executor run <run_id>`.
   Sent with `ephemeral` it is a 422. Stored in the run request only when set, so existing payload
   hashes are unchanged.
+- `base_branch` and `base_sha` (optional, only together, agent-executor only): continue the branch of an
+  earlier run. `base_branch` must be `office/<project_key>/run-<run_id>` for the same `project_key`; it can
+  never be the repo's default branch. `base_sha` is the full commit id (40 or 64 lowercase hex) that
+  branch must be at. The check (`continued_branch` in `agent/executor_profile.py`, returns
+  `ContinuedBranch`) looks at the form of the name only; it does not look up that run in the database.
+  Stored in the run request only when set. Without them everything is as before.
+
+```json
+{"base_branch": "office/muai/run-123", "base_sha": "<40 hex>"}
+```
+
+A caller takes both values from `branch` and `head_sha` of the earlier run's `workspace.published`, or
+uses the current head of the branch if someone reviewed and pushed to it.
 
 **Submit rules** (agent-executor only, checked in this order; the ephemeral path has none of them). A repeat with an
 `idempotency_key` that already has a run (`idempotency_key_used`) skips the readiness 503 and the 409 below: it gets that run
@@ -1386,7 +1399,9 @@ also while agent-git restarts or another run holds the project.
 - 403: the broker project is in no repo's `project_ids`, or the `project_key`'s repo does not list it
   (`this project is not bound to that project_key`).
 - 422: unknown `project_key`; non-empty `allowed_tools` (the profile's list is used instead);
-  `project_key` or `publish_message` with the ephemeral profile; with the Claude executor on also a key the other CLI
+  `project_key`, `publish_message`, `base_branch` or `base_sha` with the ephemeral profile; `base_branch` or
+  `base_sha` alone, or one that fails `continued_branch` (not `office/<project_key>/run-<run_id>` of this
+  project, the default branch, or a `base_sha` that is not a full commit id); with the Claude executor on also a key the other CLI
   serves, and `agent:claude` with another `account_id` than `claude-2`.
 - 409 `project_workspace_busy`: an unfinished agent-executor run of any capability holds the
   project. The database enforces this: `ux_agent_runs_executor_project` (migration 036) is a unique
@@ -1444,7 +1459,7 @@ A store made for a different URL is refused (`workspace_sync_failed`), not repla
   `workspace_disk_full`. The size is measured once more before the publish. Between two measurements a run
   can still write more than the limit, so this is a guard, not a quota.
 - After each sync `prune_project_store` (`agent/executor_prune.py`) deletes run branches from the store when
-  the remote has the same commit or the default branch contains it, and damaged stores when the remote has
+  any run branch on the remote is at the same commit (not only one with the same name) or the default branch contains it, and damaged stores when the remote has
   every run branch they name (`run_refs_in_files`; one that names none is kept). A successful publish drops its branch from the store at once. What
   cannot be proven published is kept and named in the log: an operator pushes or deletes it. If the remote cannot
   be asked, everything is kept.
@@ -1467,7 +1482,10 @@ workspace check (`refuse_submodules`), because git would open whatever repositor
 (`publish_run_workspace` in `agent/run_workspace.py`, which calls `publish_project_changes` in
 `agent/executor_publish.py`) turns the final state of the workspace into ONE commit on top of the
 run's `base_sha` and pushes it as a NEW branch `office/<project_key>/run-<run_id>` (`run_branch`)
-with the repo's deploy key (same key as the sync). Commits the agent made in a repo of its own are not
+with the repo's deploy key (same key as the sync). With `base_branch` the run instead makes its one commit on
+`base_sha` and pushes it to that same branch, never by force. If the branch moved during the run, the remote
+refuses the push (`workspace_publish_failed`); the commit stays in the store under `office/<project_key>/run-<run_id>`
+and pruning keeps it. Commits the agent made in a repo of its own are not
 lost: what counts is the files in the workspace at the end, compared with the base. Author "Vera Office executor
 <office-executor@users.noreply.github.com>"; the message is `publish_message` (see Request).
 Rules: no force push, the default branch is never pushed (a run branch equal to it is refused),
@@ -1511,7 +1529,9 @@ worker's git, reach the key, or change the next run's files.
   (`link_leaves_project`). A link the base already has does not stop a publish.
 - The `message` of `workspace.published` says which rule and which path, at most 300 characters, with secrets redacted.
 - No edits: no branch; `branch` and `head_sha` null, `files` 0.
-- Edits pushed: `branch`, `head_sha` and `files` (changed paths) set.
+- Edits pushed: `branch`, `head_sha` and `files` (changed paths) set. With `base_branch`, `branch` in
+  `workspace.ready`, `workspace.publishing` and `workspace.published` is the continued branch, and `head_sha`
+  of `workspace.ready` equals `base_sha`.
 - Failure: the run outcome stays `completed`. `error_class` is `workspace_publish_failed` (git
   error or timeout; only the git exit code is kept, never git output) or `workspace_not_allowed`
   (the broker project was removed from the repo's `project_ids` after submit).
@@ -1572,14 +1592,21 @@ Failures before the CLI starts end the run with `run.failed` and
 - `workspace_busy`: the in-process guard (`_BUSY`) already holds the project. It stays in the
   worker as defense in depth behind the database index and the submit pre-check.
 - `workspace_not_allowed`: the broker project was removed from the key's repo `project_ids` after submit. The
-  worker checks the pair again (`ExecutorProfileConfig.repo_for`), so the run fails before the CLI starts.
+  worker checks the pair again (`ExecutorProfileConfig.repo_for`), so the run fails before the CLI starts. It is
+  also `workspace_not_allowed` when the stored `base_branch` or `base_sha` do not pass `continued_branch`.
 - `workspace_unconfigured`: the key left `AGENT_EXECUTOR_REPOS` after submit.
 - `workspace_sync_failed`: git error or timeout (`ExecutorRepoTimeout`), unreadable or malformed
   credential, a different remote, or a workspace directory the worker cannot create or write.
+- `workspace_base_moved` (`ExecutorBaseMoved`): the branch of `base_branch` is not on the remote or not at
+  `base_sha`. The message names the branch and both commits. The model is not started and no usage limit is
+  spent; the caller reads the new head and submits a new run.
 - `workspace_not_allowed` also ends an `agent:claude` executor run that reached the queue while the Claude executor is
   off, and a run whose key the other CLI serves.
 - `workspace_disk_full`: too little free disk space (also possible while the CLI works). `workspace_lost`: the files of a
   run parked for quota are gone.
+
+Deploy: an agent-git older than the worker ignores `base_branch` and `base_sha`. The worker then sees another
+branch or commit and fails the run with `workspace_sync_failed` before the CLI starts.
 
 `workspace_too_large` ends a run while its CLI works or right after it. Nothing is published then.
 

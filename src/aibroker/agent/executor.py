@@ -580,7 +580,7 @@ async def _drive_held_gate(run: AgentRunRow, job: DeepJobRow, adapter: AgentCLI,
                                  "unverified", lease)
         kept = None if ws.ephemeral else await stored_workspace_ready(run_id)
         prepared = await prepare_run_workspace(ws, project_id=job.project_id,
-                                               capability=run.capability, kept=kept)
+                                               capability=run.capability, kept=kept, request=req)
         if isinstance(prepared, ev.RunFailed):
             return await _finish(run_id, prepared, totals, "unverified", lease)
         if prepared is not None and kept is None:
@@ -691,7 +691,7 @@ async def _drive_held_gate(run: AgentRunRow, job: DeepJobRow, adapter: AgentCLI,
 
                 try:
                     published = await publish_run_workspace(
-                        ws, prepared, run_id, req.get("publish_message"), project_id=job.project_id,
+                        ws, prepared, run_id, req, project_id=job.project_id,
                         before_push=announce)
                 except _PublishCancelled:
                     return await _finish(run_id, ev.RunCancelled(), totals, mode, lease)

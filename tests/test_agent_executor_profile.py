@@ -33,6 +33,7 @@ from aibroker.agent.executor_profile import (
     ExecutorProfileRefused,
     ExecutorRepo,
     check_executor_submit,
+    continued_branch,
     executor_profile_config,
     parse_repos,
     parse_tools,
@@ -1332,3 +1333,173 @@ async def test_worker_shutdown_ends_a_confirmation(profile, monkeypatch):
         await started.wait()
         await worker.stop_confirmations()
     assert not worker._CONFIRMING
+
+
+# --- a run that continues the branch of an earlier one -----------------------------------
+
+
+async def _continue(rid: int, branch: str, sha: str) -> None:
+    async with get_session() as s:
+        job = await s.get(DeepJobRow, rid)
+        job.request = {**job.request, "base_branch": branch, "base_sha": sha}
+
+
+def _earlier_run(work: Path, branch: str = "office/vera3/run-7") -> str:
+    """The branch of an earlier run on the remote, one commit ahead of master."""
+    _git(work, "checkout", "-q", "-b", "earlier")
+    (work / "first.txt").write_text("one")
+    _git(work, "add", "first.txt")
+    _git(work, "commit", "-m", "first try")
+    _git(work, "push", "origin", f"HEAD:refs/heads/{branch}")
+    return _git(work, "rev-parse", "HEAD")
+
+
+REFUSED_BRANCHES = [
+    "master", "refs/heads/master", "feature/x", "office/other/run-7", "office/vera3/run-", "office/vera3/run-0",
+    "office/vera3/run-7/x", "office/vera3/run-7\n", "office/vera3/run-7:refs/heads/master", "+office/vera3/run-7",
+    "office/vera3/run-7 --force", "--upload-pack=x", "office/vera3/run-*", "office/vera3/run-$(id)",
+    "office/vera3/run-\u0661", "xoffice/vera3/run-7", ""]
+
+
+@pytest.mark.parametrize("branch", REFUSED_BRANCHES)
+def test_only_run_branches_of_the_same_project_can_be_continued(branch):
+    repo = ExecutorRepo("vera3", "file:///r")
+    assert continued_branch({}, repo) is None
+    good = continued_branch({"base_branch": "office/vera3/run-7", "base_sha": "a" * 40}, repo)
+    assert good is not None and good.branch == "office/vera3/run-7"
+    with pytest.raises(ValueError, match="base_branch"):
+        continued_branch({"base_branch": branch, "base_sha": "a" * 40}, repo)
+
+
+@pytest.mark.parametrize("sha", [None, "", "a" * 39, "A" * 40, "HEAD", "a" * 40 + "\n", "--" + "a" * 38])
+def test_a_continued_branch_needs_a_full_commit_id(sha):
+    with pytest.raises(ValueError, match="base_sha"):
+        continued_branch({"base_branch": "office/vera3/run-7", "base_sha": sha},
+                         ExecutorRepo("vera3", "file:///r"))
+
+
+def test_the_default_branch_is_never_continued_even_when_it_is_named_like_a_run():
+    repo = ExecutorRepo("vera3", "file:///r", branch="office/vera3/run-7")
+    with pytest.raises(ValueError, match="base_branch"):
+        continued_branch({"base_branch": "office/vera3/run-7", "base_sha": "a" * 40}, repo)
+
+
+async def test_api_checks_and_stores_the_branch_to_continue(profile):
+    plain, _ = await _project()
+    body = {"capability": "agent:codex", "prompt": "p", "task_id": "T", "account_id": "acc",
+            "profile": "agent-executor", "project_key": "vera3", "idempotency_key": "office:1"}
+    base = {"base_branch": "office/vera3/run-7", "base_sha": "a" * 40}
+    headers = {"X-Project-Key": plain}
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://t") as c:
+        for wrong in ({**base, "base_branch": "master"}, {**base, "base_branch": "office/sim/run-7"},
+                      {"base_branch": base["base_branch"]}, {"base_sha": base["base_sha"]},
+                      {**base, "base_sha": "HEAD"}):
+            refused = await c.post("/v1/agent/runs", json=body | wrong, headers=headers)
+            assert refused.status_code == 422, wrong
+        stray = await c.post("/v1/agent/runs", headers=headers,
+                             json={**body, **base, "profile": "ephemeral", "project_key": None})
+        assert stray.status_code == 422 and "base_branch" in stray.text
+        taken = await c.post("/v1/agent/runs", json=body | base, headers=headers)
+        assert taken.status_code == 202
+        other = await c.post("/v1/agent/runs", json=body, headers=headers)
+        assert other.status_code == 409                  # the same key for another start
+    async with get_session() as s:
+        request = (await s.get(DeepJobRow, taken.json()["run_id"])).request
+    assert {k: request[k] for k in base} == base
+
+
+async def test_a_request_without_the_fields_is_stored_as_before(profile):
+    _, pid = await _project()
+    async with get_session() as s:
+        request = (await s.get(DeepJobRow, await _run(pid))).request
+    assert not {"base_branch", "base_sha"} & set(request)
+
+
+@needs_git
+async def test_a_run_continues_an_earlier_branch_and_pushes_to_it(profile, cfg, upstream):
+    _, work = upstream
+    first = _earlier_run(work)
+    _, pid = await _project()
+    rid = await _run(pid)
+    await _continue(rid, "office/vera3/run-7", first)
+    register_adapter("agent:codex", lambda: FakeAgentCLI([
+        ("write", "second.txt", "two"), ev.RunCompleted(final_text="done")]))
+    assert await execute_run(rid, cfg) == "completed"
+    events = await list_events(rid)
+    ready = next(e.payload for e in events if e.type == "workspace.ready")
+    assert (ready["branch"], ready["head_sha"]) == ("office/vera3/run-7", first)
+    done = next(e.payload for e in events if e.type == "workspace.published")
+    assert (done["branch"], done["base_sha"], done["files"]) == ("office/vera3/run-7", first, 1)
+    assert done["error_class"] is None
+    _git(work, "fetch", "origin")
+    assert _git(work, "rev-parse", "origin/office/vera3/run-7") == done["head_sha"]
+    assert _git(work, "rev-parse", f"{done['head_sha']}^") == first
+    assert _git(work, "show", f"{done['head_sha']}:first.txt") == "one"
+    assert _git(work, "for-each-ref", "--format=%(refname:lstrip=3)", "refs/remotes/origin/office") == \
+        "office/vera3/run-7"          # no second branch
+    store = project_git_dir(Path(profile.AGENT_EXECUTOR_WORKSPACE_ROOT) / "vera3")
+    assert _git(store, "for-each-ref", "refs/heads/office") == ""
+
+
+@needs_git
+@pytest.mark.parametrize("state", ["ahead", "missing"])
+async def test_a_branch_that_moved_on_fails_the_run_before_the_cli_starts(profile, cfg, upstream, state):
+    _, work = upstream
+    first = _earlier_run(work)
+    if state == "ahead":
+        (work / "first.txt").write_text("changed by a person")
+        _git(work, "commit", "-am", "review")
+        _git(work, "push", "origin", "HEAD:refs/heads/office/vera3/run-7")
+    else:
+        _git(work, "push", "origin", ":refs/heads/office/vera3/run-7")
+    _, pid = await _project()
+    rid = await _run(pid)
+    await _continue(rid, "office/vera3/run-7", first)
+    fake = FakeAgentCLI([ev.RunCompleted(final_text="done")])
+    register_adapter("agent:codex", lambda: fake)
+    assert await execute_run(rid, cfg) == "failed"
+    events = await list_events(rid)
+    assert not {"workspace.ready", "billing.attested"} & {e.type for e in events}
+    assert events[-1].payload["error_class"] == "workspace_base_moved"
+    assert "office/vera3/run-7" in events[-1].payload["message"] and first in events[-1].payload["message"]
+    assert getattr(fake, "started", None) is None
+
+
+@needs_git
+@pytest.mark.parametrize("branch", ["master", "office/sim/run-7"])
+async def test_the_worker_refuses_a_foreign_branch_written_around_the_api(profile, cfg, upstream, branch):
+    _, work = upstream
+    _, pid = await _project()
+    rid = await _run(pid)
+    await _continue(rid, branch, _git(work, "rev-parse", "HEAD"))
+    register_adapter("agent:codex", lambda: FakeAgentCLI([ev.RunCompleted(final_text="done")]))
+    assert await execute_run(rid, cfg) == "failed"
+    assert (await list_events(rid))[-1].payload["error_class"] == "workspace_not_allowed"
+
+
+@needs_git
+async def test_a_branch_that_moves_during_the_run_is_not_overwritten(tmp_path, upstream):
+    url, work = upstream
+    first = _earlier_run(work)
+    repo, ws = ExecutorRepo("vera3", url), tmp_path / "exec" / "vera3"
+    base = continued_branch({"base_branch": "office/vera3/run-7", "base_sha": first}, repo)
+    await sync_project_repo(ws, repo, str(tmp_path), 60, base)
+    (ws / "second.txt").write_text("two")
+    (work / "review.txt").write_text("by a person")
+    _git(work, "add", "review.txt")
+    _git(work, "commit", "-m", "review")
+    _git(work, "push", "origin", "HEAD:refs/heads/office/vera3/run-7")
+    with pytest.raises(ExecutorRepoError):
+        await publish_project_changes(ws, repo, str(tmp_path), 60, run_id=9, base_sha=first, base=base)
+    _git(work, "fetch", "origin")
+    assert _git(work, "rev-parse", "origin/office/vera3/run-7") == _git(work, "rev-parse", "HEAD")
+    assert await _pruned(tmp_path, repo, ws) == ["office/vera3/run-9"]       # the only copy stays
+
+
+@needs_git
+async def test_pruning_finds_a_commit_pushed_to_an_earlier_branch(tmp_path, upstream):
+    repo, ws, base = await _synced(tmp_path, upstream[0])
+    store = project_git_dir(ws)
+    made = _unpublished(store, base)
+    _git(store, "push", upstream[0], f"{made}:refs/heads/office/vera3/run-3")
+    assert await _pruned(tmp_path, repo, ws) == []

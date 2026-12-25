@@ -19,6 +19,7 @@ from aibroker.agent.executor_profile import (
     ExecutorProfileRefused,
     check_executor_submit,
     claude_account_problem,
+    continued_branch,
     executor_profile_config,
 )
 from aibroker.agent.git_client import claude_executor_ready
@@ -82,6 +83,15 @@ class AgentRunRequest(BaseModel):
     publish_message: str | None = Field(
         None, min_length=1, max_length=200,
         description="agent-executor only: commit message of the pushed run branch")
+    base_branch: str | None = Field(
+        None, max_length=100, examples=["office/muai/run-123"],
+        description="agent-executor only, with base_sha: continue the branch of an earlier run of this "
+                    "project (office/<project_key>/run-<run_id>). The run starts from it and its result "
+                    "is pushed to it, never by force")
+    base_sha: str | None = Field(
+        None, max_length=64,
+        description="the full commit id base_branch must be at; otherwise the run fails with "
+                    "workspace_base_moved before the model starts")
 
 
 class WorkspaceCheckRequest(BaseModel):
@@ -234,6 +244,7 @@ async def agent_run_submit(
             attachments=[a.model_dump() for a in body.attachments], charge_request=True,
             executor_project_key=body.project_key if allowed_tools is not None else None,
             publish_message=body.publish_message if allowed_tools is not None else None,
+            base_branch=body.base_branch, base_sha=body.base_sha,
         )
     except RunRejected as e:
         raise HTTPException(400, str(e)) from e
@@ -253,14 +264,20 @@ def _require_codex_route() -> None:
 async def _executor_tools(body: AgentRunRequest, project_id: int) -> list[str] | None:
     """None on the ephemeral path; the profile's fixed tool list for agent-executor."""
     if body.profile != PROFILE_EXECUTOR:
-        if body.project_key is not None or body.publish_message is not None:
-            raise HTTPException(422, "project_key and publish_message are only for profile "
-                                     "agent-executor")
+        if any(v is not None for v in (body.project_key, body.publish_message, body.base_branch,
+                                       body.base_sha)):
+            raise HTTPException(422, "project_key, publish_message, base_branch and base_sha are only "
+                                     "for profile agent-executor")
         return None
     # a repeat only asks for the run it already has: no slot, workspace or agent-git is needed for that
     repeat = await idempotency_key_used(project_id, body.idempotency_key)
     tools = await _executor_admission(project_id, body.capability, body.project_key,
                                       body.allowed_tools, body.idempotency_key, repeat=repeat)
+    try:
+        continued_branch(body.model_dump(include={"base_branch", "base_sha"}),
+                         executor_profile_config().repos[body.project_key or ""])
+    except ValueError as e:
+        raise HTTPException(422, str(e)) from e
     if body.capability == "agent:claude" and not repeat and not await claude_executor_ready():
         raise HTTPException(503, "agent-executor for agent:claude is not ready: its worker has not "
                                  "passed the isolation checks, or agent-git is down")

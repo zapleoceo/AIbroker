@@ -671,3 +671,69 @@ def test_which_links_may_lead_out_of_the_project(target, depth, leaves):
     (".claude/commands.json", False), ("settings.json", False)])
 def test_only_the_projects_own_cli_settings_are_left_out(path, hit):
     assert is_claude_settings(tuple(path.split("/"))) is hit
+
+
+# --- a run that continues the branch of an earlier one -----------------------------------
+
+
+async def _earlier_run(work: Path) -> tuple[int, str]:
+    """A new run told to go on with a pushed branch of an earlier one: its id and the base commit."""
+    _git(work, "checkout", "-q", "-b", "earlier")
+    (work / "first.txt").write_text("one")
+    _git(work, "add", "first.txt")
+    _git(work, "commit", "-m", "first try")
+    _git(work, "push", "origin", "HEAD:refs/heads/office/muai/run-7")
+    first = _git(work, "rev-parse", "HEAD")
+    return await _continuing("office/muai/run-7", first), first
+
+
+async def _continuing(branch: str, sha: str) -> int:
+    rid = await _run()
+    async with get_session() as s:
+        job = await s.get(DeepJobRow, rid)
+        job.request = {**job.request, "base_branch": branch, "base_sha": sha}
+    return rid
+
+
+async def test_a_claude_run_continues_an_earlier_branch(agent_git, cfg, work):
+    rid, first = await _earlier_run(work)
+    register_adapter("agent:claude", lambda: FakeAgentCLI([
+        ("write", "second.txt", "two"), ev.RunCompleted(final_text="done")]))
+    assert await execute_run(rid, cfg) == "completed"
+    events = await list_events(rid)
+    assert (events[1].payload["branch"], events[1].payload["head_sha"]) == ("office/muai/run-7", first)
+    done = _published(events)
+    assert (done["branch"], done["error_class"], done["files"]) == ("office/muai/run-7", None, 1)
+    _git(work, "fetch", "origin")
+    assert _git(work, "rev-parse", "origin/office/muai/run-7") == done["head_sha"]
+    assert _git(work, "diff", "--name-only", first, done["head_sha"]) == "second.txt"
+    assert _git(work, "for-each-ref", "--format=%(refname:lstrip=3)", "refs/remotes/origin/office") == \
+        "office/muai/run-7"
+
+
+async def test_a_claude_run_does_not_start_on_a_branch_that_moved_on(agent_git, cfg, work):
+    rid, _ = await _earlier_run(work)
+    _git(work, "commit", "--allow-empty", "-m", "review")
+    _git(work, "push", "origin", "HEAD:refs/heads/office/muai/run-7")
+    fake = FakeAgentCLI([ev.RunCompleted(final_text="done")])
+    register_adapter("agent:claude", lambda: fake)
+    assert await execute_run(rid, cfg) == "failed"
+    last = (await list_events(rid))[-1].payload
+    assert last["error_class"] == "workspace_base_moved" and "office/muai/run-7" in last["message"]
+    assert getattr(fake, "started", None) is None
+
+
+@pytest.mark.parametrize("branch", ["master", "office/other/run-7"])
+async def test_agent_git_itself_refuses_a_foreign_branch(agent_git, work, branch):
+    rid = await _continuing(branch, _git(work, "rev-parse", "HEAD"))
+    with pytest.raises(ExecutorRepoError, match="base_branch must be"):
+        await git_client.sync_run(rid)
+
+
+async def test_an_agent_git_that_ignores_the_branch_stops_the_run(agent_git, cfg, monkeypatch, work):
+    """During a deploy agent-git may be older than the worker."""
+    rid, _ = await _earlier_run(work)
+    monkeypatch.setattr(git_service, "continued_branch", lambda *_a: None)
+    register_adapter("agent:claude", lambda: FakeAgentCLI([ev.RunCompleted(final_text="done")]))
+    assert await execute_run(rid, cfg) == "failed"
+    assert (await list_events(rid))[-1].payload["error_class"] == "workspace_sync_failed"
