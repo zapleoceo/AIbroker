@@ -28,6 +28,7 @@ from aibroker.agent.attachments import INPUT_DIR
 from aibroker.agent.codex_cli import AGENT_HOME_DIR
 from aibroker.agent.executor_profile import ContinuedBranch, ExecutorRepo
 from aibroker.agent.executor_repo import (
+    ExecutorBaseMoved,
     ExecutorRepoError,
     _discard,
     _git,
@@ -209,11 +210,16 @@ async def commit_run_changes(workspace: Path, repo: ExecutorRepo, timeout_s: flo
 
 
 async def push_run_branch(store: Path, repo: ExecutorRepo, credentials_dir: str, timeout_s: float,
-                          made: PublishedBranch, run_id: int) -> None:
-    """Push that commit as that branch, never by force: a branch that moved on refuses it. Only the push and the question about its result get the deploy
-    key, and they read the store alone. Raises ExecutorPublishUnconfirmed when nobody knows."""
+                          made: PublishedBranch, run_id: int, *, expected: str | None = None) -> None:
+    """Push that commit as that branch. With `expected` (a continued branch) the remote takes it only
+    while the branch is still exactly at that commit, the parent of the pushed one: a branch that moved,
+    was rolled back or deleted stays as it is (ExecutorBaseMoved). Only the push and the question about
+    its result get the deploy key, and they read the store alone. Raises ExecutorPublishUnconfirmed when
+    nobody knows."""
+    # the remote compares and updates in one step; nothing is overwritten, the commit sits on `expected`
+    lease = [f"--force-with-lease=refs/heads/{made.branch}:{expected}"] if expected else []
     try:
-        await _git(["push", "--no-verify", "--", repo.url, f"{made.head_sha}:refs/heads/{made.branch}"],
+        await _git(["push", "--no-verify", *lease, "--", repo.url, f"{made.head_sha}:refs/heads/{made.branch}"],
                    store, _git_env(ssh_env(credentials_dir, repo)), timeout_s, store=store)
     except ExecutorRepoError:       # the remote may have taken it all the same (a timeout, a lost answer)
         try:
@@ -222,6 +228,8 @@ async def push_run_branch(store: Path, repo: ExecutorRepo, credentials_dir: str,
         except ExecutorRepoError as exc:
             raise ExecutorPublishUnconfirmed(made) from exc
         if found != made.head_sha:
+            if expected and found != expected:
+                raise ExecutorBaseMoved(made.branch, found, expected) from None
             raise
     stored = run_branch(repo.project_key, run_id)
     try:                            # the remote has it now, so the store need not keep it
@@ -245,7 +253,8 @@ async def publish_project_changes(workspace: Path, repo: ExecutorRepo, credentia
         return None
     if before_push is not None:
         await before_push(made)
-    await push_run_branch(project_git_dir(workspace), repo, credentials_dir, timeout_s, made, run_id)
+    await push_run_branch(project_git_dir(workspace), repo, credentials_dir, timeout_s, made, run_id,
+                          expected=base_sha if base else None)
     return made
 
 

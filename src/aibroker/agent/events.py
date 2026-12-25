@@ -68,8 +68,9 @@ class WorkspacePublished(_Event):
     """agent-executor profile only: the run's edits pushed as a new branch, or why not.
     `branch` is None with `files` 0 when nothing changed; `error_class` is set when the push failed.
     With `workspace_publish_unconfirmed` branch and head_sha name what may be on the remote.
-    `message` says which path was refused and why, with `workspace_path_refused` only (None on other
-    results and on events stored before the field existed)."""
+    `message` says which path was refused and why (`workspace_path_refused`) or where the continued
+    branch is now (`workspace_base_moved`); None on other results and on events stored before the field
+    existed."""
     type: Literal["workspace.published"] = "workspace.published"
     project_key: str = Field(min_length=1, max_length=63)
     branch: str | None = Field(default=None, max_length=200)

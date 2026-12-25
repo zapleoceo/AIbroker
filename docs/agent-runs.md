@@ -1483,12 +1483,14 @@ workspace check (`refuse_submodules`), because git would open whatever repositor
 `agent/executor_publish.py`) turns the final state of the workspace into ONE commit on top of the
 run's `base_sha` and pushes it as a NEW branch `office/<project_key>/run-<run_id>` (`run_branch`)
 with the repo's deploy key (same key as the sync). With `base_branch` the run instead makes its one commit on
-`base_sha` and pushes it to that same branch, never by force. If the branch moved during the run, the remote
-refuses the push (`workspace_publish_failed`); the commit stays in the store under `office/<project_key>/run-<run_id>`
+`base_sha` and pushes it to that same branch, only while the branch is still exactly at `base_sha`
+(`--force-with-lease=<branch>:<base_sha>`: the remote compares and updates in one step, and the commit sits on
+`base_sha`, so nothing is overwritten). If the branch moved, was rolled back or deleted (for example after a merge)
+during the run, nothing is pushed: `workspace_base_moved`, and `message` says where the branch is; the commit stays in the store under `office/<project_key>/run-<run_id>`
 and pruning keeps it. Commits the agent made in a repo of its own are not
 lost: what counts is the files in the workspace at the end, compared with the base. Author "Vera Office executor
 <office-executor@users.noreply.github.com>"; the message is `publish_message` (see Request).
-Rules: no force push, the default branch is never pushed (a run branch equal to it is refused),
+Rules: no force push, except that a continued branch is pushed with a lease on `base_sha`, which never overwrites commits; the default branch is never pushed (a run branch equal to it is refused),
 the agent CLI has no git access, and the worker does the push. Review and merge stay with the
 caller (Office opens the pull request).
 The worker's git runs outside the agent's sandbox. It uses only the store's config (no global config,
@@ -1534,7 +1536,8 @@ worker's git, reach the key, or change the next run's files.
   of `workspace.ready` equals `base_sha`.
 - Failure: the run outcome stays `completed`. `error_class` is `workspace_publish_failed` (git
   error or timeout; only the git exit code is kept, never git output) or `workspace_not_allowed`
-  (the broker project was removed from the repo's `project_ids` after submit).
+  (the broker project was removed from the repo's `project_ids` after submit). For a continued branch that moved,
+  was rolled back or was deleted, it is `workspace_base_moved`; the commit stays in the store under `office/<project_key>/run-<run_id>`.
 - Unknown push result: after a failed or timed-out push the worker asks the remote for exactly that branch
   (`remote_head`). The run's commit there means published. If the remote cannot be asked, `error_class` is
   `workspace_publish_unconfirmed` (`ExecutorPublishUnconfirmed`) and `branch`, `head_sha` and `files` name what
@@ -1583,8 +1586,8 @@ mismatch; it is null on events stored before the field existed. The event carrie
 `workspace.published` (`WorkspacePublished`: `project_key`, `branch` (null when nothing changed),
 `base_sha` (the `head_sha` of `workspace.ready`), `head_sha` (null when nothing pushed), `files`,
 `error_class`, `message`) is written after the CLI's terminal completion and before the terminal event is
-stored. It is not terminal and carries no URL, credential or git output. `message` is set only with
-`workspace_path_refused`: why, and the path inside the repo (at most 300 characters). Otherwise it is null; events
+stored. It is not terminal and carries no URL, credential or git output. `message` is set with
+`workspace_path_refused` (why, and the path inside the repo) or `workspace_base_moved` (where the branch is now), at most 300 characters. Otherwise it is null; events
 stored before the field existed do not have it.
 
 Failures before the CLI starts end the run with `run.failed` and
@@ -1599,7 +1602,7 @@ Failures before the CLI starts end the run with `run.failed` and
   credential, a different remote, or a workspace directory the worker cannot create or write.
 - `workspace_base_moved` (`ExecutorBaseMoved`): the branch of `base_branch` is not on the remote or not at
   `base_sha`. The message names the branch and both commits. The model is not started and no usage limit is
-  spent; the caller reads the new head and submits a new run.
+  spent; the caller reads the new head and submits a new run. The same class also appears in `workspace.published` when the push refuses it.
 - `workspace_not_allowed` also ends an `agent:claude` executor run that reached the queue while the Claude executor is
   off, and a run whose key the other CLI serves.
 - `workspace_disk_full`: too little free disk space (also possible while the CLI works). `workspace_lost`: the files of a

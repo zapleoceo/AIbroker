@@ -261,6 +261,10 @@ async def publish_run_workspace(ws: RunWorkspace, ready: ev.WorkspaceReady, run_
         return ev.WorkspacePublished(project_key=ready.project_key, base_sha=ready.head_sha,
                                      error_class="workspace_path_refused",
                                      message=redact(str(exc))[:300])
+    except ExecutorBaseMoved as exc:       # the commit stays in the store
+        log.warning("executor publish refused for %s: %s", ws.project_key, exc)
+        return ev.WorkspacePublished(project_key=ready.project_key, base_sha=ready.head_sha,
+                                     error_class="workspace_base_moved", message=str(exc)[:300])
     except (ExecutorRepoError, OSError, RecursionError) as exc:
         log.warning("executor publish failed for %s: %s", ws.project_key, exc)
         return ev.WorkspacePublished(project_key=ready.project_key, base_sha=ready.head_sha,

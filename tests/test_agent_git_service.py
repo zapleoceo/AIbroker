@@ -737,3 +737,28 @@ async def test_an_agent_git_that_ignores_the_branch_stops_the_run(agent_git, cfg
     register_adapter("agent:claude", lambda: FakeAgentCLI([ev.RunCompleted(final_text="done")]))
     assert await execute_run(rid, cfg) == "failed"
     assert (await list_events(rid))[-1].payload["error_class"] == "workspace_sync_failed"
+
+
+@pytest.mark.parametrize("push", [":refs/heads/office/muai/run-7", "+HEAD~1:refs/heads/office/muai/run-7"])
+async def test_a_branch_deleted_or_rolled_back_during_a_claude_run_is_left_alone(
+        agent_git, cfg, monkeypatch, work, push):
+    rid, first = await _earlier_run(work)
+    real = git_client._run_call
+
+    async def call(name, run_id):
+        if name == "push":
+            _git(work, "push", "origin", push)
+        return await real(name, run_id)
+
+    monkeypatch.setattr(git_client, "_run_call", call)
+    register_adapter("agent:claude", lambda: FakeAgentCLI([
+        ("write", "second.txt", "two"), ev.RunCompleted(final_text="done")]))
+    assert await execute_run(rid, cfg) == "completed"
+    done = _published(await list_events(rid))
+    assert (done["error_class"], done["branch"]) == ("workspace_base_moved", None)
+    assert first in done["message"]
+    left = _git(work, "ls-remote", "origin", "refs/heads/office/*").split()[:1]
+    assert left == ([] if push.startswith(":") else [_git(work, "rev-parse", "HEAD~1")])
+    store = agent_git / ".git-store" / "muai.git"
+    assert _git(store, "for-each-ref", "--format=%(refname)", "refs/heads/office") == \
+        f"refs/heads/office/muai/run-{rid}"

@@ -50,6 +50,7 @@ from aibroker.agent.executor_publish import (
     refused_change,
 )
 from aibroker.agent.executor_repo import (
+    ExecutorBaseMoved,
     ExecutorRepoError,
     ExecutorRepoTimeout,
     project_git_dir,
@@ -1477,22 +1478,33 @@ async def test_the_worker_refuses_a_foreign_branch_written_around_the_api(profil
     assert (await list_events(rid))[-1].payload["error_class"] == "workspace_not_allowed"
 
 
+def _move_branch(work: Path, state: str) -> str | None:
+    """What a person did to the continued branch meanwhile -> where it is now."""
+    ref = "refs/heads/office/vera3/run-7"
+    if state == "deleted":
+        _git(work, "push", "origin", f":{ref}")
+        return None
+    if state == "ahead":
+        _git(work, "commit", "--allow-empty", "-m", "review")
+        _git(work, "push", "origin", f"HEAD:{ref}")
+        return _git(work, "rev-parse", "HEAD")
+    _git(work, "push", "--force", "origin", f"HEAD~1:{ref}")
+    return _git(work, "rev-parse", "HEAD~1")
+
+
 @needs_git
-async def test_a_branch_that_moves_during_the_run_is_not_overwritten(tmp_path, upstream):
+@pytest.mark.parametrize("state", ["ahead", "deleted", "rolled back"])
+async def test_a_branch_that_moves_during_the_run_is_left_alone(tmp_path, upstream, state):
     url, work = upstream
     first = _earlier_run(work)
     repo, ws = ExecutorRepo("vera3", url), tmp_path / "exec" / "vera3"
     base = continued_branch({"base_branch": "office/vera3/run-7", "base_sha": first}, repo)
     await sync_project_repo(ws, repo, str(tmp_path), 60, base)
     (ws / "second.txt").write_text("two")
-    (work / "review.txt").write_text("by a person")
-    _git(work, "add", "review.txt")
-    _git(work, "commit", "-m", "review")
-    _git(work, "push", "origin", "HEAD:refs/heads/office/vera3/run-7")
-    with pytest.raises(ExecutorRepoError):
+    now = _move_branch(work, state)
+    with pytest.raises(ExecutorBaseMoved, match=now or "is not on the remote"):
         await publish_project_changes(ws, repo, str(tmp_path), 60, run_id=9, base_sha=first, base=base)
-    _git(work, "fetch", "origin")
-    assert _git(work, "rev-parse", "origin/office/vera3/run-7") == _git(work, "rev-parse", "HEAD")
+    assert _git(work, "ls-remote", "origin", "refs/heads/office/*").split()[:1] == ([now] if now else [])
     assert await _pruned(tmp_path, repo, ws) == ["office/vera3/run-9"]       # the only copy stays
 
 

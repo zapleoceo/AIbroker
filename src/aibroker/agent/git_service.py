@@ -276,14 +276,15 @@ async def _tracked(run: _Run) -> dict[str, Any]:
 
 async def _push(run: _Run) -> dict[str, Any]:
     announced = await _announced(run)
-    if announced["base_sha"] != await _base_of(run):
+    base = await _base_of(run)
+    if announced["base_sha"] != base:
         raise _Refused("the announced push starts from another commit than the run")
     if announced["head_sha"] != await _stored_head(run):
         raise _Refused("the announced commit is not the one agent-git made for the run")
     made = PublishedBranch(branch=str(announced["branch"]), head_sha=str(announced["head_sha"]),
                            files=int(announced["files"]))
     await push_run_branch(project_git_dir(run.staging), run.repo, run.cfg.credentials_dir,
-                          run.cfg.git_timeout_s, made, run.run_id)
+                          run.cfg.git_timeout_s, made, run.run_id, expected=base if run.base else None)
     return {"pushed": True}
 
 
