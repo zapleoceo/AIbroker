@@ -8,6 +8,7 @@ binds the engine to it and the Postgres-only tests run for real.
 """
 from __future__ import annotations
 
+import atexit
 import os
 import shutil
 import tempfile
@@ -47,7 +48,9 @@ os.environ["DIRECT_DATABASE_URL"] = _TEST_DB_URL
 os.environ.setdefault("SESSION_SECRET", "test-session-secret-not-for-prod")
 # Fresh throttle-state dir (default /var/lib/aibroker is prod's, and unwritable
 # for the CI user) and every externally-reaching setting forced inert.
-isolate_env(os.environ, tempfile.mkdtemp(prefix="aib-alert-state-"))
+_ALERT_STATE_DIR = tempfile.mkdtemp(prefix="aib-alert-state-")
+atexit.register(shutil.rmtree, _ALERT_STATE_DIR, ignore_errors=True)
+isolate_env(os.environ, _ALERT_STATE_DIR)
 
 import pytest
 import pytest_asyncio

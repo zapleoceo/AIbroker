@@ -187,7 +187,7 @@ async def test_a_job_with_no_check_left_is_refused_at_once_with_the_reset_time(c
     job = await _job(late)
     assert _started(made) == 0 and job.status == "error"
     assert job.error_message.startswith("quota_exhausted:")
-    assert "the reset is expected at 2026-12-27T10:40:00+00:00" in job.error_message
+    assert "the reset is expected at 2026-12-27 10:40 (an estimate" in job.error_message
 
 
 async def test_a_waiting_job_is_refused_when_the_next_check_moves_past_its_deadline(clock, cfg):
@@ -199,7 +199,7 @@ async def test_a_waiting_job_is_refused_when_the_next_check_moves_past_its_deadl
     assert await _outcome(short) is None
     await _until(clock, cfg, T0 + timedelta(minutes=16))    # the check at 15 set the next to 31
     assert await _outcome(short) == "failed"
-    assert "2026-12-27T10:40" in (await _job(short)).error_message
+    assert "2026-12-27 10:40 (an estimate" in (await _job(short)).error_message
 
 
 async def test_two_workers_race_for_one_check(clock):
@@ -208,7 +208,7 @@ async def test_two_workers_race_for_one_check(clock):
     async with account_check("owner", CAP, 1, BACKOFF) as first:
         async with account_check("owner", CAP, 2, BACKOFF) as second:
             assert first is None and second.in_flight
-            assert second.park_until - clock.now == quota_wait.IN_FLIGHT_DELAY
+            assert second.next_check - clock.now == quota_wait.IN_FLIGHT_DELAY
         async with account_check("claude-2", CAP, 3, BACKOFF) as other:
             assert other is None
     async with account_check("owner", CAP, 2, BACKOFF) as after:
@@ -310,6 +310,37 @@ async def test_a_subscription_first_job_goes_back_without_starting_the_cli(clock
     assert _started(made) == 0 and await _outcome(first) == "failed"
 
 
+@pytest.mark.parametrize("deadline_s", [100, 210])     # ends 40 or 30 seconds after the next check
+async def test_a_backup_checks_before_its_own_deadline(clock, cfg, deadline_s):
+    _cli(_refusal())
+    checker, backup = await _new(clock), await _new(clock, deadline_s=deadline_s)
+    await _tick(clock, cfg)
+    if deadline_s == 210:                # the second refused check postpones the backup
+        await _pass(clock, cfg, seconds=61)
+    async with get_session() as s:
+        pid = (await s.get(AgentRunRow, checker)).project_id
+    await cancel_run(checker, pid)
+    made = _cli(ev.RunCompleted(final_text="ok"))
+    await _until(clock, cfg, T0 + timedelta(seconds=deadline_s + 1))
+    assert _started(made) == 1 and await _outcome(backup) == "completed"
+
+
+@pytest.mark.parametrize(("refused_began", "lifted"), [(-60, True), (70, False)])
+async def test_a_refusal_during_the_check_counts_only_if_its_run_began_later(
+        clock, refused_began, lifted):
+    checker = await _store_refusal(clock)
+    other = await _new(clock)
+    clock.now = T0 + timedelta(seconds=refused_began)
+    await runs.append_event(other, ev.RunStarted(capability=CAP, account_id="owner"))
+    clock.now = T0 + timedelta(seconds=80)
+    await runs.park_for_quota(other, clock.now + timedelta(minutes=2), reason=WORDING,
+                              reset_estimate="2026-12-27T10:40:00+00:00", account_refused=True)
+    clock.now += timedelta(seconds=5)
+    await quota_wait.note_answer(checker, "owner", CAP, T0 + timedelta(seconds=61), BACKOFF, None)
+    assert (await pool_limit("owner", CAP, BACKOFF) is None) is lifted
+    assert ((await _job(other)).run_after == clock.now) is lifted
+
+
 async def test_a_run_started_before_the_limit_does_not_lift_it(clock):
     rid = await _store_refusal(clock)
     await quota_wait.note_answer(rid, "owner", CAP, T0 - timedelta(minutes=1), BACKOFF, None)
@@ -333,7 +364,7 @@ def test_refusals_of_runs_in_flight_do_not_stretch_the_interval():
     late = [Refusal(T0 + timedelta(seconds=n), None, "") for n in range(7)]
     state = fold(late, BACKOFF)
     assert (state.refusals, state.next_check) == (1, T0 + timedelta(seconds=60))
-    assert state.last_refusal == T0 + timedelta(seconds=6)
+    assert state.last_started == T0 + timedelta(seconds=6)
 
 
 def test_the_check_is_not_later_than_the_announced_reset():

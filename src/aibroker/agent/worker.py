@@ -31,7 +31,7 @@ from aibroker.agent.executor_profile import (
 from aibroker.agent.git_client import confirm_push
 from aibroker.agent.lock import expired_owner_leases, owner_key
 from aibroker.agent.login_gate import login_pending
-from aibroker.agent.quota_wait import BACKUP_DELAY
+from aibroker.agent.quota_wait import estimate_text
 from aibroker.agent.real_cli import register_real_adapters
 from aibroker.agent.run_workspace import confirm_lost_publish, workspace_in_use
 from aibroker.agent.runs import RunConflict, append_event
@@ -302,8 +302,7 @@ async def expire_overdue_waiting() -> int:
         overdue = []
         for run_id, created_at, deadline, run_after in rows:
             ends = created_at + timedelta(seconds=float(21600 if deadline is None else deadline))
-            # a postponed run wakes BACKUP_DELAY after the account's next check
-            if now >= ends or (run_after is not None and run_after - BACKUP_DELAY >= ends):
+            if now >= ends or (run_after is not None and run_after >= ends):
                 overdue.append(run_id)
     done = 0
     for run_id in overdue:
@@ -314,7 +313,7 @@ async def expire_overdue_waiting() -> int:
                         AgentRunEventRow.run_id == run_id,
                         AgentRunEventRow.type == "run.waiting_quota")
                     .order_by(AgentRunEventRow.seq.desc()).limit(1))).scalar() or {}
-            expected = (f"; the reset is expected at {reason['reset_estimate']}"
+            expected = (f"; {estimate_text(reason['reset_estimate'])}"
                         if reason.get("reset_estimate") else "")
             await append_event(run_id, ev.RunFailed(
                 error_class="quota_exhausted",

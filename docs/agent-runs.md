@@ -592,11 +592,15 @@ the event carries `account_refused: true` and the retry is shared by all runs of
 lane (`agent/quota_wait.py`). Only one run checks at a time: it holds the lease
 `__quota_check__:<capability>` in `agent_session_leases` (180 s, no heartbeat). Check intervals start at
 60 s and double, capped at 30 min, and a check is never later than the announced reset + 5 s. The other
-runs wait without starting a CLI: they are woken 60 s after the next check (a backup, in case the checking
-run is gone), or look again after 20 s while a check is in flight. The first model answer of a run that
-began after the last refusal writes `run.quota_recovered` (`RunQuotaRecovered`: `pool_account_id`,
-`pool_capability`) and wakes all waiting runs. A waiting job whose deadline comes before the next check
-ends at once (`quota_exhausted`, the message says "the reset is expected at <estimate>"); the worker sweep
+runs wait without starting a CLI: a waiting run steps in 60 s after the next check, or halfway between that
+check and its own deadline when the deadline is nearer (a backup, in case the checking run is gone), or
+looks again after 20 s while a check is in flight. The first model answer lifts the limit unless a run that
+began later than the answered one was refused; a refusal of an older run that arrives during the check does
+not keep the limit (the start is read from the refused run's `run.started`). The lift writes
+`run.quota_recovered` (`RunQuotaRecovered`: `pool_account_id`, `pool_capability`) and wakes all waiting runs.
+A waiting job whose deadline comes before the next check ends at once (`quota_exhausted`, the message says
+"the reset is expected at 2026-12-27 10:40 (an estimate, the time zone is not confirmed)", without a UTC
+offset); the worker sweep
 (`expire_overdue_waiting`) does the same. A subscription-first job fails at once, without starting a CLI,
 while the account is limited and no check is due. The state lives in the run events: no migration, no
 setting, it survives restarts and is shared by all workers. Confirmed resets, limits of one model and
@@ -1663,7 +1667,7 @@ base in the run note). `agent/run_workspace.py`: `RunWorkspace`,
 `spent_windows`, `measured_windows`, `newest_windows`, `QuotaUnknown`. `agent/subscription_identity.py`: `read_subject`, `account_fingerprint`. `agent/quota_reading.py`:
 `QuotaReading`, `QUOTA_REFRESH`, `QUOTA_STALE_AFTER`, `stored_reading`, `current_reading`, `refresh_quota`.
 `agent/quota_recovery.py`: `limit_window`, `one_model_limit`, `Readings`, `current_readings`, `RECOVERED_BELOW_PERCENT`, `CLOCK_SLACK`.
-`agent/quota_wait.py`: `Backoff`, `Refusal`, `PoolLimit`, `fold` (refusals -> state), `account_check`, `pool_limit`, `postpone_waiting`, `wake_if_lifted`, `note_answer`, `proves_quota`, `refuses_account`, `BACKUP_DELAY`, `IN_FLIGHT_DELAY`, `CHECK_LEASE_S` (one check per refused account and lane; see [Quota exhaustion = wait](#quota-exhaustion--wait)).
+`agent/quota_wait.py`: `Backoff`, `Refusal`, `PoolLimit`, `fold` (refusals -> state), `account_check`, `pool_limit`, `postpone_waiting`, `wake_if_lifted`, `note_answer`, `proves_quota`, `refuses_account`, `backup_at`, `estimate_text`, `BACKUP_DELAY`, `IN_FLIGHT_DELAY`, `CHECK_LEASE_S` (one check per refused account and lane; see [Quota exhaustion = wait](#quota-exhaustion--wait)).
 `Readings.exhausted_until` and `accounts.exhausted_until` (2026-12-24) only report the reset of a pool that is out of quota (`queue_quota`); pauses are unchanged, see [api.md](api.md).
 `agent/quota_probe.py`: `QUOTA_TIMEOUT_S`, `probe_quota`, `parse_codex_limits`, `parse_claude_usage`.
 `agent/accounts.py`: `ConfirmedLimit`, `confirmed_limits` (read by `reported_pause` too),
