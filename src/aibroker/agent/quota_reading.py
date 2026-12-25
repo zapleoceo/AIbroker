@@ -58,6 +58,14 @@ def current_reading(row: AgentLoginStatusRow, now: datetime) -> QuotaReading | N
     return reading
 
 
+async def store_reading(provider: str, account_id: str, windows: list[dict[str, Any]]) -> None:
+    """Keep a measurement a run brought along (OpenCode: its CLI answers only in its own container)."""
+    async with get_session() as db:
+        login = await db.get(AgentLoginStatusRow, (provider, account_id), with_for_update=True)
+        if login is not None and login.logged_in:
+            login.quota_reading = {"measured_at": _now().isoformat(), "windows": windows}
+
+
 async def refresh_quota(provider: str, account_id: str) -> None:
     """Measure when the last measurement is older than QUOTA_REFRESH. A CLI that gives no answer
     changes nothing: the old measurement ages out by itself."""

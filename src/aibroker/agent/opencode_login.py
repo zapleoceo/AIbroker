@@ -55,7 +55,7 @@ def _now() -> datetime:
     return datetime.now(UTC).replace(tzinfo=None)
 
 
-async def call(method: str, path: str, body: dict[str, int] | None = None, *,
+async def call(method: str, path: str, body: dict[str, Any] | None = None, *,
                timeout: float = 5.0) -> dict[str, Any]:
     if not Path(SOCKET).exists():
         raise BoxError("unavailable")
@@ -92,8 +92,9 @@ async def _follow(row: AgentLoginSessionRow, now: datetime) -> None:
             return
         try:
             await call("POST", "/v1/login", {"id": row.id}, timeout=20)
-        except BoxError:
-            await ls.finish(row.id, ls.FAILED, "the OpenCode container does not answer")
+        except BoxError as exc:
+            await ls.finish(row.id, ls.FAILED, "a task is running; sign in again when it has ended"
+                            if str(exc) == "task_running" else "the OpenCode container does not answer")
         return
     try:
         login = await call("GET", "/v1/login")

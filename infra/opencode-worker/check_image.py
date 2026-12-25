@@ -10,12 +10,11 @@ import http.client
 import json
 import socket
 import subprocess
-import sys
 import time
 from pathlib import Path
 
-sys.path.insert(0, "/opt/opencode")
-import opencode_box as ob  # noqa: E402
+from aibroker.agent import opencode_box as ob
+from aibroker.agent import opencode_runner as runner
 
 
 def ask(method, path, body=None):
@@ -49,12 +48,39 @@ async def cli():
     # the CLI drops a policy statement it does not understand with only a warning
     loaded = json.loads(run_cli("--standalone", "debug", "config"))
     assert [p for part in loaded for p in part.get("info", {}).get("policies", [])] == ob.POLICY["policies"]
+    assert [p for part in loaded for p in part.get("info", {}).get("permissions", [])] == ob.POLICY["permissions"]
     assert "Integration not found" in run_cli("--standalone", "auth", "login", "anthropic", "--method", "key")
+
+
+async def task():
+    """The CLI's server and one task without a sign-in: no model can answer, nothing can be paid."""
+    box = ob.Box(Path("/scratch/check/home"), Path("/scratch/check/run"))
+    async with box._server() as server:
+        assert (await server.ask("GET", runner.LIMITS_PATH))["data"] is None
+        try:
+            await runner.ask_limits(server)
+            raise AssertionError("limits without a sign-in")
+        except ob.Refused as exc:
+            assert str(exc) == "no_limits"
+        run = ob.Run(1, "opencode-go/kimi-k2.5", "say hello")
+        try:
+            await box._cli_task(run, server)
+            raise AssertionError("a task without a sign-in")
+        except ob.Refused as exc:
+            print("task without a sign-in:", exc, run.steps, sorted({e["type"] for e in run.events}))
+        assert run.steps == 0 and run.spend is None
+        print("audit:", await runner.audit(server, run.session))
+        await runner.forget_sessions(server)
+        assert (await server.ask("GET", "/api/session?limit=200"))["data"] == []
+        print("memory with a task", int(Path("/sys/fs/cgroup/memory.current").read_text()) >> 20, "MiB")
+    print("home after a task", ob._size(box.live), "bytes")
 
 
 assert ob.policy_in_place(ob.POLICY_FILE)
 assert ask("GET", "/v1/status")["reason"] == "signed_out"
 asyncio.run(cli())
+asyncio.run(task())
+assert ask("GET", "/v1/run/check")["error"] == "signed_out"
 login = ask("POST", "/v1/login", {"id": 1})
 for _ in range(120):
     login = ask("GET", "/v1/login")

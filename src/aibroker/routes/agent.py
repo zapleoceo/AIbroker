@@ -9,7 +9,12 @@ from pydantic import BaseModel, Field
 
 from aibroker.agent.attachments import MAX_FILES, NAME_PATTERN, validate_attachments
 from aibroker.agent.codex_cli import UUID_RE
-from aibroker.agent.constants import AGENT_SCOPE, AgentProjectNotAllowed, project_allowed
+from aibroker.agent.constants import (
+    AGENT_SCOPE,
+    OPENCODE_CAPABILITY,
+    AgentProjectNotAllowed,
+    project_allowed,
+)
 from aibroker.agent.executor_account import executor_account
 from aibroker.agent.executor_capacity import executor_capacity, project_key_in_flight
 from aibroker.agent.executor_profile import (
@@ -53,7 +58,7 @@ class AttachmentIn(BaseModel):
 
 
 class AgentRunRequest(BaseModel):
-    capability: Literal["agent:codex", "agent:claude"]
+    capability: Literal["agent:codex", "agent:claude", "agent:opencode"]
     prompt: str = Field(min_length=1, max_length=200_000)
     task_id: str = Field(min_length=1, max_length=128, pattern=_ID)
     account_id: str = Field(min_length=1, max_length=64, pattern=_ID)
@@ -223,6 +228,12 @@ async def agent_run_submit(
             raise HTTPException(422, "agent:codex is sandboxed to the workspace; allowed_tools must be empty")
         if body.session_id and not UUID_RE.match(body.session_id):
             raise HTTPException(422, "agent:codex resumes only an exact thread id (UUID)")
+    if body.capability == OPENCODE_CAPABILITY:
+        if not get_settings().AGENT_OPENCODE_RUNS_ENABLED:
+            raise HTTPException(503, "OpenCode runs are not enabled")
+        if body.allowed_tools or body.attachments or body.session_id or body.profile != PROFILE_EPHEMERAL:
+            raise HTTPException(422, "agent:opencode takes only a prompt: no allowed_tools, attachments, "
+                                     "session_id or profile")
     allowed_tools = await _executor_tools(body, ctx.project.id)
     for tool in body.allowed_tools if body.capability == "agent:claude" else ():
         problem = tool_problem(tool)

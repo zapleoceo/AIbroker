@@ -8,6 +8,9 @@ import time
 mode, args = sys.argv[1], sys.argv[2:]
 home = pathlib.Path(os.environ["XDG_DATA_HOME"]) / "opencode"
 store = home / "store.json"
+if args[0] in ("serve", "--server"):
+    import fake_opencode_task
+    sys.exit(fake_opencode_task.main(mode, args))
 assert args[:2] == ["--standalone", "auth"], args
 assert "OPENCODE_API_KEY" not in os.environ
 pathlib.Path(os.environ["TMPDIR"], "unpacked.so").write_bytes(b"x" * 1000)

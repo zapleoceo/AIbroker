@@ -1,6 +1,7 @@
 name: opencode image
 
-# Builds the agent-opencode image, runs it with its compose limits and asks the real CLI for a sign-in link
+# Builds the agent-opencode image, runs it with its compose limits, asks the real CLI for a sign-in link and
+# starts its server and a task without a sign-in
 # (docs/opencode-login.md). Nobody signs in. Not a deploy gate.
 on:
   pull_request:
@@ -8,6 +9,7 @@ on:
       - docker-compose.opencode.yml
       - infra/opencode-worker/**
       - src/aibroker/agent/opencode_box.py
+      - src/aibroker/agent/opencode_runner.py
       - .github/workflows/opencode-image.yml
   workflow_dispatch:
 

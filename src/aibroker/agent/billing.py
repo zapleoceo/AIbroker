@@ -9,6 +9,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 
 from aibroker.agent.adapter import AgentCLI
+from aibroker.agent.constants import OPENCODE_CAPABILITY
 from aibroker.agent.events import RunFailed
 
 BILLING_REFUSED = "billing_mode_refused"
@@ -20,6 +21,7 @@ FORBIDDEN_ENV: dict[str, tuple[str, ...]] = {
                      "ANTHROPIC_VERTEX_PROJECT_ID", "AWS_BEARER_TOKEN_BEDROCK",
                      "ANTHROPIC_CUSTOM_HEADERS", "CLAUDE_CODE_OAUTH_TOKEN"),
     "agent:codex": ("OPENAI_API_KEY", "CODEX_API_KEY", "CODEX_ACCESS_TOKEN"),
+    OPENCODE_CAPABILITY: ("OPENCODE_API_KEY",),
 }
 
 
@@ -27,6 +29,7 @@ FORBIDDEN_ENV: dict[str, tuple[str, ...]] = {
 FORBIDDEN_PREFIXES: dict[str, tuple[str, ...]] = {
     "agent:claude": ("ANTHROPIC_", "CLAUDE_CODE_USE_"),
     "agent:codex": ("OPENAI_",),     # CODEX_HOME itself is legitimate, so no CODEX_ prefix
+    OPENCODE_CAPABILITY: ("OPENCODE_",),
 }
 
 
@@ -70,7 +73,8 @@ async def check_billing_mode(capability: str, adapter: AgentCLI, env: Mapping[st
     except Exception:  # noqa: BLE001 - cannot tell -> unknown -> refuse
         mode = "unknown"
     if mode != "subscription":
-        return mode, RunFailed(
+        # an adapter may know the exact reason
+        return mode, getattr(adapter, "refusal", None) or RunFailed(
             error_class=BILLING_REFUSED,
             message=f"CLI did not positively report subscription mode (got {mode})")
     return mode, paid_continuation_refusal(run_mode, risk_ack, verified_off)

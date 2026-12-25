@@ -4,6 +4,8 @@ from __future__ import annotations
 from pathlib import Path
 
 AGENT_CAPABILITIES = ("agent:codex", "agent:claude")
+# Not in AGENT_CAPABILITIES: no worker, queue or model chain may pick it (docs/opencode-login.md).
+OPENCODE_CAPABILITY = "agent:opencode"
 AGENT_SCOPE = "llm:agent"
 # Private sockets between the API and the workers (agent/rpc.py); the Codex sandbox denies its own.
 RPC_SOCKETS = {
