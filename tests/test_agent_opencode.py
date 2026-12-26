@@ -465,10 +465,11 @@ async def test_a_task_reads_and_deletes_only_its_own_sessions() -> None:
 
 async def test_the_lanes_run_at_the_same_time(signed_in, cfg, tmp_path) -> None:
     box = await signed_in(lines=[text("a")], hang=True)
-    ids = [await _submit(), await _submit()]
-    lanes = [asyncio.create_task(oc.run_next(cfg, lane)) for lane in (0, 1)]
-    for run_id in ids:
-        await _until_text(run_id)
+    ids, lanes = [], []
+    for lane in (0, 1):         # one after the other: SQLite has no SKIP LOCKED for two claims at once
+        ids.append(await _submit())
+        lanes.append(asyncio.create_task(oc.run_next(cfg, lane)))
+        await _until_text(ids[-1])
     assert len(box._running()) == 2
     for run_id in ids:
         await cancel_run(run_id, (await _row(run_id))[0].project_id)
