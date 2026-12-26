@@ -6,7 +6,7 @@ The owner signs the Broker in to the official OpenCode CLI with an OpenCode Go s
 
 A task starts only when `AGENT_OPENCODE_RUNS_ENABLED` is on and a project with the `llm:agent` scope asks for it (see [Running a task](#running-a-task)). The PR reviews of the Office ask for it through their queue (see [PR review](#pr-review)).
 
-OpenCode is not in `AGENT_CAPABILITIES`, `PROVIDERS`, any model chain or any project account choice. It is in `login_choices()` (`agent/account_choices.py`). No stored queue can name an OpenCode step. The one exception is the first step of the Office's PR review, which the code adds for that request only (`agent/opencode_qa.py`). A later change adds the project choices.
+OpenCode is not in `AGENT_CAPABILITIES`, `PROVIDERS`, any model chain or any project account choice. It is in `login_choices()` (`agent/account_choices.py`). Only one stored queue can name an OpenCode step: `agent.office.qa`, for the PR review (`agent/opencode_qa.py`). A later change adds the project choices.
 
 The feature is off by default. `AGENT_OPENCODE_ENABLED` (`config.py`, default `false`) turns on the sign-in card and the api's login loop. `AGENT_OPENCODE_RUNS_ENABLED` (default `false`) turns on tasks. It needs `AGENT_OPENCODE_ENABLED` too. With the flags off, the subscriptions page is as before.
 
@@ -20,7 +20,7 @@ Provider id: `opencode-sub`, account id `owner`. The models of a task are `openc
 | Runner | `src/aibroker/agent/opencode_runner.py` | Runs in the box beside the CLI: reads its answers, checks the limits, builds the task events |
 | Driver | `src/aibroker/agent/opencode_login.py` | `opencode_login_loop()` in every web worker; moves sessions between the database and the box |
 | Lane | `src/aibroker/agent/opencode_cli.py` | `OpenCodeCLI`, the adapter of `agent:opencode`, and `opencode_run_loop()`, which claims the runs |
-| PR review step | `src/aibroker/agent/opencode_qa.py` | Adds the OpenCode step first to the Office's PR reviews (`agent.office.qa`, `workflow` `office-qa`) |
+| PR review step | `src/aibroker/agent/opencode_qa.py` | The rules of the OpenCode step in `agent.office.qa`, and who runs it (`workflow` `office-qa`) |
 | Image | `infra/opencode-worker/Dockerfile` | Official CLI, Python, `opencode_box.py` and `opencode_runner.py`, nothing else |
 | Compose | `docker-compose.opencode.yml` | Container, network, volumes and limits |
 
@@ -181,18 +181,18 @@ A used-up limit before the run, or a limit reached in the middle of it, makes th
 
 ## PR review
 
-OpenCode Go is the first model that reviews the Office's pull requests. The step exists only for these reviews. The stored queue, its version and every other caller and queue stay as they are.
+OpenCode Go reviews the Office's pull requests as a step of the chain `agent.office.qa`. The owner adds it, moves it and sets its time in the console, like any other step. Only this chain may have it, beside at least one step of another model (`step_problems()`).
 
 ### Who gets it
 
-- Queue `agent.office.qa`, project 2 (Vera), `workflow` `office-qa`: the PR review.
-- The dispatcher's second look on the same queue (`workflow` `server-dispatcher`) gets no OpenCode step. It runs the stored steps only: Sonnet 5.5, then Sol 6.1.
-- `lead()` adds the step per request. It applies only to a text-only request with `response_format` `json_object`, without tools, a pinned model, `key_tier` or `subscription_models`. The marker is the existing `workflow` field. No new queue is needed.
+- Queue `agent.office.qa`, project 2 (Vera), `workflow` `office-qa`: the PR review. The request must be text only, with `response_format` `json_object`, without tools, a pinned model, `key_tier` or `subscription_models`.
+- Every other request on the same queue, for example the dispatcher's second look (`workflow` `server-dispatcher`), runs the chain without the OpenCode step (`for_request()`).
+- OpenCode is not in `GET /v1/models`. The chain editor gets it from `extra_models` of the queue view (`chain_models()`).
 
 ### Settings
 
-- `AGENT_OPENCODE_QA_MODEL`: the OpenCode Go model, for example `opencode-go/glm-5.3`. `glm-5.3` also works. Empty (default) means off. Any other provider prefix is refused and logged as an error, and PR reviews then skip OpenCode.
-- `AGENT_OPENCODE_QA_TIMEOUT_S` (default `300`): the time of one review. The queue's run deadline and the `wait_s` of the submit answer grow by it, so the stored steps keep their full time.
+- `AGENT_OPENCODE_QA_MODEL`: the OpenCode Go model, for example `opencode-go/glm-5.3`. `glm-5.3` also works. Empty (default) means off: the editor does not offer OpenCode, and a stored step is skipped. Any other provider prefix is refused and logged as an error, and PR reviews then skip OpenCode.
+- `AGENT_OPENCODE_QA_TIMEOUT_S` (default `300`): the time a new step starts with. The owner can change it in the chain. The `wait_s` of the submit answer counts it only for a PR review.
 - The step also needs `AGENT_OPENCODE_ENABLED=true` and `AGENT_OPENCODE_RUNS_ENABLED=true`. `docker-compose.opencode.yml` passes all four to the api.
 - The grant is only for this route. It comes from these settings. The project agent policy is not widened.
 
@@ -212,7 +212,7 @@ OpenCode Go is the first model that reviews the Office's pull requests. The step
 
 ### Failures
 
-A started run that fails returns the job to the queue: Sonnet, then Sol. The failures are: limit, `auth_failed` (not signed in), `worker_lost`, `route_disabled`, `billing_mode_refused`, `timeout`, no start within 20 s, and a wrong answer. A review never waits for a limit reset. OpenCode is asked at most once per job.
+A started run that fails returns the job to the queue, and the next step answers. The failures are: limit, `auth_failed` (not signed in), `worker_lost`, `route_disabled`, `billing_mode_refused`, `timeout`, no start within 20 s, and a wrong answer. A review never waits for a limit reset. OpenCode is asked at most once per job.
 
 ### Answer format
 
@@ -231,11 +231,12 @@ The owner's OK is needed. Do these steps in this order.
 1. Vera (repo muai) must accept provider `opencode-sub` in `served_by` of `vera3/shared/vera_shared/llm/subscription_route.py`. Deploy that first. Otherwise Vera rejects OpenCode verdicts as an unverified model.
 2. Sign OpenCode in and turn off Use balance (see [Billing notice for the owner](#billing-notice-for-the-owner)).
 3. Set `AGENT_OPENCODE_ENABLED=true`, `AGENT_OPENCODE_RUNS_ENABLED=true` and `AGENT_OPENCODE_QA_MODEL` in the server `.env`. Recreate the api: `docker compose up -d --force-recreate api`.
-4. Check one PR review. `route.steps` must start with `opencode-sub`.
+4. In the console, add the OpenCode step to the chain `agent.office.qa`.
+5. Check one PR review. `route.steps` must name `opencode-sub`.
 
 ### Rollback for PR reviews
 
-- Empty `AGENT_OPENCODE_QA_MODEL`: only the reviews leave OpenCode.
+- Remove the step from the chain, or empty `AGENT_OPENCODE_QA_MODEL`: only the reviews leave OpenCode. Before a return to a version of the Broker without the chain step, remove the step first: that version refuses the stored chain.
 - `AGENT_OPENCODE_RUNS_ENABLED=false`: all OpenCode runs stop.
 
 Recreate the api after the change. Jobs already on OpenCode go to Sonnet by themselves. No database change is needed.

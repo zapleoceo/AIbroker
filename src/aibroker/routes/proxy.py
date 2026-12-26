@@ -1413,8 +1413,8 @@ async def jobs_submit(
         chain = await route_queues.resolve(queue)
         if chain is not None and chain.is_agent and queue != NIGHTLY_QUEUE:
             capability, body = _on_agent_chain(chain, asked, body)
-            led = opencode_qa.lead(chain, ctx.project.id, _client_request(body, queue))
-            wait_s = math.ceil(led.longest_run_ms / 1000)
+            own = opencode_qa.for_request(chain, ctx.project.id, _client_request(body, queue))
+            wait_s = math.ceil(own.longest_run_ms / 1000)
         if queue == NIGHTLY_QUEUE:
             if not ctx.has_scope(AGENT_SCOPE) or not any(
                     subscription_chain.nightly_allowed(ctx.project, model) for model in NIGHTLY_MODELS):

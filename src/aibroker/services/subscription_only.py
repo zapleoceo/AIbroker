@@ -46,7 +46,7 @@ async def routes(project: ProjectRow, capability: str, req: dict[str, Any],
         return SubscriptionRoutes(subscription_chain.allowed_models(req, listed), None, {})
     exact = req.get("subscription_models") or ()
     steps = [replace(s, follow_latest=False) if s.model in exact else s
-             for s in queue.steps if s.provider in SUBSCRIPTION_PROVIDERS]
+             for s in queue.steps if s.provider in SUBSCRIPTION_PROVIDERS - {"opencode-sub"}]
     proofs = await subscription_chain.queue_model_proofs(project, steps)
     models, budgets = subscription_chain.queue_subscription_routes(
         project, steps, subscription_chain.tried_models(req) or frozenset(), proofs)

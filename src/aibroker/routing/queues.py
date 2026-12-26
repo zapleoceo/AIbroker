@@ -43,7 +43,7 @@ DISTINCT_HEAD = 3
 MIN_STEP_TIMEOUT_MS = 200
 # Flat-rate subscription routes; allowed only with an explicit flag and never as the first step
 # of a queue with a deadline under 30 s (a CLI run takes seconds to start).
-# No stored queue can name an opencode-sub step (it has no catalog model): agent/opencode_qa.py adds it.
+# opencode-sub has no catalog model: agent/opencode_qa.py says which stored queue may name it.
 SUBSCRIPTION_PROVIDERS = frozenset({"codex-sub", "claude-sub", "opencode-sub"})
 SUBSCRIPTION_MIN_DEADLINE_MS = 30_000
 
@@ -219,6 +219,10 @@ def _subscription_step_problems(i: int, s: QueueStep, v: QueueVersion) -> list[s
                    f"under {SUBSCRIPTION_MIN_DEADLINE_MS} ms")
     if v.capability not in PRIMARY_CAPABILITIES and v.name != VIDEO_QUEUE:
         out.append(f"step {i}: capability {v.capability} has no subscription route")
+    if s.provider == "opencode-sub":
+        from aibroker.agent.opencode_qa import step_problems
+
+        return out + step_problems(i, s, v)
     if s.follow_latest:
         if not (s.model and s.model.startswith(f"{s.provider}/") and subscription_family(s.model)):
             out.append(f"step {i}: follow_latest needs a fallback pin of a recognized {s.provider} family")
