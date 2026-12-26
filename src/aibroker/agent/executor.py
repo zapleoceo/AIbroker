@@ -243,6 +243,10 @@ async def _request_access_problem(run: AgentRunRow, req: dict[str, Any]) -> tupl
         return (denial, "video policy refused") if denial else None
     if (req.get("client_job") or {}).get("worker_verified_model") is True:
         return await _worker_model_problem(run, req)
+    if run.capability == OPENCODE_CAPABILITY and client.get("subscription_first") is True:
+        from aibroker.agent.opencode_qa import run_problem
+
+        return run_problem(run, req)
     return _access_problem(run)
 
 
@@ -873,4 +877,6 @@ async def _stream(run_id: int, adapter: AgentCLI, spec: AgentRunSpec,
                 log.exception("could not withdraw the pending client tool of run %d", run_id)
     if lease_lost:
         raise StaleLease(f"run {run_id} can no longer assume its session lease")
+    if (spend := getattr(adapter, "spend", None)) is not None:
+        await append_event(run_id, ev.RunSpend(charged=spend), lease)
     return terminal or ev.RunFailed(error_class="no_terminal_event"), changed

@@ -22,9 +22,11 @@ from typing import Any
 
 from sqlalchemy import select
 
+from aibroker.agent import opencode_qa
+from aibroker.agent.account_choices import OPENCODE
 from aibroker.agent.accounts import pick_account, quota_resets
 from aibroker.agent.billing import paid_continuation_refusal
-from aibroker.agent.constants import AGENT_SCOPE, project_allowed
+from aibroker.agent.constants import AGENT_SCOPE, OPENCODE_CAPABILITY, project_allowed
 from aibroker.agent.executor_profile import reserved_accounts
 from aibroker.agent.login_status import LOGGED_OUT, current_model_proof, verdict
 from aibroker.agent.policy import ProjectPolicy, policy_for, policy_violation, worker_model_allowed
@@ -347,6 +349,13 @@ async def choose(project: ProjectRow, models: tuple[str, ...], tried: frozenset[
         if model_id in tried:
             choice.skipped.append(f"{model_id}: already tried")
             continue
+        if opencode_qa.is_opencode(model_id):
+            if problem := await opencode_qa.problem(project, model_id):
+                log.info("project %d: %s skipped (%s)", project.id, model_id, problem)
+                choice.skipped.append(f"{model_id}: {problem}")
+                continue
+            choice.candidate = Candidate(model_id, OPENCODE.provider, OPENCODE_CAPABILITY, OPENCODE.account_id)
+            return choice
         accounts_proven = (proofs or {}).get(model_id, frozenset())
         worker_verified = bool(accounts_proven)
         if problem := _route_problem(project, model_id, worker_verified=worker_verified):

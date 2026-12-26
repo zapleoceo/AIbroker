@@ -47,8 +47,10 @@ from typing import Any
 
 from sqlalchemy import select, text, update
 
+from aibroker.agent import opencode_qa
 from aibroker.agent.accounts import stamp_pool
 from aibroker.agent.client_tools import sniffer_catalog_tools
+from aibroker.agent.constants import OPENCODE_CAPABILITY
 from aibroker.agent.rpc import wake_worker
 from aibroker.agent.subscription_input import subscription_messages
 from aibroker.agent.subscription_job import prompt_for_messages
@@ -86,7 +88,7 @@ BATCH_DEFER_S = 15           # recheck a full subscription lane share this often
 DEFAULT_MAX_CONCURRENT = 2
 DEFAULT_QUEUE_TIMEOUT_S = 20
 _LOCK_NAMESPACE = 0x5B5C   # two-int advisory lock: (namespace, project id)
-_AGENT_CAPABILITIES = tuple(PROVIDERS.values())
+_AGENT_CAPABILITIES = (*PROVIDERS.values(), OPENCODE_CAPABILITY)
 
 # Lanes a subscription may serve first (chat:deep stays on its long-context lane).
 PRIMARY_CAPABILITIES = frozenset({"chat:fast", "chat:smart", "chat:sales", "chat:code",
@@ -286,6 +288,11 @@ async def hand_off(row: DeepJobRow, project: ProjectRow, req: dict[str, Any],
             return True
         return _skip(row, notes, "; ".join(choice.skipped) or "no subscription listed")
     budget_s = (budgets or {}).get(choice.candidate.model_id)
+    if opencode_qa.is_opencode(choice.candidate.model_id):
+        answer = opencode_qa.VERDICT_FORMAT
+        return await _move(row, project, req, choice.candidate, prompt_for_messages(messages, answer), [], notes,
+                           budget_s, queue_deadline_s=queue_deadline_s, full_step=full_step, route=route,
+                           response_format=answer)
     return await _move(row, project, req, choice.candidate, prompt, attachments, notes, budget_s,
                        queue_deadline_s=queue_deadline_s, full_step=full_step,
                        native_tools=native_tools, route=route)
@@ -369,7 +376,8 @@ async def _fresh_run(s: Any, run_id: int, project_id: int, cand: Candidate) -> N
 async def _move(row: DeepJobRow, project: ProjectRow, req: dict[str, Any], cand: Candidate,
                 prompt: str, attachments: list[Any], notes: list[str] | None,
                 budget_s: int | None = None, *, queue_deadline_s: float | None = None,
-                full_step: bool = False, native_tools: bool = False, route: dict[str, Any] | None = None) -> bool:
+                full_step: bool = False, native_tools: bool = False, route: dict[str, Any] | None = None,
+                response_format: dict[str, Any] | None = None) -> bool:
     wall, idle, deadline = _limits(row, budget_s)
     wait_s = queue_timeout_s(project.id, row.capability)
     if budget_s:
@@ -393,7 +401,8 @@ async def _move(row: DeepJobRow, project: ProjectRow, req: dict[str, Any], cand:
         "run_mode": "autonomous",
         "accept_paid_continuation_risk": False,
         "client_job": {"capability": row.capability, "provider": cand.provider,
-                       "model": cand.model_id, "response_format": req.get("response_format"),
+                       "model": cand.model_id,
+                       "response_format": response_format or req.get("response_format"),
                        "workflow": req.get("workflow"),
                        "tools": req["tools"] if native_tools else [],
                        "tool_choice": "required" if native_tools else None,
