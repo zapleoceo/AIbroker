@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -171,3 +172,10 @@ async def test_the_time_limit_ends_the_process(tree, monkeypatch) -> None:
 
 def test_the_limit_and_the_rules() -> None:
     assert (executor_lint.LINT_TIMEOUT_S, executor_lint.RULES, RUFF_VERSION) == (30.0, "I001,F401", "0.7.4")
+
+
+def test_the_image_of_agent_git_has_the_same_version() -> None:
+    lines = (Path(__file__).parents[1] / "infra/agent-worker/Dockerfile").read_text(encoding="utf-8").splitlines()
+    installs = [line for line in lines if line.startswith("RUN pip install") and "ruff" in line]
+    assert [re.findall(r"ruff==(\S+)", line) for line in installs] == [[RUFF_VERSION]]
+    assert lines.index(installs[0]) < lines.index("USER app")
