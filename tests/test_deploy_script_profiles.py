@@ -97,6 +97,16 @@ case "$args" in
         *) echo "$s||exited|aibroker-$s" ;;
       esac
     done ;;
+  *" --profile agent up -d --dry-run "*)
+    if [ -n "${STUB_CHANGES:-}" ] && [ ! -f "$STUB_LOG.up" ]; then
+      echo " DRY-RUN MODE -  Container aibroker-agent-worker  Recreate"
+    fi ;;
+  *" --profile agent up -d "*) touch "$STUB_LOG.up"; [ -n "${STUB_UP_FAIL:-}" ] && exit 1 ;;
+  *"FROM deep_jobs"*)          # one answer per poll, the last one repeats
+    read -r left rest < "$STUB_LOG.runs"
+    if [ -n "$rest" ]; then echo "$rest" > "$STUB_LOG.runs"; fi
+    [ "$left" = down ] && exit 1
+    echo "$left" ;;
   *" config --quiet "*) [ -n "${STUB_CONFIG_FAIL:-}" ] && exit 1 ;;
   *" exec aibroker-postgres psql "*)
     [ -n "${STUB_DB_FAIL:-}" ] && exit 1
@@ -117,7 +127,7 @@ def _stub(bindir: Path, name: str, body: str) -> None:
     (bindir / name).chmod(0o755)
 
 
-def _run_deploy(tmp_path: Path, running: str, ps_fail: bool = False):
+def _run_deploy(tmp_path: Path, running: str, ps_fail: bool = False, runs: str = "0", **extra: str):
     bindir = tmp_path / "bin"
     bindir.mkdir()
     for name, body in (
@@ -130,8 +140,10 @@ def _run_deploy(tmp_path: Path, running: str, ps_fail: bool = False):
     (tmp_path / ".git").mkdir()
     log = tmp_path / "log.txt"
     log.write_text("")
+    (tmp_path / "log.txt.runs").write_text(runs + "\n")
     env = {
         **os.environ,
+        **extra,
         "PATH": str(bindir) + os.pathsep + os.environ["PATH"],
         "AIBROKER_DEPLOY_DIR": str(tmp_path),
         "STUB_LOG": str(log),
@@ -166,7 +178,7 @@ def test_deploy_recreates_only_running_workers(tmp_path, running):
     dry = [ln for ln in log if ln.startswith("docker compose --profile agent up -d --dry-run")]
     if running:
         assert ups == [f"{AGENT_UP} {running}"]
-        assert dry == [f"docker compose --profile agent up -d --dry-run --no-deps {running}"]
+        assert dry == [f"docker compose --profile agent up -d --dry-run --no-deps {running}"] * 2
     else:
         assert ups == []
         assert dry == []
@@ -177,6 +189,62 @@ def test_deploy_aborts_when_running_probe_fails(tmp_path):
     proc, log = _run_deploy(tmp_path, "agent-worker", ps_fail=True)
     assert proc.returncode != 0
     assert not any(ln.startswith("docker compose up") for ln in log)
+
+
+# --- a deploy waits for executor runs before it replaces the workers
+
+
+def _polls(log: list[str]) -> list[int]:
+    return [i for i, line in enumerate(log) if "FROM deep_jobs" in line]
+
+
+def _at(log: list[str], start: str) -> int:
+    return next(i for i, line in enumerate(log) if line.startswith(start))
+
+
+@needs_bash
+@pytest.mark.parametrize("runs, polls", [("0", 1), ("2 1 down 0", 4)], ids=["idle", "busy"])
+def test_the_workers_are_replaced_after_the_executor_runs_end(tmp_path, runs, polls):
+    proc, log = _run_deploy(tmp_path, "agent-worker agent-git", runs=runs, STUB_CHANGES="1")
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    asked = _polls(log)
+    assert len(asked) == polls
+    # the api is updated before the wait, the workers after it, and every poll renews the pause first
+    assert _at(log, "docker compose up -d --remove-orphans") < asked[0]
+    assert asked[-1] < _at(log, AGENT_UP)
+    assert all(log[i].index("INSERT INTO agent_session_leases") < log[i].index("FROM deep_jobs") for i in asked)
+    assert "DELETE FROM agent_session_leases" in log[-1]
+    assert "::warning::" not in proc.stdout
+
+
+@needs_bash
+def test_after_thirty_minutes_the_deploy_goes_on_and_says_so(tmp_path):
+    proc, log = _run_deploy(tmp_path, "agent-worker", runs="1", STUB_CHANGES="1")
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert len(_polls(log)) == 121 and _at(log, AGENT_UP) > _polls(log)[-1]
+    assert "::warning::executor runs still on after 30 min: 1." in proc.stdout
+
+
+@needs_bash
+def test_a_failed_deploy_lets_the_workers_claim_again(tmp_path):
+    proc, log = _run_deploy(tmp_path, "agent-worker", STUB_CHANGES="1", STUB_UP_FAIL="1")
+    assert proc.returncode != 0
+    assert "DELETE FROM agent_session_leases" in log[-1]
+
+
+@needs_bash
+@pytest.mark.parametrize("running, changes", [("agent-worker", ""), ("", "1")], ids=["same-image", "no-worker"])
+def test_nothing_waits_when_no_worker_is_replaced(tmp_path, running, changes):
+    proc, log = _run_deploy(tmp_path, running, runs="1", STUB_CHANGES=changes)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert not [line for line in log if "agent_session_leases" in line]
+
+
+def test_the_workflow_outlives_the_wait():
+    jobs = yaml.safe_load((ROOT / ".github/workflows/deploy.yml").read_text(encoding="utf-8"))["jobs"]
+    polls, every = (int(re.search(rf"^{name}=(\d+)", SCRIPT, re.M).group(1)) for name in ("RUNS_POLLS", "RUNS_POLL_S"))
+    assert polls * every == 1800
+    assert jobs["deploy"]["timeout-minutes"] * 60 >= polls * every + 900
 
 
 # --- deploy contract: a worker the owner stopped stays stopped ------------------

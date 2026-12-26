@@ -151,6 +151,16 @@ in_target() {   # $1 = file at the top of the repository. Call it plainly, not i
 only_on_server() {   # an untracked file: `git reset --hard` leaves it where it is
     [ -f "$1" ] && ! git ls-files --error-unmatch -- "$1" >/dev/null 2>&1
 }
+CHECK_DIR=""
+PAUSED=""
+# Runs on every end of this script. If even this is cut off, the pause expires by itself.
+cleanup() {
+    if [ -n "$CHECK_DIR" ]; then rm -rf "$CHECK_DIR"; fi
+    if [ -n "$PAUSED" ]; then
+        deploy_db -c "DELETE FROM agent_session_leases WHERE account_id = '__deploy__'" >/dev/null 2>&1 || true
+    fi
+}
+trap cleanup EXIT
 echo "--- compose check ---"
 if in_target docker-compose.yml; then
     COMPOSE_NAMES=""
@@ -174,7 +184,6 @@ if in_target docker-compose.yml; then
         done
     fi
     CHECK_DIR="$(mktemp -d)"
-    trap 'rm -rf "$CHECK_DIR"' EXIT
     for name in $(printf '%s' "$COMPOSE_NAMES" | tr ':' ' '); do
         name="${name#./}"
         PROBLEM=""
@@ -221,18 +230,66 @@ docker compose --profile agent build --quiet agent-worker
 # not start a worker the owner stopped, only refresh the ones that are running.
 # Capture first: a failing `ps` inside `for ... in $(...)` would not trip `set -e`,
 # the script would see "no active workers" and go green (the 2026-10-13 incident again).
-RUNNING="$(docker compose --profile agent ps --status running --services)"
-ACTIVE_AGENT=""
-for svc in $RUNNING; do
-    case " $AGENT_SERVICES " in *" $svc "*) ACTIVE_AGENT="$ACTIVE_AGENT $svc" ;; esac
-done
-ACTIVE_AGENT="${ACTIVE_AGENT# }"
-echo "active agent workers: ${ACTIVE_AGENT:-none}"
+find_active_agents() {   # sets ACTIVE_AGENT. Call it plainly, not in $(...)
+    local running svc
+    running="$(docker compose --profile agent ps --status running --services)"
+    ACTIVE_AGENT=""
+    for svc in $running; do
+        case " $AGENT_SERVICES " in *" $svc "*) ACTIVE_AGENT="$ACTIVE_AGENT $svc" ;; esac
+    done
+    ACTIVE_AGENT="${ACTIVE_AGENT# }"
+    echo "active agent workers: ${ACTIVE_AGENT:-none}"
+}
+find_active_agents
+
+# What an `up` of the active workers would still change; empty = nothing.
+agent_changes() {
+    docker compose --profile agent up -d --dry-run --no-deps $ACTIVE_AGENT 2>&1 \
+        | sed 's/^ *DRY-RUN MODE - *//' \
+        | grep -vE '(Running|Healthy|Waiting)$' \
+        | grep -E '^ *Container ' || true
+}
+
+# ── Executor runs finish first ──────────────────────────────────────────────
+# Recreating a worker stops the run in it, and an executor run then starts again from zero. So the workers
+# take no new executor run (agent/deploy_gate.py reads this lease; chats go on) and the deploy waits for the
+# ones that are on. Each poll renews the lease: when a deploy dies, the workers take runs again by themselves.
+RUNS_POLL_S=15
+RUNS_POLLS=120                # 30 minutes
+PAUSE_S=300                   # longer than one `up` of the workers with its stop_grace_period
+PAUSE_SQL="INSERT INTO agent_session_leases (account_id, session_id, run_id, lease_until, heartbeat_at, fence) VALUES ('__deploy__', 'executor-runs', 0, (now() AT TIME ZONE 'utc') + interval '$PAUSE_S seconds', now() AT TIME ZONE 'utc', 1) ON CONFLICT (account_id, session_id) DO UPDATE SET lease_until = excluded.lease_until, heartbeat_at = excluded.heartbeat_at"
+RUNS_SQL="SELECT count(*) FROM deep_jobs j JOIN agent_runs r ON r.run_id = j.id WHERE j.status = 'running' AND r.executor_project_key IS NOT NULL"
+deploy_db() {
+    docker exec aibroker-postgres psql -v ON_ERROR_STOP=1 -q -U aibroker -d aibroker -At "$@" </dev/null
+}
+wait_for_executor_runs() {
+    local poll left
+    PAUSED=1
+    for poll in $(seq 0 "$RUNS_POLLS"); do
+        # Two -c = two transactions: the count must see a run claimed just before the pause.
+        left="$(deploy_db -c "$PAUSE_SQL" -c "$RUNS_SQL")" || left="unknown"
+        if [ "$left" = 0 ]; then
+            echo "no executor run is on"
+            return
+        fi
+        if [ "$poll" = "$RUNS_POLLS" ]; then break; fi
+        if [ $((poll % 4)) = 0 ]; then
+            echo "waiting for executor runs: $left left, $((poll * RUNS_POLL_S / 60)) of $((RUNS_POLLS * RUNS_POLL_S / 60)) min"
+        fi
+        sleep "$RUNS_POLL_S"
+    done
+    echo "::warning::executor runs still on after $((RUNS_POLLS * RUNS_POLL_S / 60)) min: $left. The deploy goes on and stops them."
+}
 
 echo "--- compose up ---"
 # Without the profile, --remove-orphans leaves profile containers alone (prod:
 # the old worker survived every deploy), so a stopped worker stays stopped.
 docker compose up -d --remove-orphans
+if [ -n "$ACTIVE_AGENT" ] && [ -n "$(agent_changes)" ]; then
+    echo "--- executor runs ---"
+    wait_for_executor_runs
+    find_active_agents        # the owner may have stopped a worker meanwhile
+fi
 if [ -n "$ACTIVE_AGENT" ]; then
     docker compose --profile agent up -d --no-deps $ACTIVE_AGENT
 fi
@@ -256,10 +313,7 @@ if [ -n "$DRIFT" ]; then
     exit 12
 fi
 if [ -n "$ACTIVE_AGENT" ]; then
-    DRIFT="$(docker compose --profile agent up -d --dry-run --no-deps $ACTIVE_AGENT 2>&1 \
-        | sed 's/^ *DRY-RUN MODE - *//' \
-        | grep -vE '(Running|Healthy|Waiting)$' \
-        | grep -E '^ *Container ' || true)"
+    DRIFT="$(agent_changes)"
     if [ -n "$DRIFT" ]; then
         echo "::error:: agent workers are NOT running the deployed config:"
         echo "$DRIFT"

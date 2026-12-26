@@ -239,7 +239,7 @@ jobs:
     if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
     needs: [docs, test, integration, quality]
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 50        # the script waits up to 30 minutes for executor runs
     env:
       HOST: ${{ secrets.HETZNER_HOST }}
       # No literal fallback: this repo is public, and a hardcoded default would

@@ -45,7 +45,8 @@ starts `deploy`. A new revision of an open PR supersedes its own earlier checks.
    The wrapper (`infra/aibroker-deploy.sh`) receives it in `SSH_ORIGINAL_COMMAND`, checks
    it is a full 40-hex id on `origin/master` and not older than the server checkout, then
    `git reset --hard` to that exact commit → `docker compose build` → one build of
-   the shared agent worker image → `up -d --remove-orphans` → recreate of the workers that
+   the shared agent worker image → `up -d --remove-orphans` → up to 30 minutes for running executor
+   runs to end ("Executor runs finish first") → recreate of the workers that
    were running → drift gate (exit 12) → health gate, up to 180s (exit 11). It prints
    `deployed-sha: <HEAD>` after the health gate, and the job fails unless that equals `GITHUB_SHA`.
    See "Deploy entrypoint" below.
@@ -1011,9 +1012,21 @@ was at #62.
 - **First start is manual:** `agent-worker-claude2` starts after the owner's
   login and `docker compose --profile agent up -d agent-worker-claude2` (see
   [agent-runs.md](agent-runs.md#multiple-claude-subscription-accounts)).
-- **Interruption:** recreating an active worker interrupts its in-flight run. Docker's
-  default 10s stop grace applies, and the interrupted run is later marked
-  `worker_lost` by the reaper. Deploy only when no agent runs are active.
+- **Executor runs finish first** (`wait_for_executor_runs`; only when a worker would really be recreated).
+  The API and the other services are updated at once. Then the script writes the lease `__deploy__` /
+  `executor-runs` in `agent_session_leases`. While it is live the workers claim no new executor run
+  (a run with `executor_project_key`); chats and other runs go on (`agent/deploy_gate.py`: `deploy_waiting`,
+  `executor_runs_among`). Every 15 s the script renews the lease and counts the executor runs that are on.
+  At 0 it recreates the workers. After 30 minutes it writes a `::warning::` with the number of runs to the deploy log and
+  recreates them anyway. The script removes the lease at its end, also after a failure. If it is killed, the
+  lease expires within 5 minutes and the workers claim again; re-run the deploy, because the workers still
+  have the old image. The API then runs newer code than the workers during the wait.
+  The `deploy` job may take up to 50 minutes. The next workflow run queues behind it (GitHub
+  keeps only the newest one in the queue). A manual run on the server waits 300 s for the lock, then ends with exit 15.
+  **Rollout:** run `infra/install-deploy.sh` once. Workers older than this change do not know the lease, so during
+  the deploy that brings it they still claim new executor runs.
+- **Interruption:** a recreated worker gives its other runs `AGENT_DRAIN_S` (180 s) to finish. A run cut off
+  after that is later marked `worker_lost` by the reaper.
 - **Gates:** the drift gate and the health gate cover the active workers. The workers
   have no compose healthcheck, so an active worker must only be `running`. `agent-git` has one and must be `healthy`.
 - **Fail closed:** the running-workers probe and the health-gate `ps` output are
