@@ -177,6 +177,15 @@ async def test_a_limit_reached_in_the_middle_waits(signed_in, cfg, error) -> Non
     assert "run.waiting_quota" in await _events(run_id) and (await _row(run_id))[0].outcome is None
 
 
+async def test_an_answer_of_another_provider_fails_the_run(signed_in, cfg) -> None:
+    await signed_in(lines=GOOD, provider="opencode")
+    run_id = await _submit()
+    await oc.run_next(cfg)
+    events = await _events(run_id)
+    assert "only models of the OpenCode Go" in events["run.failed"][0]["message"]
+    assert "model.observed" not in events and "run.completed" not in events
+
+
 async def test_only_go_models_and_no_api_key(signed_in, cfg, tmp_path) -> None:
     box = await signed_in()
     assert await box.respond("POST", "/v1/run", json.dumps(

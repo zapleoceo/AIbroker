@@ -1,7 +1,7 @@
 """The task half of the OpenCode CLI's stand-in: `serve --stdio` and `run --server`.
 
 `plan.json` beside the login home says what happens: `limits` (the answer's `data`), `lines` (what `run`
-prints; SID stands for the session), `cost` (what the CLI recorded), `files` (written to the
+prints; SID stands for the session), `cost` and `provider` (what the CLI recorded), `files` (written to the
 task's folder), `home` (bytes added to the login home), `hang`, `exit`.
 """
 import base64
@@ -47,7 +47,7 @@ class Handler(BaseHTTPRequestHandler):
         elif path.endswith("/message"):
             first = "cursor=" not in self.path
             answer = {"data": [{"type": "user"}] if first else [{"type": "assistant", "model": {
-                "id": "kimi", "providerID": "opencode-go"}}],
+                "id": "kimi", "providerID": plan().get("provider", "opencode-go")}}],
                 "cursor": {"next": "p2"} if first else {}}
         elif self.command == "DELETE":
             note("deleted " + str(self.sessions.pop(path.rsplit("/", 1)[1])["id"]))

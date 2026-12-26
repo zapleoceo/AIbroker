@@ -132,16 +132,17 @@ def error_code(error: Any) -> str:
             "provider.go-access": "needs_auth", "provider.no-route": "model"}.get(str(kind), "model_failed")
 
 
-async def answered_models(server: Server) -> set[str]:
-    """The models that answered, from the CLI's own record of the run. Every session is this run's: they
-    are deleted before and after it."""
-    models: set[str] = set()
+async def answered_models(server: Server) -> set[tuple[str, str]]:
+    """(provider, model) of every answer, from the CLI's own record of the run. Every session is this
+    run's: they are deleted before and after it."""
+    models: set[tuple[str, str]] = set()
     try:
         for item in (await server.ask("GET", "/api/session?limit=200"))["data"]:
             path = f"/api/session/{quote(item['id'], safe='')}/message?limit=200"
             page = await server.ask("GET", path)
             while True:
-                models |= {str(m["model"]["id"]) for m in page["data"] if m.get("model")}
+                models |= {(str(m["model"]["providerID"]), str(m["model"]["id"]))
+                           for m in page["data"] if m.get("model")}
                 if not (cursor := (page.get("cursor") or {}).get("next")):
                     break
                 page = await server.ask("GET", f"{path}&cursor={quote(cursor, safe='')}")

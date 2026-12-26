@@ -573,9 +573,10 @@ class Box:
                         await asyncio.wait_for(proc.wait(), STOP_S)
 
     async def _settle(self, run: Run, server: Server) -> None:
-        """The models that answered, the limits after the run, and nothing left behind."""
+        """The models that answered, the limits after the run, and nothing left behind. An answer of another
+        provider than the subscription fails the run."""
         run.settling = True
-        models: set[str] = set()
+        models: set[tuple[str, str]] = set()
         with contextlib.suppress(TimeoutError):
             async with asyncio.timeout(SETTLE_S):
                 with contextlib.suppress(Refused):
@@ -584,7 +585,9 @@ class Box:
                     run.set_limits(await runner.ask_limits(server))
                 with contextlib.suppress(Refused):
                     await runner.forget_sessions(server)
-        for model in sorted(models):
+        if any(provider != runner.PROVIDER for provider, _ in models):
+            raise Refused("provider")
+        for _, model in sorted(models):
             run.add("model", model=model)
 
     # ─── requests ───────────────────────────────────────────────────────────
