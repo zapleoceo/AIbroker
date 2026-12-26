@@ -132,10 +132,9 @@ def error_code(error: Any) -> str:
             "provider.go-access": "needs_auth", "provider.no-route": "model"}.get(str(kind), "model_failed")
 
 
-async def answered_models(server: Server) -> set[tuple[str, str]]:
-    """(provider, model) of every answer, from the CLI's own record of the run. Every session is this
-    run's: they are deleted before and after it."""
-    models: set[tuple[str, str]] = set()
+async def answered_models(server: Server, models: set[tuple[str, str]]) -> None:
+    """Adds (provider, model) of every answer, from the CLI's own record of the run. Every session is this
+    run's: they are deleted before and after it. What was read before a failure stays in `models`."""
     try:
         for item in (await server.ask("GET", "/api/session?limit=200"))["data"]:
             path = f"/api/session/{quote(item['id'], safe='')}/message?limit=200"
@@ -148,7 +147,6 @@ async def answered_models(server: Server) -> set[tuple[str, str]]:
                 page = await server.ask("GET", f"{path}&cursor={quote(cursor, safe='')}")
     except (KeyError, TypeError, AttributeError) as exc:
         raise Refused("no_answer") from exc
-    return models
 
 
 async def forget_sessions(server: Server) -> None:

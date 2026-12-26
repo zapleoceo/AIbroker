@@ -580,7 +580,7 @@ class Box:
         with contextlib.suppress(TimeoutError):
             async with asyncio.timeout(SETTLE_S):
                 with contextlib.suppress(Refused):
-                    models = await runner.answered_models(server)
+                    await runner.answered_models(server, models)
                 with contextlib.suppress(Refused):
                     run.set_limits(await runner.ask_limits(server))
                 with contextlib.suppress(Refused):

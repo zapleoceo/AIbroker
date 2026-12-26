@@ -250,7 +250,7 @@ OpenCode runs on its subscription through the CLI, like Claude and Codex. No API
 
 - Browser sign-in only. An API key in the CLI gives `api_key`.
 - A used-up limit (`limit`) makes the run wait, or gives a PR review to the next model. A budget refusal of the CLI and an HTTP 402 count as a used-up limit. Limits the CLI does not report do not hold a run back.
-- The model must be from the provider `opencode-go`. The box checks it before the start and, from the CLI's record, after the run (`provider`). A record that cannot be read does not fail the run.
+- The model must be from the provider `opencode-go`. The box checks it before the start and, from the CLI's record, after the run (`provider`). A record that cannot be read does not fail the run, but an answer of another provider that was read before the failure does.
 
 The models that answered are sent as `model.observed` events.
 

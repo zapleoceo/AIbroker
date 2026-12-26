@@ -186,6 +186,21 @@ async def test_an_answer_of_another_provider_fails_the_run(signed_in, cfg) -> No
     assert "model.observed" not in events and "run.completed" not in events
 
 
+async def test_another_provider_is_kept_when_the_rest_of_the_record_fails() -> None:
+    class Server:
+        async def ask(self, _method: str, path: str) -> dict:
+            if "cursor=" in path:
+                raise runner.Refused("no_answer")
+            if "/message" in path:
+                return {"data": [{"model": {"providerID": "opencode", "id": "kimi"}}], "cursor": {"next": "2"}}
+            return {"data": [{"id": "s1"}]}
+
+    models: set[tuple[str, str]] = set()
+    with pytest.raises(runner.Refused):
+        await runner.answered_models(Server(), models)
+    assert models == {("opencode", "kimi")}
+
+
 async def test_only_go_models_and_no_api_key(signed_in, cfg, tmp_path) -> None:
     box = await signed_in()
     assert await box.respond("POST", "/v1/run", json.dumps(
