@@ -330,7 +330,6 @@ reported - never dollars. Text is clipped to `MAX_TEXT_CHARS` on store.
 | `run.cancelled` | `RunCancelled` | - |
 | `run.timed_out` | `RunTimedOut` | limit (wall/idle) |
 | `billing.attested` | `BillingAttested` | auth_method, api_provider, paid_continuation_verified_off, fallback (`none`), project_daily_cap_usd |
-| `run.spend` | `RunSpend` | charged (`no`, `yes`, `unknown`; non-terminal, stored before the end event for every outcome of an OpenCode attempt; see [OpenCode Go sign-in](opencode-login.md#events)) |
 | `run.failover` | `RunFailover` | from_capability, from_account_id, from_model, to_capability, to_account_id, to_model, reason, paused_until (non-terminal; see [Quota failover](#quota-failover)) |
 | `run.waiting_quota` | `RunWaitingQuota` | not_before, attempt, reset_reported, reason, reset_estimate, pool_account_id, pool_capability, account_refused (non-terminal; see [Quota exhaustion = wait](#quota-exhaustion--wait)) |
 | `run.quota_recovered` | `RunQuotaRecovered` | pool_account_id, pool_capability (non-terminal: the first model answer after a refused account's limit; the waiting runs of that account are woken) |
