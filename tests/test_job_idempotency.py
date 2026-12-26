@@ -336,6 +336,7 @@ async def test_subscription_early_replay_skips_create_run_and_conflicts_on_other
                         '{"claude-sub":["claude-sonnet-5-5"]}')
     monkeypatch.setattr(proxy, "project_allowed", lambda _id: True)
     monkeypatch.setattr(proxy, "policy_violation", lambda *_: None)
+    monkeypatch.setattr(proxy.opencode_qa, "policy_violation", lambda *_: None)
     create = AsyncMock(side_effect=AssertionError("must not create"))
     monkeypatch.setattr(proxy, "create_run", create)
     admit = AsyncMock()
