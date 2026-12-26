@@ -140,8 +140,9 @@ async def answered_models(server: Server, models: set[tuple[str, str]]) -> None:
             path = f"/api/session/{quote(item['id'], safe='')}/message?limit=200"
             page = await server.ask("GET", path)
             while True:
-                models |= {(str(m["model"]["providerID"]), str(m["model"]["id"]))
-                           for m in page["data"] if m.get("model")}
+                for message in page["data"]:
+                    if model := message.get("model"):
+                        models.add((str(model["providerID"]), str(model["id"])))
                 if not (cursor := (page.get("cursor") or {}).get("next")):
                     break
                 page = await server.ask("GET", f"{path}&cursor={quote(cursor, safe='')}")

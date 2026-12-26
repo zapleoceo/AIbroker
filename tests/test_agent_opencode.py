@@ -186,13 +186,14 @@ async def test_an_answer_of_another_provider_fails_the_run(signed_in, cfg) -> No
     assert "model.observed" not in events and "run.completed" not in events
 
 
-async def test_another_provider_is_kept_when_the_rest_of_the_record_fails() -> None:
+@pytest.mark.parametrize("rest", [[], [{"model": {"id": "kimi"}}]])      # the next page fails, or this one is broken
+async def test_another_provider_is_kept_when_the_rest_of_the_record_fails(rest) -> None:
     class Server:
         async def ask(self, _method: str, path: str) -> dict:
             if "cursor=" in path:
                 raise runner.Refused("no_answer")
             if "/message" in path:
-                return {"data": [{"model": {"providerID": "opencode", "id": "kimi"}}], "cursor": {"next": "2"}}
+                return {"data": [{"model": {"providerID": "opencode", "id": "kimi"}}, *rest], "cursor": {"next": "2"}}
             return {"data": [{"id": "s1"}]}
 
     models: set[tuple[str, str]] = set()
