@@ -168,7 +168,7 @@ async def test_another_chain_and_project_get_it_too(signed_in, on, cfg, tmp_path
 async def test_the_sniffer_answers_with_its_tools(signed_in, on, cfg, monkeypatch) -> None:  # noqa: F811
     monkeypatch.setattr(on, "SNIFFER_SUBSCRIPTION_PROJECT_ID", PID)
     monkeypatch.setattr(oc, "TOOL_S", 0.05)
-    await signed_in(lines=[step()], calls=[["catalog_search", {}]])
+    await signed_in(lines=[], after=[step()], calls=[["catalog_search", {}]])
     request = _sniffer_request()
     row, project = await _new_job(990980, request, "chat:sales")
     assert subscription_primary.wants_subscription(PID, row.capability, request, (OPENCODE,))

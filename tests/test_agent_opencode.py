@@ -488,6 +488,8 @@ def _tool(name: str, **properties) -> dict:
 CATALOG = [_tool("catalog_search"), _tool("lookup", id={"type": "integer"})]
 
 
+# Usage comes after the calls here: SQLite has no row locks, so the two writes may not meet. That they
+# may meet is tested on Postgres (test_agent_client_tools.py).
 async def _with_tools(monkeypatch, choice: object = "required", terminal: tuple = ()) -> int:
     monkeypatch.setattr("aibroker.agent.executor.subscription_tools_accepted", lambda model, project: True)
     monkeypatch.setattr(oc, "TOOL_S", 0.05)
@@ -512,7 +514,7 @@ async def _give(run_id: int, content: str, **kw) -> str:
 
 
 async def test_the_model_uses_the_tools_of_the_client(signed_in, cfg, monkeypatch, tmp_path) -> None:
-    box = await signed_in(lines=[text("looking"), step()], calls=[["catalog_search", {}], ["lookup", {"id": 7}]])
+    box = await signed_in(lines=[text("looking")], after=[step()], calls=[["catalog_search", {}], ["lookup", {"id": 7}]])
     run_id = await _with_tools(monkeypatch)
     lane = asyncio.create_task(oc.run_next(cfg))
     assert {await _give(run_id, "flat 1"), await _give(run_id, "none", ok=False)} == {"catalog_search", "lookup"}
@@ -528,7 +530,7 @@ async def test_the_model_uses_the_tools_of_the_client(signed_in, cfg, monkeypatc
 
 
 async def test_wrong_arguments_go_back_to_the_model(signed_in, cfg, monkeypatch) -> None:
-    await signed_in(lines=[step()], calls=[["lookup", {"id": "x"}]])
+    await signed_in(lines=[], after=[step()], calls=[["lookup", {"id": "x"}]])
     run_id = await _with_tools(monkeypatch, "auto")
     await asyncio.wait_for(oc.run_next(cfg), 30)
     run, job = await _row(run_id)
@@ -539,7 +541,7 @@ async def test_wrong_arguments_go_back_to_the_model(signed_in, cfg, monkeypatch)
 @pytest.mark.parametrize(("calls", "message"), [
     ([], "required client tool was not called"), ([["other", {}]], "outside the declared schema")])
 async def test_a_broken_exchange_fails_the_run(signed_in, cfg, monkeypatch, calls, message) -> None:
-    await signed_in(lines=[text("a"), step()], calls=calls)
+    await signed_in(lines=[text("a")], after=[step()], calls=calls)
     run_id = await _with_tools(monkeypatch)
     await asyncio.wait_for(oc.run_next(cfg), 30)
     failed = (await _events(run_id))["run.failed"][0]
@@ -547,7 +549,7 @@ async def test_a_broken_exchange_fails_the_run(signed_in, cfg, monkeypatch, call
 
 
 async def test_a_terminal_result_ends_the_turn(signed_in, cfg, monkeypatch) -> None:
-    await signed_in(lines=[text("a"), step()], calls=[["catalog_search", {}]])
+    await signed_in(lines=[text("a")], after=[step()], calls=[["catalog_search", {}]])
     run_id = await _with_tools(monkeypatch, terminal=("catalog_search",))
     lane = asyncio.create_task(oc.run_next(cfg))
     await _give(run_id, "done", terminal=True)
@@ -557,7 +559,7 @@ async def test_a_terminal_result_ends_the_turn(signed_in, cfg, monkeypatch) -> N
 
 
 async def test_a_cancel_while_the_client_thinks(signed_in, cfg, monkeypatch) -> None:
-    box = await signed_in(lines=[step()], calls=[["catalog_search", {}]])
+    box = await signed_in(lines=[], after=[step()], calls=[["catalog_search", {}]])
     run_id = await _with_tools(monkeypatch)
     lane = asyncio.create_task(oc.run_next(cfg))
     for _ in range(600):

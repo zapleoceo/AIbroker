@@ -3,7 +3,7 @@
 `plan.json` beside the login home says what happens: `limits` (the answer's `data`), `lines` (what `run`
 prints; SID stands for the session), `cost` and `provider` (what the CLI recorded), `files` (written to the
 task's folder), `home` (bytes added to the login home), `hang`, `exit`, `calls` (tools of the client
-`run` calls after its lines; it prints what they answered).
+`run` calls after its lines; it prints what they answered), `after` (lines printed after the calls).
 """
 import base64
 import json
@@ -106,10 +106,14 @@ def main(mode: str, args: list[str]) -> int:
         pathlib.Path(name).write_text(text, encoding="utf-8")
     if size := todo.get("home"):
         (DATA / "grown").write_bytes(b"x" * size)
-    for line in todo["lines"]:
-        print(line if isinstance(line, str) else json.dumps({"sessionID": "ses_1", **line}), flush=True)
+    def say(lines: list) -> None:
+        for line in lines:
+            print(line if isinstance(line, str) else json.dumps({"sessionID": "ses_1", **line}), flush=True)
+
+    say(todo["lines"])
     if todo.get("calls"):
         call_tools(config, todo["calls"])
+    say(todo.get("after", []))
     if todo.get("hang"):
         time.sleep(60)
     return todo.get("exit", 0)
