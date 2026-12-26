@@ -6,7 +6,7 @@ catalog reports `supports_tools: false`. Claude subscription jobs have the same
 loop behind `AGENT_SUBSCRIPTION_CLAUDE_TOOLS_ENABLED=false` and an empty
 `AGENT_SUBSCRIPTION_CLAUDE_TOOLS_VERIFIED_MODELS` (see
 [Claude transport](#claude-transport)). Native API-provider tools retain their
-existing contract.
+existing contract. OpenCode tasks have a loop of the same kind, with no switch of their own: it is on while OpenCode runs are on, and no verified-model list applies (see [Tools of the client](opencode-login.md#tools-of-the-client)).
 
 ## Verified transport capability
 
@@ -88,7 +88,7 @@ or same `callId`), fails the run closed; a repeated `thread/start` reply is igno
    run (`client_tool_protocol`, `terminal_stop_unconfirmed`) instead of reporting done.
    `client_tool_history` marks the call `terminal: true`.
 
-The pending call and result use `deep_jobs.result_meta` under row locks. The
+The pending call and result use `deep_jobs.result_meta` under row locks. `append_event()` (agent/runs.py) takes the same row lock when it folds usage, observed models or the run's end into `result_meta`, so an event recorded at the same moment as a tool call cannot erase that call. This holds for Claude, Codex and OpenCode. The
 worker checks its lease fence before publishing or consuming a callback and
 never replays a possibly executed client operation after lease loss. On lease
 loss, `clear_pending_call` withdraws the call only while it is still waiting:

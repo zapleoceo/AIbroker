@@ -2,6 +2,8 @@
 
 For the project-specific sampled video route see [Video recognition](video-recognition.md).
 
+OpenCode Go models (`opencode-sub/<name>`) come from the subscription's own list while OpenCode runs are on; see [opencode-login.md](opencode-login.md#models).
+
 `GET /v1/models` (the Broker catalog endpoint; there is no
 `/v1/models/catalog` route) includes explicit route ids such as
 `claude-sub/claude-sonnet-5-5` and `codex-sub/gpt-6.1-sol`. Each row retains
@@ -66,7 +68,7 @@ Every catalog row now has a `job_request` field. Subscription rows report
 with `forwarded: false`: omit these fields, or send exactly those defaults.
 For example, `max_tokens: 16` fits the generic `ChatRequest` range but is
 rejected by the subscription route before enqueue. The same contract marks
-tools and tool history unsupported by default, and streaming unsupported. Codex input images are accepted
+tools and tool history unsupported by default, and streaming unsupported. OpenCode subscription models are the exception: their tools are on while OpenCode runs are on (see [Tools of the client](opencode-login.md#tools-of-the-client)). Codex input images are accepted
 only for separately verified vision model IDs. JSON schemas cannot contain
 references. These values come from
 the same constants and validator used by `POST /v1/jobs`.
@@ -299,7 +301,7 @@ client-tool path can be enabled separately with
 `AGENT_SUBSCRIPTION_CODEX_TOOLS_VERIFIED_MODELS`; see
 [subscription tool loop](subscription-tool-loop.md). Claude has the same path
 behind `AGENT_SUBSCRIPTION_CLAUDE_TOOLS_ENABLED` and
-`AGENT_SUBSCRIPTION_CLAUDE_TOOLS_VERIFIED_MODELS`.
+`AGENT_SUBSCRIPTION_CLAUDE_TOOLS_VERIFIED_MODELS`. OpenCode has no such list: its tools come with its runs switch (see [Tools of the client](opencode-login.md#tools-of-the-client)).
 A Codex or Claude model with separately verified vision (2026-10-28 for Claude,
 `VISION_PROVIDERS` in `providers/job_contract.py`) accepts up to five embedded, single-frame PNG,
 JPEG, WebP, or GIF images, each at most 5 MiB,

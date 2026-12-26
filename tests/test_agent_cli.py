@@ -61,10 +61,12 @@ async def _run(cap="agent:codex") -> int:
         await s.execute(insert(ProjectRow).values(
             id=_PID[0], name=f"c3_{_PID[0]}", project_key_hash=hash_project_key(plain),
             project_key_prefix=plain[:12], allowed_scopes=[AGENT_SCOPE], is_active=True, notes=""))
+    opencode = cap == "agent:opencode"        # one login, and its model is always named
     rid, _ = await create_run(
         project=SimpleNamespace(id=_PID[0]), capability=cap, prompt="p", task_id="t",
-        account_id="acc", session_id=None, idempotency_key=None, wall_timeout_s=30,
-        idle_timeout_s=30, allowed_tools=[])
+        account_id="owner" if opencode else "acc", session_id=None, idempotency_key=None, wall_timeout_s=30,
+        idle_timeout_s=30, allowed_tools=[],
+        model="glm-5.3" if opencode else None)
     async with get_session() as s:
         (await s.get(DeepJobRow, rid)).status = "running"
     return rid

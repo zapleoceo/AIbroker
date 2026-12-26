@@ -1,5 +1,5 @@
-"""PR reviews go to the OpenCode step of their chain and never get stuck there: agent/opencode_qa.py on the fake CLI
-(docs/opencode-login.md, "PR review")."""
+"""An OpenCode step works in any chain and as a pinned model, and a job never gets stuck there: the common
+subscription route on the fake CLI (docs/opencode-login.md, "Models")."""
 from __future__ import annotations
 
 import asyncio
@@ -11,13 +11,11 @@ from unittest.mock import AsyncMock
 import pytest
 from httpx import ASGITransport, AsyncClient
 
-from aibroker.agent import login_sessions as ls
 from aibroker.agent import opencode_cli as oc
 from aibroker.agent import opencode_qa as qa
 from aibroker.agent.constants import OPENCODE_CAPABILITY
 from aibroker.agent.events import RunFailed, RunWaitingQuota
 from aibroker.agent.lock import session_lock
-from aibroker.agent.policy import ProjectPolicy
 from aibroker.agent.runs import append_event, cancel_run
 from aibroker.auth import generate_project_key, hash_project_key
 from aibroker.config import Settings, get_settings
@@ -30,11 +28,19 @@ from aibroker.db.models import (
 from aibroker.main import app
 from aibroker.routing import queues
 from aibroker.routing.queues import QueueStep, QueueVersion
-from aibroker.services import job_queue, route_queues, subscription_chain, subscription_primary
+from aibroker.services import (
+    job_queue,
+    model_refresh,
+    route_queues,
+    subscription_chain,
+    subscription_primary,
+)
 from tests.test_agent_opencode import (  # noqa: F401 - the fixtures `cfg`, `make` and `signed_in`
     SOON,
     _calls,
     _events,
+    _give,
+    _last,
     _submit,
     cfg,
     limits,
@@ -44,7 +50,15 @@ from tests.test_agent_opencode import (  # noqa: F401 - the fixtures `cfg`, `mak
     step,
     text,
 )
-from tests.test_queue_subscription_steps import subscriptions  # noqa: F401 - a fixture
+from tests.test_queue_subscription_steps import (  # noqa: F401 - a fixture
+    PID,
+    _sniffer_request,
+    subscriptions,
+)
+from tests.test_queue_subscription_steps import (
+    _job as _new_job,
+)
+from tests.test_subscription_jobs import _image_block
 
 OPENCODE, SONNET, SOL = "opencode-sub/kimi", "claude-sub/claude-sonnet-5-5", "codex-sub/gpt-6.1-sol"
 BASE = QueueVersion(name=qa.QUEUE, version=7, capability="chat:smart", kind="agent", deadline_ms=600_000, steps=(
@@ -66,17 +80,27 @@ VERDICT = '{"approved": true, "reason": "Verified: tests cover it"}'
 ANSWER = [{"type": "step_start"}, text(VERDICT), step()]
 
 
+ACCOUNT_BLOCK = subscription_chain.account_block
+
+
 @pytest.fixture
-def on(cfg, subscriptions, monkeypatch):  # noqa: F811
+async def on(cfg, subscriptions, monkeypatch):  # noqa: F811
     """Everything switched on; claude-sub and codex-sub are free to take a run."""
     s = get_settings()
-    for name, value in (("AGENT_OPENCODE_ENABLED", True), ("AGENT_OPENCODE_QA_MODEL", "opencode-go/kimi"),
-                        ("ROUTE_QUEUES_ENABLED", True)):
-        monkeypatch.setattr(s, name, value)
-    monkeypatch.setattr(qa, "project_allowed", lambda pid: True)
-    monkeypatch.setattr(qa, "policy_for", lambda pid: ProjectPolicy(
-        models=frozenset({"*"}), accounts=frozenset({"claude-b"}), account_order=("claude-b",), account_only=True))
+    for name in ("AGENT_OPENCODE_ENABLED", "ROUTE_QUEUES_ENABLED"):
+        monkeypatch.setattr(s, name, True)
+    pick = subscription_chain._account
+
+    async def account(project_id, provider):
+        return "owner" if provider == "opencode-sub" else await pick(project_id, provider)
+
+    async def block(provider, account, **kw):
+        return await ACCOUNT_BLOCK(provider, account, **kw) if provider == "opencode-sub" else None
+
+    monkeypatch.setattr(subscription_chain, "_account", account)
+    monkeypatch.setattr(subscription_chain, "account_block", block)
     monkeypatch.setattr(route_queues, "resolve", AsyncMock(return_value=QUEUE))
+    await model_refresh.sync_offered("opencode-sub", {"kimi": 200_000, "glm-5.3": None})
     return s
 
 
@@ -128,27 +152,65 @@ async def test_a_review_is_answered_by_opencode(signed_in, on, cfg, tmp_path) ->
     assert calls.startswith("run opencode-go/kimi ") and "Review the pull request." in calls
 
 
-@pytest.mark.parametrize("request_", [
-    {"workflow": "server-dispatcher"},                                  # the dispatcher's second look
-    {"queue": "agent.office"},
-    {"key_tier": "subscription"},
-    {"model": SONNET},
-    {"subscription_models": [SONNET]},
-    {"tools": [{"type": "function"}]},
-    {"response_format": None},
-    {"messages": [{"role": "user", "content": [{"type": "image_url"}]}]},
-])
-def test_no_other_request_gets_it(on, request_) -> None:
-    assert qa.for_request(QUEUE, qa.PROJECT, REVIEW | {"key_tier": "auto", "no_paid": True}) is QUEUE
-    assert qa.for_request(QUEUE, qa.PROJECT, REVIEW | request_) == BASE
+async def test_another_chain_and_project_get_it_too(signed_in, on, cfg, tmp_path, monkeypatch) -> None:  # noqa: F811
+    """The answer keeps the format the caller asked for: only a PR review is a verdict."""
+    queue = replace(QUEUE, name="agent.office", steps=(replace(QUEUE.steps[0], model="opencode-sub/glm-5.3"), *BASE.steps))
+    assert not queues.problems(queue)
+    monkeypatch.setattr(route_queues, "resolve", AsyncMock(return_value=queue))
+    await signed_in(lines=[text("Hello."), step()])
+    assert await _dispatch(901, queue="agent.office", workflow="chat", response_format=None) == "opencode-sub/glm-5.3"
+    assert await oc.run_next(cfg) is True
+    job = await _job(901)
+    assert (job.status, job.result_text) == ("done", "Hello.")
+    assert _calls(tmp_path).startswith("run opencode-go/glm-5.3 ")
 
 
-def test_only_the_stored_chain_decides(on) -> None:
-    """Nothing is added to a chain without the step, and the owner chooses its place."""
-    assert qa.for_request(BASE, qa.PROJECT, REVIEW) is BASE
-    assert qa.for_request(QUEUE, 21, REVIEW) == BASE
-    last = replace(BASE, steps=(*BASE.steps, QUEUE.steps[0]))
-    assert qa.for_request(last, qa.PROJECT, REVIEW) is last
+async def test_the_sniffer_answers_with_its_tools(signed_in, on, cfg, monkeypatch) -> None:  # noqa: F811
+    monkeypatch.setattr(on, "SNIFFER_SUBSCRIPTION_PROJECT_ID", PID)
+    monkeypatch.setattr(oc, "TOOL_S", 0.05)
+    await signed_in(lines=[], after=[step()], calls=[["catalog_search", {}]])
+    request = _sniffer_request()
+    row, project = await _new_job(990980, request, "chat:sales")
+    assert subscription_primary.wants_subscription(PID, row.capability, request, (OPENCODE,))
+    assert await subscription_primary.hand_off(row, project, request, models=(OPENCODE,))
+    lane = asyncio.create_task(oc.run_next(cfg))
+    assert await _give(row.id, "two flats") == "catalog_search"
+    await asyncio.wait_for(lane, 30)
+    job = await _job(row.id)
+    assert (job.status, job.capability) == ("done", OPENCODE_CAPABILITY) and "two flats" in job.result_text
+
+
+@pytest.mark.parametrize("change", [
+    {}, {"name": "agent.office"}, {"steps": QUEUE.steps[:1]}, {"steps": (*BASE.steps, QUEUE.steps[0])}])
+async def test_any_chain_may_name_any_offered_model(on, change) -> None:
+    assert not queues.problems(replace(QUEUE, **change))
+
+
+@pytest.mark.parametrize("step_", [
+    {"model": "opencode-sub/not-offered"}, {"model": "opencode-sub/"}, {"model": "kimi"}, {"follow_latest": True}])
+async def test_a_chain_names_only_offered_models(on, step_) -> None:
+    assert queues.problems(replace(QUEUE, steps=(replace(QUEUE.steps[0], **step_), *BASE.steps)))
+
+
+async def test_a_stored_chain_survives_until_the_list_is_read(on) -> None:
+    """Right after the release the table has no OpenCode model yet: the step is skipped, the chain works."""
+    from aibroker.providers import model_table
+
+    model_table.reset()
+    assert not queues.problems(QUEUE)
+    assert queues.problems(_stored(model="opencode-sub/"))
+    subscription_chain.subscription_model_verified = lambda m: m != OPENCODE        # restored by `subscriptions`
+    assert await _dispatch(901) == SONNET
+
+
+async def test_an_image_goes_to_the_models_that_see_it(on, monkeypatch) -> None:
+    image = [{"type": "text", "text": "what is it"}, _image_block()]
+    seeing = json.dumps({"claude-sub": [SONNET.split("/")[1]], "codex-sub": [SOL.split("/")[1]]})
+    for name in ("MODELS", "VERIFIED_MODELS", "VISION_VERIFIED_MODELS"):
+        monkeypatch.setattr(on, f"AGENT_SUBSCRIPTION_{name}", seeing)
+    model_refresh.reset()
+    await model_refresh.refresh(seed=True)
+    assert await _dispatch(901, messages=[{"role": "user", "content": image}]) == SONNET
 
 
 async def test_the_order_of_the_chain_is_kept(on, monkeypatch) -> None:
@@ -161,40 +223,19 @@ async def test_the_order_of_the_chain_is_kept(on, monkeypatch) -> None:
     assert await _dispatch(901) == OPENCODE
 
 
-async def test_the_dispatcher_still_starts_with_sonnet(signed_in, on) -> None:  # noqa: F811
+async def test_the_quick_second_look_starts_with_sonnet(signed_in, on) -> None:  # noqa: F811
+    """The dispatcher waits under 9 s, less than the CLI needs."""
     await signed_in(lines=ANSWER)
     assert await _dispatch(901, workflow="server-dispatcher") == SONNET
     assert (await _job(901)).request["client_job"]["response_format"] == {"type": "json_object"}
 
 
-@pytest.mark.parametrize(("name", "value"), [
-    ("AGENT_OPENCODE_ENABLED", False), ("AGENT_OPENCODE_RUNS_ENABLED", False),
-    ("AGENT_OPENCODE_QA_MODEL", ""), ("AGENT_OPENCODE_QA_MODEL", " "),
-    ("AGENT_OPENCODE_QA_MODEL", "openai/gpt"), ("AGENT_OPENCODE_QA_MODEL", "glm 5"),
-])
-async def test_without_a_switch_or_a_model_the_step_is_skipped(on, monkeypatch, name, value) -> None:
-    monkeypatch.setattr(on, name, value)
-    assert not queues.problems(QUEUE) and qa.chain_models(qa.QUEUE) == []       # the chain itself stays valid
+@pytest.mark.parametrize("name", ["AGENT_OPENCODE_ENABLED", "AGENT_OPENCODE_RUNS_ENABLED"])
+async def test_without_a_switch_the_step_is_skipped(on, monkeypatch, name) -> None:
+    monkeypatch.setattr(on, name, False)
+    assert not queues.problems(QUEUE)       # the chain itself stays valid
     assert await _dispatch(901) == SONNET
-
-
-def test_it_is_off_by_default_and_only_the_review_chain_can_name_it() -> None:
-    fields = Settings.model_fields
-    assert fields["AGENT_OPENCODE_QA_MODEL"].default == ""
-    assert fields["AGENT_OPENCODE_ENABLED"].default is fields["AGENT_OPENCODE_RUNS_ENABLED"].default is False
-    assert not queues.problems(QUEUE)
-    for bad in (replace(QUEUE, name="agent.office"), replace(QUEUE, steps=QUEUE.steps[:1]), _stored(model="opencode-sub/"),
-                _stored(model="kimi"), replace(QUEUE, steps=(replace(QUEUE.steps[0], follow_latest=True), *BASE.steps))):
-        assert queues.problems(bad)
-
-
-@pytest.mark.parametrize("name", ["glm-5.3", "opencode-go/glm-5.3", " opencode-go/glm-5.3 "])
-def test_the_model_comes_from_the_setting(on, monkeypatch, name) -> None:
-    monkeypatch.setattr(on, "AGENT_OPENCODE_QA_MODEL", name)
-    monkeypatch.setattr(on, "AGENT_OPENCODE_QA_TIMEOUT_S", 90)
-    [offered] = qa.chain_models(qa.QUEUE)
-    assert (offered["id"], offered["owned_by"], offered["timeout_ms"]) == ("opencode-sub/glm-5.3", "opencode-sub", 90_000)
-    assert qa.chain_models("agent.office") == []
+    assert Settings.model_fields[name].default is False
 
 
 # ─── every refusal goes on to Sonnet, then Sol ───────────────────────────────
@@ -257,40 +298,24 @@ async def test_a_restarted_container_goes_on_to_sonnet(signed_in, on, cfg, make,
     assert (await _job(901)).request["subscription_tried"]["error"].startswith("worker_lost")
     assert await _dispatch(901) == SONNET
     assert _calls(tmp_path).count("run ") == 1
-    await box.cancel_run(box.run.id)
+    await box.cancel_run(_last(box).id)
 
 
-@pytest.mark.parametrize(("change", "error"), [
-    ({"AGENT_OPENCODE_RUNS_ENABLED": False}, "route_disabled"),
-    ({"AGENT_OPENCODE_QA_MODEL": ""}, "opencode_not_allowed"),
-    ({"AGENT_OPENCODE_QA_MODEL": "glm-5.3"}, "opencode_not_allowed"),
-])
-async def test_switched_off_after_the_hand_off(
-        signed_in, on, cfg, monkeypatch, tmp_path, change, error) -> None:  # noqa: F811
+async def test_switched_off_after_the_hand_off(signed_in, on, cfg, monkeypatch, tmp_path) -> None:  # noqa: F811
     await signed_in(lines=ANSWER)
     assert await _dispatch(901) == OPENCODE
-    for name, value in change.items():
-        monkeypatch.setattr(on, name, value)
+    monkeypatch.setattr(on, "AGENT_OPENCODE_RUNS_ENABLED", False)
     await oc.run_next(cfg)
-    assert (await _job(901)).request["subscription_tried"]["error"].startswith(error)
+    assert (await _job(901)).request["subscription_tried"]["error"].startswith("route_disabled")
     assert await _dispatch(901) == SONNET and _calls(tmp_path) == ""
 
 
 async def test_a_run_nobody_takes_goes_on_to_sonnet(on) -> None:
     assert await _dispatch(901) == OPENCODE
     now = datetime.now(UTC).replace(tzinfo=None)
-    assert await subscription_primary.expire_overdue(now + timedelta(seconds=5)) == 0
-    assert await subscription_primary.expire_overdue(now + timedelta(seconds=25)) == 1
+    assert await subscription_primary.expire_overdue(now + timedelta(seconds=50)) == 0
+    assert await subscription_primary.expire_overdue(now + timedelta(seconds=65)) == 1
     assert await _dispatch(901) == SONNET
-
-
-async def test_a_model_already_left_is_never_asked_again(on, monkeypatch) -> None:
-    """Also with the switches off or another model by now."""
-    for model in ("kimi", "glm-5.3", ""):
-        monkeypatch.setattr(on, "AGENT_OPENCODE_QA_MODEL", model)
-        assert await subscription_chain.choose(
-            ProjectRow(id=qa.PROJECT), (OPENCODE,), frozenset({OPENCODE}), AsyncMock()) == \
-            subscription_chain.Choice(skipped=[f"{OPENCODE}: already tried"])
 
 
 # ─── OpenCode cannot take it now: Sonnet at once ─────────────────────────────
@@ -301,27 +326,13 @@ async def _skipped(job_id: int = 901) -> None:
     assert "subscription_tried" not in (await _job(job_id)).request
 
 
-async def test_the_only_place_is_taken(signed_in, on, cfg) -> None:  # noqa: F811
+async def test_a_review_waits_for_its_turn(signed_in, on, cfg) -> None:  # noqa: F811
+    """One task runs at a time: the next one waits a minute for it, then another model answers."""
     await signed_in(lines=ANSWER)
     first = await _submit()
-    await _skipped()
-    await oc.run_next(cfg)
-    job = await _job(first)
-    assert job.status == "done", job.error_message
-    assert await _dispatch(902) == OPENCODE
-
-
-async def test_a_task_that_waits_for_its_reset_does_not_take_the_place(on) -> None:
-    waiting = await _submit()
-    async with get_session() as s:
-        (await s.get(DeepJobRow, waiting)).run_after = datetime.now(UTC).replace(tzinfo=None) + timedelta(hours=1)
     assert await _dispatch(901) == OPENCODE
-
-
-async def test_a_sign_in_is_going_on(on, monkeypatch) -> None:
-    monkeypatch.setattr(ls, "latest_session", AsyncMock(return_value=type("S", (), {
-        "state": next(iter(ls.ACTIVE))})()))
-    await _skipped()
+    assert await oc.run_next(cfg) and await oc.run_next(cfg)
+    assert {(await _job(i)).status for i in (first, 901)} == {"done"}
 
 
 async def test_the_account_is_signed_out(on) -> None:
@@ -376,32 +387,17 @@ async def test_the_next_review_asks_opencode_again(signed_in, on, cfg, plan) -> 
     assert await _dispatch(902) == OPENCODE
 
 
-async def test_an_unreadable_state_or_a_closed_project(on, monkeypatch) -> None:
-    monkeypatch.setattr(qa, "quota_resets", AsyncMock(side_effect=OSError))
+async def test_an_unreadable_state(on, monkeypatch) -> None:
+    monkeypatch.setattr(subscription_chain, "quota_resets", AsyncMock(side_effect=OSError))
     await _skipped()
-    monkeypatch.setattr(qa, "project_allowed", lambda pid: False)
-    await _skipped(902)
 
 
-# ─── the grant and the client's wait ─────────────────────────────────────────
+# ─── the lane and the client's wait ─────────────────────────────────────────
 
 
-async def test_the_grant_covers_only_a_review(signed_in, on, cfg, tmp_path) -> None:  # noqa: F811
-    await signed_in(lines=ANSWER)
+async def test_a_lane_another_worker_holds_is_left_alone(on, cfg) -> None:  # noqa: F811
     assert await _dispatch(901) == OPENCODE
-    async with get_session() as s:
-        job = await s.get(DeepJobRow, 901)
-        client = job.request["client_job"]
-        original = client["fallback_request"] | {"workflow": "server-dispatcher"}
-        job.request = {**job.request, "client_job": {**client, "fallback_request": original}}
-    await oc.run_next(cfg)
-    assert (await _job(901)).request["subscription_tried"]["error"].startswith("opencode_not_allowed")
-    assert _calls(tmp_path) == ""
-
-
-async def test_the_lane_lock_keeps_one_run_at_a_time(on, cfg) -> None:  # noqa: F811
-    assert await _dispatch(901) == OPENCODE
-    async with session_lock(*oc.LANE):
+    async with session_lock(*oc._lane(0)):
         assert await oc.run_next(cfg) is False
     assert (await _job(901)).capability == OPENCODE_CAPABILITY
 
@@ -436,3 +432,20 @@ async def test_the_client_reads_the_verdict_and_who_gave_it(signed_in, on, cfg) 
     assert (body["provider"], body["model"]) == ("opencode-sub", OPENCODE)
     assert body["route"]["chosen"] == {"provider": "opencode-sub", "model": OPENCODE}
     assert body["model_served"] in (None, "kimi")
+
+
+async def test_a_pinned_model_is_a_plain_request(signed_in, on, cfg, tmp_path, monkeypatch) -> None:  # noqa: F811
+    """`model: opencode-sub/<name>` without any chain, as for Claude and Codex."""
+    await signed_in(lines=[text("Hello."), step()])
+    async with await _client() as client:
+        listed = {m["id"]: m for m in (await client.get("/v1/models")).json()["data"]}
+        assert listed["opencode-sub/glm-5.3"]["available"] is True and OPENCODE in listed
+        body = {"model": "opencode-sub/glm-5.3", "messages": [{"role": "user", "content": "hi"}]}
+        reply = await client.post("/v1/jobs?capability=chat:smart", json=body)
+        assert reply.status_code == 202, reply.text
+        assert await oc.run_next(cfg) is True
+        done = (await client.get(f"/v1/jobs/{reply.json()['job_id']}")).json()
+        assert (done["status"], done["text"], done["provider"]) == ("done", "Hello.", "opencode-sub")
+        monkeypatch.setattr(on, "AGENT_OPENCODE_RUNS_ENABLED", False)
+        assert (await client.post("/v1/jobs?capability=chat:smart", json=body)).status_code == 503
+    assert _calls(tmp_path).startswith("run opencode-go/glm-5.3 ")

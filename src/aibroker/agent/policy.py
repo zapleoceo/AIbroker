@@ -17,7 +17,8 @@ import logging
 from dataclasses import dataclass, field
 from functools import lru_cache
 
-from aibroker.agent.account_choices import account_ids
+from aibroker.agent.account_choices import OPENCODE, account_ids
+from aibroker.agent.constants import OPENCODE_CAPABILITY
 from aibroker.agent.project_access import access_for, snapshot_loaded
 from aibroker.config import get_settings
 from aibroker.providers.subscription_families import subscription_family
@@ -136,6 +137,12 @@ def policy_violation(project_id: int, model: str | None, account_id: str,
     policy = policy_for(project_id)
     if policy is None:
         return "agent_policy_missing"
+    if capability == OPENCODE_CAPABILITY:
+        # Every model of the one OpenCode login is open to a project that may use agent runs. Which models
+        # there are is checked where a job is admitted: a run that has started stays readable.
+        if not model:
+            return "model_not_allowed"
+        return None if account_id == OPENCODE.account_id else "account_not_allowed"
     if queue == NIGHTLY_QUEUE:
         if project_id != NIGHTLY_PROJECT or not any(
                 m.split("/")[1] == model and PROVIDERS[m.split("/")[0]] == capability for m in NIGHTLY_MODELS):

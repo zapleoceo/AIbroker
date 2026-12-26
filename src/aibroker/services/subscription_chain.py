@@ -22,11 +22,10 @@ from typing import Any
 
 from sqlalchemy import select
 
-from aibroker.agent import opencode_qa
 from aibroker.agent.account_choices import OPENCODE
 from aibroker.agent.accounts import pick_account, quota_resets
 from aibroker.agent.billing import paid_continuation_refusal
-from aibroker.agent.constants import AGENT_SCOPE, OPENCODE_CAPABILITY, project_allowed
+from aibroker.agent.constants import AGENT_SCOPE, project_allowed
 from aibroker.agent.executor_profile import reserved_accounts
 from aibroker.agent.login_status import LOGGED_OUT, current_model_proof, verdict
 from aibroker.agent.policy import ProjectPolicy, policy_for, policy_violation, worker_model_allowed
@@ -55,6 +54,7 @@ from aibroker.routing.queues import QueueStep
 log = logging.getLogger(__name__)
 
 CODEX_ACCOUNT = "owner"          # Codex has a single login
+SINGLE_LOGIN = {"codex-sub": CODEX_ACCOUNT, OPENCODE.provider: OPENCODE.account_id}
 BATCH_LANE = "chat:batch"
 AccountProofs = Mapping[str, Set[str]]
 
@@ -63,8 +63,8 @@ AccountProofs = Mapping[str, Set[str]]
 class Candidate:
     """One subscription model that may take the job now, on this account."""
     model_id: str                # e.g. "codex-sub/gpt-6.1-sol"
-    provider: str                # codex-sub / claude-sub
-    capability: str              # agent:codex / agent:claude
+    provider: str                # codex-sub / claude-sub / opencode-sub
+    capability: str              # agent:codex / agent:claude / agent:opencode
     account_id: str
     worker_verified: bool = False
 
@@ -156,6 +156,8 @@ def _route_closed(project: ProjectRow, model_id: str, *, worker_verified: bool =
             return "Claude subscription handoff is not enabled for this project"
     if provider == "codex-sub" and not get_settings().AGENT_SUBSCRIPTION_CODEX_ENABLED:
         return "codex subscription route is not enabled"
+    if provider == OPENCODE.provider and not get_settings().opencode_runs:
+        return "OpenCode runs are not enabled"
     if not worker_verified and not subscription_model_verified(model_id):
         return "not verified"
     if not project_allowed(project.id):
@@ -165,7 +167,10 @@ def _route_closed(project: ProjectRow, model_id: str, *, worker_verified: bool =
 
 def _billing_gate(provider: str, account: str = "owner") -> str | None:
     """A handed-off run is autonomous and accepts no paid-continuation risk: each provider needs
-    the owner's own confirmation that paid continuation is off."""
+    the owner's own confirmation that paid continuation is off. OpenCode has nothing to confirm: its
+    run is refused by itself unless the subscription pays."""
+    if provider == OPENCODE.provider:
+        return None
     s = get_settings()
     if provider == "codex-sub":
         flag = "AGENT_CODEX_PAID_CONTINUATION_VERIFIED_OFF"
@@ -186,7 +191,7 @@ def route_configured(project: ProjectRow, model_id: str, accounts_proven: Set[st
     provider = model_id.partition("/")[0]
     capability = PROVIDERS[provider]
     policy = policy_for(project.id)
-    accounts = ((CODEX_ACCOUNT,) if provider == "codex-sub" else
+    accounts = ((SINGLE_LOGIN[provider],) if provider in SINGLE_LOGIN else
                 tuple(a for a in policy.ordered_accounts(capability) if a not in reserved_accounts())
                 if policy else ())
     return any(not _billing_gate(provider, account)
@@ -268,8 +273,8 @@ def project_accounts(project_id: int, provider: str,
                      accounts_proven: Set[str] = frozenset()) -> tuple[str, ...]:
     """Every account a new run of this provider may use for the project, in the policy order."""
     capability = PROVIDERS[provider]
-    if provider == "codex-sub":
-        return (CODEX_ACCOUNT,) if not accounts_proven or CODEX_ACCOUNT in accounts_proven else ()
+    if (single := SINGLE_LOGIN.get(provider)) is not None:
+        return (single,) if not accounts_proven or single in accounts_proven else ()
     policy = policy_for(project_id)
     candidates = policy.ordered_accounts(capability) if policy is not None else ()
     if accounts_proven:
@@ -281,7 +286,7 @@ def project_accounts(project_id: int, provider: str,
 async def _account(project_id: int, provider: str, accounts_proven: Set[str] = frozenset()) -> str | None:
     """The account a new run of this provider would use (Claude rotates logins by load and pause)."""
     candidates = project_accounts(project_id, provider, accounts_proven)
-    if provider == "codex-sub" or not candidates:
+    if provider in SINGLE_LOGIN or not candidates:
         return next(iter(candidates), None)
     return await pick_account(candidates, PROVIDERS[provider])
 
@@ -349,13 +354,6 @@ async def choose(project: ProjectRow, models: tuple[str, ...], tried: frozenset[
         if model_id in tried:
             choice.skipped.append(f"{model_id}: already tried")
             continue
-        if opencode_qa.is_opencode(model_id):
-            if problem := await opencode_qa.problem(project, model_id):
-                log.info("project %d: %s skipped (%s)", project.id, model_id, problem)
-                choice.skipped.append(f"{model_id}: {problem}")
-                continue
-            choice.candidate = Candidate(model_id, OPENCODE.provider, OPENCODE_CAPABILITY, OPENCODE.account_id)
-            return choice
         accounts_proven = (proofs or {}).get(model_id, frozenset())
         worker_verified = bool(accounts_proven)
         if problem := _route_problem(project, model_id, worker_verified=worker_verified):

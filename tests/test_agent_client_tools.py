@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import os
 from dataclasses import replace
 from types import SimpleNamespace
 
@@ -28,6 +29,7 @@ from aibroker.agent.executor import (
 from aibroker.agent.fake import FakeAgentCLI
 from aibroker.agent.lock import Lease, StaleLease
 from aibroker.agent.registry import clear_adapters, register_adapter
+from aibroker.agent.runs import append_event
 from aibroker.auth import generate_project_key, hash_project_key
 from aibroker.config import get_settings
 from aibroker.db import get_session
@@ -59,6 +61,18 @@ async def _job() -> int:
                           task_id="tool-fixture", account_id="owner",
                           model="gpt-6.1-sol"))
         return row.id
+
+
+@pytest.mark.skipif("sqlite" in os.environ.get("DATABASE_URL", ""), reason="row locks need Postgres")
+async def test_usage_recorded_at_the_same_moment_keeps_the_call():
+    job_id = await _job()
+    for n in range(12):
+        await asyncio.gather(append_event(job_id, ev.Usage(total_tokens=1, reasoning_tokens=1)),
+                             publish_call(job_id, f"c{n}", "lookup", {"id": n}))
+        assert await submit_result(job_id, 91, f"c{n}", True, "ok")
+        assert await take_result(job_id, f"c{n}") == (True, "ok", False)
+    async with get_session() as s:
+        assert (await s.get(DeepJobRow, job_id)).result_meta["usage_observed"]["total_tokens"] == 12
 
 
 async def test_client_tool_result_is_owned_and_idempotent(monkeypatch):

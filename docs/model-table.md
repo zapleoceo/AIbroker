@@ -124,7 +124,7 @@ key already saved in the broker. The `base_url` must be `https`, name a public h
 **Warning: the referenced key is sent to that address.** Each call of the provider goes there in the
 OpenAI format, with the key. Use only an address you trust. Without `key_id`, the provider uses the
 keys saved under its name. Built-in names, including `openai_like`, `vivix`, `claude-sub` and
-`codex-sub`, are refused with 409. Models are then added with `POST`, using the provider name.
+`codex-sub`, are refused with 409. Models are then added with `POST`, using the provider name. `opencode-sub` models are not added or probed by hand: they come from the subscription's own list ([opencode-login.md](opencode-login.md#models)).
 
 **The hub key has stricter rules here.** The owner console is not restricted. With the hub key only:
 

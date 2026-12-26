@@ -118,7 +118,7 @@ cannot accept instructions and Whisper's spelling hint has a different meaning.
 | `POST` | `/v1/video/jobs` | `VideoJobRequest` (+ `key_tier`) | `JobSubmitResponse` (**async** — `202` + `job_id`, poll `GET /v1/jobs/{id}`; clip as `video_base64`, see below) |
 | `POST` | `/v1/images/jobs` | `ImageJobRequest` (+ `key_tier`) | `202` `{job_id, status: "pending", poll_url, poll_after_s: 5, trace_id, labels}` (**async** — poll `GET /v1/jobs/{id}`; image as `image_base64`, see `/v1/images/jobs` below) |
 | `WebSocket` | `/v1/live` | `LiveStart` + audio/text frames | streaming audio + transcript — see below |
-| `GET` | `/v1/models` | - | `{object:"list", data:[model…]}` - API and explicit subscription route ids, each with `intelligence_index` (see [subscription-models.md](subscription-models.md) and below) |
+| `GET` | `/v1/models` | - | `{object:"list", data:[model…]}` - API and explicit subscription route ids, each with `intelligence_index` (see [subscription-models.md](subscription-models.md) and below). The `opencode-sub/<name>` rows come from the OpenCode subscription's own list while OpenCode runs are on ([opencode-login.md](opencode-login.md#models)) |
 | `GET` | `/v1/usage?from=YYYY-MM-DD&to=YYYY-MM-DD` | - | `{from, to, currency, total, by_capability, by_day, by_workflow, limits}` - what this project spent, from `usage_log` (see below) |
 
 For a subscription job, `requested_model` is the exact route pin from the
@@ -1583,7 +1583,7 @@ in `model_served`.
 ### `GET /v1/models` — what can be pinned
 
 Any authenticated project key (no scope needed). Built from the provider registry, so a
-new registry entry shows up here with no other change.
+new registry entry shows up here with no other change. The `opencode-sub/<name>` models come from the OpenCode subscription's own list while its runs are on ([opencode-login.md](opencode-login.md#models)).
 
 ```json
 {"object": "list", "data": [
@@ -2122,10 +2122,10 @@ version can take up to that long to apply to new `queue=` submits.
 The operator may grant one project subscription tool handoff on `agent.sniffer` via
 `SNIFFER_SUBSCRIPTION_PROJECT_ID` (default `0`, disabled). The `chat:sales` job must supply exactly
 the no-argument `catalog_search` and `catalog_coverage` function schemas, with `tool_choice=auto`
-or omitted and `key_tier=free`. The handoff goes to the queue's Codex and Claude subscription steps
+or omitted and `key_tier=free`. The handoff goes to the queue's Codex, Claude and OpenCode subscription steps
 in queue order, each only when `subscription_tools_accepted` admits the model for this project
 (provider tools switch on, and the model is listed in `AGENT_SUBSCRIPTION_CODEX_TOOLS_VERIFIED_MODELS`
-or `AGENT_SUBSCRIPTION_CLAUDE_TOOLS_VERIFIED_MODELS`, or a project canary). A Claude step also needs
+or `AGENT_SUBSCRIPTION_CLAUDE_TOOLS_VERIFIED_MODELS`, or a project canary). An OpenCode step needs only its runs switch (see [Tools of the client](opencode-login.md#tools-of-the-client)). A Claude step also needs
 the project in `CLAUDE_HANDOFF_PROJECT_ID`. The two read tools use a dedicated direct-only namespace,
 and the code-mode host and command tools remain disabled on Codex. On Claude the tools go over the
 stream-json MCP channel with built-in tools off (see `docs/subscription-tool-loop.md`, "Claude
@@ -2209,7 +2209,7 @@ Video generation remains gated on the provider quote and receipt integration.
   pasted back. See [opencode-login.md](opencode-login.md).
 - `console_subscription_logout` serves `POST /management/subscriptions/{provider}/{account_id}/logout` for the
   OpenCode Go account (`opencode-sub/owner`). It returns 204. It returns 404 for any other account, and 409 while
-  a sign-in runs or the OpenCode container does not answer.
+  a sign-in or a task runs, or the OpenCode container does not answer.
 - `console_subscription_login` serves `GET /management/subscriptions/{provider}/{account_id}/login`
   for polling one account. The `LoginPanel` is null if no sign-in is visible. It provides
   the state, activity flags and, while awaiting owner input, the vendor `auth_url` and

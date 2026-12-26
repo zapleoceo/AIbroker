@@ -1,5 +1,5 @@
-"""Vera reads the review she asked for: the read gate with the project's REAL policy (docs/opencode-login.md,
-"PR review"). The name of this file keeps it out of conftest's `_agent_allowlist`, which opens every policy
+"""A project reads the OpenCode job it asked for: the gate with the project's REAL policy (docs/opencode-login.md,
+"Who may use it"). The name of this file keeps it out of conftest's `_agent_allowlist`, which opens every policy
 for `test_agent_*`."""
 from __future__ import annotations
 
@@ -19,9 +19,9 @@ from aibroker.agent.runs import cancel_run
 from aibroker.auth import generate_project_key, hash_project_key
 from aibroker.config import get_settings
 from aibroker.db import get_session
-from aibroker.db.models import AgentRunRow, DeepJobRow, ProjectRow
+from aibroker.db.models import DeepJobRow, ProjectRow
 from aibroker.main import app
-from aibroker.services import route_queues
+from aibroker.services import model_refresh, route_queues, subscription_chain
 from tests.test_agent_opencode import cfg, make, signed_in  # noqa: F401 - fixtures
 from tests.test_agent_opencode_qa import ANSWER, OPENCODE, QUEUE, _dispatch, _job
 from tests.test_queue_subscription_steps import subscriptions  # noqa: F401 - a fixture
@@ -36,9 +36,10 @@ LEGACY = {"agent_enabled": True, "agent_models": ["claude-sonnet-5-5"], "agent_a
 async def keys(request, cfg, subscriptions, monkeypatch) -> dict[int, str]:  # noqa: F811
     """Projects 2 and 11 with the same settings; the policy comes from the table or from the environment."""
     s = get_settings()
-    for name, value in (("AGENT_OPENCODE_ENABLED", True), ("AGENT_OPENCODE_QA_MODEL", "opencode-go/kimi"),
-                        ("ROUTE_QUEUES_ENABLED", True)):
-        monkeypatch.setattr(s, name, value)
+    for name in ("AGENT_OPENCODE_ENABLED", "ROUTE_QUEUES_ENABLED"):
+        monkeypatch.setattr(s, name, True)
+    monkeypatch.setattr(subscription_chain, "_account", AsyncMock(return_value="owner"))
+    await model_refresh.sync_offered("opencode-sub", {"kimi": None})
     values = request.param
     if values == "env":
         values = {}
@@ -53,8 +54,10 @@ async def keys(request, cfg, subscriptions, monkeypatch) -> dict[int, str]:  # n
                               project_key_prefix=key[:12], allowed_scopes=["llm:chat", "llm:agent"],
                               is_active=True, **values))
     await refresh_access()
-    # the premise: by the models of the project OpenCode stays closed
-    assert policy.policy_violation(qa.PROJECT, "kimi", "owner", OPENCODE_CAPABILITY) == "model_not_allowed"
+    # the model list of the project is about Claude and Codex: OpenCode is open to every agent project
+    assert policy.policy_violation(qa.PROJECT, "kimi", "owner", OPENCODE_CAPABILITY) is None
+    assert policy.policy_violation(qa.PROJECT, "kimi", "other", OPENCODE_CAPABILITY) == "account_not_allowed"
+    assert policy.policy_violation(77, "kimi", "owner", OPENCODE_CAPABILITY) == "agent_policy_missing"
     return out
 
 
@@ -94,10 +97,10 @@ async def test_vera_reads_her_review_to_the_end(signed_in, keys, cfg, monkeypatc
         assert seen == waiting | {"run": seen["run"]} and seen["run"] != 403
         assert await oc.run_next(cfg)
         assert "fallback_request" not in (await _job(901)).request["client_job"]
-        # switched off, or on another model: what has started stays readable
-        for name, value in (("AGENT_OPENCODE_QA_MODEL", "glm-5.3"), ("AGENT_OPENCODE_QA_MODEL", ""),
-                            ("AGENT_OPENCODE_RUNS_ENABLED", False), ("AGENT_OPENCODE_ENABLED", False)):
-            monkeypatch.setattr(get_settings(), name, value)
+        # the model has left the subscription, or the switch is off: what has started stays readable
+        await model_refresh.sync_offered("opencode-sub", {"glm-5.3": None})
+        for name in ("AGENT_OPENCODE_RUNS_ENABLED", "AGENT_OPENCODE_ENABLED"):
+            monkeypatch.setattr(get_settings(), name, False)
             seen = await _reads(client)
             assert seen == {"job": "done", "deep": "done", "run": seen["run"], "events": 200, "wait": ["done"],
                             "list": ["done"], "quiet": True} and seen["run"] != 403
@@ -119,31 +122,9 @@ async def test_nobody_else_reads_it(keys) -> None:
         assert await _reads(client) == {"job": 404, "deep": 404, "run": 404, "events": 404, "wait": [],
                                         "list": [], "quiet": True}
         assert (await client.post("/v1/jobs/901/cancel")).status_code == 404
-    async with get_session() as s:          # the same job, had the other project asked for it
-        for table in (DeepJobRow, AgentRunRow):
-            (await s.get(table, 901)).project_id = OTHER
-    async with _client(keys[OTHER]) as client:
-        assert await _refused(client)
-
-
-async def _refused(client: AsyncClient) -> bool:
-    seen = await _reads(client)
-    return seen == {"job": 403, "deep": 403, "run": 403, "events": 403, "wait": 403, "list": [], "quiet": True}
-
-
-@pytest.mark.parametrize("change", [
-    {"workflow": "server-dispatcher"}, {"route": {"queue": "agent.office"}}, {"route": None}])
-async def test_another_opencode_run_of_the_project_stays_closed(keys, change) -> None:
-    await _start()
-    async with get_session() as s:
-        job = await s.get(DeepJobRow, 901)
-        job.request = {**job.request, "client_job": {**job.request["client_job"], **change}}
-    async with _client(keys[qa.PROJECT]) as client:
-        assert await _refused(client)
 
 
 async def test_a_project_without_agents_reads_nothing(keys, monkeypatch) -> None:
-    """The grant replaces the model list only: the project still has to be allowed to use agents."""
     await _start()
     await cancel_run(901, qa.PROJECT)
     monkeypatch.setattr(get_settings(), "AGENT_ALLOWED_PROJECT_IDS", "")

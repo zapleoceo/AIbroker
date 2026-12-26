@@ -243,10 +243,6 @@ async def _request_access_problem(run: AgentRunRow, req: dict[str, Any]) -> tupl
         return (denial, "video policy refused") if denial else None
     if (req.get("client_job") or {}).get("worker_verified_model") is True:
         return await _worker_model_problem(run, req)
-    if run.capability == OPENCODE_CAPABILITY and client.get("subscription_first") is True:
-        from aibroker.agent.opencode_qa import run_problem
-
-        return run_problem(run, req)
     return _access_problem(run)
 
 

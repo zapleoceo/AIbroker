@@ -120,6 +120,7 @@ class Settings(BaseSettings):
     AGENT_WORKER_ENABLED: bool = False
     AGENT_CONCURRENCY_CODEX: int = 1       # per capability, independent of LLM jobs
     AGENT_CONCURRENCY_CLAUDE: int = 1
+    AGENT_CONCURRENCY_OPENCODE: int = Field(3, ge=1, le=3)     # RUNS_MAX of agent/opencode_box.py
     # Slots a worker keeps for interactive (priority 0) runs: once free slots <= this, it claims
     # only interactive runs. Effective value is min(this, concurrency - 1), so concurrency 1 reserves 0.
     AGENT_INTERACTIVE_RESERVE: int = Field(1, ge=0, le=8)
@@ -242,10 +243,6 @@ class Settings(BaseSettings):
     # OpenCode Go (docs/opencode-login.md): sign-in, status and sign-out; tasks have their own switch.
     AGENT_OPENCODE_ENABLED: bool = False
     AGENT_OPENCODE_RUNS_ENABLED: bool = False
-    # The OpenCode Go model the chain editor offers for the Office's PR reviews (agent/opencode_qa.py), e.g.
-    # opencode-go/glm-5.3. Empty = off: its step is skipped. The timeout is what a new step starts with.
-    AGENT_OPENCODE_QA_MODEL: str = ""
-    AGENT_OPENCODE_QA_TIMEOUT_S: int = 300
     AGENT_SUBSCRIPTION_DISCOVERY_ENABLED: bool = False
     # Claude accounts never picked for NEW /v1/jobs runs (comma-separated account ids, empty = none),
     # e.g. a login that is known broken until the owner signs in again (agent/accounts.py).
@@ -307,6 +304,11 @@ class Settings(BaseSettings):
     LOG_LEVEL: str = "INFO"
 
     @computed_field  # type: ignore[prop-decorator]
+    @property
+    def opencode_runs(self) -> bool:
+        """OpenCode Go may take jobs: both of its switches are on."""
+        return self.AGENT_OPENCODE_ENABLED and self.AGENT_OPENCODE_RUNS_ENABLED
+
     @property
     def alerts_enabled(self) -> bool:
         return bool(self.TELEGRAM_BOT_TOKEN) and self.OWNER_TELEGRAM_ID > 0

@@ -15,16 +15,22 @@ import re
 import time
 import urllib.error
 import urllib.request
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote, urlsplit
 
+from aibroker.agent.opencode_tools import PREFIX, ToolServer
+
 PROVIDER = "opencode-go"
 MODEL = re.compile(rf"{PROVIDER}/[A-Za-z0-9][A-Za-z0-9._:-]{{0,100}}")
 LIMITS_PATH = "/api/experimental/usage/limits"
+MODELS_PATH = "/api/model"
+MODELS_TRIES = 20
+MODELS_PAUSE_S = 1.0
+_MODEL_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,79}")
 ANSWER_LIMIT = 8 * 1024 * 1024
 OUTPUT_LIMIT = 16 * 1024            # characters of one tool output or argument
 POLL_LIMIT = 1024 * 1024            # characters of events in one answer
@@ -45,6 +51,7 @@ class Server:
     """The CLI's server of one run: on the loopback, behind a password made for this run."""
     url: str
     password: str
+    space: Path                         # the folder of its process
 
     async def ask(self, method: str, path: str) -> Any:
         return await asyncio.to_thread(self._ask, method, path)
@@ -121,6 +128,33 @@ async def ask_limits(server: Server) -> Limits:
         raise Refused("no_limits") from exc
 
 
+def read_models(answer: Any) -> list[dict[str, Any]]:
+    """The text models of the subscription. The CLI may list models of other providers, which are paid
+    apart from it: those are left out."""
+    try:
+        listed = answer["data"]
+        out = {}
+        for item in listed:
+            name = item["id"]
+            if (item["providerID"] != PROVIDER or item.get("enabled") is False or not isinstance(name, str)
+                    or _MODEL_NAME.fullmatch(name) is None or "text" not in item["capabilities"]["output"]):
+                continue
+            context = (item.get("limit") or {}).get("context")
+            out[name] = {"id": name, "context_tokens": context if type(context) is int and context > 0 else None}
+    except (KeyError, TypeError, AttributeError) as exc:
+        raise Refused("no_models") from exc
+    return [out[name] for name in sorted(out)]
+
+
+async def ask_models(server: Server) -> list[dict[str, Any]]:
+    """The CLI fills its list in the first seconds after its start."""
+    for _ in range(MODELS_TRIES):
+        if models := read_models(await server.ask("GET", MODELS_PATH)):
+            return models
+        await asyncio.sleep(MODELS_PAUSE_S)
+    raise Refused("no_models")
+
+
 def error_code(error: Any) -> str:
     """Our code for an error of the CLI. A budget refusal or a 402 means that the subscription is used up."""
     error = error if isinstance(error, dict) else {}
@@ -132,11 +166,14 @@ def error_code(error: Any) -> str:
             "provider.go-access": "needs_auth", "provider.no-route": "model"}.get(str(kind), "model_failed")
 
 
-async def answered_models(server: Server, models: set[tuple[str, str]]) -> None:
-    """Adds (provider, model) of every answer, from the CLI's own record of the run. Every session is this
-    run's: they are deleted before and after it. What was read before a failure stays in `models`."""
+Session = Callable[[dict[str, Any]], bool]     # is it one of those the question is about
+
+
+async def answered_models(server: Server, models: set[tuple[str, str]], ours: Session) -> None:
+    """Adds (provider, model) of every answer, from the CLI's own record of the run. What was read before a
+    failure stays in `models`."""
     try:
-        for item in (await server.ask("GET", "/api/session?limit=200"))["data"]:
+        for item in filter(ours, (await server.ask("GET", "/api/session?limit=200"))["data"]):
             path = f"/api/session/{quote(item['id'], safe='')}/message?limit=200"
             page = await server.ask("GET", path)
             while True:
@@ -150,12 +187,12 @@ async def answered_models(server: Server, models: set[tuple[str, str]]) -> None:
         raise Refused("no_answer") from exc
 
 
-async def forget_sessions(server: Server) -> None:
+async def forget_sessions(server: Server, which: Session) -> None:
     """The tasks' texts do not stay beside the login."""
     try:
-        for item in (await server.ask("GET", "/api/session?limit=200"))["data"]:
+        for item in filter(which, (await server.ask("GET", "/api/session?limit=200"))["data"]):
             await server.ask("DELETE", f"/api/session/{quote(item['id'], safe='')}")
-    except (KeyError, TypeError) as exc:
+    except (KeyError, TypeError, AttributeError) as exc:
         raise Refused("no_answer") from exc
 
 
@@ -175,6 +212,10 @@ class Run:
     id: int
     model: str
     prompt: str = field(repr=False)
+    tools: list[dict[str, Any]] = field(default_factory=list, repr=False)
+    server: ToolServer | None = field(default=None, repr=False)
+    task: asyncio.Task[None] | None = field(default=None, repr=False)
+    folder: Path | None = None          # where the task works, while its process is there
     events: list[dict[str, Any]] = field(default_factory=list, repr=False)
     dropped: int = 0                    # events the api has already taken
     over: bool = False
@@ -186,11 +227,22 @@ class Run:
     polled: float = field(default_factory=time.monotonic)
     started: float = field(default_factory=time.monotonic)
 
+    @property
+    def title(self) -> str:
+        return f"run {self.id}"
+
+    def owns(self, item: dict[str, Any]) -> bool:
+        """Is this session of the CLI this run's? The tasks share one record of sessions."""
+        return item["id"] == self.session or item.get("title") == self.title
+
     def add(self, kind: str, **values: Any) -> None:
         self.events.append({"type": kind, **values})
 
+    def call(self, number: int, name: str, arguments: Any) -> None:
+        self.add("call", id=number, name=name, arguments=arguments)
+
     def end(self, error: str | None) -> None:
-        self.prompt = ""
+        self.prompt, self.server, self.folder = "", None, None
         self.add("end", error=error, reset_at=self.reset_at)
         self.over = True
         print(f"run {self.id} ended {error or 'ok'}", flush=True)
@@ -239,6 +291,8 @@ class Run:
                 raise Refused(code)
 
     def _tool(self, part: dict[str, Any]) -> None:
+        if str(part.get("tool")).startswith(PREFIX):        # reported as a call; the result is the client's
+            return
         state = part.get("state")
         state = state if isinstance(state, dict) else {}
         ok = state.get("status") == "completed"

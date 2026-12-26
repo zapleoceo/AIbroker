@@ -25,6 +25,7 @@ from aibroker.agent.login_status import record_status
 from aibroker.config import get_settings
 from aibroker.db import get_session
 from aibroker.db.models import AgentLoginSessionRow, AgentLoginStatusRow
+from aibroker.services.model_refresh import sync_offered
 
 log = logging.getLogger(__name__)
 ACCOUNT = (OPENCODE.provider, OPENCODE.account_id)
@@ -34,6 +35,8 @@ PROBE_S = 600.0                 # a probe starts the CLI; two fit in login_statu
 RETRY_S = 60.0
 HANDOVER = timedelta(seconds=20)        # the other web worker may be between two steps
 CLEAN_UP = timedelta(minutes=5)
+MODELS_S = 3600.0               # how often the list of models is read again
+MODELS_RETRY_S = 120.0
 _BROKEN_OFF = "the sign-in was interrupted; start it again"
 _ERRORS = {
     "policy": "the CLI was not started: its policy file is missing or changed",
@@ -151,11 +154,13 @@ async def _stop_left_over(row: AgentLoginSessionRow) -> None:
 class Driver:
     def __init__(self) -> None:
         self.not_before = 0.0           # after a failed probe
+        self.models_at = 0.0            # when to read the list of models next
 
     async def step(self) -> None:
         now = _now()
         row = await ls.latest_session(*ACCOUNT)
         if row is not None and row.state in ls.ACTIVE:
+            self.models_at = 0.0        # another subscription may offer other models
             await _follow(row, now)
             return
         with contextlib.suppress(BoxError):
@@ -163,6 +168,7 @@ class Driver:
                 await _stop_left_over(row)
         try:
             await self.probe(now)
+            await self.read_models()
         except BoxError as exc:         # unknown is not "signed out": the stored row grows stale
             if str(exc) == "busy" and row is not None:
                 with contextlib.suppress(BoxError):
@@ -177,6 +183,19 @@ class Driver:
             return
         self.not_before = time.monotonic() + RETRY_S
         await record_status(*ACCOUNT, _report(await call("GET", "/v1/status", timeout=60)))
+
+    async def read_models(self) -> None:
+        """The subscription's own list of models goes into the model table, like a price list."""
+        if time.monotonic() < self.models_at or not get_settings().opencode_runs:
+            return
+        async with get_session() as s:
+            stored = await s.get(AgentLoginStatusRow, ACCOUNT)
+        if stored is None or not stored.logged_in:
+            return
+        self.models_at = time.monotonic() + MODELS_RETRY_S
+        found = (await call("GET", "/v1/models", timeout=120))["models"]
+        await sync_offered(OPENCODE.provider, {m["id"]: m["context_tokens"] for m in found})
+        self.models_at = time.monotonic() + MODELS_S
 
 
 async def opencode_login_loop(stop: asyncio.Event) -> None:

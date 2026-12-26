@@ -29,7 +29,8 @@ ACCOUNT_CHOICES = (
     AccountChoice("claude-sub", "owner", "Claude Code subscription"),
     AccountChoice("codex-sub", "owner", "Codex subscription"),
 )
-# Sign-in only: it runs no jobs, so it is not in ACCOUNT_CHOICES, which projects and queues choose from.
+# One login for every project that may use agent runs (agent/policy.py), so there is nothing to choose:
+# it is not in ACCOUNT_CHOICES, which projects pick from.
 OPENCODE = AccountChoice("opencode-sub", "owner", "OpenCode Go subscription")
 CAPABILITY_PROVIDER = {"agent:claude": "claude-sub", "agent:codex": "codex-sub"}
 

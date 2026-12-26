@@ -108,15 +108,13 @@ def text_only_problem(body: _JobBody, subscription_pin: bool) -> str | None:
 
 
 def subscription_request_problem(body: _JobBody, capability: str, provider: str) -> str | None:
-    """Reject controls that the Claude/Codex CLI route cannot apply."""
+    """Reject controls that the CLI route of a subscription cannot apply."""
     if body.no_shell and provider != "codex-sub":
         return "unsupported_for_subscription_model: no_shell"
     if body.no_shell and body.tools:        # reserved for the configured named-queue handoff
         return "unsupported_for_subscription_model: no_shell with tools"
     if body.tools and capability == "vision":
         return "unsupported_for_subscription_model: tools on vision"
-    if body.tools and provider not in ("codex-sub", "claude-sub"):
-        return "unsupported_for_subscription_model: tools"
     if body.stream:
         return "unsupported_for_subscription_model: stream"
     with_tools = bool(body.tools)

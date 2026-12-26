@@ -17,6 +17,7 @@ from dataclasses import dataclass
 from aibroker.config import get_settings
 from aibroker.providers.job_contract import job_request_contract
 from aibroker.providers.model_scores import intelligence_index
+from aibroker.providers.model_table import SUBSCRIPTIONS
 from aibroker.providers.registry import (
     ModelSpec,
     all_models,
@@ -101,7 +102,7 @@ def resolve_pin(model: str, capability: str, chain: list[str]) -> list[PinTarget
         matches = [exact]
     else:
         key = name.lower().removesuffix(":free")
-        matches = [m for m in pinnable_models() if m.provider not in ("claude-sub", "codex-sub")
+        matches = [m for m in pinnable_models() if m.provider not in SUBSCRIPTIONS
                    if canonical_name(m.id) == key
                    or m.id.split("/", 1)[-1].lower().removesuffix(":free") == key]
     if not matches and (off := disabled_reason(name)):
@@ -190,7 +191,7 @@ def supports_tools(spec: ModelSpec, project_id: int | None = None) -> bool | Non
     """Native tools require both a Broker-enabled adapter and model support."""
     from aibroker.services.tool_contract import TOOL_PROVIDERS
 
-    if spec.provider in ("codex-sub", "claude-sub"):
+    if spec.provider in SUBSCRIPTIONS:
         return subscription_tools_advertised(spec.id, project_id)
     if (spec.provider not in TOOL_PROVIDERS or spec.transport != "litellm"
             or not any(capability_family(cap) == "chat" for cap in spec.capabilities)):
@@ -239,7 +240,8 @@ def listing(project_id: int | None = None,
             **({"offered": offered(m.id),
                 "available": subscription_model_verified(m.id) and
                (m.provider != "codex-sub" or
-                (get_settings().AGENT_SUBSCRIPTION_CODEX_ENABLED and codex_auth_available))}
+                (get_settings().AGENT_SUBSCRIPTION_CODEX_ENABLED and codex_auth_available)) and
+               (m.provider != "opencode-sub" or get_settings().opencode_runs)}
                if m.pricing == "subscription" else {}),
             **({"tested": m.id in evidence, "evidence": evidence.get(m.id)}
                if m.pricing == "subscription" else {}),

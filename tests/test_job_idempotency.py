@@ -303,7 +303,7 @@ async def test_subscription_submit_passes_key_hash_trace_and_labels_to_create_ru
                         '{"claude-sub":["claude-sonnet-5-5"]}')
     monkeypatch.setattr(proxy, "project_allowed", lambda _id: True)
     monkeypatch.setattr(proxy, "policy_violation", lambda *_: None)
-    monkeypatch.setattr(proxy.opencode_qa, "policy_violation", lambda *_: None)   # the replay is read through it
+    monkeypatch.setattr(proxy, "policy_violation", lambda *_: None)   # the replay is read through it
     monkeypatch.setattr(proxy, "wake_worker", AsyncMock())
     create = AsyncMock(return_value=(41, True))
     monkeypatch.setattr(proxy, "create_run", create)
@@ -336,7 +336,7 @@ async def test_subscription_early_replay_skips_create_run_and_conflicts_on_other
                         '{"claude-sub":["claude-sonnet-5-5"]}')
     monkeypatch.setattr(proxy, "project_allowed", lambda _id: True)
     monkeypatch.setattr(proxy, "policy_violation", lambda *_: None)
-    monkeypatch.setattr(proxy.opencode_qa, "policy_violation", lambda *_: None)
+    monkeypatch.setattr(proxy, "policy_violation", lambda *_: None)
     create = AsyncMock(side_effect=AssertionError("must not create"))
     monkeypatch.setattr(proxy, "create_run", create)
     admit = AsyncMock()

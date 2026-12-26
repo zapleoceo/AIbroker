@@ -926,7 +926,7 @@ async def test_deep_poll_refuses_agent_job_after_agent_scope_revoked(monkeypatch
     agent run stay closed once llm:agent is revoked or the allowlist drops the project."""
     from aibroker.routes import proxy
     monkeypatch.setattr(proxy, "policy_violation", lambda *_: None)
-    monkeypatch.setattr(proxy.opencode_qa, "policy_violation", lambda *_: None)
+    monkeypatch.setattr(proxy, "policy_violation", lambda *_: None)
     revoked, pid = await _make_project(["llm:chat"])           # no llm:agent
     await _agent_job(pid, 5901)
     monkeypatch.setattr(proxy, "project_allowed", lambda _id: True)
