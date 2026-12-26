@@ -1,7 +1,9 @@
-"""The ruff fixes before the commit of a run: agent/executor_lint.py with real git and ruff 0.7.4."""
+"""The ruff fixes before the commit of a run: agent/executor_lint.py with real git. Ruff 0.7.4 itself is
+not installed everywhere (the CI test job has none), so what this module decides is tested with a stand-in."""
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import re
 import shutil
@@ -14,6 +16,8 @@ import pytest
 
 from aibroker.agent import executor_lint
 from aibroker.agent.executor_lint import RUFF_VERSION, fix_imports
+from aibroker.agent.executor_profile import ExecutorRepo
+from aibroker.agent.executor_publish import commit_run_changes, project_git_dir
 from aibroker.agent.executor_repo import _git, _git_env
 
 RUFF = shutil.which("ruff", path=os.pathsep.join([str(Path(sys.executable).parent), os.environ["PATH"]]))
@@ -121,6 +125,134 @@ async def test_a_file_that_does_not_parse_does_not_stop_the_others(tree) -> None
     assert tree.read("bad.py") == "import os\ndef (\n"
 
 
+# --- the same rules with a stand-in for ruff ------------------------------------------
+
+STAND_IN = """
+import json, pathlib, sys
+plan = json.loads(pathlib.Path(__file__).with_name("plan.json").read_text())
+if sys.argv[1:] == ["--version"]:
+    print(plan["version"])
+    sys.exit()
+seen = {}
+for file in map(pathlib.Path, sys.argv[sys.argv.index("--") + 1:]):
+    for folder in file.parents:
+        for name in ("pyproject.toml", "ruff.toml", ".ruff.toml"):
+            if (folder / name).exists():
+                seen[(folder / name).as_posix()] = (folder / name).read_text()
+    file.write_bytes(file.read_bytes().replace(b"import json\\n", b""))
+pathlib.Path(__file__).with_name("seen.json").write_text(json.dumps({"args": sys.argv[1:], "settings": seen}))
+sys.exit(plan["exit"])
+"""
+
+
+class StandIn:
+    """A program in place of ruff: it drops `import json` and notes its arguments and the settings it finds."""
+
+    def __init__(self, folder: Path) -> None:
+        self.folder = folder
+        folder.mkdir()
+        (folder / "ruff.py").write_text(STAND_IN)
+        self.plan()
+
+    def plan(self, version: str = f"ruff {RUFF_VERSION}", code: int = 0) -> None:
+        (self.folder / "plan.json").write_text(json.dumps({"version": version, "exit": code}))
+
+    @property
+    def seen(self) -> dict | None:
+        """What the fixing call saw; None when there was no such call."""
+        note = self.folder / "seen.json"
+        return json.loads(note.read_text()) if note.exists() else None
+
+
+@pytest.fixture
+def stand_in(tree, tmp_path, monkeypatch) -> StandIn:
+    made, real = StandIn(tmp_path / "bin"), asyncio.create_subprocess_exec
+
+    async def start(program, *args, **kw):
+        if program == "stand-in":
+            return await real(sys.executable, str(made.folder / "ruff.py"), *args, **kw)
+        return await real(program, *args, **kw)
+
+    monkeypatch.setattr(executor_lint.shutil, "which", lambda name: "stand-in")
+    monkeypatch.setattr(executor_lint.asyncio, "create_subprocess_exec", start)
+    return made
+
+
+async def test_only_the_settings_of_the_base_commit_are_there_when_ruff_starts(tree, stand_in) -> None:
+    tree.commit(**{"src/ruff.toml": "line-length = 90", "src/app/.ruff.toml": "line-length = 80"})
+    tree.write(**{"pyproject.toml": "[tool.ruff]\nexclude = ['*.py']\n", "src/app/ruff.toml": "exclude = ['*']",
+                  "ruff.toml": "extend = 'x.toml'", "src/ruff.toml": "= broken", "src/app/new.py": MESSY,
+                  "src/app/same.py": "x = 1\n"})
+    (tree.root / "src/app/.ruff.toml").unlink()
+    assert await tree.fix("src/app/new.py", "src/app/same.py") == (["src/app/new.py"], None)
+    assert stand_in.seen["settings"] == {
+        "pyproject.toml": BASE_SETTINGS.strip(), "src/ruff.toml": "line-length = 90",
+        "src/app/.ruff.toml": "line-length = 80"}
+    args = stand_in.seen["args"]
+    assert args[:2] == ["check", "--fix-only"] and args[args.index("--select") + 1] == "I001,F401"
+    assert args[args.index("--") + 1:] == ["src/app/new.py", "src/app/same.py"]
+
+
+@pytest.mark.parametrize(("name", "settings", "reason"), [
+    ("ruff.toml", "extend = 'other.toml'", "lead to another file"),
+    ("pyproject.toml", "[tool.ruff]\nextend = 'other.toml'", "lead to another file"),
+    ("src/.ruff.toml", "= broken", "are not valid")])
+async def test_base_settings_that_cannot_be_trusted_or_read_skip_the_fix(tree, stand_in, name, settings, reason) -> None:
+    tree.commit(**{name: settings})
+    tree.write(**{"src/new.py": MESSY})
+    assert await tree.fix("src/new.py") == ([], f"the ruff settings of the base {reason}")
+    assert stand_in.seen is None and tree.read("src/new.py") == MESSY
+
+
+async def test_an_extend_of_another_tool_does_not_matter(tree, stand_in) -> None:
+    tree.commit(**{"pyproject.toml": "[tool.other]\nextend = 'x'\n"})
+    tree.write(**{"new.py": MESSY})
+    assert await tree.fix("new.py") == (["new.py"], None)
+
+
+async def test_another_version_does_not_touch_a_file(tree, stand_in) -> None:
+    stand_in.plan(version="ruff 0.15.20")
+    tree.write(**{"new.py": MESSY})
+    assert await tree.fix("new.py") == ([], "ruff 0.7.4 is needed")
+    assert stand_in.seen is None and tree.read("new.py") == MESSY
+
+
+async def test_a_failure_of_ruff_reports_no_file_even_when_it_wrote_one(tree, stand_in) -> None:
+    stand_in.plan(code=2)
+    tree.write(**{"new.py": MESSY})
+    assert await tree.fix("new.py") == ([], "ruff failed with exit code 2")
+    assert tree.read("new.py") != MESSY         # so the caller must not take it into the index
+
+
+@pytest.mark.skipif(os.open not in os.supports_dir_fd, reason="publishing walks the workspace by descriptor")
+async def test_the_commit_has_the_fixed_files_and_a_lone_unused_import_is_no_change(tree, stand_in) -> None:
+    store = project_git_dir(tree.root)
+    store.parent.mkdir()
+    shutil.move(tree.root / ".git", store)
+
+    async def commit(run_id: int):
+        return await commit_run_changes(tree.root, ExecutorRepo("copy", "file:///none"), 30, run_id=run_id,
+                                        base_sha=tree.base, lint=True)
+
+    def committed(head: str, name: str) -> str:
+        return subprocess.run(["git", f"--git-dir={store}", "show", f"{head}:{name}"], check=True,
+                              capture_output=True, text=True).stdout
+
+    tree.write(**{"src/app/base.py": "import json\nA = 1\n"})
+    assert await commit(1) is None
+    tree.write(**{"src/app/base.py": "import json\nA = 1\n", "new.py": "import json\nB = 2\n"})
+    made = await commit(2)
+    assert (made.files, made.lint, committed(made.head_sha, "new.py")) == (1, None, "B = 2\n")
+    stand_in.plan(code=2)
+    tree.write(**{"new.py": "import json\nC = 3\n"})
+    made = await commit(3)
+    assert made.lint == "ruff failed with exit code 2"
+    assert committed(made.head_sha, "new.py") == "import json\nC = 3\n"
+
+
+# --- ruff that is missing, wrong or hangs ---------------------------------------------
+
+
 async def test_a_link_is_not_followed(tree, tmp_path) -> None:
     (tmp_path / "secret.py").write_text(MESSY)
     try:
@@ -138,15 +270,6 @@ async def test_without_ruff_the_reason_is_returned(tree, monkeypatch) -> None:
     assert await tree.fix("notes.txt") == ([], None)            # no Python file: nothing to say
     monkeypatch.setattr(executor_lint.shutil, "which", lambda name: str(tree.root / "nothing"))
     assert await tree.fix("new.py") == ([], "ruff could not start: FileNotFoundError")
-
-
-async def test_another_version_is_not_used(tree, monkeypatch) -> None:
-    async def other(*_a):
-        return "ruff 0.15.20"
-
-    monkeypatch.setattr(executor_lint, "_ruff", other)
-    tree.write(**{"new.py": MESSY})
-    assert await tree.fix("new.py") == ([], "ruff 0.7.4 is needed")
 
 
 async def test_the_time_limit_ends_the_process(tree, monkeypatch) -> None:
