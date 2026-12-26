@@ -319,5 +319,5 @@ See [api.md](api.md#subscription-accounts): `user_code`, `can_sign_out`, `notice
 | `Box.cancel_run` | `opencode_box.py` | `POST /v1/run/cancel` |
 | `AGENT_OPENCODE_RUNS_ENABLED` | `config.py` | The switch of tasks, default `false` |
 | `AGENT_OPENCODE_QA_MODEL`, `AGENT_OPENCODE_QA_TIMEOUT_S` | `config.py` | The model of the PR reviews (empty = off) and the time of one review, default 300 s |
-| `lead`, `problem`, `run_problem`, `read_violation`, `configured_model`, `is_opencode` | `opencode_qa.py` | Add the PR review step, skip checks, grant before the run, read gate of a review, model setting, routing id check |
+| `for_request`, `step_problems`, `chain_models`, `problem`, `run_problem`, `read_violation`, `configured_model`, `is_opencode` | `opencode_qa.py` | Add the PR review step, skip checks, grant before the run, read gate of a review, model setting, routing id check |
 | `QUEUE`, `WORKFLOW`, `PROJECT`, `VERDICT_FORMAT` | `opencode_qa.py` | Queue `agent.office.qa`, workflow `office-qa`, project 2, answer format |
