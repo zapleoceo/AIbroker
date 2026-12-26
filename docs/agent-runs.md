@@ -75,7 +75,7 @@ The bound is a transport limit, not a model context or subscription quota.
 
 Owner-only, personal-subscription use. This is **not a product backend**: it must not serve
 third parties or be offered as a service. Access needs the `llm:agent` scope
-(`AGENT_SCOPE`), granted explicitly by the owner (admin API) per project; no default grants it. Capabilities: `agent:codex`, `agent:claude` (`AGENT_CAPABILITIES`).
+(`AGENT_SCOPE`), granted explicitly by the owner (admin API) per project; no default grants it. Capabilities: `agent:codex`, `agent:claude` (`AGENT_CAPABILITIES`). `agent:opencode` is not in that list: its tasks are off by default and are described in [opencode-login.md](opencode-login.md#running-a-task).
 
 **Server-side project gate (fail-closed).** The scope alone is not enough: `project_allowed`
 (`aibroker.agent.constants`) must also admit the project. Before the first successful access-snapshot
@@ -355,6 +355,8 @@ async iterator of events, `cancel()`. One instance serves one run. `AgentCLI` is
 Protocol: nothing inherits it, and its stub bodies raise `NotImplementedError` (never a silent default). `FakeAgentCLI`
 (`aibroker.agent.fake`) is a scripted fake: emits events, hangs until cancelled, raises,
 writes files into the workspace.
+
+The OpenCode adapter `OpenCodeCLI` (`aibroker.agent.opencode_cli`, capability `agent:opencode`) asks its container in `billing_mode()` and takes only a prompt. See [opencode-login.md](opencode-login.md#running-a-task).
 
 ## Worker lane (C2)
 

@@ -7,6 +7,7 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 from datetime import timedelta
@@ -538,13 +539,21 @@ def test_off_by_default_and_never_offered_for_work(monkeypatch) -> None:
 # ─── image and compose ───────────────────────────────────────────────────────
 
 
-def test_the_image_pins_the_cli_and_holds_nothing_of_the_broker() -> None:
+def test_the_image_pins_the_cli_and_holds_nothing_of_the_broker(tmp_path) -> None:
     text = (ROOT / "infra/opencode-worker/Dockerfile").read_text(encoding="utf-8")
     assert re.search(r"OPENCODE_VERSION=\d+\.\d+\.\d+\n", text)
     assert re.search(r"OPENCODE_SHA256=[0-9a-f]{64}\n", text) and "sha256sum -c" in text
-    assert re.findall(r"^COPY (?!--from=cli)(\S+)", text, re.M) == ["src/aibroker/agent/opencode_box.py"]
-    out = subprocess.run([sys.executable, "-I", str(ROOT / "src/aibroker/agent/opencode_box.py"),
-                          "--print-policy"], capture_output=True, text=True, check=True).stdout
+    assert re.findall(r"^COPY (?!--from=cli)(.+) \S+$", text, re.M) == [
+        "src/aibroker/agent/opencode_box.py src/aibroker/agent/opencode_runner.py"]
+    # as in the image: the two files alone, without the Broker's package or its libraries
+    package = tmp_path / "aibroker" / "agent"
+    package.mkdir(parents=True)
+    for name in ("opencode_box.py", "opencode_runner.py"):
+        shutil.copy(ROOT / "src/aibroker/agent" / name, package)
+    code = (f"import runpy, sys; sys.path.insert(0, {str(tmp_path)!r}); sys.argv[1:] = ['--print-policy']; "
+            "runpy.run_module('aibroker.agent.opencode_box', run_name='__main__')")
+    out = subprocess.run([sys.executable, "-I", "-S", "-c", code], capture_output=True, text=True,
+                         check=True).stdout
     assert json.loads(out) == ob.POLICY
 
 
@@ -558,4 +567,5 @@ def test_compose_gives_the_container_nothing_to_reach() -> None:
     assert box["read_only"] is True and box["cap_drop"] == ["ALL"]
     assert {"mem_limit", "memswap_limit", "pids_limit", "ulimits"} <= set(box)
     assert api["volumes"] == ["agent_opencode_rpc:/run/aibroker-agent-opencode:ro"]
-    assert api["environment"] == {"AGENT_OPENCODE_ENABLED": "${AGENT_OPENCODE_ENABLED:-false}"}
+    assert api["environment"] == {"AGENT_OPENCODE_ENABLED": "${AGENT_OPENCODE_ENABLED:-false}",
+                                  "AGENT_OPENCODE_RUNS_ENABLED": "${AGENT_OPENCODE_RUNS_ENABLED:-false}"}

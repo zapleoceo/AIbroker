@@ -1,9 +1,10 @@
-# OpenCode Go sign-in (docs/opencode-login.md). Used on top of docker-compose.yml through COMPOSE_FILE.
+# OpenCode Go sign-in and tasks (docs/opencode-login.md). Used on top of docker-compose.yml through COMPOSE_FILE.
 # Off until AGENT_OPENCODE_ENABLED=true. NEEDS OWNER OK before the first start.
 services:
   api:
     environment:
       AGENT_OPENCODE_ENABLED: ${AGENT_OPENCODE_ENABLED:-false}
+      AGENT_OPENCODE_RUNS_ENABLED: ${AGENT_OPENCODE_RUNS_ENABLED:-false}
     volumes:
       - agent_opencode_rpc:/run/aibroker-agent-opencode:ro
 
@@ -22,7 +23,7 @@ services:
       - agent_opencode_rpc:/run/aibroker-agent-opencode
     tmpfs:                       # counted in mem_limit
       - /scratch:size=128m,uid=10003,gid=10001,mode=0700
-    ulimits: {fsize: 67108864, core: 0}      # opencode_box.py also refuses a login home over 256 MB
+    ulimits: {fsize: 67108864, core: 0}      # opencode_box.py also stops at 256 MB of login home
     read_only: true
     init: true
     cap_drop: [ALL]

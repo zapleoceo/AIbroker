@@ -1,10 +1,10 @@
-"""The only program of ours in the agent-opencode container: sign-in, status and sign-out of the
-official OpenCode CLI (docs/opencode-login.md).
+"""The program of the agent-opencode container: sign-in, status and sign-out of the official OpenCode
+CLI, and one task at a time through it (docs/opencode-login.md).
 
 Standard library only. The container has no Broker package, database, secret or Docker socket; the api
 asks over a private Unix socket. The CLI runs only while a question is answered, so an idle container
-is this small server. Answers carry fixed codes: the CLI's own text never leaves this file, because it
-could hold a token.
+is this small server. Answers carry fixed codes: the CLI's own text never leaves the container, because it
+could hold a token. Only what the model wrote in a task does (opencode_runner.py).
 """
 from __future__ import annotations
 
@@ -13,16 +13,21 @@ import contextlib
 import json
 import os
 import re
+import secrets
 import shutil
 import signal
 import stat
 import sys
+import time
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
 from http import HTTPStatus
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
+
+from aibroker.agent import opencode_runner as runner
+from aibroker.agent.opencode_runner import Refused, Run, Server
 
 SOCKET = Path("/run/aibroker-agent-opencode/box.sock")
 POLICY_FILE = Path("/etc/opencode/opencode.json")
@@ -32,6 +37,14 @@ CLI_WAIT_S = 40.0
 HOME_LIMIT = 256 * 1024 * 1024
 OUTPUT_KEEP = 16 * 1024
 JSON_LIMIT = 256 * 1024
+WORK_LIMIT = 32 * 1024 * 1024       # a task's folder; it is memory
+LINE_LIMIT = 8 * 1024 * 1024
+TASK_LIMIT = 2 * 1024 * 1024        # the request with the prompt
+STOP_S = 5.0                        # for the CLI to cancel its session after SIGTERM
+AUDIT_S = 30.0
+RUN_MAX_S = 7500.0                  # the api's own limit is at most 7200 s
+LOST_S = 60.0                       # nobody asked for that long: the api is gone, stop spending
+WATCH_S = 1.0
 
 STARTING, AWAITING, READY = "starting", "awaiting", "ready"
 DONE, FAILED, EXPIRED, CANCELLED = "done", "failed", "expired", "cancelled"
@@ -42,10 +55,17 @@ RUNNING = (STARTING, AWAITING, READY)
 _ONLY = {"provider.use": ("opencode-go",), "integration.connect": ("opencode",),
          "integration.use": ("opencode", "opencode#*"), "mcp.use": (), "plugin.use": (),
          "skill.use": (), "websearch.use": (), "experimental.server.pair": ()}
+# Tools of a task. No shell, subagent, web or path outside its folder: any of them could read the login or
+# leave the checks of the spend.
+_TOOLS = ("read", "edit", "glob", "grep")
 POLICY: dict[str, Any] = {
     "$schema": "https://opencode.ai/config.json",
     "autoupdate": False,
     "share": "disabled",
+    "snapshots": False,             # copies of the task's files would go to the login volume
+    "permissions": [{"action": action, "resource": "*", "effect": effect}
+                    for action, effect in (("*", "deny"), *((name, "allow") for name in _TOOLS),
+                                           ("external_directory", "deny"))],
     "policies": [{"action": action, "resource": resource, "effect": effect}
                  for action, allowed in _ONLY.items()
                  for resource, effect in (("*", "deny"), *((name, "allow") for name in allowed))],
@@ -55,10 +75,6 @@ _ANSI = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
 _URL = re.compile(r"https://[^\s'\"<>]+")
 _CODE = re.compile(r"Enter code:\s*(\S+)")
 _CODE_SHAPE = re.compile(r"[A-Za-z0-9-]{4,32}")
-
-
-class Refused(Exception):
-    """The request was not carried out; `args[0]` is a fixed code."""
 
 
 def clean_link(url: object) -> str | None:
@@ -134,6 +150,11 @@ def _size(root: Path) -> int:
     return total
 
 
+async def _discard(stream: asyncio.StreamReader) -> None:
+    while await stream.read(65536):
+        pass
+
+
 def _kill(proc: asyncio.subprocess.Process) -> None:
     """End the CLI with every helper it started: they share its process group."""
     with contextlib.suppress(ProcessLookupError, PermissionError):
@@ -168,6 +189,9 @@ class Box:
         self.scratch, self.cli, self.policy = scratch, cli, policy
         self.login: Login | None = None
         self.task: asyncio.Task[None] | None = None
+        self.run: Run | None = None         # the last one: a repeated request never runs it again
+        self.run_task: asyncio.Task[None] | None = None
+        self.account: dict[str, Any] | None = None      # while a run holds the CLI
         self.lock = asyncio.Lock()          # one CLI at a time
         # a stop in the middle of install() leaves the old login under `previous`
         if self.previous.exists() and not self.live.exists():
@@ -184,7 +208,8 @@ class Box:
                 "HOME": str(s / "home"), "TMPDIR": str(s / "tmp"), "XDG_DATA_HOME": str(data),
                 "XDG_CONFIG_HOME": str(s / "config"), "XDG_STATE_HOME": str(s / "state"),
                 "XDG_CACHE_HOME": str(s / "cache"), "OPENCODE_DISABLE_AUTOUPDATE": "1",
-                "OPENCODE_DISABLE_MODELS_FETCH": "1", "OPENCODE_DISABLE_FREE_MODELS": "1"}
+                "OPENCODE_DISABLE_MODELS_FETCH": "1", "OPENCODE_DISABLE_FREE_MODELS": "1",
+                "OPENCODE_DISABLE_PROJECT_CONFIG": "1"}
 
     def _clear_scratch(self) -> None:
         """The CLI unpacks files here on every start; this is memory. The mount itself stays."""
@@ -195,7 +220,8 @@ class Box:
                 left.unlink(missing_ok=True)
 
     @contextlib.asynccontextmanager
-    async def _run(self, data: Path, *args: str) -> AsyncIterator[asyncio.subprocess.Process]:
+    async def _space(self, data: Path) -> AsyncIterator[None]:
+        """Clean folders for the CLI, after the checks that come before every start."""
         if not policy_in_place(self.policy):
             print("policy is missing or changed: the CLI is not started", flush=True)
             raise Refused("policy")
@@ -206,20 +232,35 @@ class Box:
             (self.scratch / name).mkdir(parents=True)
         data.mkdir(mode=0o700, parents=True, exist_ok=True)
         try:
+            yield
+        finally:
+            self._clear_scratch()
+            shutil.rmtree(data / "opencode" / "log", ignore_errors=True)
+
+    @contextlib.asynccontextmanager
+    async def _process(self, data: Path, *args: str, password: str = "",
+                       stdin: int = asyncio.subprocess.DEVNULL) -> AsyncIterator[asyncio.subprocess.Process]:
+        env = self._env(data) | ({"OPENCODE_PASSWORD": password} if password else {})
+        try:
             proc = await asyncio.create_subprocess_exec(
-                *self.cli, "--standalone", "auth", *args, cwd=self.scratch / "run", env=self._env(data),
-                stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.DEVNULL, start_new_session=True)
+                *self.cli, *args, cwd=self.scratch / "run", env=env, stdin=stdin,
+                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL, start_new_session=True,
+                limit=LINE_LIMIT)
         except OSError as exc:
             raise Refused("cli_failed") from exc
+        with contextlib.suppress(OSError):      # out of memory: the CLI goes first, not this program
+            Path(f"/proc/{proc.pid}/oom_score_adj").write_text("1000")
         try:
             yield proc
         finally:
             _kill(proc)
             with contextlib.suppress(TimeoutError):
                 await asyncio.wait_for(proc.wait(), 5)
-            self._clear_scratch()
-            shutil.rmtree(data / "opencode" / "log", ignore_errors=True)
+
+    @contextlib.asynccontextmanager
+    async def _run(self, data: Path, *args: str) -> AsyncIterator[asyncio.subprocess.Process]:
+        async with self._space(data), self._process(data, "--standalone", "auth", *args) as proc:
+            yield proc
 
     async def _answer(self, data: Path, *args: str) -> tuple[int, str]:
         """(exit code, stdout) of a short command."""
@@ -313,6 +354,8 @@ class Box:
         login.state, login.link, login.code = READY, None, None
 
     async def start(self, login_id: int) -> dict[str, Any]:
+        if self._running():
+            raise Refused("task_running")
         if self.login is None or self.login.id != login_id:
             await self.cancel(None)
             self.login = Login(login_id)
@@ -349,10 +392,11 @@ class Box:
             await asyncio.wait({self.task})
             if login.state in RUNNING:      # cancelled before its first step
                 login.end(CANCELLED)
-        async with self.lock:
-            if login.state == READY:        # confirmed by the owner, but not wanted any more
-                login.end(CANCELLED)
-                await self._sign_out(self.staging)
+        if login.state == READY:            # confirmed by the owner, but not wanted any more
+            async with self.lock:
+                if login.state == READY:    # install() may have been first
+                    login.end(CANCELLED)
+                    await self._sign_out(self.staging)
         return login.view()
 
     # ─── status, sign-out ───────────────────────────────────────────────────
@@ -362,6 +406,8 @@ class Box:
             raise Refused("busy")
 
     async def status(self) -> dict[str, Any]:
+        if self.account is not None:        # a run found it signed in and still uses it
+            return self.account
         self._free()
         async with self.lock:
             return account_status(await self._accounts(self.live))
@@ -371,6 +417,168 @@ class Box:
         async with self.lock:
             await self._sign_out(self.live)
         return {"logged_in": False, "label": None, "reason": "signed_out"}
+
+    # ─── one task ───────────────────────────────────────────────────────────
+
+    def _running(self) -> bool:
+        return self.run is not None and not self.run.over
+
+    def _idle(self) -> None:
+        if self._running() or (self.login is not None and self.login.state in RUNNING):
+            raise Refused("busy")
+
+    async def _subscription(self) -> dict[str, Any]:
+        """The account's status; Refused unless a browser sign-in is all there is to pay with."""
+        accounts = await self._accounts(self.live)
+        status = account_status(accounts)
+        if not status["logged_in"]:
+            raise Refused(status["reason"])
+        if any(a.get("type") != "credential" or a.get("method") != "oauth" for a in accounts):
+            raise Refused("api_key")
+        return status
+
+    @contextlib.asynccontextmanager
+    async def _server(self) -> AsyncIterator[Server]:
+        password = secrets.token_urlsafe(32)
+        async with (self._space(self.live),
+                    self._process(self.live, "serve", "--stdio", "--port", "0", password=password,
+                                  stdin=asyncio.subprocess.PIPE) as proc):
+            assert proc.stdout is not None
+            try:
+                line = await asyncio.wait_for(proc.stdout.readline(), CLI_WAIT_S)
+            except (TimeoutError, ValueError) as exc:
+                raise Refused("cli_failed") from exc
+            drain = asyncio.create_task(_discard(proc.stdout))
+            try:
+                yield Server(runner.server_url(line), password)
+            finally:
+                drain.cancel()
+
+    async def check(self) -> dict[str, Any]:
+        """May a task start now: sign-in, limits and a closed balance. No model is called."""
+        self._idle()
+        async with self.lock:
+            await self._subscription()
+            async with self._server() as server:
+                limits = await runner.ask_limits(server)
+        return {"problem": limits.problem, **limits.view()}
+
+    async def start_run(self, run_id: int, model: object, prompt: object) -> dict[str, Any]:
+        if self.run is not None and self.run.id == run_id:
+            return {"id": run_id}
+        self._idle()
+        if not isinstance(model, str) or runner.MODEL.fullmatch(model) is None:
+            raise Refused("provider")
+        if not isinstance(prompt, str) or not prompt.strip():
+            raise ValueError("no prompt")
+        self.run = Run(run_id, model, prompt)
+        self.run_task = asyncio.create_task(self._supervise(self.run))
+        return {"id": run_id}
+
+    def _named_run(self, run_id: int) -> Run:
+        if self.run is None or self.run.id != run_id:
+            raise Refused("unknown_run")
+        return self.run
+
+    async def cancel_run(self, run_id: int) -> dict[str, Any]:
+        """Stop it and wait for the check of its spend."""
+        run = self._named_run(run_id)
+        run.cancelled.set()
+        if self.run_task is not None:
+            await asyncio.wait({self.run_task})
+        return {"id": run_id, "spend": run.spend}
+
+    async def _supervise(self, run: Run) -> None:
+        work = asyncio.create_task(self._work(run))
+        watch = asyncio.create_task(self._watch(run))
+        await asyncio.wait({work, watch}, return_when=asyncio.FIRST_COMPLETED)
+        error: str | None = None
+        if watch.done():
+            error = "internal" if watch.exception() else watch.result()
+            if not run.settling:            # the check of the spend ends by itself, within AUDIT_S
+                work.cancel()
+        watch.cancel()
+        try:
+            await work
+        except asyncio.CancelledError:
+            pass
+        except Refused as exc:
+            error = error or str(exc)
+        except Exception as exc:  # noqa: BLE001 - its text may quote the CLI: only the type is logged
+            print(f"run error {type(exc).__name__}", flush=True)
+            error = error or "internal"
+        finally:
+            self.account = None
+        run.end(run.spend or error)
+
+    async def _watch(self, run: Run) -> str:
+        """Returns why the run has to stop now."""
+        while True:
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(run.cancelled.wait(), WATCH_S)
+                return "cancelled"
+            now = time.monotonic()
+            if now - run.polled > LOST_S:
+                return "abandoned"
+            if now - run.started > RUN_MAX_S:
+                return "timeout"
+            if await asyncio.to_thread(_size, self.live) > HOME_LIMIT:
+                return "disk"
+            if await asyncio.to_thread(_size, self.scratch / "run") > WORK_LIMIT:
+                return "workspace"
+
+    async def _work(self, run: Run) -> None:
+        async with self.lock:
+            self.account = await self._subscription()
+            async with self._server() as server:
+                limits = await runner.ask_limits(server)
+                run.set_limits(limits)
+                if limits.problem:
+                    raise Refused(limits.problem)
+                await runner.forget_sessions(server)        # of a run that was killed with the container
+                try:
+                    await self._cli_task(run, server)
+                finally:                                    # also after a cancel: it may have cost money
+                    await self._settle(run, server)
+                runner.add_files(run, self.scratch / "run")
+
+    async def _cli_task(self, run: Run, server: Server) -> None:
+        async with self._process(self.live, "--server", server.url, "run", "--format", "json", "--model",
+                                 run.model, "--title", f"run {run.id}", password=server.password,
+                                 stdin=asyncio.subprocess.PIPE) as proc:
+            assert proc.stdin is not None and proc.stdout is not None
+            try:
+                with contextlib.suppress(ConnectionError):
+                    proc.stdin.write(run.prompt.encode())
+                    await proc.stdin.drain()
+                proc.stdin.close()
+                while line := await proc.stdout.readline():
+                    run.feed(line)
+                if await proc.wait() != 0 or not run.steps:
+                    raise Refused("cli_failed")
+            except ValueError as exc:                       # a line over LINE_LIMIT
+                raise Refused("cli_failed") from exc
+            finally:
+                if proc.returncode is None:                 # let it cancel the session at the provider
+                    with contextlib.suppress(ProcessLookupError):
+                        proc.terminate()
+                    with contextlib.suppress(TimeoutError):
+                        await asyncio.wait_for(proc.wait(), STOP_S)
+
+    async def _settle(self, run: Run, server: Server) -> None:
+        """What the run cost by the CLI's own record, the limits after it, and nothing left behind."""
+        run.settling = True
+        problem, models = "unverified", set[str]()
+        with contextlib.suppress(TimeoutError):
+            async with asyncio.timeout(AUDIT_S):
+                problem, models = await runner.audit(server, run.session)
+                with contextlib.suppress(Refused):
+                    run.set_limits(await runner.ask_limits(server))
+                with contextlib.suppress(Refused):
+                    await runner.forget_sessions(server)
+        run.spend = run.spend or problem
+        for model in sorted(models):
+            run.add("model", model=model)
 
     # ─── requests ───────────────────────────────────────────────────────────
 
@@ -382,15 +590,23 @@ class Box:
                 return 200, await self.status()
             if (method, path) == ("POST", "/v1/logout"):
                 return 200, await self.logout()
+            if (method, path) == ("GET", "/v1/run/check"):
+                return 200, await self.check()
             action = {"/v1/login": self.start, "/v1/login/install": self.install,
-                      "/v1/login/cancel": self.cancel}.get(path)
-            if method != "POST" or action is None:
+                      "/v1/login/cancel": self.cancel, "/v1/run/cancel": self.cancel_run}.get(path)
+            if method != "POST" or (action is None and path not in ("/v1/run", "/v1/run/poll")):
                 return 404, {"error": "not_found"}
             value = json.loads(body)
-            login_id = value.get("id") if isinstance(value, dict) else None
-            if type(login_id) is not int:
+            ident = value.get("id") if isinstance(value, dict) else None
+            if type(ident) is not int:
                 return 400, {"error": "bad_request"}
-            return 200, await action(login_id)
+            if path == "/v1/run":
+                return 200, await self.start_run(ident, value.get("model"), value.get("prompt"))
+            if path == "/v1/run/poll":
+                after = value.get("after")
+                return 200, self._named_run(ident).poll(after if type(after) is int else 0)
+            assert action is not None
+            return 200, await action(ident)
         except Refused as exc:
             return 409, {"error": str(exc)}
         except ValueError:
@@ -406,7 +622,7 @@ class Box:
                 method, path, _ = lines[0].split(" ")
                 length = next((int(line.split(":", 1)[1]) for line in lines[1:]
                                if line.lower().startswith("content-length:")), 0)
-                if not 0 <= length <= 256:
+                if not 0 <= length <= (TASK_LIMIT if path == "/v1/run" else 256):
                     raise ValueError("body length")
                 body = await reader.readexactly(length)
             code, payload = await self.respond(method, path, body)

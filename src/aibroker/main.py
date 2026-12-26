@@ -14,6 +14,7 @@ from starlette.types import ASGIApp, Receive, Scope, Send
 
 from aibroker import __version__
 from aibroker.agent.constants import AgentProjectNotAllowed
+from aibroker.agent.opencode_cli import opencode_run_loop
 from aibroker.agent.opencode_login import opencode_login_loop
 from aibroker.agent.policy import AgentPolicyViolation
 from aibroker.agent.project_access import access_refresh_loop, refresh_access
@@ -91,8 +92,10 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:  # pragma: no cover
     access = asyncio.create_task(access_refresh_loop(stop))
     agent_worker = (asyncio.create_task(agent_worker_loop(stop))
                     if get_settings().AGENT_WORKER_ENABLED else None)
-    opencode = (asyncio.create_task(opencode_login_loop(stop))
-                if get_settings().AGENT_OPENCODE_ENABLED else None)
+    opencode = ([asyncio.create_task(opencode_login_loop(stop))]
+                if get_settings().AGENT_OPENCODE_ENABLED else [])
+    if opencode and get_settings().AGENT_OPENCODE_RUNS_ENABLED:
+        opencode.append(asyncio.create_task(opencode_run_loop(stop)))
     log.info("aibroker started", host=get_settings().PUBLIC_HOST)
     try:
         yield
@@ -112,8 +115,10 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:  # pragma: no cover
                 await asyncio.wait_for(agent_worker, timeout=30)
             except (TimeoutError, asyncio.CancelledError):
                 agent_worker.cancel()
-        if opencode is not None:
-            opencode.cancel()
+        for task in opencode:       # a run in flight is stopped, then failed as worker_lost
+            task.cancel()
+        if opencode:
+            await asyncio.wait(opencode, timeout=3)
         access.cancel()
         models.cancel()
         await job_wait.stop()

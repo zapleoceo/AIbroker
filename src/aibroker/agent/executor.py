@@ -31,7 +31,7 @@ from aibroker.agent.client_tools import clear_pending_call
 from aibroker.agent.codex_cli import CODEX_REFRESH_DUE_AFTER_S, CodexCLI, refresh_due
 from aibroker.agent.codex_refresh_proof import PROOF as REFRESH_PROOF
 from aibroker.agent.codex_refresh_proof import RefreshProof
-from aibroker.agent.constants import project_allowed
+from aibroker.agent.constants import OPENCODE_CAPABILITY, project_allowed
 from aibroker.agent.executor_disk import watch_workspace, workspace_problem
 from aibroker.agent.executor_profile import (
     executor_profile_config,
@@ -268,6 +268,9 @@ async def execute_run(run_id: int, cfg: ExecConfig) -> str | None:
     if run.capability == "agent:codex" and not get_settings().AGENT_SUBSCRIPTION_CODEX_ENABLED:
         return await _finish(run_id, ev.RunFailed(
             error_class="route_disabled", message="codex subscription route is not enabled"), {})
+    if run.capability == OPENCODE_CAPABILITY and not get_settings().AGENT_OPENCODE_RUNS_ENABLED:
+        return await _finish(run_id, ev.RunFailed(
+            error_class="route_disabled", message="OpenCode runs are not enabled"), {})
     if run.capability == "agent:claude" and (
             reserved := reserved_run_problem(run.account_id, run.executor_project_key)):
         return await _finish(run_id, ev.RunFailed(
@@ -587,7 +590,8 @@ async def _drive_held_gate(run: AgentRunRow, job: DeepJobRow, adapter: AgentCLI,
             await append_event(run_id, prepared, lease)
         verified_off = (cfg.codex_paid_continuation_verified_off
                         if run.capability == "agent:codex"
-                        else cfg.paid_continuation_verified_off)
+                        # its billing_mode() checks that itself, before every run
+                        else run.capability == OPENCODE_CAPABILITY or cfg.paid_continuation_verified_off)
         mode, refusal = await check_billing_mode(
             run.capability, adapter, os.environ if cfg.env is None else cfg.env,
             run_mode=str(req.get("run_mode", "autonomous")),
@@ -597,6 +601,8 @@ async def _drive_held_gate(run: AgentRunRow, job: DeepJobRow, adapter: AgentCLI,
         if refusal is None and auth is None:
             refusal = ev.RunFailed(error_class="billing_mode_refused",
                                    message="no auth attestation from the CLI probe")
+        if refusal is not None and refusal.error_class == "quota_exhausted":
+            return await _wait_for_quota(run, job, refusal, totals, mode, cfg, lease)
         if refusal is not None:   # fail closed, before the CLI is ever started
             return await _finish(run_id, refusal, totals, mode, lease)
         async with get_session() as s:
