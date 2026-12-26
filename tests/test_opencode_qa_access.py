@@ -90,7 +90,8 @@ async def test_vera_reads_her_review_to_the_end(signed_in, keys, cfg, monkeypatc
         await _start()
         waiting = {"job": "pending", "deep": "pending", "events": 200, "wait": [901], "list": ["pending"],
                    "quiet": False}
-        assert (seen := await _reads(client)) == waiting | {"run": seen["run"]} and seen["run"] != 403
+        seen = await _reads(client)
+        assert seen == waiting | {"run": seen["run"]} and seen["run"] != 403
         assert await oc.run_next(cfg)
         assert "fallback_request" not in (await _job(901)).request["client_job"]
         # switched off, or on another model: what has started stays readable
