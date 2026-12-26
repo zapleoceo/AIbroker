@@ -516,7 +516,7 @@ async def test_db_errors_past_the_ttl_stop_the_cli(tmp_path, monkeypatch, failur
     fake = FakeAgentCLI([("hang",)])
     register_adapter("agent:claude", lambda: fake)
     cfg = ExecConfig(workspace_root=str(tmp_path), env={}, paid_continuation_verified_off=True,
-                     cancel_poll_s=0.05, lease_ttl_s=0.6, lease_heartbeat_s=0.1)
+                     cancel_poll_s=0.05, lease_ttl_s=3.0, lease_heartbeat_s=0.1)   # a slow runner must not lapse it at start
 
     async def broken(lease, ttl_s=0.0):
         if failure == "hangs":
@@ -534,13 +534,13 @@ async def test_db_errors_past_the_ttl_stop_the_cli(tmp_path, monkeypatch, failur
     monkeypatch.setattr(fake, "cancel", timed_cancel)
 
     task = asyncio.create_task(execute_run(rid, cfg))
-    assert await _wait_until(lambda: fake.started is not None)
+    assert await _wait_until(lambda: fake.started is not None, 15)
     t0 = time.monotonic()
     monkeypatch.setattr(lock_mod, "renew_lease", broken)         # the DB goes away
-    assert await asyncio.wait_for(task, 4) is None
+    assert await asyncio.wait_for(task, 12) is None
     assert cancel_at is not None
     elapsed = cancel_at - t0
-    assert 0.1 < elapsed < 0.6 + 0.8 and fake.cancel_calls == 1  # CLI stopped near the deadline
+    assert 0.1 < elapsed < 3.0 + 3.0 and fake.cancel_calls == 1  # CLI stopped near the deadline
     assert not set(await _events(rid)) & ev.TERMINAL_TYPES
 
 

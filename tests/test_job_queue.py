@@ -845,6 +845,10 @@ async def test_finished_job_wakes_dispatcher_to_refill_slot_at_once():
         claims.append(free)
         return [DeepJobRow(id=980000 + len(claims))] if free > 0 else []
 
+    async def claimed(count):
+        while len(claims) < count:
+            await asyncio.sleep(0.01)
+
     async def fake_exec(row):
         await release.wait()
         release.clear()
@@ -856,11 +860,11 @@ async def test_finished_job_wakes_dispatcher_to_refill_slot_at_once():
          patch.object(job_queue, "_claim_batch", fake_claim), \
          patch.object(job_queue, "_execute_guarded", fake_exec):
         task = asyncio.create_task(job_queue.dispatcher_loop(stop))
+        await asyncio.wait_for(claimed(1), 10)
         await asyncio.sleep(0.1)
         assert len(claims) == 1            # slot taken, loop now parked on the 30 s poll
         release.set()                      # the one in-flight job finishes
-        await asyncio.sleep(0.2)
-        assert len(claims) >= 2, "freed slot waited for the idle poll"
+        await asyncio.wait_for(claimed(2), 10)   # well before the 30 s idle poll
         stop.set()
         release.set()
         await asyncio.wait_for(task, timeout=5)
