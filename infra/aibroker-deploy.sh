@@ -153,11 +153,14 @@ only_on_server() {   # an untracked file: `git reset --hard` leaves it where it 
 }
 CHECK_DIR=""
 PAUSED=""
+DEFERRED=""                       # why the workers were not recreated
 # Runs on every end of this script. If even this is cut off, the pause expires by itself.
 cleanup() {
     if [ -n "$CHECK_DIR" ]; then rm -rf "$CHECK_DIR"; fi
-    if [ -n "$PAUSED" ]; then
-        deploy_db -c "DELETE FROM agent_session_leases WHERE account_id = '__deploy__'" >/dev/null 2>&1 || true
+    if [ -n "$PAUSED" ]; then lift_pause; fi
+    if [ -n "$DEFERRED" ]; then
+        echo "::error::NOT updated, still on their previous version: $ACTIVE_AGENT. Reason: $DEFERRED"
+        echo "The other services are at $TARGET. Re-run this deploy job to finish."
     fi
 }
 trap cleanup EXIT
@@ -242,10 +245,15 @@ find_active_agents() {   # sets ACTIVE_AGENT. Call it plainly, not in $(...)
 }
 find_active_agents
 
-# What an `up` of the active workers would still change; empty = nothing.
-agent_changes() {
-    docker compose --profile agent up -d --dry-run --no-deps $ACTIVE_AGENT 2>&1 \
-        | sed 's/^ *DRY-RUN MODE - *//' \
+# What `docker compose <args>` with --dry-run would still change. Fails when compose does not answer with a
+# plan: an unreadable plan must not look like "nothing to change".
+planned_changes() {
+    local plan
+    plan="$(docker compose "$@" 2>&1)" && grep -q 'Container ' <<< "$plan" || {
+        echo "docker compose gave no plan: $plan"
+        return 1
+    }
+    sed 's/^ *DRY-RUN MODE - *//' <<< "$plan" \
         | grep -vE '(Running|Healthy|Waiting)$' \
         | grep -E '^ *Container ' || true
 }
@@ -254,43 +262,51 @@ agent_changes() {
 # Recreating a worker stops the run in it, and an executor run then starts again from zero. So the workers
 # take no new executor run (agent/deploy_gate.py reads this lease; chats go on) and the deploy waits for the
 # ones that are on. Each poll renews the lease: when a deploy dies, the workers take runs again by themselves.
+# Without a confirmed zero the workers are not recreated: the old ones work on and the deploy ends red (exit 18).
+# A run whose worker died is ended by the workers' own sweep (fail_stale_agent_runs), which goes on meanwhile.
 RUNS_POLL_S=15
 RUNS_POLLS=120                # 30 minutes
 PAUSE_S=300                   # longer than one `up` of the workers with its stop_grace_period
 PAUSE_SQL="INSERT INTO agent_session_leases (account_id, session_id, run_id, lease_until, heartbeat_at, fence) VALUES ('__deploy__', 'executor-runs', 0, (now() AT TIME ZONE 'utc') + interval '$PAUSE_S seconds', now() AT TIME ZONE 'utc', 1) ON CONFLICT (account_id, session_id) DO UPDATE SET lease_until = excluded.lease_until, heartbeat_at = excluded.heartbeat_at"
 RUNS_SQL="SELECT count(*) FROM deep_jobs j JOIN agent_runs r ON r.run_id = j.id WHERE j.status = 'running' AND r.executor_project_key IS NOT NULL"
 deploy_db() {
-    docker exec aibroker-postgres psql -v ON_ERROR_STOP=1 -q -U aibroker -d aibroker -At "$@" </dev/null
+    timeout 10 docker exec aibroker-postgres psql -v ON_ERROR_STOP=1 -q -U aibroker -d aibroker -At "$@" </dev/null
 }
-wait_for_executor_runs() {
-    local poll left
+lift_pause() {
+    if [ -z "$PAUSED" ]; then return; fi
+    PAUSED=""
+    deploy_db -c "DELETE FROM agent_session_leases WHERE account_id = '__deploy__'" >/dev/null 2>&1 || true
+}
+executor_runs_ended() {   # true only right after the database confirmed both the pause and zero runs
+    local poll left=unknown
     PAUSED=1
     for poll in $(seq 0 "$RUNS_POLLS"); do
+        if [ "$poll" != 0 ]; then sleep "$RUNS_POLL_S"; fi
         # Two -c = two transactions: the count must see a run claimed just before the pause.
         left="$(deploy_db -c "$PAUSE_SQL" -c "$RUNS_SQL")" || left="unknown"
-        if [ "$left" = 0 ]; then
-            echo "no executor run is on"
-            return
-        fi
-        if [ "$poll" = "$RUNS_POLLS" ]; then break; fi
+        if [ "$left" = 0 ]; then return; fi
         if [ $((poll % 4)) = 0 ]; then
-            echo "waiting for executor runs: $left left, $((poll * RUNS_POLL_S / 60)) of $((RUNS_POLLS * RUNS_POLL_S / 60)) min"
+            echo "waiting for executor runs: $left on, $((poll * RUNS_POLL_S / 60)) of $((RUNS_POLLS * RUNS_POLL_S / 60)) min"
         fi
-        sleep "$RUNS_POLL_S"
     done
-    echo "::warning::executor runs still on after $((RUNS_POLLS * RUNS_POLL_S / 60)) min: $left. The deploy goes on and stops them."
+    DEFERRED="executor runs still on after $((RUNS_POLLS * RUNS_POLL_S / 60)) min: $left"
+    return 1
 }
 
 echo "--- compose up ---"
 # Without the profile, --remove-orphans leaves profile containers alone (prod:
 # the old worker survived every deploy), so a stopped worker stays stopped.
 docker compose up -d --remove-orphans
-if [ -n "$ACTIVE_AGENT" ] && [ -n "$(agent_changes)" ]; then
-    echo "--- executor runs ---"
-    wait_for_executor_runs
-    find_active_agents        # the owner may have stopped a worker meanwhile
-fi
 if [ -n "$ACTIVE_AGENT" ]; then
+    if ! CHANGES="$(planned_changes --profile agent up -d --dry-run --no-deps $ACTIVE_AGENT)"; then
+        DEFERRED="$CHANGES"
+    elif [ -n "$CHANGES" ] && executor_runs_ended; then
+        find_active_agents        # the owner may have stopped a worker meanwhile
+    fi
+fi
+if [ -n "$DEFERRED" ]; then
+    lift_pause                    # the old workers go on, with new runs too
+elif [ -n "$ACTIVE_AGENT" ]; then
     docker compose --profile agent up -d --no-deps $ACTIVE_AGENT
 fi
 
@@ -301,10 +317,7 @@ fi
 # is NOT running the config we just deployed — which is exactly the failure the
 # old health-only check could not see.
 echo "--- drift check ---"
-DRIFT="$(docker compose up -d --dry-run 2>&1 \
-    | sed 's/^ *DRY-RUN MODE - *//' \
-    | grep -vE '(Running|Healthy|Waiting)$' \
-    | grep -E '^ *Container ' || true)"
+DRIFT="$(planned_changes up -d --dry-run)" || true      # no plan: its message is the drift
 if [ -n "$DRIFT" ]; then
     echo "::error:: containers are NOT running the deployed config:"
     echo "$DRIFT"
@@ -312,15 +325,15 @@ if [ -n "$DRIFT" ]; then
     echo "or 'docker restart' on a compose-managed container is the usual cause."
     exit 12
 fi
-if [ -n "$ACTIVE_AGENT" ]; then
-    DRIFT="$(agent_changes)"
+if [ -n "$ACTIVE_AGENT" ] && [ -z "$DEFERRED" ]; then
+    DRIFT="$(planned_changes --profile agent up -d --dry-run --no-deps $ACTIVE_AGENT)" || true
     if [ -n "$DRIFT" ]; then
         echo "::error:: agent workers are NOT running the deployed config:"
         echo "$DRIFT"
         exit 12
     fi
 fi
-echo "all services match the compose file"
+if [ -z "$DEFERRED" ]; then echo "all services match the compose file"; fi
 
 # ── Health gate, every service (not just api) ───────────────────────────────
 # Services without a healthcheck (the agent workers) report an empty Health; for
@@ -349,6 +362,7 @@ for i in $(seq 1 60); do
 
     if [ -z "$BAD" ]; then
         echo "all services healthy after $((i * 3))s"
+        if [ -n "$DEFERRED" ]; then exit 18; fi      # cleanup says what is not updated
         # CI fails the deploy unless this line names the commit it sent.
         echo "deployed-sha: $(git rev-parse HEAD)"
         exit 0

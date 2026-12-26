@@ -105,3 +105,11 @@ async def test_the_sql_of_the_script_holds_executor_runs_on_postgres():
     assert await deploy_waiting()
     assert await worker.claim_agent_runs(CAP, 5) == [chat]
     assert (await run(_sql("RUNS_SQL"))).scalar_one() == 0
+
+    # an executor run left by a dead worker, without a lease: the usual sweep ends it, pause or not
+    async with get_session() as s:
+        await s.execute(update(DeepJobRow).where(DeepJobRow.id == executor).values(
+            status="running", started_at=worker._now().replace(year=2000)))
+    assert (await run(_sql("RUNS_SQL"))).scalar_one() == 1
+    assert await worker.fail_stale_agent_runs() == 1
+    assert (await run(_sql("RUNS_SQL"))).scalar_one() == 0
