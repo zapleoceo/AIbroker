@@ -647,7 +647,7 @@ async def _job_queue_version(row: DeepJobRow, req: dict[str, Any]):
     queue = await route_queues.resolve(name, fresh=True)
     if queue is None:
         return None, f"unknown route queue {name!r}"
-    queue = opencode_qa.lead(queue, row.project_id, req, (row.result_meta or {}).get("route"))
+    queue = opencode_qa.for_request(queue, row.project_id, req)
     served = route_queues.for_job(queue, row.capability, req.get("messages") or [])
     return served, None if served else f"route queue {name!r} has no model for {row.capability}"
 

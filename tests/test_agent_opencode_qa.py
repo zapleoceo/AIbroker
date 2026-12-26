@@ -1,4 +1,4 @@
-"""PR reviews go to OpenCode Go first and never get stuck there: agent/opencode_qa.py on the fake CLI
+"""PR reviews go to the OpenCode step of their chain and never get stuck there: agent/opencode_qa.py on the fake CLI
 (docs/opencode-login.md, "PR review")."""
 from __future__ import annotations
 
@@ -47,9 +47,18 @@ from tests.test_agent_opencode import (  # noqa: F401 - the fixtures `cfg`, `mak
 from tests.test_queue_subscription_steps import subscriptions  # noqa: F401 - a fixture
 
 OPENCODE, SONNET, SOL = "opencode-sub/kimi", "claude-sub/claude-sonnet-5-5", "codex-sub/gpt-6.1-sol"
-QUEUE = QueueVersion(name=qa.QUEUE, version=7, capability="chat:smart", kind="agent", deadline_ms=600_000, steps=(
+BASE = QueueVersion(name=qa.QUEUE, version=7, capability="chat:smart", kind="agent", deadline_ms=600_000, steps=(
     QueueStep("claude-sub", model=SONNET, timeout_ms=300_000),
     QueueStep("codex-sub", model=SOL, timeout_ms=300_000)))
+
+
+def _stored(timeout_s: int = 300, model: str = OPENCODE) -> QueueVersion:
+    """The chain as the owner saved it: OpenCode first."""
+    return replace(BASE, deadline_ms=BASE.deadline_ms + timeout_s * 1000, steps=(
+        QueueStep("opencode-sub", model=model, timeout_ms=timeout_s * 1000), *BASE.steps))
+
+
+QUEUE = _stored()
 REVIEW = {"messages": [{"role": "system", "content": "Review the pull request."},
                        {"role": "user", "content": "diff"}], "model": None, "max_tokens": 500, "temperature": 0.2,
           "response_format": {"type": "json_object"}, "workflow": qa.WORKFLOW, "queue": qa.QUEUE}
@@ -130,17 +139,26 @@ async def test_a_review_is_answered_by_opencode(signed_in, on, cfg, tmp_path) ->
     {"messages": [{"role": "user", "content": [{"type": "image_url"}]}]},
 ])
 def test_no_other_request_gets_it(on, request_) -> None:
-    assert qa.lead(QUEUE, qa.PROJECT, REVIEW | {"key_tier": "auto", "no_paid": True}) is not QUEUE
-    assert qa.lead(QUEUE, qa.PROJECT, REVIEW | request_) is QUEUE
+    assert qa.for_request(QUEUE, qa.PROJECT, REVIEW | {"key_tier": "auto", "no_paid": True}) is QUEUE
+    assert qa.for_request(QUEUE, qa.PROJECT, REVIEW | request_) == BASE
 
 
-def test_other_queues_and_projects_stay_as_they_are(on) -> None:
-    for name in ("agent.office", "agent.office.dev", "chat-smart"):
-        other = replace(QUEUE, name=name)
-        assert qa.lead(other, qa.PROJECT, REVIEW) is other
-    assert qa.lead(QUEUE, 21, REVIEW) is QUEUE
-    mixed = replace(QUEUE, steps=(QueueStep("gemini", timeout_ms=1000), *QUEUE.steps))
-    assert qa.lead(mixed, qa.PROJECT, REVIEW) is mixed
+def test_only_the_stored_chain_decides(on) -> None:
+    """Nothing is added to a chain without the step, and the owner chooses its place."""
+    assert qa.for_request(BASE, qa.PROJECT, REVIEW) is BASE
+    assert qa.for_request(QUEUE, 21, REVIEW) == BASE
+    last = replace(BASE, steps=(*BASE.steps, QUEUE.steps[0]))
+    assert qa.for_request(last, qa.PROJECT, REVIEW) is last
+
+
+async def test_the_order_of_the_chain_is_kept(on, monkeypatch) -> None:
+    last = replace(QUEUE, steps=(*BASE.steps, QUEUE.steps[0]))
+    monkeypatch.setattr(route_queues, "resolve", AsyncMock(return_value=last))
+    assert await _dispatch(901) == SONNET
+    await append_event(901, RunFailed(error_class="worker_error", message="x"))
+    assert await _dispatch(901) == SOL
+    await append_event(901, RunFailed(error_class="worker_error", message="x"))
+    assert await _dispatch(901) == OPENCODE
 
 
 async def test_the_dispatcher_still_starts_with_sonnet(signed_in, on) -> None:  # noqa: F811
@@ -154,31 +172,29 @@ async def test_the_dispatcher_still_starts_with_sonnet(signed_in, on) -> None:  
     ("AGENT_OPENCODE_QA_MODEL", ""), ("AGENT_OPENCODE_QA_MODEL", " "),
     ("AGENT_OPENCODE_QA_MODEL", "openai/gpt"), ("AGENT_OPENCODE_QA_MODEL", "glm 5"),
 ])
-async def test_without_a_switch_or_a_model_nothing_changes(on, monkeypatch, name, value) -> None:
+async def test_without_a_switch_or_a_model_the_step_is_skipped(on, monkeypatch, name, value) -> None:
     monkeypatch.setattr(on, name, value)
-    look = AsyncMock()
-    monkeypatch.setattr(qa, "problem", look)
-    assert qa.lead(QUEUE, qa.PROJECT, REVIEW) is QUEUE
+    assert not queues.problems(QUEUE) and qa.chain_models(qa.QUEUE) == []       # the chain itself stays valid
     assert await _dispatch(901) == SONNET
-    look.assert_not_awaited()
 
 
-def test_it_is_off_by_default_and_no_stored_queue_can_name_it() -> None:
+def test_it_is_off_by_default_and_only_the_review_chain_can_name_it() -> None:
     fields = Settings.model_fields
     assert fields["AGENT_OPENCODE_QA_MODEL"].default == ""
     assert fields["AGENT_OPENCODE_ENABLED"].default is fields["AGENT_OPENCODE_RUNS_ENABLED"].default is False
-    stored = replace(QUEUE, steps=(QueueStep("opencode-sub", model=OPENCODE, timeout_ms=1000), *QUEUE.steps))
-    assert queues.problems(stored) and not queues.problems(QUEUE)
+    assert not queues.problems(QUEUE)
+    for bad in (replace(QUEUE, name="agent.office"), replace(QUEUE, steps=QUEUE.steps[:1]), _stored(model="opencode-sub/"),
+                _stored(model="kimi"), replace(QUEUE, steps=(replace(QUEUE.steps[0], follow_latest=True), *BASE.steps))):
+        assert queues.problems(bad)
 
 
 @pytest.mark.parametrize("name", ["glm-5.3", "opencode-go/glm-5.3", " opencode-go/glm-5.3 "])
 def test_the_model_comes_from_the_setting(on, monkeypatch, name) -> None:
     monkeypatch.setattr(on, "AGENT_OPENCODE_QA_MODEL", name)
     monkeypatch.setattr(on, "AGENT_OPENCODE_QA_TIMEOUT_S", 90)
-    led = qa.lead(QUEUE, qa.PROJECT, REVIEW)
-    assert led.steps[0] == QueueStep("opencode-sub", model="opencode-sub/glm-5.3", timeout_ms=90_000)
-    assert led.steps[1:] == QUEUE.steps
-    assert led.run_deadline_ms == QUEUE.run_deadline_ms + 90_000          # the spare models lose nothing
+    [offered] = qa.chain_models(qa.QUEUE)
+    assert (offered["id"], offered["owned_by"], offered["timeout_ms"]) == ("opencode-sub/glm-5.3", "opencode-sub", 90_000)
+    assert qa.chain_models("agent.office") == []
 
 
 # ─── every refusal goes on to Sonnet, then Sol ───────────────────────────────
@@ -220,7 +236,7 @@ async def test_a_signed_out_account_goes_on_to_sonnet(on, cfg, make) -> None:  #
 
 
 async def test_the_time_limit_goes_on_to_sonnet(signed_in, on, cfg, monkeypatch) -> None:  # noqa: F811
-    monkeypatch.setattr(on, "AGENT_OPENCODE_QA_TIMEOUT_S", 2)
+    monkeypatch.setattr(route_queues, "resolve", AsyncMock(return_value=_stored(2)))
     await signed_in(lines=[text("a")], hang=True)
     assert await _dispatch(901) == OPENCODE
     await asyncio.wait_for(oc.run_next(cfg), 50)
@@ -269,18 +285,12 @@ async def test_a_run_nobody_takes_goes_on_to_sonnet(on) -> None:
 
 
 async def test_a_model_already_left_is_never_asked_again(on, monkeypatch) -> None:
-    """Also with the switches off or another model by now, and the spare models keep their whole time."""
-    tried = REVIEW | {"subscription_tried": {"model": OPENCODE}, "subscription_tried_models": [OPENCODE]}
-    route = {"steps": [{"model": OPENCODE, "ms": 400_000}]}
+    """Also with the switches off or another model by now."""
     for model in ("kimi", "glm-5.3", ""):
         monkeypatch.setattr(on, "AGENT_OPENCODE_QA_MODEL", model)
-        led = qa.lead(QUEUE, qa.PROJECT, tried, route)
-        assert [s.model for s in led.steps] == [OPENCODE, SONNET, SOL]
-        assert led.run_deadline_ms == QUEUE.run_deadline_ms + 400_000
         assert await subscription_chain.choose(
             ProjectRow(id=qa.PROJECT), (OPENCODE,), frozenset({OPENCODE}), AsyncMock()) == \
             subscription_chain.Choice(skipped=[f"{OPENCODE}: already tried"])
-    assert qa.lead(QUEUE, qa.PROJECT, REVIEW | {"subscription_tried_models": [SONNET]}) is QUEUE
 
 
 # ─── OpenCode cannot take it now: Sonnet at once ─────────────────────────────
@@ -341,7 +351,7 @@ async def _until_text(run_id: int = 901) -> None:
 @pytest.mark.parametrize("stop", ["deadline", "cancel"])
 async def test_a_stopped_run_leaves_opencode_free_for_the_next_review(
         signed_in, on, cfg, monkeypatch, stop) -> None:  # noqa: F811
-    monkeypatch.setattr(on, "AGENT_OPENCODE_QA_TIMEOUT_S", 3 if stop == "deadline" else 60)
+    monkeypatch.setattr(route_queues, "resolve", AsyncMock(return_value=_stored(3 if stop == "deadline" else 60)))
     await signed_in(lines=[text("a")], hang=True)
     assert await _dispatch(901) == OPENCODE
     lane = asyncio.create_task(oc.run_next(cfg))
@@ -412,7 +422,7 @@ async def test_the_submit_answer_counts_the_extra_step(on) -> None:
                 "messages": REVIEW["messages"], "workflow": workflow, "response_format": {"type": "json_object"}})
             assert reply.status_code == 202, reply.text
             waits[workflow] = reply.json()["wait_s"]
-    assert waits[qa.WORKFLOW] - waits["server-dispatcher"] == get_settings().AGENT_OPENCODE_QA_TIMEOUT_S
+    assert waits[qa.WORKFLOW] - waits["server-dispatcher"] == 300
 
 
 async def test_the_client_reads_the_verdict_and_who_gave_it(signed_in, on, cfg) -> None:  # noqa: F811

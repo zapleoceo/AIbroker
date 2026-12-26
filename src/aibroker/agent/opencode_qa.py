@@ -1,9 +1,9 @@
-"""OpenCode Go as the first reviewer of the Office's pull requests (docs/opencode-login.md, "PR review").
+"""OpenCode Go in the chain that reviews the Office's pull requests (docs/opencode-login.md, "PR review").
 
 `agent.office.qa` serves two callers of the same project, told apart by `workflow`: the PR review
-("office-qa") and the dispatcher's second look ("server-dispatcher"). Only the first one gets an OpenCode
-step before the queue's own steps. The step exists for one request: the stored queue, its version and every
-other caller stay as they are. Whatever keeps OpenCode from answering leaves the job to the stored steps.
+("office-qa") and the dispatcher's second look ("server-dispatcher"). The owner puts the OpenCode step
+into the stored chain like any other step; only the PR review runs it, every other request runs the chain
+without it. Whatever keeps OpenCode from answering leaves the job to the other steps.
 """
 from __future__ import annotations
 
@@ -30,7 +30,7 @@ from aibroker.db.models import (
     DeepJobRow,
     ProjectRow,
 )
-from aibroker.routing.queues import SUBSCRIPTION_PROVIDERS, QueueStep, QueueVersion
+from aibroker.routing.queues import QueueStep, QueueVersion
 
 log = logging.getLogger(__name__)
 QUEUE = "agent.office.qa"
@@ -69,24 +69,39 @@ def _is_review(project_id: int, req: dict[str, Any]) -> bool:
             and all(isinstance(m.get("content"), str) for m in req.get("messages") or []))
 
 
-def lead(queue: QueueVersion, project_id: int, req: dict[str, Any],
-         route: dict[str, Any] | None = None) -> QueueVersion:
-    """`queue` with the OpenCode step first for a PR review, else `queue` itself. The deadline grows by the
-    step's time, so the stored steps keep all of theirs. A job that was already on OpenCode keeps the step
-    (`tried`, never run again) also with the switches off by now: `route`, the job's trace, says how
-    long it really took. A job another model has tried does not come back to OpenCode."""
-    subscription = [s.provider in SUBSCRIPTION_PROVIDERS for s in queue.steps]
-    if queue.name != QUEUE or not _is_review(project_id, req) or subscription != sorted(subscription, reverse=True):
+def for_request(queue: QueueVersion, project_id: int, req: dict[str, Any]) -> QueueVersion:
+    """`queue` as this request runs it: the OpenCode steps stay only for a PR review."""
+    left = tuple(s for s in queue.steps if s.provider != OPENCODE.provider)
+    if len(left) == len(queue.steps) or (queue.name == QUEUE and _is_review(project_id, req)):
         return queue
-    tried = req.get("subscription_tried_models") or []
-    ran = next((m for m in tried if is_opencode(m)), None)
-    model = ran or (None if tried or req.get("subscription_tried") else configured_model())
-    if model is None:
-        return queue
-    took = [s.get("ms") or 0 for s in (route or {}).get("steps") or [] if ran and s.get("model") == ran]
-    budget_ms = max(1, get_settings().AGENT_OPENCODE_QA_TIMEOUT_S) * 1000
-    step = QueueStep(OPENCODE.provider, model=model, timeout_ms=max([budget_ms, *took]))
-    return replace(queue, steps=(step, *queue.steps), deadline_ms=queue.deadline_ms + step.timeout_ms)
+    removed_ms = queue.steps_ms - sum(s.timeout_ms for s in left)
+    return replace(queue, steps=left, deadline_ms=max(1, queue.deadline_ms - removed_ms))
+
+
+def step_problems(i: int, step: QueueStep, queue: QueueVersion) -> list[str]:
+    """The rules of a stored OpenCode step. The switches and the model setting are not among them: with
+    OpenCode off the chain stays valid and its other steps answer."""
+    out: list[str] = []
+    if queue.name != QUEUE:
+        out.append(f"step {i}: OpenCode only reviews pull requests, in the chain {QUEUE}")
+    if not (step.model or "").startswith(_PREFIX) or not MODEL.fullmatch(
+            f"{CLI_PROVIDER}/{(step.model or '').removeprefix(_PREFIX)}"):
+        out.append(f"step {i}: an OpenCode step needs a model: '{_PREFIX}<id>'")
+    if step.follow_latest:
+        out.append(f"step {i}: follow_latest is not available for OpenCode")
+    if all(s.provider == OPENCODE.provider for s in queue.steps):
+        out.append(f"step {i}: OpenCode needs a step of another model beside it")
+    return out
+
+
+def chain_models(queue_name: str) -> list[dict[str, Any]]:
+    """What the chain editor offers for this chain on top of the model catalog. Not in the catalog itself:
+    no other chain, project or request may use it."""
+    if queue_name != QUEUE or (model := configured_model()) is None:
+        return []
+    return [{"id": model, "name": f"OpenCode Go · {model.removeprefix(_PREFIX)}", "owned_by": OPENCODE.provider,
+             "billing_type": "subscription", "capabilities": ["chat:smart"], "available": True,
+             "timeout_ms": max(1, get_settings().AGENT_OPENCODE_QA_TIMEOUT_S) * 1000}]
 
 
 def _closed(project_id: int, model_id: str) -> str | None:

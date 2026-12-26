@@ -18,6 +18,7 @@ from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from aibroker.agent.opencode_qa import chain_models
 from aibroker.db import get_session
 from aibroker.db.models import ApiKeyRow, AuditLogRow, DeepJobRow, UsageLogRow
 from aibroker.db.queue_models import RouteQueueRow, RouteQueueVersionRow
@@ -140,7 +141,7 @@ def _queue_view(q: RouteQueueRow | None, name: str, versions: list[RouteQueueVer
     return {"name": name, "kind": kind, "active_version": active if active is not None else
             (0 if system else None), "editable": True,
             "owner_project_id": q.owner_project_id if q else None, "rollback_to": rollback_to,
-            "versions": views}
+            "extra_models": chain_models(name), "versions": views}
 
 
 async def list_queues() -> list[dict[str, Any]]:

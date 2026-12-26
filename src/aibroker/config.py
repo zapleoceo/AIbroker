@@ -242,8 +242,8 @@ class Settings(BaseSettings):
     # OpenCode Go (docs/opencode-login.md): sign-in, status and sign-out; tasks have their own switch.
     AGENT_OPENCODE_ENABLED: bool = False
     AGENT_OPENCODE_RUNS_ENABLED: bool = False
-    # The OpenCode Go model that reviews the Office's pull requests first (agent/opencode_qa.py), e.g.
-    # opencode-go/glm-5.3. Empty = off. The timeout is one review's; the queue's own steps keep theirs.
+    # The OpenCode Go model the chain editor offers for the Office's PR reviews (agent/opencode_qa.py), e.g.
+    # opencode-go/glm-5.3. Empty = off: its step is skipped. The timeout is what a new step starts with.
     AGENT_OPENCODE_QA_MODEL: str = ""
     AGENT_OPENCODE_QA_TIMEOUT_S: int = 300
     AGENT_SUBSCRIPTION_DISCOVERY_ENABLED: bool = False
