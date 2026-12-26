@@ -56,7 +56,7 @@ Socket `/run/aibroker-agent-opencode/box.sock`, HTTP/1.1, JSON. Bodies are at mo
 | `POST /v1/login/cancel` `{"id": n}` | Cancels `n`. `{"state": null}` if `n` is not the current sign-in |
 | `GET /v1/status` | `logged_in`, `label`, `reason` (`signed_out`, `api_key`, `needs_auth`). During a task it answers with the account found when the task started |
 | `POST /v1/logout` | Revokes the token at OpenCode if the CLI can, then deletes the live home. Refused while a task or a sign-in runs |
-| `GET /v1/run/check` | Checks that a task may start: sign-in, the three limits and a closed balance. Starts the CLI for it, no model is called. Answers `problem` (`null`, `balance_open` or `limit`), `reset_at` and `windows` |
+| `GET /v1/run/check` | Checks that a task may start: sign-in, the three limits and no paid budget. Starts the CLI for it, no model is called. Answers `problem` (`null`, `balance_open` or `limit`), `reset_at` and `windows` |
 | `POST /v1/run` `{"id": n, "model": "opencode-go/<name>", "prompt": "..."}` | Starts task `n`. A repeat of the current `n` changes nothing. Refused while another task or a sign-in runs |
 | `POST /v1/run/poll` `{"id": n, "after": k}` | The events after number `k`: `{"events": [...], "next": m}`. Events before `k` are forgotten. At most 1 MB of events per answer |
 | `POST /v1/run/cancel` `{"id": n}` | Stops task `n` and answers after the check of its spend: `{"id": n, "spend": ...}` |
@@ -102,11 +102,9 @@ For a task it allows four tools only: `read`, `edit`, `glob` and `grep`. It deni
 Before the first sign-in and before the first task, the owner must do this in the OpenCode Console:
 
 1. Turn off **Use balance** on the Go subscription page. See https://opencode.ai/docs/console/go/#usage-beyond-limits
-2. Set a **$0 budget**. See https://opencode.ai/docs/console/budgets/
+2. Optional: set a **$0 budget**. It also stops every other paid call of the workspace. See https://opencode.ai/docs/console/budgets/
 
-A task needs the $0 budget too. The Broker refuses a task (`balance_open`) unless the CLI's usage answer shows a budget for all spend with a limit of 0.
-
-The budget also stops every other paid call of the workspace. The CLI does not show whether Use balance is on, so the Broker cannot check it. The card shows this notice (`notice`, `notice_url`).
+The CLI does not show whether Use balance is on, so the Broker cannot check it. The owner confirmed on 2026-12-27 that it is off and allowed tasks without a $0 budget. If Use balance is turned on again, the Broker does not see it before a run; it only stops a run at the first step with a cost. The Broker still refuses a task (`balance_open`) when the CLI reports any budget above 0. The card shows this notice (`notice`, `notice_url`).
 
 ## Updating the CLI
 
@@ -268,7 +266,7 @@ A task may cost only the subscription. The Broker checks this before, during and
 
 - Browser sign-in only. Every account in the CLI's own list must be an OAuth sign-in. An API key in the CLI gives `api_key`.
 - All three limit windows must be known: `5h`, `week` and `month`. If one is missing, the run fails as `quota_unknown`.
-- A closed balance: the CLI's usage limits answer must show a budget for all spend with a limit of 0. If not, the run is refused as `balance_open`.
+- No paid budget: if the CLI's usage limits answer shows any budget above 0, the run is refused as `balance_open`. No budget at all is accepted on the owner's word that Use balance is off.
 
 Nothing starts before these checks pass, so no model is called.
 

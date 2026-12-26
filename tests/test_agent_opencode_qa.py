@@ -440,7 +440,7 @@ async def test_the_pause_ends_after_a_day(signed_in, on, cfg) -> None:  # noqa: 
     {"lines": ANSWER},
     {"lines": [text("Looks good."), step()]},                                           # no verdict
     {"lines": [{"type": "error", "error": {"type": "x"}}], "exit": 1},                  # the model failed
-    {"limits": limits(budgets=[])},                                                      # refused before the start
+    {"limits": limits(budgets=[{"limit": 5, "coverage": "all"}])},                       # refused before the start
 ])
 async def test_a_run_without_a_charge_gives_no_pause(signed_in, on, cfg, plan) -> None:  # noqa: F811
     await signed_in(**plan)

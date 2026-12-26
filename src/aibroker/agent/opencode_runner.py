@@ -81,11 +81,11 @@ def server_url(line: bytes) -> str:
 class Limits:
     windows: list[dict[str, Any]]       # as agent/quota_probe.py returns them
     reset_at: str | None                # set when a window is used up: when all of them are free again
-    balance_closed: bool                # a $0 budget for all spend: nothing can be charged to the balance
+    paid_budget: bool                   # a budget above $0: the workspace allows paid usage
 
     @property
     def problem(self) -> str | None:
-        if not self.balance_closed:
+        if self.paid_budget:
             return "balance_open"
         return "limit" if self.reset_at else None
 
@@ -112,10 +112,11 @@ def read_limits(answer: Any) -> Limits:
                             "resets_at": reset.isoformat()})
             if meter["limited"] is not False or percent >= 100:
                 resets.append(reset)
-        closed = any(b["coverage"] == "all" and _number(b["limit"]) == 0 for b in info["budgets"])
+        # No budget at all is accepted: the CLI does not report "Use balance", the owner confirmed it is off.
+        paid = any([_number(b["limit"]) > 0 for b in info["budgets"]])
     except (KeyError, TypeError, ValueError, OverflowError, OSError) as exc:
         raise Refused("no_limits") from exc
-    return Limits(windows, max(resets).isoformat() if resets else None, closed)
+    return Limits(windows, max(resets).isoformat() if resets else None, paid)
 
 
 async def ask_limits(server: Server) -> Limits:

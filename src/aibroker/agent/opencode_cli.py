@@ -50,7 +50,7 @@ CLAIM_S = 2.0
 LANE = ("__opencode__", "run")
 _CLASSES = {
     "balance": (BILLING_REFUSED, "OpenCode charged this run, or tried to, to the balance; it was stopped"),
-    "balance_open": (BILLING_REFUSED, "the OpenCode workspace has no $0 budget for all spend, so usage could "
+    "balance_open": (BILLING_REFUSED, "the OpenCode workspace has a budget above $0, so usage could "
                                       "be charged to its balance"),
     "provider": (BILLING_REFUSED, "only models of the OpenCode Go subscription may be used"),
     "unverified": (BILLING_REFUSED, "the CLI did not confirm that the run was free of charge"),

@@ -137,11 +137,13 @@ async def test_a_task_runs_and_reports_events_usage_files_and_limits(signed_in, 
     ({"limits": None}, "quota_unknown", "did not report"),
     ({"limits": {"budgets": [{"limit": 0, "coverage": "all"}]}}, "quota_unknown", "did not report"),
     ({"limits": limits(monthly={"percent": 1})}, "quota_unknown", "did not report"),
-    ({"limits": limits(budgets=[])}, "billing_mode_refused", "$0 budget"),
-    ({"limits": limits(budgets=[{"limit": 5, "coverage": "all"}])}, "billing_mode_refused", "$0 budget"),
-    ({"limits": limits(budgets=[{"limit": 0, "coverage": "models"}])}, "billing_mode_refused", "$0 budget"),
+    ({"limits": limits(budgets=[{"limit": 5, "coverage": "all"}])}, "billing_mode_refused", "above $0"),
+    ({"limits": limits(budgets=[{"limit": 0, "coverage": "all"}, {"limit": 1, "coverage": "models"}])},
+     "billing_mode_refused", "above $0"),
+    ({"limits": limits(budgets=[{"coverage": "all"}])}, "quota_unknown", "did not report"),
+    ({"limits": {"go": limits()["go"]}}, "quota_unknown", "did not report"),
 ])
-async def test_without_limits_or_a_closed_balance_nothing_starts(
+async def test_without_limits_or_with_a_paid_budget_nothing_starts(
         signed_in, cfg, tmp_path, plan, error, message) -> None:
     await signed_in(**plan)
     run_id = await _submit()
@@ -149,6 +151,14 @@ async def test_without_limits_or_a_closed_balance_nothing_starts(
     failed = (await _events(run_id))["run.failed"][0]
     assert failed["error_class"] == error and message in failed["message"]
     assert _calls(tmp_path) == ""
+
+
+@pytest.mark.parametrize("budgets", [[], [{"limit": 0, "coverage": "all"}]])
+async def test_no_budget_or_a_zero_budget_lets_a_task_start(signed_in, cfg, budgets) -> None:
+    await signed_in(limits=limits(budgets=budgets), lines=GOOD)
+    run_id = await _submit()
+    await oc.run_next(cfg)
+    assert (await _row(run_id))[0].outcome == "completed"
 
 
 async def test_a_used_up_limit_waits_for_its_reset_and_then_runs(signed_in, cfg, tmp_path) -> None:
