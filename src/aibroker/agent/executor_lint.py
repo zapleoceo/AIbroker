@@ -1,8 +1,9 @@
-"""Two safe ruff fixes in the Python files a run changed, before agent-git commits them: the order of
-imports (I001) and unused imports (F401). A CI of the project would stop the branch for either.
+"""One safe ruff fix in the Python files a run changed, before agent-git commits them: the order of
+imports (I001), which stops the branch in a CI of the project. Unused imports (F401) stay for the CI to
+name: one that looks unused may be a re-export, a pytest fixture or be there for its side effect.
 
 ruff only reads and writes text: no code of the project runs. It works in the private copy git commits
-from, with the ruff settings of the base commit; the branch cannot bring its own. The caller takes the
+from, with the ruff settings of the base commit, not with those the run has just written. The caller takes the
 result into the index, so whatever goes wrong here leaves the commit as the run made it."""
 from __future__ import annotations
 
@@ -15,12 +16,12 @@ import tomllib
 from collections.abc import Awaitable, Callable
 from pathlib import Path, PurePosixPath
 
-from aibroker.agent.executor_repo import ExecutorRepoError, _kill_group
+from aibroker.agent.executor_repo import _kill_group
 
 log = logging.getLogger(__name__)
 
 RUFF_VERSION = "0.7.4"           # the version of the CI gates; another one may sort differently
-RULES = "I001,F401"
+RULES = "I001"
 LINT_TIMEOUT_S = 30.0
 SETTINGS = ("pyproject.toml", "ruff.toml", ".ruff.toml")
 Git = Callable[..., Awaitable[str]]
@@ -31,7 +32,7 @@ class _Skipped(Exception):
 
 
 def _candidates(tree: Path, paths: list[str]) -> list[str]:
-    """Regular .py files among the changed paths. `__init__.py` imports to re-export, a link is no file."""
+    """Regular .py files among the changed paths. The order may matter in `__init__.py`, a link is no file."""
     found = []
     for path in paths:
         name = PurePosixPath(path).name
@@ -97,13 +98,13 @@ async def _fix(tree: Path, base_sha: str, files: list[str], git: Git) -> list[st
     await _settings_of_base(tree, base_sha, files, git)
     before = {file: (tree / file).read_bytes() for file in files}
     await _ruff(tree, "check", "--fix-only", "--no-unsafe-fixes", "--select", RULES, "--no-cache",
-                "--force-exclude", "--quiet", "--", *files)
+                "--force-exclude", "--quiet", "--", *(f"./{file}" for file in files))     # "@x" names a list of files
     return [file for file, content in before.items() if (tree / file).read_bytes() != content]
 
 
 async def fix_imports(tree: Path, base_sha: str, paths: list[str], git: Git) -> tuple[list[str], str | None]:
-    """The files that ruff changed in `tree`, and the reason when it could not work. Never raises for
-    ruff's sake. `git` is only asked to read, so a stop at the time limit leaves no lock behind."""
+    """The files that ruff changed in `tree`, and the reason when it could not work. No failure here
+    stops the commit. `git` is only asked to read, so a stop at the time limit leaves no lock behind."""
     files = _candidates(tree, paths)
     if not files:
         return [], None
@@ -114,7 +115,7 @@ async def fix_imports(tree: Path, base_sha: str, paths: list[str], git: Git) -> 
         reason = str(exc)
     except TimeoutError:
         reason = f"ruff did not finish within {LINT_TIMEOUT_S:.0f} s"
-    except (ExecutorRepoError, OSError, ValueError) as exc:       # no path or text of it leaves
-        reason = f"ruff could not start: {type(exc).__name__}"
+    except Exception as exc:       # settings of an odd shape too; no path or text of it leaves
+        reason = f"ruff could not work: {type(exc).__name__}"
     log.warning("imports of the run stay as they are: %s", reason)
     return [], reason

@@ -26,7 +26,7 @@ if RUFF and subprocess.run([RUFF, "--version"], capture_output=True, text=True).
 needs_ruff = pytest.mark.skipif(RUFF is None, reason=f"needs ruff {RUFF_VERSION}")
 
 MESSY = "import sys\nimport os\nimport json\n\nx = os.sep + sys.platform\ny = list([1])\n"
-FIXED = "import os\nimport sys\n\nx = os.sep + sys.platform\ny = list([1])\n"
+FIXED = "import json\nimport os\nimport sys\n\nx = os.sep + sys.platform\ny = list([1])\n"
 BASE_SETTINGS = "[tool.ruff]\nsrc = ['src']\n"
 
 
@@ -72,7 +72,7 @@ def tree(tmp_path, monkeypatch) -> Tree:
 
 
 @needs_ruff
-async def test_the_order_and_the_unused_import_are_fixed_and_nothing_else(tree) -> None:
+async def test_the_order_is_fixed_and_nothing_else(tree) -> None:
     tree.write(**{"src/app/new.py": MESSY, "src/app/old.py": MESSY, "src/app/__init__.py": MESSY,
                   "notes.txt": MESSY, "-odd name.py": MESSY})
     fixed = await tree.fix("src/app/new.py", "src/app/__init__.py", "notes.txt", "gone.py", "-odd name.py")
@@ -100,11 +100,30 @@ async def test_settings_of_the_branch_do_not_count(tree, name) -> None:
 
 @needs_ruff
 async def test_settings_of_the_base_count_also_when_the_run_deleted_them(tree) -> None:
-    tree.commit(**{"src/ruff.toml": "exclude = ['vendored']\n[lint.per-file-ignores]\n'shim.py' = ['F401']\n"})
+    tree.commit(**{"src/ruff.toml": "exclude = ['vendored']\n[lint.per-file-ignores]\n'shim.py' = ['I001']\n"})
     (tree.root / "src/ruff.toml").unlink()
-    tree.write(**{"src/vendored/a.py": MESSY, "src/shim.py": MESSY})
-    assert await tree.fix("src/vendored/a.py", "src/shim.py") == (["src/shim.py"], None)
-    assert tree.read("src/vendored/a.py") == MESSY and "import json" in tree.read("src/shim.py")
+    tree.write(**{"src/vendored/a.py": MESSY, "src/shim.py": MESSY, "src/new.py": MESSY})
+    assert await tree.fix("src/vendored/a.py", "src/shim.py", "src/new.py") == (["src/new.py"], None)
+    assert tree.read("src/vendored/a.py") == tree.read("src/shim.py") == MESSY
+
+
+@needs_ruff
+@pytest.mark.parametrize("text", [
+    "from new import helper\n", "import models_registry\n",
+    "from kit import served\n\n\ndef test_x(served):\n    pass\n"])
+async def test_an_import_that_looks_unused_stays(tree, text) -> None:
+    """A re-export of a moved name, a side effect, a pytest fixture."""
+    tree.write(**{"old.py": text})
+    assert await tree.fix("old.py") == ([], None)
+    assert tree.read("old.py") == text
+
+
+@needs_ruff
+async def test_a_name_with_an_at_sign_is_a_file_and_no_list_of_files(tree, tmp_path) -> None:
+    (tmp_path / "outside.py").write_text(MESSY)
+    tree.write(**{"@list.py": MESSY, "list.py": f"{tmp_path / 'outside.py'}\n"})
+    assert await tree.fix("@list.py") == (["@list.py"], None)
+    assert (tmp_path / "outside.py").read_text() == MESSY and tree.read("@list.py") == FIXED
 
 
 @needs_ruff
@@ -189,8 +208,8 @@ async def test_only_the_settings_of_the_base_commit_are_there_when_ruff_starts(t
         "pyproject.toml": BASE_SETTINGS.strip(), "src/ruff.toml": "line-length = 90",
         "src/app/.ruff.toml": "line-length = 80"}
     args = stand_in.seen["args"]
-    assert args[:2] == ["check", "--fix-only"] and args[args.index("--select") + 1] == "I001,F401"
-    assert args[args.index("--") + 1:] == ["src/app/new.py", "src/app/same.py"]
+    assert args[:2] == ["check", "--fix-only"] and args[args.index("--select") + 1] == "I001"
+    assert args[args.index("--") + 1:] == ["./src/app/new.py", "./src/app/same.py"]
 
 
 @pytest.mark.parametrize(("name", "settings", "reason"), [
@@ -202,6 +221,15 @@ async def test_base_settings_that_cannot_be_trusted_or_read_skip_the_fix(tree, s
     tree.write(**{"src/new.py": MESSY})
     assert await tree.fix("src/new.py") == ([], f"the ruff settings of the base {reason}")
     assert stand_in.seen is None and tree.read("src/new.py") == MESSY
+
+
+@pytest.mark.parametrize("settings", ["tool = 1\n", "[tool]\nruff = 5\n", "x = " + "[" * 5000 + "]" * 5000 + "\n"],
+                         ids=["tool", "ruff", "deep"])
+async def test_base_settings_of_an_odd_shape_never_raise(tree, stand_in, settings) -> None:
+    tree.commit(**{"pyproject.toml": settings})
+    tree.write(**{"new.py": MESSY})
+    fixed, reason = await tree.fix("new.py")
+    assert fixed == [] and reason and stand_in.seen is None and tree.read("new.py") == MESSY
 
 
 async def test_an_extend_of_another_tool_does_not_matter(tree, stand_in) -> None:
@@ -225,7 +253,7 @@ async def test_a_failure_of_ruff_reports_no_file_even_when_it_wrote_one(tree, st
 
 
 @pytest.mark.skipif(os.open not in os.supports_dir_fd, reason="publishing walks the workspace by descriptor")
-async def test_the_commit_has_the_fixed_files_and_a_lone_unused_import_is_no_change(tree, stand_in) -> None:
+async def test_the_commit_has_the_fixed_files_and_a_change_the_fix_undoes_is_none(tree, stand_in) -> None:
     store = project_git_dir(tree.root)
     store.parent.mkdir()
     shutil.move(tree.root / ".git", store)
@@ -269,7 +297,7 @@ async def test_without_ruff_the_reason_is_returned(tree, monkeypatch) -> None:
     assert await tree.fix("new.py") == ([], "ruff is not installed")
     assert await tree.fix("notes.txt") == ([], None)            # no Python file: nothing to say
     monkeypatch.setattr(executor_lint.shutil, "which", lambda name: str(tree.root / "nothing"))
-    assert await tree.fix("new.py") == ([], "ruff could not start: FileNotFoundError")
+    assert await tree.fix("new.py") == ([], "ruff could not work: FileNotFoundError")
 
 
 async def test_the_time_limit_ends_the_process(tree, monkeypatch) -> None:
@@ -294,7 +322,7 @@ async def test_the_time_limit_ends_the_process(tree, monkeypatch) -> None:
 
 
 def test_the_limit_and_the_rules() -> None:
-    assert (executor_lint.LINT_TIMEOUT_S, executor_lint.RULES, RUFF_VERSION) == (30.0, "I001,F401", "0.7.4")
+    assert (executor_lint.LINT_TIMEOUT_S, executor_lint.RULES, RUFF_VERSION) == (30.0, "I001", "0.7.4")
 
 
 def test_the_image_of_agent_git_has_the_same_version() -> None:
