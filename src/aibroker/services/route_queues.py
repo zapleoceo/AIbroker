@@ -207,6 +207,19 @@ async def queue_slot(queue: QueueVersion | None, deadline_at: float,
 def route_payload(queue: QueueVersion | None, steps: list[dict[str, Any]],
                   chosen: dict[str, Any] | None) -> dict[str, Any]:
     """The `route` object of a job response (T1 §5.2)."""
-    return {"queue": queue.name if queue else None,
-            "version": queue.version if queue else None,
-            "steps": steps, "chosen": chosen}
+    route = {"queue": queue.name if queue else None,
+             "version": queue.version if queue else None,
+             "steps": steps, "chosen": chosen}
+    if queue and not queue.legacy:
+        route["plan"] = {"deadline_ms": queue.run_deadline_ms, "steps": [
+            {"provider": step.provider, "model": step.model, "timeout_ms": step.timeout_ms,
+             "tier": step.tier, "follow_latest": step.follow_latest}
+            for step in queue.steps
+        ]}
+    if queue and queue.skipped_steps:
+        route["skipped_steps"] = [
+            {"provider": item.step.provider, "model": item.step.model,
+             "timeout_ms": item.step.timeout_ms, "reason": item.reason}
+            for item in queue.skipped_steps
+        ]
+    return route

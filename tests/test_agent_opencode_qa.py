@@ -227,7 +227,42 @@ async def test_the_quick_second_look_starts_with_sonnet(signed_in, on) -> None: 
     """The dispatcher waits under 9 s, less than the CLI needs."""
     await signed_in(lines=ANSWER)
     assert await _dispatch(901, workflow="server-dispatcher") == SONNET
-    assert (await _job(901)).request["client_job"]["response_format"] == {"type": "json_object"}
+    client_job = (await _job(901)).request["client_job"]
+    assert client_job["response_format"] == {"type": "json_object"}
+    route = client_job["route"]
+    assert [step["model"] for step in route["plan"]["steps"]] == [SONNET, SOL]
+    assert route["skipped_steps"] == [{"provider": "opencode-sub", "model": OPENCODE,
+                                       "reason": "dispatcher_quick", "timeout_ms": 300_000}]
+
+
+async def test_a_go_only_chain_refuses_the_quick_second_look(signed_in, on, monkeypatch) -> None:  # noqa: F811
+    await signed_in(lines=ANSWER)
+    go_only = replace(QUEUE, steps=QUEUE.steps[:1])
+    resolve = AsyncMock(return_value=QUEUE)
+    monkeypatch.setattr(route_queues, "resolve", resolve)
+    async with await _client() as client:
+        url = f"/v1/jobs?queue={qa.QUEUE}"
+        payload = {"messages": REVIEW["messages"], "workflow": qa.QUICK_WORKFLOW}
+        headers = {"Idempotency-Key": "quick-before-route-change"}
+        accepted = await client.post(url, json=payload, headers=headers)
+        assert accepted.status_code == 202
+        resolve.return_value = go_only
+        replay = await client.post(url, json=payload, headers=headers)
+        assert replay.status_code == 200 and replay.json()["job_id"] == accepted.json()["job_id"]
+        submit = await client.post(url, json=payload)
+        assert submit.status_code == 503 and submit.json()["detail"] == qa.QUICK_NO_ROUTE
+        assert await _dispatch(901, workflow=qa.QUICK_WORKFLOW) is None
+        job = (await client.get("/v1/jobs/901")).json()
+        assert job["status"] == "error"
+        assert job["route"] == {"queue": qa.QUEUE, "version": go_only.version, "steps": [], "chosen": None}
+        assert (await _job(901)).result_meta["route"] == {
+            "queue": qa.QUEUE, "version": go_only.version, "steps": [], "chosen": None,
+            "plan": {"deadline_ms": qa.for_request(go_only, {"workflow": qa.QUICK_WORKFLOW}).run_deadline_ms,
+                     "steps": []},
+            "skipped_steps": [{"provider": "opencode-sub", "model": OPENCODE,
+                               "reason": "dispatcher_quick", "timeout_ms": 300_000}],
+        }
+        assert await _dispatch(902) == OPENCODE
 
 
 @pytest.mark.parametrize("name", ["AGENT_OPENCODE_ENABLED", "AGENT_OPENCODE_RUNS_ENABLED"])

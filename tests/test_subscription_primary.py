@@ -197,6 +197,8 @@ async def test_dispatcher_tries_the_subscription_first(primary_on, req, expect_h
          patch.object(job_queue, "_requeue_or_fail", AsyncMock()):
         await job_queue._execute(row)
     assert hand.await_count == (1 if expect_handoff else 0)
+    if expect_handoff:
+        assert hand.await_args.kwargs["route"] == {"queue": "chat-smart", "version": 0, "steps": [], "chosen": None}
     assert walked == ([] if expect_handoff else ["auto"])     # the normal walk, order unchanged
 
 

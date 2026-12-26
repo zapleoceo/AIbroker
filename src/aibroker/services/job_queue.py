@@ -648,6 +648,8 @@ async def _job_queue_version(row: DeepJobRow, req: dict[str, Any]):
     if queue is None:
         return None, f"unknown route queue {name!r}"
     queue = opencode_qa.for_request(queue, req)
+    if not queue.steps:
+        return queue, opencode_qa.QUICK_NO_ROUTE
     served = route_queues.for_job(queue, row.capability, req.get("messages") or [])
     return served, None if served else f"route queue {name!r} has no model for {row.capability}"
 
@@ -875,17 +877,22 @@ async def _execute(row: DeepJobRow) -> None:  # pragma: no cover
     only = subscription_chain.subscription_only(req)
     # API steps are never walked for a subscription-only job, so their position does not matter
     ordered = bool(queue and not queue.legacy and _interleaved(queue)) and not only
-    if "_queue_next" in req and (not ordered or req.get("_queue_version") != queue.version):
+    queue_changed = "_queue_next" in req and (not ordered or req.get("_queue_version") != queue.version)
+    if queue_changed:
         queue_error = "route queue changed during subscription"
+    previous = (row.result_meta or {}).get("route")
     if queue_error:
         log.warning("job %d: %s%s", row.id, queue_error, tag)
+        receipt = previous if queue_changed else None
+        if not queue_changed and queue and queue.skipped_steps:
+            receipt = _route_meta(queue, [])
+        meta = {"route": receipt} if receipt is not None else None
         await _finish(row.id, status="error", error_message=queue_error,
-                      expect_started_at=row.started_at)
+                      result_meta=meta, expect_started_at=row.started_at)
         return
     custom_queue = queue is not None and not queue.legacy
     trace: list[dict[str, Any]] = []
-    previous = (row.result_meta or {}).get("route")
-    if (custom_queue and previous and previous.get("queue") == queue.name
+    if (queue is not None and previous and previous.get("queue") == queue.name
             and previous.get("version") == queue.version and req.get("subscription_tried")):
         trace.extend(previous.get("steps") or [])
     deadline_at = paid_until = None
@@ -919,7 +926,7 @@ async def _execute(row: DeepJobRow) -> None:  # pragma: no cover
                                                         budgets=budgets, proofs=proofs,
                                                         queue_deadline_s=subscription_deadline_s,
                                                         full_step=custom_queue and queue.is_agent,
-                                                        route=_route_meta(queue, trace) if custom_queue else None)):
+                                                        route=_route_meta(queue, trace) if queue is not None else None)):
             return
     if only:
         await _run_subscription_only(row, project, req, queue if custom_queue else None, trace)

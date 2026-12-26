@@ -490,6 +490,7 @@ async def test_api_then_subscription_resume_in_owner_order(subscriptions, monkey
         current = await s.get(DeepJobRow, row.id)
         assert current.request["_queue_next"] == 2
         current.status, current.started_at = "running", datetime.now(UTC).replace(tzinfo=None)
+        previous_route = current.result_meta["route"]
     if changed:
         monkeypatch.setattr(job_queue, "_job_queue_version", AsyncMock(return_value=(_office(version=2), None)))
     await job_queue._execute(current)
@@ -499,6 +500,7 @@ async def test_api_then_subscription_resume_in_owner_order(subscriptions, monkey
         result = await s.get(DeepJobRow, row.id)
         if changed:
             assert result.status == "error" and attempts == ["free"]
+            assert result.result_meta["route"] == previous_route
         else:
             assert result.status == "done" and attempts == ["free", "paid"]
             route = result.result_meta["route"]

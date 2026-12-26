@@ -364,7 +364,9 @@ async def test_http_submit_on_queue_stores_it_and_poll_returns_route():
     async with get_session() as s:
         row = await s.get(DeepJobRow, job_id)
         assert row.capability == "chat:fast" and row.request["queue"] == "agent.triage"
-        row.status, row.result_text, row.result_meta = "done", "hi", {"route": route}
+        row.status, row.result_text, row.result_meta = "done", "hi", {"route": {
+            **route, "plan": {"deadline_ms": 1000, "steps": []}, "skipped_steps": [],
+        }}
     polled = client.get(f"/v1/jobs/{job_id}", headers={"X-Project-Key": key}).json()
     assert polled["route"] == route
     gone = client.post("/v1/jobs?queue=nope", headers={"X-Project-Key": key}, json=body)

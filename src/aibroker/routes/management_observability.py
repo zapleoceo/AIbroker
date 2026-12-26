@@ -96,6 +96,43 @@ class _Attempt(_Usage):
     key_label: _Display | None
 
 
+class _RouteChoice(BaseModel):
+    provider: _Display | None = None
+    model: _Display | None = None
+
+
+class _RouteStep(_RouteChoice):
+    outcome: _Display | None = None
+    ms: int | None = None
+
+
+class _TimedRouteStep(_RouteChoice):
+    timeout_ms: int | None = None
+
+
+class _PlannedRouteStep(_TimedRouteStep):
+    tier: _Display | None = None
+    follow_latest: bool
+
+
+class _SkippedRouteStep(_TimedRouteStep):
+    reason: Literal["dispatcher_quick", "media_capability"]
+
+
+class _RoutePlan(BaseModel):
+    deadline_ms: int | None
+    steps: list[_PlannedRouteStep]
+
+
+class _JobRoute(BaseModel):
+    queue: _Display | None
+    version: int | None
+    chosen: _RouteChoice | None
+    steps: list[_RouteStep]
+    plan: _RoutePlan | None
+    skipped_steps: list[_SkippedRouteStep]
+
+
 class _Job(BaseModel):
     id: int
     status: str
@@ -105,6 +142,7 @@ class _Job(BaseModel):
     retry_count: int
     key_tier: Literal["free", "paid", "auto"] | None
     pending_reason: Literal["subscription_lane_full"] | None
+    route: _JobRoute | None = None
 
 
 class _RequestDetail(BaseModel):

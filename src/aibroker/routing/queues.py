@@ -91,6 +91,12 @@ class QueueStep:
 
 
 @dataclass(frozen=True)
+class SkippedStep:
+    step: QueueStep
+    reason: str
+
+
+@dataclass(frozen=True)
 class QueueVersion:
     name: str
     version: int
@@ -110,6 +116,7 @@ class QueueVersion:
     note: str | None = field(default=None, compare=False)
     # Set by `on_lane` for one request of another lane than the chain's own; never stored.
     rerouted: bool = field(default=False, compare=False)
+    skipped_steps: tuple[SkippedStep, ...] = field(default=(), compare=False)
 
     @property
     def is_agent(self) -> bool:
@@ -168,7 +175,11 @@ def on_lane(v: QueueVersion, capability: str, *, inline_media: bool = False) -> 
         return v
     steps = tuple(s for s in v.steps if _step_serves(s, capability)
                   and not (inline_media and s.provider in SUBSCRIPTION_PROVIDERS))
-    return replace(v, capability=capability, steps=steps, rerouted=True) if steps else None
+    if not steps:
+        return None
+    skipped = tuple(SkippedStep(s, "media_capability") for s in v.steps if s not in steps)
+    return replace(v, capability=capability, steps=steps, rerouted=True,
+                   skipped_steps=(*v.skipped_steps, *skipped))
 
 
 def _step_serves(s: QueueStep, capability: str) -> bool:

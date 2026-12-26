@@ -11,6 +11,7 @@ returns text for raw-SQL datetime columns; Postgres returns datetimes).
 from __future__ import annotations
 
 import asyncio
+import json
 import math
 from collections.abc import Iterable
 from datetime import UTC, datetime, timedelta
@@ -445,12 +446,58 @@ async def request_attempts(request_id: str | None) -> list[dict[str, Any]]:
     return [_row(r, "created_at") for r in rows]
 
 
+def _request_route(value: Any) -> dict[str, Any] | None:
+    if isinstance(value, str):
+        try:
+            value = json.loads(value)
+        except json.JSONDecodeError:
+            return None
+    if not isinstance(value, dict) or not isinstance(value.get("steps"), list):
+        return None
+
+    def labels(item: dict[str, Any], *names: str) -> dict[str, str]:
+        return {name: label for name in names if isinstance(label := item.get(name), str)}
+
+    def timed_step(item: dict[str, Any], *names: str) -> dict[str, Any]:
+        ms = item.get("timeout_ms")
+        return {**labels(item, "provider", "model", *names), "timeout_ms": ms if type(ms) is int else None}
+
+    queue = value.get("queue")
+    version = value.get("version")
+    chosen = value.get("chosen")
+    skipped = value.get("skipped_steps")
+    plan = value.get("plan")
+    safe_plan = None
+    if isinstance(plan, dict) and isinstance(plan.get("steps"), list):
+        deadline = plan.get("deadline_ms")
+        safe_plan = {
+            "deadline_ms": deadline if type(deadline) is int else None,
+            "steps": [{**timed_step(step), **labels(step, "tier"), "follow_latest": step.get("follow_latest") is True}
+                      for step in plan["steps"] if isinstance(step, dict)],
+        }
+    return {
+        "queue": queue if isinstance(queue, str) else None,
+        "version": version if type(version) is int else None,
+        "chosen": labels(chosen, "provider", "model") if isinstance(chosen, dict) else None,
+        "steps": [{**labels(step, "provider", "model", "outcome"),
+                   "ms": ms if type(ms := step.get("ms")) is int else None}
+                  for step in value["steps"] if isinstance(step, dict)],
+        "plan": safe_plan,
+        "skipped_steps": [
+            timed_step(step, "reason")
+            for step in (skipped if isinstance(skipped, list) else [])
+            if isinstance(step, dict) and step.get("reason") in ("dispatcher_quick", "media_capability")
+        ],
+    }
+
+
 async def get_job(job_id: int) -> dict[str, Any] | None:
     """One deep_jobs row (queue state, no payload) for the request drawer."""
     async with get_session() as s:
         r = (await s.execute(text(
             "SELECT j.id, j.project_id, p.name AS project, j.capability, j.status, "
             "j.retry_count, j.created_at, j.started_at, j.completed_at, j.error_message, "
+            "j.result_meta -> 'route' AS route, "
             # chat:batch / subscription-first route: key tier that answered, the subscription
             # models tried before the API walk, why none was (or no further one was) used
             "j.result_meta ->> 'key_tier' AS key_tier, "
@@ -460,7 +507,11 @@ async def get_job(job_id: int) -> dict[str, Any] | None:
             "j.result_meta -> 'routing' ->> 'skipped' AS routing_skipped "
             "FROM deep_jobs j LEFT JOIN projects p ON p.id = j.project_id "
             "WHERE j.id = :id"), {"id": job_id})).first()
-    return _row(r, "created_at", "started_at", "completed_at") if r else None
+    if r is None:
+        return None
+    job = _row(r, "created_at", "started_at", "completed_at")
+    job["route"] = _request_route(job["route"])
+    return job
 
 
 
