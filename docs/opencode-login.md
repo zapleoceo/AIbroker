@@ -17,7 +17,7 @@ Provider id: `opencode-sub`, account id `owner`. The models of a task are `openc
 | Part | Where | Role |
 |---|---|---|
 | Box | `src/aibroker/agent/opencode_box.py`, container `agent-opencode` | Runs the CLI, owns its login home, runs one task at a time, answers the api on a Unix socket |
-| Runner | `src/aibroker/agent/opencode_runner.py` | Runs in the box beside the CLI: reads its answers, checks the limits and the spend, builds the task events |
+| Runner | `src/aibroker/agent/opencode_runner.py` | Runs in the box beside the CLI: reads its answers, checks the limits, builds the task events |
 | Driver | `src/aibroker/agent/opencode_login.py` | `opencode_login_loop()` in every web worker; moves sessions between the database and the box |
 | Lane | `src/aibroker/agent/opencode_cli.py` | `OpenCodeCLI`, the adapter of `agent:opencode`, and `opencode_run_loop()`, which claims the runs |
 | PR review step | `src/aibroker/agent/opencode_qa.py` | Adds the OpenCode step first to the Office's PR reviews (`agent.office.qa`, `workflow` `office-qa`) |
@@ -56,10 +56,10 @@ Socket `/run/aibroker-agent-opencode/box.sock`, HTTP/1.1, JSON. Bodies are at mo
 | `POST /v1/login/cancel` `{"id": n}` | Cancels `n`. `{"state": null}` if `n` is not the current sign-in |
 | `GET /v1/status` | `logged_in`, `label`, `reason` (`signed_out`, `api_key`, `needs_auth`). During a task it answers with the account found when the task started |
 | `POST /v1/logout` | Revokes the token at OpenCode if the CLI can, then deletes the live home. Refused while a task or a sign-in runs |
-| `GET /v1/run/check` | Checks that a task may start: sign-in, the three limits and no paid budget. Starts the CLI for it, no model is called. Answers `problem` (`null`, `balance_open` or `limit`), `reset_at` and `windows` |
+| `GET /v1/run/check` | Checks that a task may start: sign-in and no used-up limit. Starts the CLI for it, no model is called. Answers `problem` (`null` or `limit`), `reset_at` and `windows` |
 | `POST /v1/run` `{"id": n, "model": "opencode-go/<name>", "prompt": "..."}` | Starts task `n`. A repeat of the current `n` changes nothing. Refused while another task or a sign-in runs |
 | `POST /v1/run/poll` `{"id": n, "after": k}` | The events after number `k`: `{"events": [...], "next": m}`. Events before `k` are forgotten. At most 1 MB of events per answer |
-| `POST /v1/run/cancel` `{"id": n}` | Stops task `n` and answers after the check of its spend: `{"id": n, "spend": ...}` |
+| `POST /v1/run/cancel` `{"id": n}` | Stops task `n` and answers when its sessions are deleted: `{"id": n}` |
 
 Errors: `409` with a fixed code (`busy`, `policy`, `disk`, `not_ready`, `unknown_login`, `no_answer`, `cli_failed`, `not_connected`, `task_running`, `unknown_run`, `provider`, `no_limits`, `api_key`, `signed_out`, `needs_auth`), `400 bad_request` (also for an empty prompt), `404 not_found`, `500 internal`. The errors of a task are events of that task, not answers of these requests.
 
@@ -99,12 +99,8 @@ For a task it allows four tools only: `read`, `edit`, `glob` and `grep`. It deni
 
 ## Billing notice for the owner
 
-Before the first sign-in and before the first task, the owner must do this in the OpenCode Console:
-
-1. Turn off **Use balance** on the Go subscription page. See https://opencode.ai/docs/console/go/#usage-beyond-limits
-2. Optional: set a **$0 budget**. It also stops every other paid call of the workspace. See https://opencode.ai/docs/console/budgets/
-
-The CLI does not show whether Use balance is on, so the Broker cannot check it. The owner confirmed on 2026-12-27 that it is off and allowed tasks without a $0 budget. If Use balance is turned on again, the Broker does not see it before a run; it only stops a run at the first step with a cost. The Broker still refuses a task (`balance_open`) when the CLI reports any budget above 0. The card shows this notice (`notice`, `notice_url`).
+Before the first sign-in, turn off **Use balance** on the Go subscription page. See https://opencode.ai/docs/console/go/#usage-beyond-limits
+The card shows this notice (`notice`, `notice_url`). The Broker does not check it: the owner confirmed on 2026-12-27 that Use balance is off. OpenCode then works like the Claude and Codex subscriptions, and a used-up subscription only stops the run.
 
 ## Updating the CLI
 
@@ -144,7 +140,7 @@ A task is one prompt sent to an OpenCode Go model through the CLI. Only `POST /v
 2. `billing_mode()` asks the box for `GET /v1/run/check`. A refusal ends the run with its class. A used-up limit makes the run wait.
 3. The box checks the sign-in and the account. Then it starts the task with `POST /v1/run`.
 4. The box checks the limits again, deletes the CLI's old sessions, and runs the CLI in the task folder.
-5. When the CLI ends, the box checks the spend, deletes the sessions again, reads the limits, and lists the files of the task folder.
+5. When the CLI ends, the box reads the models that answered, deletes the sessions again, reads the limits, and lists the files of the task folder.
 6. The api polls `POST /v1/run/poll` and writes the events to the run. When nothing new came, it waits 0.5 s (`POLL_S`) before the next poll.
 
 ### Events
@@ -159,15 +155,8 @@ A task is one prompt sent to an OpenCode Go model through the CLI. Only `POST /v
 | A file left in the task folder | `file.changed`, with its content if it is within the caps |
 | The end, without error | `run.completed`, with the text after the last tool call as its final text |
 | The end, with an error | `run.failed` with its class, or `run.waiting_quota` for a used-up limit |
-| The spend of the CLI attempt, once it has ended | `run.spend`, with `charged` `no`, `yes` or `unknown` |
 
 The billing check that passed before the run is a `billing.attested` event. The limits are not an event. They are kept in the login status (see [Only the subscription pays](#only-the-subscription-pays)).
-
-`run.spend` is stored by the executor when an OpenCode attempt has ended, before the run's end event. It is stored for every outcome: completed, failed, timed out, cancelled, or waiting for quota. It is not a terminal event. There is no migration.
-
-- `yes`: the CLI's record shows a charge.
-- `unknown`: the spend could not be read. For example, the container did not answer, the model came from another provider, or the check was `unverified`.
-- `no`: a checked zero. Also when nothing was started.
 
 ### What a run accepts
 
@@ -179,7 +168,7 @@ The billing check that passed before the run is a `billing.attested` event. The 
 
 ### Cancel, time and loss
 
-- **Cancel**: the api asks the box to stop the run (`cancel()`, `POST /v1/run/cancel`). The CLI gets SIGTERM and 5 s to cancel its session. Then its process group is killed. The box checks the spend, deletes the sessions and reads the limits, which takes at most 30 s. The api waits up to 60 s for the answer. The lane's own grace is at least 65 s (`CANCEL_S` + 5, in `lane_config()`), so the answer about the spend is not cut off by `AGENT_CANCEL_GRACE_S` (15 s). The run ends as `cancelled`.
+- **Cancel**: the api asks the box to stop the run (`cancel()`, `POST /v1/run/cancel`). The CLI gets SIGTERM and 5 s to cancel its session. Then its process group is killed. The box deletes the sessions and reads the limits, which takes at most 30 s. The api waits up to 60 s for the answer. The lane's own grace is at least 65 s (`CANCEL_S` + 5, in `lane_config()`), so the stop is not cut off by `AGENT_CANCEL_GRACE_S` (15 s). The run ends as `cancelled`.
 - **Wall time**: the run's `wall_timeout_s` ends it as `timed_out`. The container also stops any task after 7500 s.
 - **Idle**: the run's `idle_timeout_s` ends it as `timed_out` when no event comes for that long.
 - **Lost api**: the container stops a task when the api has not polled for 60 s. The run is recorded as `worker_lost`.
@@ -218,15 +207,12 @@ OpenCode Go is the first model that reviews the Office's pull requests. The step
 - Another OpenCode run is running or waiting to start.
 - A known limit has not reset yet.
 - The state cannot be read.
-- An OpenCode run in the last 24 hours (`CHARGE_PAUSE`) has a `run.spend` of `yes` or `unknown`, or has `billing.attested` but no `run.spend`. This is logged as an error. The pause covers every OpenCode run, not only reviews, and the outcome of the run does not matter. A run with `no`, or one refused before its start, gives no pause.
-
-A run that has `billing.attested` but no `run.spend` lost its executor (for example, an api restart) before the spend was read; its 24 hours count from the start of the run. So an api restart during a review pauses the reviews on OpenCode for 24 hours. Sonnet and Sol take them. An OpenCode run made in the last 24 hours by an older version, before `run.spend` existed, counts as unknown.
 
 `run_problem()` repeats the grant right before the run. A refusal has the error class `opencode_not_allowed`.
 
 ### Failures
 
-A started run that fails returns the job to the queue: Sonnet, then Sol. The failures are: balance open, limit, `quota_unknown`, `auth_failed` (not signed in), `worker_lost`, `route_disabled`, `billing_mode_refused`, `timeout`, no start within 20 s, and a wrong answer. A review never waits for a limit reset. OpenCode is asked at most once per job. All spending checks of the run stay (see [Running a task](#running-a-task)).
+A started run that fails returns the job to the queue: Sonnet, then Sol. The failures are: limit, `auth_failed` (not signed in), `worker_lost`, `route_disabled`, `billing_mode_refused`, `timeout`, no start within 20 s, and a wrong answer. A review never waits for a limit reset. OpenCode is asked at most once per job.
 
 ### Answer format
 
@@ -243,7 +229,7 @@ It does not depend on the switches or on `AGENT_OPENCODE_QA_MODEL`. A review tha
 The owner's OK is needed. Do these steps in this order.
 
 1. Vera (repo muai) must accept provider `opencode-sub` in `served_by` of `vera3/shared/vera_shared/llm/subscription_route.py`. Deploy that first. Otherwise Vera rejects OpenCode verdicts as an unverified model.
-2. Sign OpenCode in, set the $0 budget, and pass one trial run, as this document already describes for tasks (see [Billing notice for the owner](#billing-notice-for-the-owner)).
+2. Sign OpenCode in and turn off Use balance (see [Billing notice for the owner](#billing-notice-for-the-owner)).
 3. Set `AGENT_OPENCODE_ENABLED=true`, `AGENT_OPENCODE_RUNS_ENABLED=true` and `AGENT_OPENCODE_QA_MODEL` in the server `.env`. Recreate the api: `docker compose up -d --force-recreate api`.
 4. Check one PR review. `route.steps` must start with `opencode-sub`.
 
@@ -260,33 +246,13 @@ The review quality and speed of a live model are not verified. The tests use a f
 
 ## Only the subscription pays
 
-A task may cost only the subscription. The Broker checks this before, during and after each run. A failed check ends the run with the error class listed below.
+OpenCode runs on its subscription through the CLI, like Claude and Codex. No API key is used, and the Broker does not check prices or budgets.
 
-### Before
+- Browser sign-in only. An API key in the CLI gives `api_key`.
+- A used-up limit (`limit`) makes the run wait, or gives a PR review to the next model. A budget refusal of the CLI and an HTTP 402 count as a used-up limit. Limits the CLI does not report do not hold a run back.
+- The model must be from the provider `opencode-go`.
 
-- Browser sign-in only. Every account in the CLI's own list must be an OAuth sign-in. An API key in the CLI gives `api_key`.
-- All three limit windows must be known: `5h`, `week` and `month`. If one is missing, the run fails as `quota_unknown`.
-- No paid budget: if the CLI's usage limits answer shows any budget above 0, the run is refused as `balance_open`. No budget at all is accepted on the owner's word that Use balance is off.
-
-Nothing starts before these checks pass, so no model is called.
-
-### During
-
-- A step with `cost` above 0 stops the run as `balance`. A step with no `cost`, or one that is not a number, stops it as `unverified`.
-- An error of type `provider.budget-limit` or `provider.model-budget-limit`, an HTTP 402, or a `go_balance` text stops the run as `balance`.
-
-### After
-
-`audit()` reads the CLI's own session record of the run:
-
-- The run's session must be in the record. If it is not, the result is `unverified`.
-- Every session must have a cost of 0. Any cost above 0 is `balance`.
-- Every model that answered must come from the provider `opencode-go`. Any other provider is `provider`.
-- If the record cannot be read, the result is `unverified`.
-
-The models that answered are sent as `model.observed` events. A finding fails the run, even when the answer was complete. No `run.completed` is sent then.
-
-Every one of these ends with the error class `billing_mode_refused`. The message says which check failed. The error text of the CLI is not sent.
+The models that answered are sent as `model.observed` events.
 
 ### Limits in the login status
 
@@ -304,7 +270,7 @@ The three windows (`5h`, `week` and `month`) are stored in `agent_login_status.q
 - **Answers of the CLI's server**: at most 8 MB (`ANSWER_LIMIT`). One line of CLI output: at most 8 MB (`LINE_LIMIT`).
 - **Files reported**: at most 100 files are listed (`5 * FILES_MAX`). Content is sent for the first 20 (`FILES_MAX`), each at most 256 KB (`FILE_LIMIT`), at most 1 MB together (`FILES_LIMIT`).
 - **Sessions**: the CLI's sessions are deleted before and after every run (`forget_sessions`).
-- **Time**: a task runs at most 7500 s (`RUN_MAX_S`). Without a poll for 60 s it is stopped (`LOST_S`). The spend check after a stop takes at most 30 s (`AUDIT_S`). The CLI gets 5 s after SIGTERM (`STOP_S`). The box looks at the limits and the sizes every second (`WATCH_S`).
+- **Time**: a task runs at most 7500 s (`RUN_MAX_S`). Without a poll for 60 s it is stopped (`LOST_S`). The clean-up after a stop takes at most 30 s (`SETTLE_S`). The CLI gets 5 s after SIGTERM (`STOP_S`). The box looks at the limits and the sizes every second (`WATCH_S`).
 
 ## Known limits
 
@@ -312,9 +278,7 @@ The three windows (`5h`, `week` and `month`) are stored in `agent_login_status.q
 - Sign-out deletes the token here even when the Console did not confirm the revocation.
 - The external console front end must show `user_code` and `notice`, and offer the sign-out action. The api only returns them.
 - The task path has not been tried with the real subscription.
-- When OpenCode reports no charge for a step, the CLI may fill in an estimate from its price list. The Broker cannot tell it from a real charge and stops the run as `balance`. A step with no `cost` at all is `unverified`.
 - Files over the caps are listed without content.
-- After a charge the owner sees the error on the run. A charge found when a run is cancelled is also logged as an error in the api log. No separate alert is sent.
 
 ## Console API
 
@@ -333,28 +297,26 @@ See [api.md](api.md#subscription-accounts): `user_code`, `can_sign_out`, `notice
 | `Refused` | `opencode_runner.py` | A refusal with a fixed code |
 | `Server` | `opencode_runner.py` | The CLI's own server of one task; `ask()` calls it |
 | `server_url` | `opencode_runner.py` | Reads the loopback address of the CLI's server |
-| `Limits` | `opencode_runner.py` | The three windows, the reset time and the balance; `problem` and `view()` |
+| `Limits` | `opencode_runner.py` | The three windows and the reset time; `problem` and `view()` |
 | `read_limits` | `opencode_runner.py` | Reads the limits answer of the CLI |
 | `ask_limits` | `opencode_runner.py` | Asks the CLI for the limits |
 | `error_code` | `opencode_runner.py` | Maps an error of the CLI to a fixed code |
-| `audit` | `opencode_runner.py` | Checks the CLI's session record for any spend |
+| `answered_models` | `opencode_runner.py` | Reads the models that answered from the CLI's session record |
 | `forget_sessions` | `opencode_runner.py` | Deletes the CLI's sessions |
 | `Run` | `opencode_runner.py` | One task in the box: `add()`, `end()`, `poll()`, `set_limits()`, `feed()` |
 | `work_files` | `opencode_runner.py` | Lists the files of the task folder |
 | `add_files` | `opencode_runner.py` | Adds the file events of a task |
 | `AWAY_S`, `POLL_S`, `CLAIM_S`, `CANCEL_S`, `LANE` | `opencode_cli.py` | Times of the api's polls, claims and stops, and the lease of the lane |
 | `OpenCodeCLI` | `opencode_cli.py` | The adapter of `agent:opencode`: `billing_mode()`, `attestation()`, `list_models()`, `export_artifacts()`, `start()`, `cancel()` |
-| `RunSpend` | `events.py` | The event `run.spend`, with `charged` `no`, `yes` or `unknown` |
-| `_charged`, `OpenCodeCLI.spend` | `opencode_cli.py` | The spend of an attempt as a fact (a checked zero, a charge or unknown); the executor stores it as `run.spend` |
 | `failure` | `opencode_cli.py` | Maps a fixed code to a run failure |
 | `lane_config` | `opencode_cli.py` | The execution settings of the lane |
 | `run_next` | `opencode_cli.py` | Claims and executes one run, if the lane is free |
 | `opencode_run_loop` | `opencode_cli.py` | The lane's loop in the api |
-| `AUDIT_S`, `LINE_LIMIT`, `LOST_S`, `RUN_MAX_S`, `STOP_S`, `TASK_LIMIT`, `WATCH_S`, `WORK_LIMIT` | `opencode_box.py` | Times and sizes of a task in the box |
+| `SETTLE_S`, `LINE_LIMIT`, `LOST_S`, `RUN_MAX_S`, `STOP_S`, `TASK_LIMIT`, `WATCH_S`, `WORK_LIMIT` | `opencode_box.py` | Times and sizes of a task in the box |
 | `Box.check` | `opencode_box.py` | `GET /v1/run/check` |
 | `Box.start_run` | `opencode_box.py` | `POST /v1/run` |
 | `Box.cancel_run` | `opencode_box.py` | `POST /v1/run/cancel` |
 | `AGENT_OPENCODE_RUNS_ENABLED` | `config.py` | The switch of tasks, default `false` |
 | `AGENT_OPENCODE_QA_MODEL`, `AGENT_OPENCODE_QA_TIMEOUT_S` | `config.py` | The model of the PR reviews (empty = off) and the time of one review, default 300 s |
-| `lead`, `problem`, `run_problem`, `read_violation`, `_spend_doubt`, `configured_model`, `is_opencode` | `opencode_qa.py` | Add the PR review step, skip checks, grant before the run, read gate of a review, the pause check on the spend, model setting, routing id check |
-| `QUEUE`, `WORKFLOW`, `PROJECT`, `CHARGE_PAUSE`, `VERDICT_FORMAT` | `opencode_qa.py` | Queue `agent.office.qa`, workflow `office-qa`, project 2, 24 h pause after a charged or unknown spend, answer format |
+| `lead`, `problem`, `run_problem`, `read_violation`, `configured_model`, `is_opencode` | `opencode_qa.py` | Add the PR review step, skip checks, grant before the run, read gate of a review, model setting, routing id check |
+| `QUEUE`, `WORKFLOW`, `PROJECT`, `VERDICT_FORMAT` | `opencode_qa.py` | Queue `agent.office.qa`, workflow `office-qa`, project 2, answer format |

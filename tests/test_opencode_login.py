@@ -483,7 +483,7 @@ def test_page_shows_the_code_the_notice_and_sign_out(make, monkeypatch) -> None:
     assert "WXYZ-1234" in panel and LINK.replace("&", "&amp;") in panel
     assert "every 2s" in panel and 'name="code"' not in panel
     page = client.get(PAGE).text
-    assert "Use balance" in page and "$0" in page and "https://opencode.ai/console" in page
+    assert "Use balance" in page and "https://opencode.ai/console" in page
     assert client.post(f"{PAGE}/login/{row.id}/cancel", follow_redirects=False).status_code == 303
     make("ok")
     ds.run(_sign_in(ls.DONE))

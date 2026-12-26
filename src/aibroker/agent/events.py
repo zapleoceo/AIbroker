@@ -217,13 +217,6 @@ class BillingAttested(_Event):
     account_id: str | None = None        # which subscription login the run used
 
 
-class RunSpend(_Event):
-    """Non-terminal: what is known about a charge of the CLI attempt that has just ended, whatever the
-    outcome of the run (agent/opencode_cli.py). An attempt without it: the spend was never read."""
-    type: Literal["run.spend"] = "run.spend"
-    charged: Literal["no", "yes", "unknown"]
-
-
 class RunCompleted(_Event):
     type: Literal["run.completed"] = "run.completed"
     final_text: str = ""
@@ -252,7 +245,7 @@ class RunTimedOut(_Event):
 
 AnyEvent = (RunStarted | WorkspaceReady | WorkspacePublishing | WorkspacePublished | SessionAssigned | ModelRerouted | ModelObserved | MessageDelta | ToolCall | ToolResult
             | FileChanged | Usage | RunCompleted | RunFailed | RunCancelled | RunTimedOut | RunWaitingQuota
-            | BillingAttested | RunSpend | RunFailover | RunQuotaRecovered | CheckFinished)
+            | BillingAttested | RunFailover | RunQuotaRecovered | CheckFinished)
 AgentEvent = Annotated[AnyEvent, Field(discriminator="type")]
 _ADAPTER: TypeAdapter[AgentEvent] = TypeAdapter(AgentEvent)
 

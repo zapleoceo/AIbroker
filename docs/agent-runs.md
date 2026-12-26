@@ -654,7 +654,7 @@ quota takes the job. Implemented in `aibroker.agent.failover`.
 - a run that already moved 2 times (`MAX_HOPS`);
 - a run where an earlier attempt did work: any event other than lifecycle events (`run.started`,
   `billing.attested`, `session.assigned`, `run.waiting_quota`, `model.observed`, `model.rerouted`,
-  `usage`, `run.failover`, `run.quota_recovered`, `run.spend`), a client tool call, or a text/file change.
+  `usage`, `run.failover`, `run.quota_recovered`), a client tool call, or a text/file change.
 
 A moved run can move once more: `run.failover` is a lifecycle event, so a run that moved once still
 qualifies, up to `MAX_HOPS` = 2 hops.

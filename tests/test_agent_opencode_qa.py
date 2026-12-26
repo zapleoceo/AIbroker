@@ -10,25 +10,20 @@ from unittest.mock import AsyncMock
 
 import pytest
 from httpx import ASGITransport, AsyncClient
-from sqlalchemy import update
 
 from aibroker.agent import login_sessions as ls
 from aibroker.agent import opencode_cli as oc
-from aibroker.agent import opencode_login as ol
 from aibroker.agent import opencode_qa as qa
-from aibroker.agent.adapter import AgentRunSpec
 from aibroker.agent.constants import OPENCODE_CAPABILITY
 from aibroker.agent.events import RunFailed, RunWaitingQuota
 from aibroker.agent.lock import session_lock
 from aibroker.agent.policy import ProjectPolicy
 from aibroker.agent.runs import append_event, cancel_run
-from aibroker.agent.worker import fail_stale_agent_runs
 from aibroker.auth import generate_project_key, hash_project_key
 from aibroker.config import Settings, get_settings
 from aibroker.db import get_session
 from aibroker.db.models import (
     AgentLoginStatusRow,
-    AgentRunEventRow,
     DeepJobRow,
     ProjectRow,
 )
@@ -190,13 +185,8 @@ def test_the_model_comes_from_the_setting(on, monkeypatch, name) -> None:
 
 
 @pytest.mark.parametrize(("plan", "error"), [
-    ({"limits": limits(budgets=[{"limit": 5, "coverage": "all"}])}, "billing_mode_refused"),    # balance_open
     ({"limits": limits(weekly=meter(100, True))}, "quota_exhausted"),
     ({"lines": [{"type": "error", "error": {"type": "provider.go-limit"}}], "exit": 1}, "quota_exhausted"),
-    ({"limits": None}, "quota_unknown"),
-    ({"lines": [text(VERDICT), step(0.01)]}, "billing_mode_refused"),
-    ({"cost": 0.5}, "billing_mode_refused"),
-    ({"provider": "opencode"}, "billing_mode_refused"),
     ({"lines": [text("Looks good."), step()]}, "invalid_json"),
     ({"lines": [text('{"approved": "yes", "reason": "ok"}'), step()]}, "invalid_json"),
     ({"lines": [text('{"approved": true, "reason": " "}'), step()]}, "invalid_json"),
@@ -340,18 +330,6 @@ async def test_a_known_limit_is_not_asked_again_before_its_reset(on) -> None:
     await _skipped()
 
 
-async def test_one_charge_stops_the_reviews_on_opencode(signed_in, on, cfg, tmp_path, caplog) -> None:  # noqa: F811
-    await signed_in(lines=[text(VERDICT), step(0.01)])
-    assert await _dispatch(901) == OPENCODE
-    await oc.run_next(cfg)
-    await _skipped(902)
-    assert _calls(tmp_path).count("run ") == 1 and "charged to the balance" in caplog.text
-
-
-async def _spend(run_id: int = 901) -> list[str]:
-    return [e["charged"] for e in (await _events(run_id)).get("run.spend", [])]
-
-
 async def _until_text(run_id: int = 901) -> None:
     for _ in range(600):
         if "message.delta" in await _events(run_id):
@@ -361,12 +339,10 @@ async def _until_text(run_id: int = 901) -> None:
 
 
 @pytest.mark.parametrize("stop", ["deadline", "cancel"])
-@pytest.mark.parametrize(("cost", "charged"), [(0.5, "yes"), (0, "no")])
-async def test_a_stopped_run_keeps_its_charge(
-        signed_in, on, cfg, monkeypatch, stop, cost, charged) -> None:  # noqa: F811
-    """Only the record of the CLI shows the charge, and the outcome of the run does not."""
+async def test_a_stopped_run_leaves_opencode_free_for_the_next_review(
+        signed_in, on, cfg, monkeypatch, stop) -> None:  # noqa: F811
     monkeypatch.setattr(on, "AGENT_OPENCODE_QA_TIMEOUT_S", 3 if stop == "deadline" else 60)
-    await signed_in(lines=[text("a")], hang=True, cost=cost)
+    await signed_in(lines=[text("a")], hang=True)
     assert await _dispatch(901) == OPENCODE
     lane = asyncio.create_task(oc.run_next(cfg))
     if stop == "cancel":
@@ -375,89 +351,19 @@ async def test_a_stopped_run_keeps_its_charge(
     await asyncio.wait_for(lane, 50)
     events = await _events(901)
     assert ("run.timed_out" if stop == "deadline" else "run.cancelled") in events and "run.failed" not in events
-    assert await _spend() == [charged]
-    if charged == "yes":
-        await _skipped(902)
-    else:
-        assert await _dispatch(902) == OPENCODE
-
-
-async def test_a_stop_without_an_answer_pauses_too(signed_in, on, cfg, monkeypatch) -> None:  # noqa: F811
-    monkeypatch.setattr(on, "AGENT_OPENCODE_QA_TIMEOUT_S", 3)
-    box = await signed_in(lines=[text("a")], hang=True)
-    call = ol.call
-
-    async def lost(method, path, *args, **kw):
-        if path == "/v1/run/cancel":
-            raise ol.BoxError("unavailable")
-        return await call(method, path, *args, **kw)
-
-    monkeypatch.setattr(ol, "call", lost)
-    assert await _dispatch(901) == OPENCODE
-    await asyncio.wait_for(oc.run_next(cfg), 50)
-    assert await _spend() == ["unknown"]
-    await _skipped(902)
-    await box.cancel_run(box.run.id)
-
-
-async def test_a_lost_executor_pauses_too(signed_in, on, cfg, make) -> None:  # noqa: F811
-    """The api is restarted during the run: nobody reads the spend, the sweep ends the run."""
-    box = await signed_in(lines=[text("a")], hang=True)
-    assert await _dispatch(901) == OPENCODE
-    lane = asyncio.create_task(oc.run_next(cfg))
-    await _until_text()
-    lane.cancel()
-    await asyncio.wait({lane})
-    async with get_session() as s:
-        (await s.get(DeepJobRow, 901)).started_at = datetime(2020, 1, 1)
-    assert await fail_stale_agent_runs() == 1
-    assert (await _job(901)).request["subscription_tried"]["error"].startswith("worker_lost")
-    assert await _spend() == []
-    await _skipped(902)
-    await box.cancel_run(box.run.id)
-
-
-@pytest.mark.parametrize("plan", [{"provider": "opencode"}, {"lines": [text(VERDICT), step(None)]}])
-async def test_an_unverified_spend_pauses_too(signed_in, on, cfg, plan) -> None:  # noqa: F811
-    await signed_in(**{"lines": ANSWER, **plan})
-    assert await _dispatch(901) == OPENCODE
-    await oc.run_next(cfg)
-    assert await _spend() == ["unknown"]
-    await _skipped(902)
-
-
-async def test_the_pause_ends_after_a_day(signed_in, on, cfg) -> None:  # noqa: F811
-    await signed_in(lines=[text(VERDICT), step(0.01)])
-    assert await _dispatch(901) == OPENCODE
-    await oc.run_next(cfg)
-    await _skipped(902)
-    async with get_session() as s:
-        await s.execute(update(AgentRunEventRow).values(ts=AgentRunEventRow.ts - qa.CHARGE_PAUSE))
-    assert await _dispatch(903) == OPENCODE
-
-
-@pytest.mark.parametrize("plan", [
-    {"lines": ANSWER},
-    {"lines": [text("Looks good."), step()]},                                           # no verdict
-    {"lines": [{"type": "error", "error": {"type": "x"}}], "exit": 1},                  # the model failed
-    {"limits": limits(budgets=[{"limit": 5, "coverage": "all"}])},                       # refused before the start
-])
-async def test_a_run_without_a_charge_gives_no_pause(signed_in, on, cfg, plan) -> None:  # noqa: F811
-    await signed_in(**plan)
-    assert await _dispatch(901) == OPENCODE
-    await oc.run_next(cfg)
-    assert await _spend() == ([] if "limits" in plan else ["no"])
     assert await _dispatch(902) == OPENCODE
 
 
-async def test_a_refused_start_is_no_charge_and_a_lost_one_is_not_known(monkeypatch, tmp_path) -> None:
-    for code, spend in (("busy", "no"), ("unavailable", "unknown"), ("internal", "unknown")):
-        monkeypatch.setattr(ol, "call", AsyncMock(side_effect=ol.BoxError(code)))
-        cli = oc.OpenCodeCLI()
-        spec = AgentRunSpec(run_id=1, capability=OPENCODE_CAPABILITY, prompt="x", workspace=str(tmp_path),
-                            account_id="owner", model="kimi")
-        assert [e.type async for e in cli.start(spec)] == ["run.failed"]
-        assert cli.spend == spend
+@pytest.mark.parametrize("plan", [
+    {"lines": [text(VERDICT), step(0.01)]},
+    {"lines": [text("Looks good."), step()]},                                           # no verdict
+    {"lines": [{"type": "error", "error": {"type": "x"}}], "exit": 1},                  # the model failed
+])
+async def test_the_next_review_asks_opencode_again(signed_in, on, cfg, plan) -> None:  # noqa: F811
+    await signed_in(**plan)
+    assert await _dispatch(901) == OPENCODE
+    await oc.run_next(cfg)
+    assert await _dispatch(902) == OPENCODE
 
 
 async def test_an_unreadable_state_or_a_closed_project(on, monkeypatch) -> None:

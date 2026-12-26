@@ -68,8 +68,8 @@ async def task():
             raise AssertionError("a task without a sign-in")
         except ob.Refused as exc:
             print("task without a sign-in:", exc, run.steps, sorted({e["type"] for e in run.events}))
-        assert run.steps == 0 and run.spend is None
-        print("audit:", await runner.audit(server, run.session))
+        assert run.steps == 0
+        print("models:", await runner.answered_models(server))
         await runner.forget_sessions(server)
         assert (await server.ask("GET", "/api/session?limit=200"))["data"] == []
         print("memory with a task", int(Path("/sys/fs/cgroup/memory.current").read_text()) >> 20, "MiB")

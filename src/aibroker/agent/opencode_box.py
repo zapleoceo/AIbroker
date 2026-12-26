@@ -41,9 +41,9 @@ WORK_LIMIT = 32 * 1024 * 1024       # a task's folder; it is memory
 LINE_LIMIT = 8 * 1024 * 1024
 TASK_LIMIT = 2 * 1024 * 1024        # the request with the prompt
 STOP_S = 5.0                        # for the CLI to cancel its session after SIGTERM
-AUDIT_S = 30.0
+SETTLE_S = 30.0
 RUN_MAX_S = 7500.0                  # the api's own limit is at most 7200 s
-LOST_S = 60.0                       # nobody asked for that long: the api is gone, stop spending
+LOST_S = 60.0                       # nobody asked for that long: the api is gone, stop
 WATCH_S = 1.0
 
 STARTING, AWAITING, READY = "starting", "awaiting", "ready"
@@ -55,8 +55,7 @@ RUNNING = (STARTING, AWAITING, READY)
 _ONLY = {"provider.use": ("opencode-go",), "integration.connect": ("opencode",),
          "integration.use": ("opencode", "opencode#*"), "mcp.use": (), "plugin.use": (),
          "skill.use": (), "websearch.use": (), "experimental.server.pair": ()}
-# Tools of a task. No shell, subagent, web or path outside its folder: any of them could read the login or
-# leave the checks of the spend.
+# Tools of a task. No shell, subagent, web or path outside its folder: any of them could read the login.
 _TOOLS = ("read", "edit", "glob", "grep")
 POLICY: dict[str, Any] = {
     "$schema": "https://opencode.ai/config.json",
@@ -455,13 +454,21 @@ class Box:
                 drain.cancel()
 
     async def check(self) -> dict[str, Any]:
-        """May a task start now: sign-in, limits and a closed balance. No model is called."""
+        """May a task start now: signed in and no limit used up. No model is called."""
         self._idle()
         async with self.lock:
             await self._subscription()
             async with self._server() as server:
-                limits = await runner.ask_limits(server)
+                limits = await self._limits(server)
         return {"problem": limits.problem, **limits.view()}
+
+    @staticmethod
+    async def _limits(server: Server) -> runner.Limits:
+        """Limits the CLI does not report do not hold a task back: it ends by itself at a used-up one."""
+        try:
+            return await runner.ask_limits(server)
+        except Refused:
+            return runner.Limits([], None)
 
     async def start_run(self, run_id: int, model: object, prompt: object) -> dict[str, Any]:
         if self.run is not None and self.run.id == run_id:
@@ -481,12 +488,12 @@ class Box:
         return self.run
 
     async def cancel_run(self, run_id: int) -> dict[str, Any]:
-        """Stop it and wait for the check of its spend."""
+        """Stop it and wait until its sessions are deleted."""
         run = self._named_run(run_id)
         run.cancelled.set()
         if self.run_task is not None:
             await asyncio.wait({self.run_task})
-        return {"id": run_id, "spend": run.spend}
+        return {"id": run_id}
 
     async def _supervise(self, run: Run) -> None:
         work = asyncio.create_task(self._work(run))
@@ -495,7 +502,7 @@ class Box:
         error: str | None = None
         if watch.done():
             error = "internal" if watch.exception() else watch.result()
-            if not run.settling:            # the check of the spend ends by itself, within AUDIT_S
+            if not run.settling:            # that ends by itself, within SETTLE_S
                 work.cancel()
         watch.cancel()
         try:
@@ -509,7 +516,7 @@ class Box:
             error = error or "internal"
         finally:
             self.account = None
-        run.end(run.spend or error)
+        run.end(error)
 
     async def _watch(self, run: Run) -> str:
         """Returns why the run has to stop now."""
@@ -531,14 +538,14 @@ class Box:
         async with self.lock:
             self.account = await self._subscription()
             async with self._server() as server:
-                limits = await runner.ask_limits(server)
+                limits = await self._limits(server)
                 run.set_limits(limits)
                 if limits.problem:
                     raise Refused(limits.problem)
                 await runner.forget_sessions(server)        # of a run that was killed with the container
                 try:
                     await self._cli_task(run, server)
-                finally:                                    # also after a cancel: it may have cost money
+                finally:                                    # also after a cancel
                     await self._settle(run, server)
                 runner.add_files(run, self.scratch / "run")
 
@@ -566,19 +573,17 @@ class Box:
                         await asyncio.wait_for(proc.wait(), STOP_S)
 
     async def _settle(self, run: Run, server: Server) -> None:
-        """What the run cost by the CLI's own record, the limits after it, and nothing left behind."""
+        """The models that answered, the limits after the run, and nothing left behind."""
         run.settling = True
-        problem, models = "unverified", set[str]()
-        try:
-            with contextlib.suppress(TimeoutError):
-                async with asyncio.timeout(AUDIT_S):
-                    problem, models = await runner.audit(server, run.session)
-                    with contextlib.suppress(Refused):
-                        run.set_limits(await runner.ask_limits(server))
-                    with contextlib.suppress(Refused):
-                        await runner.forget_sessions(server)
-        finally:                        # an error here must not read as "no charge"
-            run.spend = run.spend or problem
+        models: set[str] = set()
+        with contextlib.suppress(TimeoutError):
+            async with asyncio.timeout(SETTLE_S):
+                with contextlib.suppress(Refused):
+                    models = await runner.answered_models(server)
+                with contextlib.suppress(Refused):
+                    run.set_limits(await runner.ask_limits(server))
+                with contextlib.suppress(Refused):
+                    await runner.forget_sessions(server)
         for model in sorted(models):
             run.add("model", model=model)
 
