@@ -151,7 +151,7 @@ async def publish_run(run_id: int, before_push: Callable[[PublishedBranch], Awai
     if answer.get("branch") is None:
         return None
     made = PublishedBranch(branch=str(answer["branch"]), head_sha=str(answer["head_sha"]),
-                           files=int(answer["files"]))
+                           files=int(answer["files"]), lint=answer.get("lint"))
     await before_push(made)
     await _push(run_id, made)
     return made

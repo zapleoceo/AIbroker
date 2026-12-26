@@ -249,12 +249,13 @@ async def _commit(run: _Run) -> dict[str, Any]:
         await _in_thread(copy_project_tree, run.shared, run.staging, run.limit_bytes, leave_out)
         made = await commit_run_changes(
             run.staging, run.repo, run.cfg.git_timeout_s, run_id=run.run_id, base_sha=base,
-            message=run.message, leave_out=(CLAUDE_SETTINGS_SPEC,) if run.for_claude else (), base=run.base)
+            message=run.message, leave_out=(CLAUDE_SETTINGS_SPEC,) if run.for_claude else (), base=run.base,
+            lint=True)
     finally:
         await _drop_staging(run)
     if made is None:
         return {"branch": None}
-    return {"branch": made.branch, "head_sha": made.head_sha, "files": made.files}
+    return {"branch": made.branch, "head_sha": made.head_sha, "files": made.files, "lint": made.lint}
 
 
 async def _tracked(run: _Run) -> dict[str, Any]:

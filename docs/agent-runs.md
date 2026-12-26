@@ -318,7 +318,7 @@ reported - never dollars. Text is clipped to `MAX_TEXT_CHARS` on store.
 | `run.started` | `RunStarted` | capability, account_id, resumed_session_id |
 | `workspace.ready` | `WorkspaceReady` | project_key, head_sha, branch, fresh_clone (agent-executor only, after `run.started`) |
 | `workspace.publishing` | `WorkspacePublishing` | project_key, branch, base_sha, head_sha, files (agent-executor only, right before the push; not a result) |
-| `workspace.published` | `WorkspacePublished` | project_key, branch, base_sha, head_sha, files, error_class, message (agent-executor only, after the CLI's completion, before the terminal event) |
+| `workspace.published` | `WorkspacePublished` | project_key, branch, base_sha, head_sha, files, error_class, message, lint (agent-executor only, after the CLI's completion, before the terminal event) |
 | `check.finished` | `CheckFinished` | base_sha, snapshot_sha256, profile, paths, outcome (finished, timed_out, failed, refused), started_at, finished_at, exit_code, peak_memory_bytes, cpu_seconds, reason (agent-executor with quick checks on only; see [quick-checks.md](quick-checks.md)) |
 | `session.assigned` | `SessionAssigned` | session_id (first one wins) |
 | `message.delta` | `MessageDelta` | text |
@@ -1599,10 +1599,9 @@ mismatch; it is null on events stored before the field existed. The event carrie
 
 `workspace.published` (`WorkspacePublished`: `project_key`, `branch` (null when nothing changed),
 `base_sha` (the `head_sha` of `workspace.ready`), `head_sha` (null when nothing pushed), `files`,
-`error_class`, `message`) is written after the CLI's terminal completion and before the terminal event is
+`error_class`, `message`, `lint`) is written after the CLI's terminal completion and before the terminal event is
 stored. It is not terminal and carries no URL, credential or git output. `message` is set with
-`workspace_path_refused` (why, and the path inside the repo) or `workspace_base_moved` (where the branch is now), at most 300 characters. Otherwise it is null; events
-stored before the field existed do not have it.
+`workspace_path_refused` (why, and the path inside the repo) or `workspace_base_moved` (where the branch is now), at most 300 characters. Otherwise it is null. `lint` says why the imports of a pushed branch were not fixed, at most 100 characters; it is null when ruff worked or no Python file changed. Events stored before the fields existed do not have them.
 
 Failures before the CLI starts end the run with `run.failed` and
 `error_class`:
@@ -1784,6 +1783,8 @@ the next run moves the files to `.git-store/<key>.unsaved-<run id>` on the works
 deleting them. The same holds after `workspace_path_refused` and for a worker that stopped before the commit. Nothing deletes these
 directories. They take disk: below `AGENT_EXECUTOR_MIN_FREE_MB` new runs end `workspace_disk_full` until an operator
 saves and removes them. The worker logs an error for each.
+
+*Imports before the commit.* Before the commit agent-git runs ruff 0.7.4 (`fix_imports`, `agent/executor_lint.py`) on the regular `.py` files this run changed, except `__init__.py`. It applies only the safe fixes of I001 (import order) and F401 (unused import), so a CI stop for them is avoided. It works on the private copy, and the agent's workspace files stay as they are. The settings (`pyproject.toml`, `ruff.toml`, `.ruff.toml`) come from the base commit; those of the branch do not count. Base settings with `extend` are not used and the fix is skipped. No project code runs, and ruff gets no environment of agent-git except `PATH` and `SYSTEMROOT`. The limit is 30 s (`LINT_TIMEOUT_S`). A failure, another version, a missing ruff or the time limit never stops the commit: the files go in as the run left them, and the reason is in `lint` and the agent-git log. If the fix undoes the whole change, nothing is published. Codex runs that the worker publishes itself (`publish_project_changes`) are not fixed. The agent-worker image does not contain ruff yet; until it is added (`pip install --no-deps ruff==0.7.4` in `infra/agent-worker/Dockerfile`), every published run with changed Python files reports `ruff is not installed`.
 
 *What a process of the Claude container can do with the socket.* The CLI has no shell and no network tool, but the socket has the same uid. A
 call names only a run id. agent-git takes the project, repo and message from the database and refuses

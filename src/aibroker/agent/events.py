@@ -70,7 +70,7 @@ class WorkspacePublished(_Event):
     With `workspace_publish_unconfirmed` branch and head_sha name what may be on the remote.
     `message` says which path was refused and why (`workspace_path_refused`) or where the continued
     branch is now (`workspace_base_moved`); None on other results and on events stored before the field
-    existed."""
+    existed. `lint` says why the imports of a pushed branch were not fixed (executor_lint.py)."""
     type: Literal["workspace.published"] = "workspace.published"
     project_key: str = Field(min_length=1, max_length=63)
     branch: str | None = Field(default=None, max_length=200)
@@ -79,6 +79,7 @@ class WorkspacePublished(_Event):
     files: int = Field(default=0, ge=0)
     error_class: str | None = Field(default=None, max_length=64)
     message: str | None = Field(default=None, max_length=300)
+    lint: str | None = Field(default=None, max_length=100)
 
 
 class CheckFinished(_Event):
