@@ -382,8 +382,9 @@ async def append_event(run_id: int, event: AnyEvent, lease: Lease | None = None,
         # into result_meta, terminal events close it. The ~99% hot-path events (message.delta,
         # tool calls/results) load nothing, and `request` (client_job, attachments - can be ~80 KB) is
         # loaded only where it is read: model.observed and terminal events.
+        # Locked: a client's tool call (client_tools.py) writes the same result_meta at any moment.
         needs_request = event.type == "model.observed" or event.type in TERMINAL_TYPES
-        job = (await s.get(DeepJobRow, run_id,
+        job = (await s.get(DeepJobRow, run_id, with_for_update=True,
                            options=[] if needs_request else [defer(DeepJobRow.request)])
                if needs_request or event.type in ("usage", "run.started") else None)
         client_job = ((job.request or {}).get("client_job")
