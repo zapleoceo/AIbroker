@@ -1026,8 +1026,7 @@ def _require_agent_read_access(ctx: ProjectCtx, row: Any) -> None:
         raise HTTPException(403, f"project lacks scope: {AGENT_SCOPE}")
     if not project_allowed(ctx.project.id):
         raise AgentProjectNotAllowed(ctx.project.id)
-    violation = policy_violation(ctx.project.id, row.request.get("model"),
-                                 row.request.get("account_id", ""), row.capability)
+    violation = opencode_qa.read_violation(ctx.project.id, row.capability, request)
     if violation:
         raise AgentPolicyViolation(violation)
 

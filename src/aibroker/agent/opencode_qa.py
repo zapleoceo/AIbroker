@@ -13,16 +13,16 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from sqlalchemy import or_, select
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from aibroker.agent import login_sessions as ls
 from aibroker.agent.account_choices import OPENCODE
 from aibroker.agent.accounts import quota_resets
-from aibroker.agent.billing import OPENCODE_CHARGED
 from aibroker.agent.constants import AGENT_SCOPE, OPENCODE_CAPABILITY, project_allowed
 from aibroker.agent.login_status import LOGGED_OUT, verdict
 from aibroker.agent.opencode_runner import MODEL
 from aibroker.agent.opencode_runner import PROVIDER as CLI_PROVIDER
-from aibroker.agent.policy import policy_for
+from aibroker.agent.policy import policy_for, policy_violation
 from aibroker.config import get_settings
 from aibroker.db import get_session
 from aibroker.db.models import (
@@ -38,7 +38,7 @@ log = logging.getLogger(__name__)
 QUEUE = "agent.office.qa"
 WORKFLOW = "office-qa"
 PROJECT = 2                          # Vera, like the project of the other queue-only grants
-CHARGE_PAUSE = timedelta(hours=24)   # after a run that was charged to the balance
+CHARGE_PAUSE = timedelta(hours=24)   # after a run that was charged, or whose spend is not known
 _PREFIX = f"{OPENCODE.provider}/"
 # What the caller reads from the answer. A reply without it fails the run, so the next model is asked.
 VERDICT_FORMAT: dict[str, Any] = {"type": "json_schema", "json_schema": {"name": "verdict", "schema": {
@@ -101,6 +101,31 @@ def _closed(project_id: int, model_id: str) -> str | None:
     return None
 
 
+async def _spend_doubt(s: AsyncSession, since: datetime) -> tuple[int, str] | None:
+    """(run id, why) of an OpenCode attempt since `since` that is not known to be free of charge, whatever
+    its outcome. `billing.attested` is stored before every start and `run.spend` after every end, so a
+    start without an end lost its executor before the spend was read."""
+    rows = await s.execute(
+        select(AgentRunEventRow.run_id, AgentRunEventRow.type, AgentRunEventRow.payload["charged"].as_string())
+        .where(AgentRunEventRow.ts >= since, or_(
+            AgentRunEventRow.type == "run.spend",
+            (AgentRunEventRow.type == "billing.attested")
+            & (AgentRunEventRow.payload["api_provider"].as_string() == CLI_PROVIDER)))
+        .order_by(AgentRunEventRow.run_id, AgentRunEventRow.seq))
+    started: set[int] = set()
+    doubt: tuple[int, str] | None = None
+    for run_id, kind, charged in rows:
+        if charged == "yes":
+            return run_id, "was charged to the balance"
+        if charged == "unknown" or (kind == "billing.attested" and run_id in started):
+            doubt = run_id, "has an unknown spend"
+        if kind == "billing.attested":
+            started.add(run_id)
+        else:
+            started.discard(run_id)
+    return doubt or ((min(started), "has an unknown spend") if started else None)
+
+
 async def problem(project: ProjectRow, model_id: str) -> str | None:
     """Why OpenCode cannot take a review now (None: it can). Read-only and quick: a state that cannot be
     read is a reason too. The limits and the balance are checked by the run itself, before any model call."""
@@ -117,17 +142,15 @@ async def problem(project: ProjectRow, model_id: str) -> str | None:
                 DeepJobRow.capability == OPENCODE_CAPABILITY,
                 or_(DeepJobRow.status == "running", (DeepJobRow.status == "pending") & or_(
                     DeepJobRow.run_after.is_(None), DeepJobRow.run_after <= now))).limit(1))
-            charged = await s.scalar(select(AgentRunEventRow.run_id).where(
-                AgentRunEventRow.type == "run.failed", AgentRunEventRow.ts >= now - CHARGE_PAUSE,
-                AgentRunEventRow.payload["pool_capability"].as_string() == OPENCODE_CAPABILITY,
-                AgentRunEventRow.payload["message"].as_string() == OPENCODE_CHARGED).limit(1))
+            # after `taken`: a run that has not ended yet has no `run.spend` either
+            doubt = None if taken is not None else await _spend_doubt(s, now - CHARGE_PAUSE)
         sign_in = await ls.latest_session(*account)
         paused = await quota_resets([OPENCODE.account_id], OPENCODE_CAPABILITY, now)
     except Exception as exc:  # noqa: BLE001 - the next model still reviews
         return f"OpenCode state unavailable: {type(exc).__name__}"
-    if charged is not None:
-        log.error("PR reviews skip OpenCode: run %d was charged to the balance", charged)
-        return "OpenCode charged a run to the balance"
+    if doubt is not None:
+        log.error("PR reviews skip OpenCode: run %d %s", *doubt)
+        return f"an OpenCode run {doubt[1]}"
     if verdict(login, None, None, now)[0] == LOGGED_OUT:
         return "subscription account is logged out"
     if paused:
@@ -146,3 +169,15 @@ def run_problem(run: AgentRunRow, req: dict[str, Any]) -> tuple[str, str] | None
         return "opencode_not_allowed", "not a PR review"
     closed = _closed(run.project_id, client["model"])
     return ("opencode_not_allowed", closed) if closed else None
+
+
+def read_violation(project_id: int, capability: str, request: dict[str, Any]) -> str | None:
+    """`policy_violation` for reading a run that exists. A review was started by the grant of this route, not
+    by the project's models, so what `_move` stored in the job opens it. The switches and the model setting
+    do not matter: a review that has started is read to its end. The project still needs a policy."""
+    client = request.get("client_job") or {}
+    if (project_id == PROJECT and capability == OPENCODE_CAPABILITY and client.get("workflow") == WORKFLOW
+            and (client.get("route") or {}).get("queue") == QUEUE
+            and request.get("account_id") == OPENCODE.account_id):
+        return None if policy_for(project_id) is not None else "agent_policy_missing"
+    return policy_violation(project_id, request.get("model"), request.get("account_id", ""), capability)

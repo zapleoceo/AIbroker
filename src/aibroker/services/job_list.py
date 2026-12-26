@@ -18,6 +18,7 @@ from typing import Any, NamedTuple
 from sqlalchemy import func, select, type_coerce
 from sqlalchemy.dialects.postgresql import JSONB as PG_JSONB
 
+from aibroker.agent.constants import OPENCODE_CAPABILITY
 from aibroker.db import get_session
 from aibroker.db.models import DeepJobRow
 from aibroker.services.deep_jobs import _generic_job_visible
@@ -41,6 +42,22 @@ _LIST_COLS = (
     func.coalesce(DeepJobRow.request["client_job"]["model"].as_string(),
                   DeepJobRow.request["model"].as_string()).label("requested_model"),
 )
+
+# What the read gate of an agent row looks at: a few scalars, never the whole `request` document.
+_GATE_COLS = (
+    DeepJobRow.id, DeepJobRow.capability, DeepJobRow.request["model"], DeepJobRow.request["account_id"],
+    DeepJobRow.request["client_job"]["workflow"].as_string(),
+    DeepJobRow.request["client_job"]["route"]["queue"].as_string(),
+)
+
+
+def _gate_request(capability: str, model: Any, account: Any, workflow: Any, queue: Any) -> dict[str, Any]:
+    """The part of `request` the read gate needs. A PR review on OpenCode is opened by the route that
+    started it (agent/opencode_qa.read_violation), every other run by its model and account."""
+    request = {k: v for k, v in (("model", model), ("account_id", account)) if v is not None}
+    if capability == OPENCODE_CAPABILITY:
+        request["client_job"] = {"workflow": workflow, "route": {"queue": queue}}
+    return request
 
 
 class BadCursor(ValueError):
@@ -119,7 +136,7 @@ async def _quiet(s: Any, base: list[Any], hw: int, agent_open: bool,
     """True when the whole filtered set up to `hw` has no pending/running job the caller may see.
 
     Status filter NOT applied (a status=done listing must not claim "nothing in flight" about jobs it
-    filtered out). Plain rows: one EXISTS-style probe. Agent rows: only the two request keys the access
+    filtered out). Plain rows: one EXISTS-style probe. Agent rows: only the request keys the access
     check reads (never the whole `request` document), scanned in id-ordered chunks until one is readable."""
     live = (*base, DeepJobRow.id <= hw, DeepJobRow.status.in_(NON_TERMINAL))
     plain = (await s.execute(select(DeepJobRow.id).where(
@@ -131,13 +148,11 @@ async def _quiet(s: Any, base: list[Any], hw: int, agent_open: bool,
     last = 0
     while True:
         rows = (await s.execute(
-            select(DeepJobRow.id, DeepJobRow.capability, DeepJobRow.request["model"],
-                   DeepJobRow.request["account_id"])
+            select(*_GATE_COLS)
             .where(*live, DeepJobRow.id > last, DeepJobRow.capability.like(_AGENT_PREFIX + "%"))
             .order_by(DeepJobRow.id).limit(_AGENT_SCAN_CHUNK))).all()
-        for _id, cap, model, account in rows:
-            req = {k: v for k, v in (("model", model), ("account_id", account)) if v is not None}
-            if agent_readable(cap, req):
+        for _id, cap, *gate in rows:
+            if agent_readable(cap, _gate_request(cap, *gate)):
                 return False
         if len(rows) < _AGENT_SCAN_CHUNK:
             return True
@@ -174,11 +189,8 @@ async def list_jobs(
         agent_ids = [r.id for r in page if r.capability.startswith(_AGENT_PREFIX)]
         requests: dict[int, dict[str, Any]] = {}
         if agent_ids:
-            requests = {i: {k: v for k, v in (("model", m), ("account_id", a)) if v is not None}
-                        for i, m, a in (await s.execute(
-                            select(DeepJobRow.id, DeepJobRow.request["model"],
-                                   DeepJobRow.request["account_id"])
-                            .where(DeepJobRow.id.in_(agent_ids)))).all()}
+            requests = {i: _gate_request(cap, *gate) for i, cap, *gate in (await s.execute(
+                select(*_GATE_COLS).where(DeepJobRow.id.in_(agent_ids)))).all()}
 
     items = [_item(r) for r in page
              if not r.capability.startswith(_AGENT_PREFIX) or agent_readable(r.capability, requests[r.id])]

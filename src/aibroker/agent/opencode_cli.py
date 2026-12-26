@@ -17,7 +17,7 @@ import time
 from collections.abc import AsyncIterator
 from dataclasses import replace
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from sqlalchemy import select
 
@@ -31,7 +31,7 @@ from aibroker.agent.adapter import (
     ModelInfo,
     StreamEvent,
 )
-from aibroker.agent.billing import BILLING_REFUSED, OPENCODE_CHARGED
+from aibroker.agent.billing import BILLING_REFUSED
 from aibroker.agent.constants import OPENCODE_CAPABILITY
 from aibroker.agent.executor import ExecConfig, exec_config_from_settings, execute_run
 from aibroker.agent.lock import session_lock
@@ -45,10 +45,11 @@ from aibroker.db.models import DeepJobRow
 log = logging.getLogger(__name__)
 POLL_S = 0.5
 AWAY_S = 20.0           # no answer for that long: the container and its run are gone
+CANCEL_S = 60.0         # for the container to stop the CLI and to read what the run cost
 CLAIM_S = 2.0
 LANE = ("__opencode__", "run")
 _CLASSES = {
-    "balance": (BILLING_REFUSED, OPENCODE_CHARGED),
+    "balance": (BILLING_REFUSED, "OpenCode charged this run, or tried to, to the balance; it was stopped"),
     "balance_open": (BILLING_REFUSED, "the OpenCode workspace has no $0 budget for all spend, so usage could "
                                       "be charged to its balance"),
     "provider": (BILLING_REFUSED, "only models of the OpenCode Go subscription may be used"),
@@ -72,10 +73,19 @@ _CLASSES = {
 }
 
 
+# The ends that say the spend is not a checked zero ("internal": the check itself may have broken).
+_SPEND_CODES = ("balance", "provider", "unverified", "internal")
+
+
 def failure(code: object, reset_at: object = None) -> ev.RunFailed:
     kind, message = _CLASSES.get(str(code), ("adapter_error", "the OpenCode container reported an error"))
     reset = reset_at if kind == "quota_exhausted" and isinstance(reset_at, str) else None
     return ev.RunFailed(error_class=kind, message=message, reset_at=reset)
+
+
+def _charged(spend: object) -> Literal["no", "yes", "unknown"]:
+    """The container's `spend` as a fact: None is a checked zero, "balance" a charge, all else is not known."""
+    return "no" if spend is None else "yes" if spend == "balance" else "unknown"
 
 
 def _usage(tokens: dict[str, Any]) -> ev.Usage:
@@ -104,6 +114,8 @@ class OpenCodeCLI:
         self._attempt = secrets.randbits(48)
         self._active = False                # the container may be running it
         self._reply: list[str] = []         # the text since the last tool call
+        # Was this attempt charged? The executor stores it as `run.spend` for every outcome.
+        self.spend: Literal["no", "yes", "unknown"] = "no"
 
     # ─── before the run ─────────────────────────────────────────────────────
 
@@ -149,14 +161,21 @@ class OpenCodeCLI:
                                "tools, attachments or session")
             return
         model = run.model or ""
-        self._active = True
+        self._active, self.spend = True, "unknown"
         over = False
         try:
-            await ol.call("POST", "/v1/run", {
-                "id": self._attempt, "prompt": run.prompt,
-                "model": model if "/" in model else f"{PROVIDER}/{model}"}, timeout=20)
+            try:
+                await ol.call("POST", "/v1/run", {
+                    "id": self._attempt, "prompt": run.prompt,
+                    "model": model if "/" in model else f"{PROVIDER}/{model}"}, timeout=20)
+            except ol.BoxError as exc:
+                if str(exc) not in ("unavailable", "internal"):     # a plain refusal: nothing was started
+                    self._active, self.spend = False, "no"
+                raise
             async for item in self._events():
-                over = item["type"] == "end"
+                if over := item["type"] == "end":
+                    error = item["error"]
+                    self.spend = _charged(error if error in _SPEND_CODES else None)
                 async for event in self._translate(run, item):
                     yield event
         except ol.BoxError as exc:
@@ -221,10 +240,11 @@ class OpenCodeCLI:
         self._active = False
         try:
             spend = (await ol.call("POST", "/v1/run/cancel", {"id": self._attempt},
-                                   timeout=60)).get("spend")
+                                   timeout=CANCEL_S))["spend"]
         except ol.BoxError as exc:          # unreachable: it stops the run itself after LOST_S
             log.warning("the OpenCode container did not confirm the stop of a run (%s)", exc)
             return
+        self.spend = _charged(spend)
         if spend:
             log.error("a stopped OpenCode run: %s", failure(spend).message)
 
@@ -240,7 +260,9 @@ def _write(root: Path, name: str, data: str) -> None:
 
 
 def lane_config() -> ExecConfig:
-    return replace(exec_config_from_settings(),
+    cfg = exec_config_from_settings()
+    # A stop that is cut short leaves the spend unknown, and that pauses the PR reviews.
+    return replace(cfg, cancel_grace_s=max(cfg.cancel_grace_s, CANCEL_S + 5),
                    workspace_root=str(Path(tempfile.gettempdir(), "opencode-runs")))
 
 

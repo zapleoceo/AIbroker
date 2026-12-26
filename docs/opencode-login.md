@@ -161,8 +161,15 @@ A task is one prompt sent to an OpenCode Go model through the CLI. Only `POST /v
 | A file left in the task folder | `file.changed`, with its content if it is within the caps |
 | The end, without error | `run.completed`, with the text after the last tool call as its final text |
 | The end, with an error | `run.failed` with its class, or `run.waiting_quota` for a used-up limit |
+| The spend of the CLI attempt, once it has ended | `run.spend`, with `charged` `no`, `yes` or `unknown` |
 
 The billing check that passed before the run is a `billing.attested` event. The limits are not an event. They are kept in the login status (see [Only the subscription pays](#only-the-subscription-pays)).
+
+`run.spend` is stored by the executor when an OpenCode attempt has ended, before the run's end event. It is stored for every outcome: completed, failed, timed out, cancelled, or waiting for quota. It is not a terminal event. There is no migration.
+
+- `yes`: the CLI's record shows a charge.
+- `unknown`: the spend could not be read. For example, the container did not answer, the model came from another provider, or the check was `unverified`.
+- `no`: a checked zero. Also when nothing was started.
 
 ### What a run accepts
 
@@ -174,7 +181,7 @@ The billing check that passed before the run is a `billing.attested` event. The 
 
 ### Cancel, time and loss
 
-- **Cancel**: the api asks the box to stop the run (`cancel()`, `POST /v1/run/cancel`). The CLI gets SIGTERM and 5 s to cancel its session. Then its process group is killed. The box checks the spend, deletes the sessions and reads the limits, which takes at most 30 s. The api waits up to 60 s for the answer. The run ends as `cancelled`.
+- **Cancel**: the api asks the box to stop the run (`cancel()`, `POST /v1/run/cancel`). The CLI gets SIGTERM and 5 s to cancel its session. Then its process group is killed. The box checks the spend, deletes the sessions and reads the limits, which takes at most 30 s. The api waits up to 60 s for the answer. The lane's own grace is at least 65 s (`CANCEL_S` + 5, in `lane_config()`), so the answer about the spend is not cut off by `AGENT_CANCEL_GRACE_S` (15 s). The run ends as `cancelled`.
 - **Wall time**: the run's `wall_timeout_s` ends it as `timed_out`. The container also stops any task after 7500 s.
 - **Idle**: the run's `idle_timeout_s` ends it as `timed_out` when no event comes for that long.
 - **Lost api**: the container stops a task when the api has not polled for 60 s. The run is recorded as `worker_lost`.
@@ -213,7 +220,9 @@ OpenCode Go is the first model that reviews the Office's pull requests. The step
 - Another OpenCode run is running or waiting to start.
 - A known limit has not reset yet.
 - The state cannot be read.
-- An OpenCode run was charged to the balance in the last 24 hours (`CHARGE_PAUSE`). This is logged as an error.
+- An OpenCode run in the last 24 hours (`CHARGE_PAUSE`) has a `run.spend` of `yes` or `unknown`, or has `billing.attested` but no `run.spend`. This is logged as an error. The pause covers every OpenCode run, not only reviews, and the outcome of the run does not matter. A run with `no`, or one refused before its start, gives no pause.
+
+A run that has `billing.attested` but no `run.spend` lost its executor (for example, an api restart) before the spend was read; its 24 hours count from the start of the run. So an api restart during a review pauses the reviews on OpenCode for 24 hours. Sonnet and Sol take them. An OpenCode run made in the last 24 hours by an older version, before `run.spend` existed, counts as unknown.
 
 `run_problem()` repeats the grant right before the run. A refusal has the error class `opencode_not_allowed`.
 
@@ -224,6 +233,12 @@ A started run that fails returns the job to the queue: Sonnet, then Sol. The fai
 ### Answer format
 
 The answer must be a JSON object with a boolean `approved` and a non-blank string `reason` (`VERDICT_FORMAT`). Anything else is `invalid_json`, including JSON inside a code fence, and Sonnet answers instead. The caller gets the same answer shape as before. `route.chosen` shows provider `opencode-sub` and model `opencode-sub/<name>`.
+
+### Reading the review
+
+The project's policy does not list the OpenCode model. So `read_violation()` (`agent/opencode_qa.py`) opens the run by the grant it was started with: project 2, capability `agent:opencode`, workflow `office-qa`, queue `agent.office.qa`, as stored in the job. This holds for `GET /v1/jobs/{id}`, `GET /v1/deep/{id}`, `POST /v1/jobs/wait`, the job list, `GET /v1/agent/runs/{id}` and its events.
+
+It does not depend on the switches or on `AGENT_OPENCODE_QA_MODEL`. A review that has started stays readable after they are off. The scope `llm:agent`, the agent permission of the project and a project policy are still required. Other projects and other OpenCode runs stay closed (`model_not_allowed`). Cancel needs only the scope, as before.
 
 ### Turning it on for PR reviews
 
@@ -329,8 +344,10 @@ See [api.md](api.md#subscription-accounts): `user_code`, `can_sign_out`, `notice
 | `Run` | `opencode_runner.py` | One task in the box: `add()`, `end()`, `poll()`, `set_limits()`, `feed()` |
 | `work_files` | `opencode_runner.py` | Lists the files of the task folder |
 | `add_files` | `opencode_runner.py` | Adds the file events of a task |
-| `AWAY_S`, `POLL_S`, `CLAIM_S`, `LANE` | `opencode_cli.py` | Times of the api's polls and claims, and the lease of the lane |
+| `AWAY_S`, `POLL_S`, `CLAIM_S`, `CANCEL_S`, `LANE` | `opencode_cli.py` | Times of the api's polls, claims and stops, and the lease of the lane |
 | `OpenCodeCLI` | `opencode_cli.py` | The adapter of `agent:opencode`: `billing_mode()`, `attestation()`, `list_models()`, `export_artifacts()`, `start()`, `cancel()` |
+| `RunSpend` | `events.py` | The event `run.spend`, with `charged` `no`, `yes` or `unknown` |
+| `_charged`, `OpenCodeCLI.spend` | `opencode_cli.py` | The spend of an attempt as a fact (a checked zero, a charge or unknown); the executor stores it as `run.spend` |
 | `failure` | `opencode_cli.py` | Maps a fixed code to a run failure |
 | `lane_config` | `opencode_cli.py` | The execution settings of the lane |
 | `run_next` | `opencode_cli.py` | Claims and executes one run, if the lane is free |
@@ -341,6 +358,5 @@ See [api.md](api.md#subscription-accounts): `user_code`, `can_sign_out`, `notice
 | `Box.cancel_run` | `opencode_box.py` | `POST /v1/run/cancel` |
 | `AGENT_OPENCODE_RUNS_ENABLED` | `config.py` | The switch of tasks, default `false` |
 | `AGENT_OPENCODE_QA_MODEL`, `AGENT_OPENCODE_QA_TIMEOUT_S` | `config.py` | The model of the PR reviews (empty = off) and the time of one review, default 300 s |
-| `lead`, `problem`, `run_problem`, `configured_model`, `is_opencode` | `opencode_qa.py` | Add the PR review step, skip checks, grant before the run, model setting, routing id check |
-| `QUEUE`, `WORKFLOW`, `PROJECT`, `CHARGE_PAUSE`, `VERDICT_FORMAT` | `opencode_qa.py` | Queue `agent.office.qa`, workflow `office-qa`, project 2, 24 h pause after a charge, answer format |
-| `OPENCODE_CHARGED` | `agent/billing.py` | The message of a charged run; `problem()` reads it |
+| `lead`, `problem`, `run_problem`, `read_violation`, `_spend_doubt`, `configured_model`, `is_opencode` | `opencode_qa.py` | Add the PR review step, skip checks, grant before the run, read gate of a review, the pause check on the spend, model setting, routing id check |
+| `QUEUE`, `WORKFLOW`, `PROJECT`, `CHARGE_PAUSE`, `VERDICT_FORMAT` | `opencode_qa.py` | Queue `agent.office.qa`, workflow `office-qa`, project 2, 24 h pause after a charged or unknown spend, answer format |

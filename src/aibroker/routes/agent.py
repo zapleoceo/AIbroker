@@ -29,6 +29,7 @@ from aibroker.agent.executor_profile import (
 )
 from aibroker.agent.git_client import claude_executor_ready
 from aibroker.agent.job_files import live_files
+from aibroker.agent.opencode_qa import read_violation
 from aibroker.agent.policy import AgentPolicyViolation, policy_violation
 from aibroker.agent.rpc import request_workspace_check, wake_worker
 from aibroker.agent.runs import (
@@ -354,8 +355,9 @@ async def _owned_run(run_id: int, ctx: ProjectCtx) -> Any:
     hit = await get_run(run_id, ctx.project.id)
     if hit is None:
         raise HTTPException(404, "run not found")
-    run = hit[0]
-    violation = policy_violation(ctx.project.id, run.model, run.account_id, run.capability)
+    run, job = hit
+    violation = read_violation(ctx.project.id, run.capability, {
+        **(job.request or {}), "model": run.model, "account_id": run.account_id})
     if violation:
         raise AgentPolicyViolation(violation)
     return hit

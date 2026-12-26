@@ -569,14 +569,16 @@ class Box:
         """What the run cost by the CLI's own record, the limits after it, and nothing left behind."""
         run.settling = True
         problem, models = "unverified", set[str]()
-        with contextlib.suppress(TimeoutError):
-            async with asyncio.timeout(AUDIT_S):
-                problem, models = await runner.audit(server, run.session)
-                with contextlib.suppress(Refused):
-                    run.set_limits(await runner.ask_limits(server))
-                with contextlib.suppress(Refused):
-                    await runner.forget_sessions(server)
-        run.spend = run.spend or problem
+        try:
+            with contextlib.suppress(TimeoutError):
+                async with asyncio.timeout(AUDIT_S):
+                    problem, models = await runner.audit(server, run.session)
+                    with contextlib.suppress(Refused):
+                        run.set_limits(await runner.ask_limits(server))
+                    with contextlib.suppress(Refused):
+                        await runner.forget_sessions(server)
+        finally:                        # an error here must not read as "no charge"
+            run.spend = run.spend or problem
         for model in sorted(models):
             run.add("model", model=model)
 

@@ -877,4 +877,6 @@ async def _stream(run_id: int, adapter: AgentCLI, spec: AgentRunSpec,
                 log.exception("could not withdraw the pending client tool of run %d", run_id)
     if lease_lost:
         raise StaleLease(f"run {run_id} can no longer assume its session lease")
+    if (spend := getattr(adapter, "spend", None)) is not None:
+        await append_event(run_id, ev.RunSpend(charged=spend), lease)
     return terminal or ev.RunFailed(error_class="no_terminal_event"), changed
