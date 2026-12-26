@@ -45,7 +45,8 @@ starts `deploy`. A new revision of an open PR supersedes its own earlier checks.
    The wrapper (`infra/aibroker-deploy.sh`) receives it in `SSH_ORIGINAL_COMMAND`, checks
    it is a full 40-hex id on `origin/master` and not older than the server checkout, then
    `git reset --hard` to that exact commit → `docker compose build` → one build of
-   the shared agent worker image → `up -d --remove-orphans` → recreate of the workers that
+   the shared agent worker image → `up -d --remove-orphans` → up to 30 minutes for running executor
+   runs to end ("Executor runs finish first") → recreate of the workers that
    were running → drift gate (exit 12) → health gate, up to 180s (exit 11). It prints
    `deployed-sha: <HEAD>` after the health gate, and the job fails unless that equals `GITHUB_SHA`.
    See "Deploy entrypoint" below.
@@ -847,6 +848,7 @@ Exit codes (existing 11 and 12 are unchanged):
 | 15 | another deploy still holds the lock after 300 s |
 | 16 | schema gate (only once `install-deploy.sh` installed it): a required column, index or function is missing or invalid, or the database did not answer |
 | 17 | compose gate: the target's compose files do not work with the server's `.env` (a required variable or a file is missing), or `COMPOSE_FILE` names a file the gate cannot read; the message says which and why |
+| 18 | the agent workers were not updated: no confirmed zero of executor runs. The other services are new. Re-run the job |
 
 Out-of-order deploys, and manual re-runs of an old workflow run, cannot roll the
 server back: they fail red and the `notify-failure` alert fires. Re-deploying the
@@ -1011,9 +1013,49 @@ was at #62.
 - **First start is manual:** `agent-worker-claude2` starts after the owner's
   login and `docker compose --profile agent up -d agent-worker-claude2` (see
   [agent-runs.md](agent-runs.md#multiple-claude-subscription-accounts)).
-- **Interruption:** recreating an active worker interrupts its in-flight run. Docker's
-  default 10s stop grace applies, and the interrupted run is later marked
-  `worker_lost` by the reaper. Deploy only when no agent runs are active.
+- **Executor runs finish first** (`executor_runs_ended`; only when compose plans to change a worker).
+  The API and the other services are updated at once. Then the script writes the lease `__deploy__` /
+  `executor-runs` in `agent_session_leases`. While it is live the workers claim no new executor run
+  (a run with `executor_project_key`); chats and other runs go on (`agent/deploy_gate.py`: `deploy_waiting`,
+  `executor_runs_among`). Every 15 s the script renews the lease and counts the executor runs that are on.
+  It recreates the workers only right after the database confirmed both the lease and zero runs.
+  - **Not confirmed (exit 18).** Runs still on after 30 minutes, a database that does not answer, or no readable
+    `--dry-run` plan: the workers are not recreated. They work on with their previous version and claim again,
+    the other services stay new, and the job ends red with the names of the workers and the reason. Re-run the
+    failed `deploy` job (or deploy a newer commit): compose sees that the workers have an older image and the
+    script finishes the job.
+  - **Old workers next to a new API.** This can last until the re-run, so a change of what the API and the
+    workers exchange (tables, run events, the worker socket) must also work with the previous workers.
+  - **A dead run** (`running`, its worker is gone) is ended by the workers' own sweep, `fail_stale_agent_runs`,
+    which goes on during the wait.
+  - **End of the pause.** The script removes the lease at its end, also after a failure. If the script is
+    killed, the lease expires within 5 minutes.
+  - The `deploy` job may take up to 70 minutes. The next workflow run queues behind it (GitHub keeps only the
+    newest one in the queue). A manual run on the server waits 300 s for the lock, then ends with exit 15.
+  - **First rollout.** Workers older than this change do not know the lease. Their login hold
+    (`agent/login_gate.py`) stops new claims instead. `agent:claude:claude-2` runs only executor runs, so no
+    chat waits. Do it when no Codex executor run is on or queued, because the Codex worker also serves chats:
+
+    1. Install the script of the reviewed commit, as in "Schema gate": `git show "$SHA":infra/...`, then
+       `install-deploy.sh`. A running deploy must end first.
+    2. When the gates of the merged commit are nearly done, hold the lane for one hour:
+
+       ```
+       docker exec -i aibroker-postgres psql -v ON_ERROR_STOP=1 -U aibroker aibroker <<'SQL'
+       INSERT INTO agent_session_leases (account_id, session_id, run_id, lease_until, heartbeat_at, fence)
+       VALUES ('__login__', 'agent:claude:claude-2', 0, (now() AT TIME ZONE 'utc') + interval '1 hour', now() AT TIME ZONE 'utc', 1)
+       ON CONFLICT (account_id, session_id) DO UPDATE SET lease_until = excluded.lease_until, run_id = 0,
+         heartbeat_at = excluded.heartbeat_at, fence = agent_session_leases.fence + 1
+         WHERE agent_session_leases.lease_until < now() AT TIME ZONE 'utc'
+       RETURNING lease_until;
+       SQL
+       ```
+
+       No returned row means a sign-in is on: wait for it. The deploy itself waits for zero runs.
+    3. After the deploy, green or red, lift the hold (otherwise it ends by itself after the hour):
+       `UPDATE agent_session_leases SET lease_until = now() AT TIME ZONE 'utc' - interval '1 day' WHERE account_id = '__login__' AND session_id = 'agent:claude:claude-2' AND run_id = 0;`
+- **Interruption:** a recreated worker gives its other runs `AGENT_DRAIN_S` (180 s) to finish. A run cut off
+  after that is later marked `worker_lost` by the reaper.
 - **Gates:** the drift gate and the health gate cover the active workers. The workers
   have no compose healthcheck, so an active worker must only be `running`. `agent-git` has one and must be `healthy`.
 - **Fail closed:** the running-workers probe and the health-gate `ps` output are

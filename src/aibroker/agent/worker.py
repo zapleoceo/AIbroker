@@ -22,6 +22,7 @@ from aibroker.agent.claude_executor import (
     is_claude_executor_worker,
 )
 from aibroker.agent.constants import AGENT_CAPABILITIES
+from aibroker.agent.deploy_gate import deploy_waiting, executor_runs_among
 from aibroker.agent.executor import ExecConfig, exec_config_from_settings, execute_run
 from aibroker.agent.executor_profile import (
     claude_executor_project,
@@ -107,7 +108,8 @@ async def claim_agent_runs(capability: str, limit: int, *,
     """Atomically move up to `limit` eligible pending runs of ONE capability to running,
     interactive (priority 0) before batch, oldest first within a priority.
     `interactive_only` skips batch runs (the reserved slots). Claims nothing while a re-login
-    of this worker's login is writing credentials (login_gate.py)."""
+    of this worker's login is writing credentials (login_gate.py), and no executor run while a
+    deploy waits to replace the workers (deploy_gate.py)."""
     executor_only = capability == "agent:claude" and is_claude_executor_worker()
     if limit <= 0 or (executor_only and not claude_executor_open()) or await login_pending(capability):
         return []
@@ -126,6 +128,9 @@ async def claim_agent_runs(capability: str, limit: int, *,
     if executor_only:        # no ordinary run ever starts in the container that holds a project
         stmt = stmt.where(DeepJobRow.id.in_(select(AgentRunRow.run_id).where(
             AgentRunRow.executor_project_key == claude_executor_project())))
+    if await deploy_waiting():
+        stmt = stmt.where(DeepJobRow.id.in_(
+            select(AgentRunRow.run_id).where(AgentRunRow.executor_project_key.is_(None))))
     async with get_session() as s:
         rows = (await s.execute(
             stmt.order_by(DeepJobRow.priority, DeepJobRow.created_at).limit(limit).with_for_update(skip_locked=True)
@@ -139,6 +144,9 @@ async def claim_agent_runs(capability: str, limit: int, *,
     if ids and await login_pending(capability):
         await _unclaim(ids)
         return []
+    if ids and await deploy_waiting() and (held := await executor_runs_among(ids)):   # the same race
+        await _unclaim(held)
+        return [i for i in ids if i not in held]
     return ids
 
 
@@ -354,7 +362,7 @@ async def fail_unclaimed_runs() -> int:
     no run that started within the window (a run queued behind a long run on a live worker is
     never reaped). The failure is written atomically with a still-`pending` check."""
     limit = get_settings().AGENT_PENDING_MAX_S
-    if limit <= 0:
+    if limit <= 0 or await deploy_waiting():     # held back by a deploy, not left without a worker
         return 0
     cutoff = _now() - timedelta(seconds=limit)
     async with get_session() as s:
