@@ -1269,7 +1269,7 @@ def _on_agent_chain(chain: QueueVersion, asked: str | None,
     media = media_kinds(messages)
     sees = bool(media) or asked == "vision" or has_image(messages)
     served = on_lane(chain, "vision", inline_media=bool(media)) if sees else chain
-    if served is None:
+    if not served.steps:
         if media:
             return chain.capability, body      # _require_image_access names the reason
         raise HTTPException(400, f"queue {chain.name!r} has no model with vision")

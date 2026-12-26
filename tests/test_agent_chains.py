@@ -319,7 +319,11 @@ async def test_a_waiting_image_job_is_not_sent_to_a_chain_that_lost_its_vision_s
     await _store("agent.t", [{"provider": "groq", "model": BLIND, "timeout_ms": 1000}])
     row = DeepJobRow(id=1, capability="vision", request={"queue": "agent.t", "messages": IMAGE})
     queue, error = await job_queue._job_queue_version(row, row.request)
-    assert queue is None and "no model for vision" in error
+    assert not queue.steps and "no model for vision" in error
+    route = job_queue._route_meta(queue, [])
+    assert route["version"] == 1 and route["steps"] == [] and route["chosen"] is None
+    assert route["skipped_steps"] == [{"provider": "groq", "model": BLIND, "timeout_ms": 1000,
+                                       "reason": "media_capability"}]
 
 
 def test_a_subscription_with_vision_reads_images_but_not_a_pdf(monkeypatch):

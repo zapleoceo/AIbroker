@@ -651,7 +651,7 @@ async def _job_queue_version(row: DeepJobRow, req: dict[str, Any]):
     if not queue.steps:
         return queue, opencode_qa.QUICK_NO_ROUTE
     served = route_queues.for_job(queue, row.capability, req.get("messages") or [])
-    return served, None if served else f"route queue {name!r} has no model for {row.capability}"
+    return served, None if served.steps else f"route queue {name!r} has no model for {row.capability}"
 
 
 def _wall_at(row: DeepJobRow) -> float:

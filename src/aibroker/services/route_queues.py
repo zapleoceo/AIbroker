@@ -142,10 +142,10 @@ async def for_capability(capability: str, *, pinned: bool = False) -> QueueVersi
     return await resolve(name)
 
 
-def for_job(queue: QueueVersion, capability: str, messages: list[dict[str, Any]]) -> QueueVersion | None:
+def for_job(queue: QueueVersion, capability: str, messages: list[dict[str, Any]]) -> QueueVersion:
     """`queue` for a job stored on lane `capability`: an image, inline video or PDF sent to an agent
-    chain waits on `vision` (routes/proxy.py) and runs the steps that read it. None when the chain
-    active now has no such step."""
+    chain waits on `vision` (routes/proxy.py) and runs the steps that read it. The active version
+    is kept even when no step can serve the request."""
     if queue.is_agent and capability == "vision":
         return on_lane(queue, "vision", inline_media=bool(media_kinds(messages)))
     return queue

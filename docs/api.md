@@ -2057,6 +2057,8 @@ included in the receipt.
 `job.route.skipped_steps` shows steps excluded by the dispatcher's quick review or
 by the media capability filter. Each entry has a provider, model, timeout in
 milliseconds and a reason (`dispatcher_quick` or `media_capability`).
+If a newly active version has no compatible media step, an already queued job
+keeps that version and records the excluded candidates in its error receipt.
 Older jobs without this receipt return `job.route: null`.
 
 The request list and CSV accept `range=today|7d|30d|all` (default `7d`) or custom
