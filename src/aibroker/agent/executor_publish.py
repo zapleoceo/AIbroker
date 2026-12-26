@@ -26,6 +26,7 @@ from pathlib import Path
 
 from aibroker.agent.attachments import INPUT_DIR
 from aibroker.agent.codex_cli import AGENT_HOME_DIR
+from aibroker.agent.executor_lint import fix_imports
 from aibroker.agent.executor_profile import ContinuedBranch, ExecutorRepo
 from aibroker.agent.executor_repo import (
     ExecutorBaseMoved,
@@ -78,6 +79,7 @@ class PublishedBranch:
     branch: str
     head_sha: str
     files: int
+    lint: str | None = None      # why the imports were not fixed (executor_lint.py)
 
 
 class ExecutorPublishUnconfirmed(ExecutorRepoError):
@@ -191,10 +193,13 @@ def _refused_link(outside: list[str], paths: list[str]) -> str | None:
 async def commit_run_changes(workspace: Path, repo: ExecutorRepo, timeout_s: float, *, run_id: int,
                              base_sha: str, message: object = None,
                              leave_out: tuple[str, ...] = (),
-                             base: ContinuedBranch | None = None) -> PublishedBranch | None:
+                             base: ContinuedBranch | None = None,
+                             lint: bool = False) -> PublishedBranch | None:
     """The workspace as one commit on `base_sha`, on the run's branch in the store only. None when
     nothing changed. `leave_out`: exclude pathspecs whose paths stay as they are in the base. With
-    `base` the result names that branch as the one to push to; the store still uses the run's own."""
+    `base` the result names that branch as the one to push to; the store still uses the run's own.
+    `lint`: fix the imports of the changed Python files first; it writes to the files of `workspace`, so
+    only for a private copy."""
     branch = run_branch(repo.project_key, run_id)
     if branch == repo.branch:
         raise ExecutorRepoError("run branch equals the default branch")
@@ -203,7 +208,7 @@ async def commit_run_changes(workspace: Path, repo: ExecutorRepo, timeout_s: flo
     copy = store.with_name(f"{workspace.name}.publish")
     try:
         made = await _commit_changes(workspace, copy, store, timeout_s, branch, run_id, base_sha, message,
-                                     leave_out)
+                                     leave_out, lint)
         return replace(made, branch=base.branch) if made and base else made
     finally:
         await _in_thread(_discard, copy, store)
@@ -260,7 +265,7 @@ async def publish_project_changes(workspace: Path, repo: ExecutorRepo, credentia
 
 async def _commit_changes(workspace: Path, copy: Path, store: Path, timeout_s: float, branch: str,
                           run_id: int, base_sha: str, message: object,
-                          leave_out: tuple[str, ...]) -> PublishedBranch | None:
+                          leave_out: tuple[str, ...], lint: bool) -> PublishedBranch | None:
     env = _git_env({"GIT_AUTHOR_NAME": AUTHOR_NAME, "GIT_AUTHOR_EMAIL": AUTHOR_EMAIL,
                     "GIT_COMMITTER_NAME": AUTHOR_NAME, "GIT_COMMITTER_EMAIL": AUTHOR_EMAIL})
 
@@ -278,16 +283,25 @@ async def _commit_changes(workspace: Path, copy: Path, store: Path, timeout_s: f
     # it, a tracked file that .gitignore matches would look deleted.
     await git("read-tree", base_sha)
     await git("add", "--all", "--", ".", *(f":(top,exclude){d}" for d in skipped), *leave_out)
-    # --no-renames: a file moved out of .github must show its old path too
-    diff = await git("diff", "--cached", "--name-only", "--no-renames", "--no-ext-diff", "-z",
-                     base_sha)
-    paths = [p for p in diff.split("\0") if p]
+
+    async def changed() -> list[str]:
+        # --no-renames: a file moved out of .github must show its old path too
+        diff = await git("diff", "--cached", "--name-only", "--no-renames", "--no-ext-diff", "-z", base_sha)
+        return [p for p in diff.split("\0") if p]
+
+    paths = await changed()
     if not paths:
         return None
     refused = next(filter(None, map(refused_change, paths)), None) or _refused_link(outside, paths)
     if refused is not None:
         raise ExecutorPathRefused(refused)
+    fixed, reason = await fix_imports(copy, base_sha, paths, git) if lint else ([], None)
+    if fixed:
+        await git("add", "--", *(f":(top,literal){path}" for path in fixed))
+        paths = await changed()
+        if not paths:                    # an unused import was all the run had added
+            return None
     tree = await git("write-tree")
     head = await git("commit-tree", tree, "-p", base_sha, "-m", commit_message(message, run_id))
     await git("update-ref", f"refs/heads/{branch}", head)       # kept if the push fails
-    return PublishedBranch(branch=branch, head_sha=head, files=len(paths))
+    return PublishedBranch(branch=branch, head_sha=head, files=len(paths), lint=reason)

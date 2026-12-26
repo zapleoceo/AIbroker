@@ -26,6 +26,9 @@ RUN ln -s ../lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm \
     && npm cache clean --force \
     && claude --version \
     && codex --version
+# agent-git fixes the imports of a run's files with it before the commit (src/aibroker/agent/executor_lint.py,
+# RUFF_VERSION: the same version, or nothing is fixed).
+RUN pip install --no-cache-dir --no-deps ruff==0.7.4
 # CLI auth state: one directory per CLI, each a named volume (never an image layer).
 ENV CLAUDE_CONFIG_DIR=/home/app/claude-state \
     CODEX_HOME=/home/app/codex-state \

@@ -21,6 +21,7 @@ from aibroker.agent import events as ev
 from aibroker.agent import (
     executor,
     executor_check,
+    executor_publish,
     git_client,
     git_service,
     rpc,
@@ -762,3 +763,30 @@ async def test_a_branch_deleted_or_rolled_back_during_a_claude_run_is_left_alone
     store = agent_git / ".git-store" / "muai.git"
     assert _git(store, "for-each-ref", "--format=%(refname)", "refs/heads/office") == \
         f"refs/heads/office/muai/run-{rid}"
+
+
+# --- the imports of the changed files -----------------------------------------------
+
+
+@pytest.mark.parametrize("reason", [None, "ruff is not installed"])
+async def test_fixed_imports_are_committed_and_a_failure_is_only_noted(
+        agent_git, cfg, monkeypatch, tmp_path, work, reason):
+    asked = []
+
+    async def fix(tree, base_sha, paths, git):
+        asked.append(paths)
+        (tree / "new.py").write_text("import os\n")
+        return ([] if reason else ["new.py"]), reason
+
+    monkeypatch.setattr(executor_publish, "fix_imports", fix)
+    rid = await _run()
+    register_adapter("agent:claude", lambda: FakeAgentCLI([
+        ("write", "new.py", "import sys\n"), ("write", "notes.txt", "hi"), ev.RunCompleted(final_text="done")]))
+    assert await execute_run(rid, cfg) == "completed"
+    result = _published(await list_events(rid))
+    assert (result["error_class"], result["files"], result["lint"]) == (None, 2, reason)
+    assert asked == [["new.py", "notes.txt"]]
+    _git(work, "fetch", "origin")
+    assert _git(work, "show", f"origin/{result['branch']}:new.py") == ("import sys" if reason else "import os")
+    ws = tmp_path / "volume" / "claude" / "muai"
+    assert (ws / "new.py").read_text() == "import sys\n"         # the agent's own files are not touched

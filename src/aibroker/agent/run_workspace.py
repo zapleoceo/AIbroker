@@ -272,7 +272,8 @@ async def publish_run_workspace(ws: RunWorkspace, ready: ev.WorkspaceReady, run_
     if pushed is None:
         return ev.WorkspacePublished(project_key=ready.project_key, base_sha=ready.head_sha)
     return ev.WorkspacePublished(project_key=ready.project_key, base_sha=ready.head_sha,
-                                 branch=pushed.branch, head_sha=pushed.head_sha, files=pushed.files)
+                                 branch=pushed.branch, head_sha=pushed.head_sha, files=pushed.files,
+                                 lint=pushed.lint)
 
 
 async def confirm_lost_publish(publishing: Mapping[str, Any], project_id: int) -> ev.WorkspacePublished:
