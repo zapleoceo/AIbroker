@@ -462,6 +462,14 @@ class Box:
                 limits = await self._limits(server)
         return {"problem": limits.problem, **limits.view()}
 
+    async def models(self) -> dict[str, Any]:
+        """The models the subscription offers. No model is called."""
+        self._idle()
+        async with self.lock:
+            await self._subscription()
+            async with self._server() as server:
+                return {"models": await runner.ask_models(server)}
+
     @staticmethod
     async def _limits(server: Server) -> runner.Limits:
         """Limits the CLI does not report do not hold a task back: it ends by itself at a used-up one."""
@@ -602,6 +610,8 @@ class Box:
                 return 200, await self.logout()
             if (method, path) == ("GET", "/v1/run/check"):
                 return 200, await self.check()
+            if (method, path) == ("GET", "/v1/models"):
+                return 200, await self.models()
             action = {"/v1/login": self.start, "/v1/login/install": self.install,
                       "/v1/login/cancel": self.cancel, "/v1/run/cancel": self.cancel_run}.get(path)
             if method != "POST" or (action is None and path not in ("/v1/run", "/v1/run/poll")):

@@ -20,6 +20,7 @@ from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from aibroker.agent.account_choices import OPENCODE
 from aibroker.agent.offered_models import Offers, current_offers
 from aibroker.config import get_settings
 from aibroker.crypto import decrypt
@@ -122,8 +123,9 @@ def _iso(value: datetime | None) -> str | None:
 
 def _probeable(spec: ModelSpec) -> bool:
     """A model one short chat or embedding call can check."""
-    return spec.provider in SUBSCRIPTIONS or (spec.transport == "litellm" and bool(
-        spec.capabilities & (CHAT_FAMILY | {"embedding"})))
+    if spec.provider in SUBSCRIPTIONS:
+        return spec.provider != OPENCODE.provider       # its models come from its own list
+    return spec.transport == "litellm" and bool(spec.capabilities & (CHAT_FAMILY | {"embedding"}))
 
 
 def model_view(row: BrokerModelRow, offers: Offers) -> dict[str, Any]:
@@ -161,6 +163,8 @@ def _provider_view(name: str, row: BrokerProviderRow | None) -> dict[str, Any]:
 
 def _addable(provider: str) -> bool:
     """A provider whose new models need no code: an ordinary chat or embedding call."""
+    if provider == OPENCODE.provider:
+        return False                    # services/model_refresh.py `sync_offered` fills it
     if provider in SUBSCRIPTIONS or is_compatible_provider(provider):
         return True
     spec = code_provider(provider)
@@ -177,7 +181,7 @@ async def list_models() -> dict[str, Any]:
     rows += [_offered_row(m, "account") for m in offers.models - {r.id for r in rows}]
     rows.sort(key=lambda r: (r.provider, r.id))
     from aibroker.providers.registry import REGISTRY
-    names = sorted({*providers, *SUBSCRIPTIONS, *(n for n in REGISTRY if _addable(n))})
+    names = sorted({*providers, *(n for n in (*SUBSCRIPTIONS, *REGISTRY) if _addable(n))})
     return {"models": [model_view(r, offers) for r in rows],
             "providers": [_provider_view(n, providers.get(n)) for n in names]}
 

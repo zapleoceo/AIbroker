@@ -28,6 +28,7 @@ def note(text: str) -> None:
 
 class Handler(BaseHTTPRequestHandler):
     sessions: dict = {}
+    asked = [0]
 
     def log_message(self, *args) -> None:
         pass
@@ -37,6 +38,10 @@ class Handler(BaseHTTPRequestHandler):
         path, answer = self.path.split("?")[0], None
         if path == "/api/experimental/usage/limits":
             answer = {"location": {}, "data": plan().get("limits")}
+        elif path == "/api/model":      # empty at first, then the paid list, then the subscription's
+            answers = plan().get("models", [[]])
+            self.asked[0] += 1
+            answer = {"data": answers[min(self.asked[0], len(answers)) - 1]}
         elif path == "/fake/run":
             self.sessions["ses_1"] = {"id": "ses_1", "cost": plan().get("cost", 0)}
         elif path == "/api/session":

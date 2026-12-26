@@ -25,6 +25,10 @@ from urllib.parse import quote, urlsplit
 PROVIDER = "opencode-go"
 MODEL = re.compile(rf"{PROVIDER}/[A-Za-z0-9][A-Za-z0-9._:-]{{0,100}}")
 LIMITS_PATH = "/api/experimental/usage/limits"
+MODELS_PATH = "/api/model"
+MODELS_TRIES = 20
+MODELS_PAUSE_S = 1.0
+_MODEL_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,79}")
 ANSWER_LIMIT = 8 * 1024 * 1024
 OUTPUT_LIMIT = 16 * 1024            # characters of one tool output or argument
 POLL_LIMIT = 1024 * 1024            # characters of events in one answer
@@ -119,6 +123,33 @@ async def ask_limits(server: Server) -> Limits:
         return read_limits(await server.ask("GET", LIMITS_PATH))
     except Refused as exc:
         raise Refused("no_limits") from exc
+
+
+def read_models(answer: Any) -> list[dict[str, Any]]:
+    """The text models of the subscription. The CLI may list models of other providers, which are paid
+    apart from it: those are left out."""
+    try:
+        listed = answer["data"]
+        out = {}
+        for item in listed:
+            name = item["id"]
+            if (item["providerID"] != PROVIDER or item.get("enabled") is False or not isinstance(name, str)
+                    or _MODEL_NAME.fullmatch(name) is None or "text" not in item["capabilities"]["output"]):
+                continue
+            context = (item.get("limit") or {}).get("context")
+            out[name] = {"id": name, "context_tokens": context if type(context) is int and context > 0 else None}
+    except (KeyError, TypeError, AttributeError) as exc:
+        raise Refused("no_models") from exc
+    return [out[name] for name in sorted(out)]
+
+
+async def ask_models(server: Server) -> list[dict[str, Any]]:
+    """The CLI fills its list in the first seconds after its start."""
+    for _ in range(MODELS_TRIES):
+        if models := read_models(await server.ask("GET", MODELS_PATH)):
+            return models
+        await asyncio.sleep(MODELS_PAUSE_S)
+    raise Refused("no_models")
 
 
 def error_code(error: Any) -> str:

@@ -257,7 +257,7 @@ def _subscription(monkeypatch) -> dict:
                         '{"claude-sub":["claude-sonnet-5-5"]}')
     monkeypatch.setattr(proxy, "project_allowed", lambda _id: True)
     monkeypatch.setattr(proxy, "policy_violation", lambda *_: None)
-    monkeypatch.setattr(proxy.opencode_qa, "policy_violation", lambda *_: None)
+    monkeypatch.setattr(proxy, "policy_violation", lambda *_: None)
     monkeypatch.setattr(proxy, "wake_worker", AsyncMock())
     return {"model": "claude-sub/claude-sonnet-5-5", **_CHAT}
 

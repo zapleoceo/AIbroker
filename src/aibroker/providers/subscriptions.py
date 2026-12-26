@@ -10,7 +10,7 @@ from aibroker.providers.model_table import subscription_table
 from aibroker.providers.registry import ModelSpec
 
 log = logging.getLogger(__name__)
-PROVIDERS = {"claude-sub": "agent:claude", "codex-sub": "agent:codex"}
+PROVIDERS = {"claude-sub": "agent:claude", "codex-sub": "agent:codex", "opencode-sub": "agent:opencode"}
 CHAT_CAPABILITIES = frozenset({"chat:fast", "chat:smart", "chat:sales", "chat:code",
                                "chat:edit", "chat:deep", "chat:batch", "structured", "prefilter",
                                "translate"})

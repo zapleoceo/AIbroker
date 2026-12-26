@@ -1,4 +1,4 @@
-"""`key_tier: "subscription"` of POST /v1/jobs: only claude-sub / codex-sub may see the payload.
+"""`key_tier: "subscription"` of POST /v1/jobs: only a subscription (claude-sub, codex-sub, opencode-sub) may see the payload.
 
 The restriction is stored with the job (`request.key_tier`, `request.subscription_models`) and
 survives a hand-off in `client_job.fallback_request`. Admission (routes/proxy.py) refuses a job no
@@ -10,6 +10,7 @@ from __future__ import annotations
 from dataclasses import replace
 from typing import Any, NamedTuple
 
+from aibroker.agent.opencode_qa import is_opencode
 from aibroker.agent.subscription_input import subscription_messages
 from aibroker.agent.subscription_job import prompt_for_messages
 from aibroker.db.models import ProjectRow
@@ -46,7 +47,7 @@ async def routes(project: ProjectRow, capability: str, req: dict[str, Any],
         return SubscriptionRoutes(subscription_chain.allowed_models(req, listed), None, {})
     exact = req.get("subscription_models") or ()
     steps = [replace(s, follow_latest=False) if s.model in exact else s
-             for s in queue.steps if s.provider in SUBSCRIPTION_PROVIDERS - {"opencode-sub"}]
+             for s in queue.steps if s.provider in SUBSCRIPTION_PROVIDERS]
     proofs = await subscription_chain.queue_model_proofs(project, steps)
     models, budgets = subscription_chain.queue_subscription_routes(
         project, steps, subscription_chain.tried_models(req) or frozenset(), proofs)
@@ -61,8 +62,10 @@ def request_problem(req: dict[str, Any], models: tuple[str, ...]) -> str | None:
         messages, attachments = subscription_messages(list(req["messages"]))
     except ValueError as exc:
         return str(exc)
-    if attachments and not all((spec := subscription_model(m)) and "vision" in spec.capabilities
-                               for m in models):
+    # OpenCode takes only text: the hand-off leaves its steps out for an image.
+    seeing = [m for m in models if not is_opencode(m)]
+    if attachments and not (seeing and all((spec := subscription_model(m)) and "vision" in spec.capabilities
+                                           for m in seeing)):
         return "image input, no vision"
     return subscription_prompt_problem(prompt_for_messages(messages, req.get("response_format")))
 

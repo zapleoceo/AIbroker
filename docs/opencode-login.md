@@ -4,9 +4,9 @@
 
 The owner signs the Broker in to the official OpenCode CLI with an OpenCode Go subscription. The Broker can show the sign-in status, sign out again, and run one task at a time through the CLI.
 
-A task starts only when `AGENT_OPENCODE_RUNS_ENABLED` is on and a project with the `llm:agent` scope asks for it (see [Running a task](#running-a-task)). The PR reviews of the Office ask for it through their queue (see [PR review](#pr-review)).
+A task starts only when `AGENT_OPENCODE_RUNS_ENABLED` is on and a project with the `llm:agent` scope asks for it (see [Running a task](#running-a-task)). The Broker's jobs and chains can use the subscription's models too (see [Models](#models)).
 
-OpenCode is not in `AGENT_CAPABILITIES`, `PROVIDERS`, any model chain or any project account choice. It is in `login_choices()` (`agent/account_choices.py`). Only one stored queue can name an OpenCode step: `agent.office.qa`, for the PR review (`agent/opencode_qa.py`). A later change adds the project choices.
+OpenCode Go is a subscription provider of the Broker, like `claude-sub` and `codex-sub`: provider `opencode-sub` in `PROVIDERS` (`providers/subscriptions.py`), capability `agent:opencode`. It is not in `AGENT_CAPABILITIES`, which are the lanes of the worker containers; the api runs this lane itself. Its one login is `owner`, so it is not a project account choice (`agent/account_choices.py`). The rules of its models, chains and pins are in [Models](#models).
 
 The feature is off by default. `AGENT_OPENCODE_ENABLED` (`config.py`, default `false`) turns on the sign-in card and the api's login loop. `AGENT_OPENCODE_RUNS_ENABLED` (default `false`) turns on tasks. It needs `AGENT_OPENCODE_ENABLED` too. With the flags off, the subscriptions page is as before.
 
@@ -18,9 +18,9 @@ Provider id: `opencode-sub`, account id `owner`. The models of a task are `openc
 |---|---|---|
 | Box | `src/aibroker/agent/opencode_box.py`, container `agent-opencode` | Runs the CLI, owns its login home, runs one task at a time, answers the api on a Unix socket |
 | Runner | `src/aibroker/agent/opencode_runner.py` | Runs in the box beside the CLI: reads its answers, checks the limits, builds the task events |
-| Driver | `src/aibroker/agent/opencode_login.py` | `opencode_login_loop()` in every web worker; moves sessions between the database and the box |
+| Driver | `src/aibroker/agent/opencode_login.py` | `opencode_login_loop()` in every web worker; moves sessions between the database and the box, and reads the list of models into the model table |
 | Lane | `src/aibroker/agent/opencode_cli.py` | `OpenCodeCLI`, the adapter of `agent:opencode`, and `opencode_run_loop()`, which claims the runs |
-| PR review step | `src/aibroker/agent/opencode_qa.py` | The rules of the OpenCode step in `agent.office.qa`, and who runs it (`workflow` `office-qa`) |
+| Models | `src/aibroker/agent/opencode_qa.py` | The OpenCode rules of the queues: list checks, the image rule, the answer format of a PR review (`workflow` `office-qa`) |
 | Image | `infra/opencode-worker/Dockerfile` | Official CLI, Python, `opencode_box.py` and `opencode_runner.py`, nothing else |
 | Compose | `docker-compose.opencode.yml` | Container, network, volumes and limits |
 
@@ -57,11 +57,12 @@ Socket `/run/aibroker-agent-opencode/box.sock`, HTTP/1.1, JSON. Bodies are at mo
 | `GET /v1/status` | `logged_in`, `label`, `reason` (`signed_out`, `api_key`, `needs_auth`). During a task it answers with the account found when the task started |
 | `POST /v1/logout` | Revokes the token at OpenCode if the CLI can, then deletes the live home. Refused while a task or a sign-in runs |
 | `GET /v1/run/check` | Checks that a task may start: sign-in and no used-up limit. Starts the CLI for it, no model is called. Answers `problem` (`null` or `limit`), `reset_at` and `windows` |
+| `GET /v1/models` | `{"models": [{"id", "context_tokens"}]}`: the models of the subscription (see [Models](#models)). Asks the CLI's list; no model is called |
 | `POST /v1/run` `{"id": n, "model": "opencode-go/<name>", "prompt": "..."}` | Starts task `n`. A repeat of the current `n` changes nothing. Refused while another task or a sign-in runs |
 | `POST /v1/run/poll` `{"id": n, "after": k}` | The events after number `k`: `{"events": [...], "next": m}`. Events before `k` are forgotten. At most 1 MB of events per answer |
 | `POST /v1/run/cancel` `{"id": n}` | Stops task `n` and answers when its sessions are deleted: `{"id": n}` |
 
-Errors: `409` with a fixed code (`busy`, `policy`, `disk`, `not_ready`, `unknown_login`, `no_answer`, `cli_failed`, `not_connected`, `task_running`, `unknown_run`, `provider`, `no_limits`, `api_key`, `signed_out`, `needs_auth`), `400 bad_request` (also for an empty prompt), `404 not_found`, `500 internal`. The errors of a task are events of that task, not answers of these requests.
+Errors: `409` with a fixed code (`busy`, `policy`, `disk`, `not_ready`, `unknown_login`, `no_answer`, `cli_failed`, `not_connected`, `task_running`, `unknown_run`, `provider`, `no_limits`, `no_models`, `api_key`, `signed_out`, `needs_auth`), `400 bad_request` (also for an empty prompt), `404 not_found`, `500 internal`. The errors of a task are events of that task, not answers of these requests.
 
 ## Isolation
 
@@ -125,7 +126,7 @@ Set `AGENT_OPENCODE_RUNS_ENABLED=false` in `.env` to stop new tasks, or `AGENT_O
 
 ## Running a task
 
-A task is one prompt sent to an OpenCode Go model through the CLI. Only `POST /v1/agent/runs` starts one, and a PR review through its queue (see [PR review](#pr-review)). The request needs `capability` `agent:opencode`, and the project needs the `llm:agent` scope and an explicit policy entry for the model and the account `owner` (`AGENT_PROJECT_POLICY`, or the legacy policy). A PR review needs no policy entry: its grant comes from the settings. Without `AGENT_OPENCODE_RUNS_ENABLED` the api answers `503`.
+A task is one prompt sent to an OpenCode Go model through the CLI. Only `POST /v1/agent/runs` starts one. The request needs `capability` `agent:opencode`, and the project needs the `llm:agent` scope and an agent policy. The model and the account `owner` are checked by `policy_violation()` (see [Who may use it](#who-may-use-it)). Without `AGENT_OPENCODE_RUNS_ENABLED` the api answers `503`.
 
 ### Who starts and claims it
 
@@ -163,6 +164,7 @@ The billing check that passed before the run is a `billing.attested` event. The 
 - Only a prompt. `allowed_tools`, client tools, attachments, `session_id` and a profile other than `ephemeral` are refused: `422` at the api, `tool_invalid` in the run.
 - The prompt is at most 200,000 characters at the api.
 - The model must be `opencode-go/<name>`. Any other model is refused as `provider`.
+- Who may start it is the rule of [Who may use it](#who-may-use-it). The project's model and account lists do not limit it.
 - There is no resume. Each task starts a new CLI session, and the sessions are deleted after it.
 - Files: when the run ends, the files of the task folder are listed. Content is sent only for the first 20 files, each at most 256 KB and at most 1 MB together. Other files are listed without content. Symbolic links are skipped. See [Limits](#limits).
 
@@ -179,67 +181,63 @@ The billing check that passed before the run is a `billing.attested` event. The 
 
 A used-up limit before the run, or a limit reached in the middle of it, makes the run wait (`run.waiting_quota`). The run is queued again and starts later. With a reset time, it waits until that time plus a margin. Without one, it waits with backoff. This is the same wait as for the other agent runs.
 
-## PR review
+## Models
 
-OpenCode Go reviews the Office's pull requests as a step of the chain `agent.office.qa`. The owner adds it, moves it and sets its time in the console, like any other step. Only this chain may have it, beside at least one step of another model (`step_problems()`).
+OpenCode Go is an ordinary subscription provider of the Broker, like `claude-sub` and `codex-sub`. Its models are `opencode-sub/<name>`. They are in `GET /v1/models`, on the models page of the console and in every chain (route queue), and they can be pinned. The list comes from the subscription itself. No model is called to read it.
 
-### Who gets it
+Two switches turn it on: `AGENT_OPENCODE_ENABLED` and `AGENT_OPENCODE_RUNS_ENABLED` (`config.py`). `Settings.opencode_runs` is true only when both are on. There is no other setting for the models.
 
-- Queue `agent.office.qa`, project 2 (Vera), `workflow` `office-qa`: the PR review. The request must be text only, with `response_format` `json_object`, without tools, a pinned model, `key_tier` or `subscription_models`.
-- Every other request on the same queue, for example the dispatcher's second look (`workflow` `server-dispatcher`), runs the chain without the OpenCode step (`for_request()`).
-- OpenCode is not in `GET /v1/models`. The chain editor gets it from `extra_models` of the queue view (`chain_models()`).
+### The list
 
-### Settings
+- The api asks the container for the list with `GET /v1/models` (`Driver.read_models()`, `Box.models()`). The box reads the CLI's own list (`/api/model`) with `ask_models()`. The CLI fills its list in the first seconds after its start, so the box tries up to `MODELS_TRIES` (20) times, `MODELS_PAUSE_S` (1 s) apart.
+- `read_models()` (`agent/opencode_runner.py`) keeps only the models of provider `opencode-go` that are enabled and have text output. Models of the CLI's paid provider `opencode` are left out.
+- The list is read after the start, after a sign-in, and then every hour (`MODELS_S`, 3600 s). A failed read is tried again after `MODELS_RETRY_S` (120 s). The read happens only while both switches are on and the account is logged in.
+- `sync_offered()` (`services/model_refresh.py`) writes the models to `broker_models` as `opencode-sub/<name>`, with pricing `subscription`. A new model is on and verified at once, without a probe. The owner's switch-off stays.
+- A model that left the list is kept, unverified, with the reason "the subscription does not offer it now" (`NOT_OFFERED`). It comes back with the list. A failed or empty read changes nothing. Nothing is deleted.
+- These models cannot be added or probed by hand (`services/model_admin.py`).
 
-- `AGENT_OPENCODE_QA_MODEL`: the OpenCode Go model, for example `opencode-go/glm-5.3`. `glm-5.3` also works. Empty (default) means off: the editor does not offer OpenCode, and a stored step is skipped. Any other provider prefix is refused and logged as an error, and PR reviews then skip OpenCode.
-- `AGENT_OPENCODE_QA_TIMEOUT_S` (default `300`): the time a new step starts with. The owner can change it in the chain. The `wait_s` of the submit answer counts it only for a PR review.
-- The step also needs `AGENT_OPENCODE_ENABLED=true` and `AGENT_OPENCODE_RUNS_ENABLED=true`. `docker-compose.opencode.yml` passes all four to the api.
-- The grant is only for this route. It comes from these settings. The project agent policy is not widened.
+### Who may use it
 
-### When OpenCode is skipped
+- Any project that may use agent runs and has an agent policy (`policy_violation()`, `agent/policy.py`). Without an agent policy the job is refused as `agent_policy_missing`. The project's model and account lists do not restrict it. The one account is `owner`.
+- Reading a started job uses the same rule, also after the model has left the list or the switches are off. This covers `GET /v1/jobs/{id}`, `GET /v1/deep/{id}`, `POST /v1/jobs/wait`, the job list, `GET /v1/agent/runs/{id}` and its events.
 
-`problem()` skips OpenCode at once, so Sonnet takes the review, when:
+### Chains and pins
 
-- OpenCode or its runs are switched off, or the model setting is empty or not usable.
-- The project may not use agent runs.
-- The subscription account is logged out.
-- A sign-in is in progress.
-- Another OpenCode run is running or waiting to start.
-- A known limit has not reset yet.
-- The state cannot be read.
+- A chain step `opencode-sub/<name>` follows the rules of the other subscription steps (`_subscription_step_problems`, `routing/queues.py`). The queue's capability must have a subscription route, and the step needs a model of its subscription.
+- While no list has been read yet, a stored step is kept and skipped until the list is there (`list_unread()`, `agent/opencode_qa.py`).
+- A pin, `model: "opencode-sub/<name>"` on `POST /v1/jobs`, is refused with `503` while the switches are off. A chain skips its OpenCode steps while they are off.
 
-`run_problem()` repeats the grant right before the run. A refusal has the error class `opencode_not_allowed`.
+### Waiting and skipping
+
+- Text only: no tools and no attachments. For a request with an image, the OpenCode steps are left out, and the models that see images answer (`subscription_primary.hand_off()`, `subscription_only.request_problem()`). If none is left, the step is skipped as "image input, no vision".
+- One task runs at a time for everybody. A job waits for its turn at least 60 s (`OPENCODE_QUEUE_TIMEOUT_S`, `services/subscription_primary.py`), or longer if the queue sets a longer wait. The wait is never longer than the step's time budget. Then the next step answers.
+- A signed-out account or a known limit skips the step (`account_block()`, `services/subscription_chain.py`).
+- The dispatcher's second look (`workflow` `server-dispatcher`) on `agent.office.qa` runs the chain without OpenCode. It waits under 9 s, less than the CLI needs to start (`for_request()`).
+
+### PR review format
+
+- `verdict_format()` (`agent/opencode_qa.py`) gives a PR review its answer format: project 2 (Vera), queue `agent.office.qa`, `workflow` `office-qa`, `response_format` `json_object`. The answer must then be a JSON object with a boolean `approved` and a non-blank string `reason` (`VERDICT_FORMAT`).
+- Other requests keep their own `response_format`.
+- Any other answer is `invalid_json`, including JSON inside a code fence, and the next step answers. The caller gets the same answer shape as before. `route.chosen` shows provider `opencode-sub` and model `opencode-sub/<name>`.
 
 ### Failures
 
-A started run that fails returns the job to the queue, and the next step answers. The failures are: limit, `auth_failed` (not signed in), `worker_lost`, `route_disabled`, `billing_mode_refused`, `timeout`, no start within 20 s, and a wrong answer. A review never waits for a limit reset. OpenCode is asked at most once per job.
+A started run that fails returns the job to the queue, and the next step answers. The failures are: limit, `auth_failed` (not signed in), `worker_lost`, `route_disabled`, `billing_mode_refused`, `timeout`, no start within the wait above, and a wrong answer. A review never waits for a limit reset. OpenCode is asked at most once per job.
 
-### Answer format
+### Turning on for the Office's PR reviews
 
-The answer must be a JSON object with a boolean `approved` and a non-blank string `reason` (`VERDICT_FORMAT`). Anything else is `invalid_json`, including JSON inside a code fence, and Sonnet answers instead. The caller gets the same answer shape as before. `route.chosen` shows provider `opencode-sub` and model `opencode-sub/<name>`.
-
-### Reading the review
-
-The project's policy does not list the OpenCode model. So `read_violation()` (`agent/opencode_qa.py`) opens the run by the grant it was started with: project 2, capability `agent:opencode`, workflow `office-qa`, queue `agent.office.qa`, as stored in the job. This holds for `GET /v1/jobs/{id}`, `GET /v1/deep/{id}`, `POST /v1/jobs/wait`, the job list, `GET /v1/agent/runs/{id}` and its events.
-
-It does not depend on the switches or on `AGENT_OPENCODE_QA_MODEL`. A review that has started stays readable after they are off. The scope `llm:agent`, the agent permission of the project and a project policy are still required. Other projects and other OpenCode runs stay closed (`model_not_allowed`). Cancel needs only the scope, as before.
-
-### Turning it on for PR reviews
-
-The owner's OK is needed. Do these steps in this order.
+The owner's OK is needed. The switches are set as in [Turning it on](#turning-it-on). Then, in this order:
 
 1. Vera (repo muai) must accept provider `opencode-sub` in `served_by` of `vera3/shared/vera_shared/llm/subscription_route.py`. Deploy that first. Otherwise Vera rejects OpenCode verdicts as an unverified model.
-2. Sign OpenCode in and turn off Use balance (see [Billing notice for the owner](#billing-notice-for-the-owner)).
-3. Set `AGENT_OPENCODE_ENABLED=true`, `AGENT_OPENCODE_RUNS_ENABLED=true` and `AGENT_OPENCODE_QA_MODEL` in the server `.env`. Recreate the api: `docker compose up -d --force-recreate api`.
-4. In the console, add the OpenCode step to the chain `agent.office.qa`.
-5. Check one PR review. `route.steps` must name `opencode-sub`.
+2. Sign OpenCode in and turn off Use balance (see [Billing notice for the owner](#billing-notice-for-the-owner)). The models are then read and appear in the chains.
+3. In the console, add an OpenCode step to the chain `agent.office.qa`.
+4. Check one PR review. `route.steps` must name `opencode-sub`.
 
-### Rollback for PR reviews
+### Rollback
 
-- Remove the step from the chain, or empty `AGENT_OPENCODE_QA_MODEL`: only the reviews leave OpenCode. Before a return to a version of the Broker without the chain step, remove the step first: that version refuses the stored chain.
-- `AGENT_OPENCODE_RUNS_ENABLED=false`: all OpenCode runs stop.
-
-Recreate the api after the change. Jobs already on OpenCode go to Sonnet by themselves. No database change is needed.
+- Remove the OpenCode steps from the chains, or set `AGENT_OPENCODE_RUNS_ENABLED=false`. With the switch off no new job takes OpenCode, and its pins are refused with `503`.
+- Before a return to an older version of the Broker, remove the OpenCode steps from the chains first. Older versions refuse them outside `agent.office.qa`.
+- Recreate the api after the change: `docker compose up -d --force-recreate api`. No database change is needed.
 
 ### Not verified
 
@@ -250,7 +248,7 @@ The review quality and speed of a live model are not verified. The tests use a f
 OpenCode runs on its subscription through the CLI, like Claude and Codex. No API key is used, and the Broker does not check prices or budgets.
 
 - Browser sign-in only. An API key in the CLI gives `api_key`.
-- A used-up limit (`limit`) makes the run wait, or gives a PR review to the next model. A budget refusal of the CLI and an HTTP 402 count as a used-up limit. Limits the CLI does not report do not hold a run back.
+- A used-up limit (`limit`) makes the run wait, or lets the next step of a chain answer. A budget refusal of the CLI and an HTTP 402 count as a used-up limit. Limits the CLI does not report do not hold a run back.
 - The model must be from the provider `opencode-go`. The box checks it before the start and, from the CLI's record, after the run (`provider`). A record that cannot be read does not fail the run, but an answer of another provider that was read before the failure, also earlier on the same page, does.
 
 The models that answered are sent as `model.observed` events.
@@ -280,6 +278,7 @@ The three windows (`5h`, `week` and `month`) are stored in `agent_login_status.q
 - The external console front end must show `user_code` and `notice`, and offer the sign-out action. The api only returns them.
 - The task path has not been tried with the real subscription.
 - Files over the caps are listed without content.
+- The review quality and speed of a live model are not verified (see [Models](#models)).
 
 ## Console API
 
@@ -301,6 +300,7 @@ See [api.md](api.md#subscription-accounts): `user_code`, `can_sign_out`, `notice
 | `Limits` | `opencode_runner.py` | The three windows and the reset time; `problem` and `view()` |
 | `read_limits` | `opencode_runner.py` | Reads the limits answer of the CLI |
 | `ask_limits` | `opencode_runner.py` | Asks the CLI for the limits |
+| `read_models`, `ask_models`, `MODELS_PATH`, `MODELS_TRIES`, `MODELS_PAUSE_S` | `opencode_runner.py` | Reads the CLI's model list and keeps the text models of `opencode-go`; asks until the CLI has filled it |
 | `error_code` | `opencode_runner.py` | Maps an error of the CLI to a fixed code |
 | `answered_models` | `opencode_runner.py` | Reads the models that answered from the CLI's session record |
 | `forget_sessions` | `opencode_runner.py` | Deletes the CLI's sessions |
@@ -317,7 +317,14 @@ See [api.md](api.md#subscription-accounts): `user_code`, `can_sign_out`, `notice
 | `Box.check` | `opencode_box.py` | `GET /v1/run/check` |
 | `Box.start_run` | `opencode_box.py` | `POST /v1/run` |
 | `Box.cancel_run` | `opencode_box.py` | `POST /v1/run/cancel` |
+| `Box.models` | `opencode_box.py` | `GET /v1/models` |
+| `MODELS_S`, `MODELS_RETRY_S`, `Driver.read_models` | `opencode_login.py` | The hourly list read (retry after 120 s) and its call of `sync_offered` |
 | `AGENT_OPENCODE_RUNS_ENABLED` | `config.py` | The switch of tasks, default `false` |
-| `AGENT_OPENCODE_QA_MODEL`, `AGENT_OPENCODE_QA_TIMEOUT_S` | `config.py` | The model of the PR reviews (empty = off) and the time of one review, default 300 s |
-| `for_request`, `step_problems`, `chain_models`, `problem`, `run_problem`, `read_violation`, `configured_model`, `is_opencode` | `opencode_qa.py` | Add the PR review step, skip checks, grant before the run, read gate of a review, model setting, routing id check |
-| `QUEUE`, `WORKFLOW`, `PROJECT`, `VERDICT_FORMAT` | `opencode_qa.py` | Queue `agent.office.qa`, workflow `office-qa`, project 2, answer format |
+| `Settings.opencode_runs` | `config.py` | True when both switches are on: OpenCode may take jobs |
+| `sync_offered`, `NOT_OFFERED` | `services/model_refresh.py` | Writes the subscription's list to `broker_models`; the reason of a model that left it |
+| `OPENCODE_QUEUE_TIMEOUT_S` | `services/subscription_primary.py` | The least wait of an OpenCode job for its turn, 60 s |
+| `policy_violation` | `agent/policy.py` | Who may use OpenCode: any project with an agent policy, account `owner` |
+| `is_opencode`, `list_unread` | `opencode_qa.py` | Recognizes an OpenCode model id; a step whose list is not read yet is kept, not refused |
+| `for_request` | `opencode_qa.py` | Leaves the OpenCode steps out of the dispatcher's second look |
+| `verdict_format` | `opencode_qa.py` | The answer format of a PR review |
+| `QUEUE`, `WORKFLOW`, `QUICK_WORKFLOW`, `PROJECT`, `VERDICT_FORMAT` | `opencode_qa.py` | Queue `agent.office.qa`, workflow `office-qa`, the dispatcher's workflow `server-dispatcher`, project 2, answer format |

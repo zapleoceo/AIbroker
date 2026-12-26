@@ -12,6 +12,7 @@ import asyncio
 import contextlib
 import logging
 import sys
+from collections.abc import Mapping
 from typing import Any
 
 from sqlalchemy import select, text
@@ -21,10 +22,12 @@ from aibroker.db import get_session
 from aibroker.db.model_models import BrokerModelRow, BrokerProviderRow
 from aibroker.providers import model_table
 from aibroker.providers.model_table import SEED_FACTS, CompatibleProvider, ModelRow
+from aibroker.providers.subscriptions import CHAT_CAPABILITIES
 
 log = logging.getLogger(__name__)
 REFRESH_S = 10.0
 _SEED_LOCK = 42_042          # pg advisory lock: the two web workers do not seed at the same time
+NOT_OFFERED = "the subscription does not offer it now"
 _seeded = False
 _last_error: str | None = None
 
@@ -70,6 +73,28 @@ async def _seed(db: AsyncSession) -> None:
         # Left the code and the owner never touched it: it leaves the table too.
         if row.source == "code" and row.id not in seeds and row.enabled and row.probe_status == "never":
             await db.delete(row)
+
+
+async def sync_offered(provider: str, offered: Mapping[str, int | None]) -> None:
+    """Make the table follow the list a subscription gives of itself: {model name: context tokens}. A new
+    model is on at once, without a probe. One that left the list is kept, unusable, and comes back with it.
+    The owner's switch and edits stay."""
+    async with get_session() as db:
+        await _seed(db)         # its lock; and a table with only these models would hide the others
+        gone = {r.id: r for r in await db.scalars(select(BrokerModelRow).where(
+            BrokerModelRow.provider == provider))}
+        for name, context in offered.items():
+            row = gone.pop(f"{provider}/{name}", None)
+            if row is None:
+                db.add(BrokerModelRow(
+                    id=f"{provider}/{name}", provider=provider, source="owner", pricing="subscription",
+                    capabilities=sorted(CHAT_CAPABILITIES), context_tokens=context, enabled=True,
+                    verified=True, probe_status="never", note=""))
+            elif not row.verified:
+                row.verified, row.probe_error = True, None
+        for row in gone.values():
+            row.verified, row.probe_error = False, NOT_OFFERED
+    await refresh()
 
 
 async def refresh(*, seed: bool = False) -> None:

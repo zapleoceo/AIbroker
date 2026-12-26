@@ -50,7 +50,6 @@ from sqlalchemy import select, text, update
 from aibroker.agent import opencode_qa
 from aibroker.agent.accounts import stamp_pool
 from aibroker.agent.client_tools import sniffer_catalog_tools
-from aibroker.agent.constants import OPENCODE_CAPABILITY
 from aibroker.agent.rpc import wake_worker
 from aibroker.agent.subscription_input import subscription_messages
 from aibroker.agent.subscription_job import prompt_for_messages
@@ -87,8 +86,9 @@ BATCH_DEFER_S = 15           # recheck a full subscription lane share this often
 # worker slot before it falls back to the API walk (both overridable per project entry).
 DEFAULT_MAX_CONCURRENT = 2
 DEFAULT_QUEUE_TIMEOUT_S = 20
+OPENCODE_QUEUE_TIMEOUT_S = 60    # it runs one task at a time for everybody
 _LOCK_NAMESPACE = 0x5B5C   # two-int advisory lock: (namespace, project id)
-_AGENT_CAPABILITIES = (*PROVIDERS.values(), OPENCODE_CAPABILITY)
+_AGENT_CAPABILITIES = tuple(PROVIDERS.values())
 
 # Lanes a subscription may serve first (chat:deep stays on its long-context lane).
 PRIMARY_CAPABILITIES = frozenset({"chat:fast", "chat:smart", "chat:sales", "chat:code",
@@ -244,10 +244,13 @@ async def hand_off(row: DeepJobRow, project: ProjectRow, req: dict[str, Any],
         messages, attachments = subscription_messages(list(req.get("messages") or []))
     except ValueError as exc:
         return _skip(row, notes, str(exc))
-    if video:
-        if not attachments:
-            return _skip(row, notes, "video frames required")
-    elif attachments and not all(
+    if video and not attachments:
+        return _skip(row, notes, "video frames required")
+    if attachments and not video:       # OpenCode takes only text: the other models still see the image
+        models = tuple(m for m in models if not opencode_qa.is_opencode(m))
+        if not models:
+            return _skip(row, notes, "image input, no vision")
+    if attachments and not video and not all(
             "vision" in (subscription_model(m).capabilities if subscription_model(m) else ())
             for m in models):
         return _skip(row, notes, "image input, no vision")
@@ -288,14 +291,13 @@ async def hand_off(row: DeepJobRow, project: ProjectRow, req: dict[str, Any],
             return True
         return _skip(row, notes, "; ".join(choice.skipped) or "no subscription listed")
     budget_s = (budgets or {}).get(choice.candidate.model_id)
-    if opencode_qa.is_opencode(choice.candidate.model_id):
-        answer = opencode_qa.VERDICT_FORMAT
-        return await _move(row, project, req, choice.candidate, prompt_for_messages(messages, answer), [], notes,
-                           budget_s, queue_deadline_s=queue_deadline_s, full_step=full_step, route=route,
-                           response_format=answer)
+    answer = (opencode_qa.verdict_format(project.id, req)
+              if opencode_qa.is_opencode(choice.candidate.model_id) else None)
+    if answer:
+        prompt = prompt_for_messages(messages, answer)
     return await _move(row, project, req, choice.candidate, prompt, attachments, notes, budget_s,
                        queue_deadline_s=queue_deadline_s, full_step=full_step,
-                       native_tools=native_tools, route=route)
+                       native_tools=native_tools, route=route, response_format=answer)
 
 
 def _skip(row: DeepJobRow, notes: list[str] | None, reason: str) -> bool:
@@ -380,6 +382,8 @@ async def _move(row: DeepJobRow, project: ProjectRow, req: dict[str, Any], cand:
                 response_format: dict[str, Any] | None = None) -> bool:
     wall, idle, deadline = _limits(row, budget_s)
     wait_s = queue_timeout_s(project.id, row.capability)
+    if opencode_qa.is_opencode(cand.model_id):
+        wait_s = max(wait_s, OPENCODE_QUEUE_TIMEOUT_S)
     if budget_s:
         wait_s = min(wait_s, budget_s)      # waiting for a worker slot is part of the step's time
     if queue_deadline_s is not None:

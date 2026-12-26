@@ -62,7 +62,8 @@ _AGENT_LIKE = "j.capability LIKE 'agent:%'"
 # reported, else derived from the capability; model = the pinned CLI model.
 _AGENT_PROVIDER = (
     "COALESCE(j.result_meta ->> 'provider', CASE j.capability "
-    "WHEN 'agent:codex' THEN 'codex-sub' WHEN 'agent:claude' THEN 'claude-sub' END)")
+    "WHEN 'agent:codex' THEN 'codex-sub' WHEN 'agent:claude' THEN 'claude-sub' "
+    "WHEN 'agent:opencode' THEN 'opencode-sub' END)")
 _LABEL_KEYS = ("exam_run_id", "run_id")
 # Agent run duration in ms, the one dialect switch here: the latency sort must order
 # agent rows by the duration the row shows (their latency_ms is not an attempt sum).

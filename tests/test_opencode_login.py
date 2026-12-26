@@ -568,6 +568,4 @@ def test_compose_gives_the_container_nothing_to_reach() -> None:
     assert {"mem_limit", "memswap_limit", "pids_limit", "ulimits"} <= set(box)
     assert api["volumes"] == ["agent_opencode_rpc:/run/aibroker-agent-opencode:ro"]
     assert api["environment"] == {"AGENT_OPENCODE_ENABLED": "${AGENT_OPENCODE_ENABLED:-false}",
-                                  "AGENT_OPENCODE_RUNS_ENABLED": "${AGENT_OPENCODE_RUNS_ENABLED:-false}",
-                                  "AGENT_OPENCODE_QA_MODEL": "${AGENT_OPENCODE_QA_MODEL:-}",
-                                  "AGENT_OPENCODE_QA_TIMEOUT_S": "${AGENT_OPENCODE_QA_TIMEOUT_S:-300}"}
+                                  "AGENT_OPENCODE_RUNS_ENABLED": "${AGENT_OPENCODE_RUNS_ENABLED:-false}"}

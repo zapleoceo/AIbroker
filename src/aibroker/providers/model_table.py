@@ -23,7 +23,7 @@ from aibroker.providers.registry import (
     ProviderSpec,
 )
 
-SUBSCRIPTIONS = ("claude-sub", "codex-sub")
+SUBSCRIPTIONS = ("claude-sub", "codex-sub", "opencode-sub")
 _CUSTOM_RANK = 900
 
 

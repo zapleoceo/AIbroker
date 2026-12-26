@@ -981,7 +981,7 @@ def _job_response(row: Any, files: Any = _SYNC_FILES) -> DeepJobResponse:
         reasoning_tokens=meta.get("reasoning_tokens"),
         cost_usd=meta.get("cost_usd"), latency_ms=meta.get("latency_ms"),
         billing_type=meta.get("billing_type"),
-        key_tier=(None if meta.get("provider") in ("codex-sub", "claude-sub")
+        key_tier=(None if meta.get("provider") in SUBSCRIPTION_PROVIDERS
                   or meta.get("billing_type") == "subscription" else _served_tier(meta.get("key_tier"))),
         key_label=meta.get("key_label"), request_id=meta.get("request_id"),
         tool_calls=meta.get("tool_calls"), finish_reason=meta.get("finish_reason"),
@@ -1026,7 +1026,8 @@ def _require_agent_read_access(ctx: ProjectCtx, row: Any) -> None:
         raise HTTPException(403, f"project lacks scope: {AGENT_SCOPE}")
     if not project_allowed(ctx.project.id):
         raise AgentProjectNotAllowed(ctx.project.id)
-    violation = opencode_qa.read_violation(ctx.project.id, row.capability, request)
+    violation = policy_violation(ctx.project.id, request.get("model"), request.get("account_id", ""),
+                                 row.capability)
     if violation:
         raise AgentPolicyViolation(violation)
 
@@ -1413,7 +1414,7 @@ async def jobs_submit(
         chain = await route_queues.resolve(queue)
         if chain is not None and chain.is_agent and queue != NIGHTLY_QUEUE:
             capability, body = _on_agent_chain(chain, asked, body)
-            own = opencode_qa.for_request(chain, ctx.project.id, _client_request(body, queue))
+            own = opencode_qa.for_request(chain, _client_request(body, queue))
             wait_s = math.ceil(own.longest_run_ms / 1000)
         if queue == NIGHTLY_QUEUE:
             if not ctx.has_scope(AGENT_SCOPE) or not any(
@@ -1473,6 +1474,8 @@ async def jobs_submit(
         _validate_pin(body.model, capability, [*chain_for(capability), subscription.provider])
         if subscription.provider == "codex-sub" and not get_settings().AGENT_SUBSCRIPTION_CODEX_ENABLED:
             raise HTTPException(503, "codex subscription route is not enabled")
+        if subscription.provider == "opencode-sub" and not get_settings().opencode_runs:
+            raise HTTPException(503, "OpenCode runs are not enabled")
         if not subscription_model_verified(subscription.id):
             raise HTTPException(503, "subscription model availability is not verified")
         cli_model = subscription.id.split("/", 1)[1]

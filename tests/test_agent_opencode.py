@@ -9,6 +9,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
+from sqlalchemy import select
 
 from aibroker.agent import opencode_box as ob
 from aibroker.agent import opencode_cli as oc
@@ -23,8 +24,9 @@ from aibroker.agent.runs import cancel_run, create_run, list_events
 from aibroker.auth import generate_project_key, hash_project_key
 from aibroker.config import get_settings
 from aibroker.db import get_session
+from aibroker.db.model_models import BrokerModelRow
 from aibroker.db.models import AgentLoginStatusRow, AgentRunRow, DeepJobRow, ProjectRow
-from aibroker.providers.subscriptions import PROVIDERS
+from aibroker.providers.subscriptions import subscription_model, subscription_model_verified
 from tests.test_opencode_login import _sign_in, make  # noqa: F401 - `make` is a fixture
 
 SOON = (time.time() + 3600) * 1000
@@ -322,12 +324,65 @@ async def test_the_socket_takes_a_long_prompt_only_for_a_task() -> None:
     assert seen == [("/v1/run", 900_000)]
 
 
-# ─── off by default, not in any queue ────────────────────────────────────────
+# ─── the list of models ──────────────────────────────────────────────────────
 
 
-async def test_it_has_its_own_switch_and_is_in_no_queue(signed_in, cfg, monkeypatch, tmp_path) -> None:
+def _offer(name: object, provider: str = "opencode-go", output: str = "text", **kw) -> dict:
+    return {"id": name, "providerID": provider, "capabilities": {"output": [output]}, "enabled": True,
+            "limit": {"context": 200_000}} | kw
+
+
+async def _table() -> dict[str, tuple[bool, bool]]:
+    async with get_session() as s:
+        return {r.id: (r.enabled, r.verified) for r in await s.scalars(
+            select(BrokerModelRow).where(BrokerModelRow.provider == "opencode-sub"))}
+
+
+async def test_the_table_follows_the_list_of_the_subscription(signed_in, cfg, monkeypatch, tmp_path) -> None:
+    monkeypatch.setattr(runner, "MODELS_PAUSE_S", 0.01)
+    paid = [_offer("gpt-paid", "opencode")]
+    models = [[], paid, [*paid, _offer("kimi"), _offer("glm-5.3", limit={}), _offer("draw", output="image"),
+                         _offer("off", enabled=False), _offer("../x"), _offer(None)]]
+    await signed_in(models=models)
+    driver = ol.Driver()
+    await driver.step()
+    assert await _table() == {"opencode-sub/kimi": (True, True), "opencode-sub/glm-5.3": (True, True)}
+    spec = subscription_model("opencode-sub/kimi")
+    assert spec is not None and "chat:smart" in spec.capabilities and "vision" not in spec.capabilities
+    assert subscription_model_verified("opencode-sub/kimi") and subscription_model("claude-sub/claude-sonnet-5-5")
+    async with get_session() as s:
+        (await s.get(BrokerModelRow, "opencode-sub/kimi")).enabled = False      # the owner's switch
+    plan = tmp_path / "home" / "plan.json"
+    for offered, expected in (
+            ([_offer("kimi")], {"kimi": (False, True), "glm-5.3": (True, False)}),      # glm-5.3 has left
+            ([_offer("kimi"), _offer("glm-5.3")], {"kimi": (False, True), "glm-5.3": (True, True)})):
+        plan.write_text(json.dumps(json.loads(plan.read_text()) | {"models": [offered]}))
+        await driver.step()                 # not before its time
+        driver.models_at = 0.0
+        await driver.step()
+        assert await _table() == {f"opencode-sub/{name}": state for name, state in expected.items()}
+        assert not subscription_model_verified("opencode-sub/kimi")
+
+
+async def test_an_unread_list_changes_nothing(signed_in, cfg, monkeypatch, tmp_path) -> None:
+    monkeypatch.setattr(runner, "MODELS_PAUSE_S", 0.001)
+    await signed_in(models=[[_offer("kimi")]])
+    driver = ol.Driver()
+    await driver.step()
+    plan = tmp_path / "home" / "plan.json"
+    for broken in ([], [{"id": "kimi"}], [_offer("gpt-paid", "opencode")]):
+        plan.write_text(json.dumps(json.loads(plan.read_text()) | {"models": [broken]}))
+        driver.models_at = 0.0
+        await driver.step()
+        assert driver.models_at and await _table() == {"opencode-sub/kimi": (True, True)}
+
+
+# ─── off by default, run by the api itself ────────────────────────────────────────
+
+
+async def test_it_has_its_own_switch_and_no_worker(signed_in, cfg, monkeypatch, tmp_path) -> None:
     assert type(get_settings()).model_fields["AGENT_OPENCODE_RUNS_ENABLED"].default is False
-    assert OPENCODE_CAPABILITY not in {*AGENT_CAPABILITIES, *PROVIDERS.values(), *CAPABILITY_PROVIDER}
+    assert OPENCODE_CAPABILITY not in {*AGENT_CAPABILITIES, *CAPABILITY_PROVIDER}
     assert ol.OPENCODE not in ACCOUNT_CHOICES
     await signed_in()
     monkeypatch.setattr(get_settings(), "AGENT_OPENCODE_RUNS_ENABLED", False)

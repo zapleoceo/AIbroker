@@ -18,7 +18,6 @@ from typing import Any, NamedTuple
 from sqlalchemy import func, select, type_coerce
 from sqlalchemy.dialects.postgresql import JSONB as PG_JSONB
 
-from aibroker.agent.constants import OPENCODE_CAPABILITY
 from aibroker.db import get_session
 from aibroker.db.models import DeepJobRow
 from aibroker.services.deep_jobs import _generic_job_visible
@@ -46,18 +45,12 @@ _LIST_COLS = (
 # What the read gate of an agent row looks at: a few scalars, never the whole `request` document.
 _GATE_COLS = (
     DeepJobRow.id, DeepJobRow.capability, DeepJobRow.request["model"], DeepJobRow.request["account_id"],
-    DeepJobRow.request["client_job"]["workflow"].as_string(),
-    DeepJobRow.request["client_job"]["route"]["queue"].as_string(),
 )
 
 
-def _gate_request(capability: str, model: Any, account: Any, workflow: Any, queue: Any) -> dict[str, Any]:
-    """The part of `request` the read gate needs. A PR review on OpenCode is opened by the route that
-    started it (agent/opencode_qa.read_violation), every other run by its model and account."""
-    request = {k: v for k, v in (("model", model), ("account_id", account)) if v is not None}
-    if capability == OPENCODE_CAPABILITY:
-        request["client_job"] = {"workflow": workflow, "route": {"queue": queue}}
-    return request
+def _gate_request(model: Any, account: Any) -> dict[str, Any]:
+    """The part of `request` the read gate needs."""
+    return {k: v for k, v in (("model", model), ("account_id", account)) if v is not None}
 
 
 class BadCursor(ValueError):
@@ -151,8 +144,8 @@ async def _quiet(s: Any, base: list[Any], hw: int, agent_open: bool,
             select(*_GATE_COLS)
             .where(*live, DeepJobRow.id > last, DeepJobRow.capability.like(_AGENT_PREFIX + "%"))
             .order_by(DeepJobRow.id).limit(_AGENT_SCAN_CHUNK))).all()
-        for _id, cap, *gate in rows:
-            if agent_readable(cap, _gate_request(cap, *gate)):
+        for _id, cap, model, account in rows:
+            if agent_readable(cap, _gate_request(model, account)):
                 return False
         if len(rows) < _AGENT_SCAN_CHUNK:
             return True
@@ -189,7 +182,7 @@ async def list_jobs(
         agent_ids = [r.id for r in page if r.capability.startswith(_AGENT_PREFIX)]
         requests: dict[int, dict[str, Any]] = {}
         if agent_ids:
-            requests = {i: _gate_request(cap, *gate) for i, cap, *gate in (await s.execute(
+            requests = {i: _gate_request(model, account) for i, _cap, model, account in (await s.execute(
                 select(*_GATE_COLS).where(DeepJobRow.id.in_(agent_ids)))).all()}
 
     items = [_item(r) for r in page

@@ -206,9 +206,10 @@ def parse_steps(raw: Any) -> tuple[QueueStep, ...]:
 
 
 def _subscription_step_problems(i: int, s: QueueStep, v: QueueVersion) -> list[str]:
-    """Rules of a flat-rate subscription step (codex-sub / claude-sub). It does not run in the API
+    """Rules of a flat-rate subscription step (codex-sub, claude-sub, opencode-sub). It does not run in the API
     walk: the job queue hands the job to the subscription run at its configured position (services/subscription_primary.py)
     and the API steps after it answer only when the subscription did not."""
+    from aibroker.agent.opencode_qa import list_unread
     from aibroker.providers.subscription_families import subscription_family
     from aibroker.providers.subscriptions import subscription_model
     from aibroker.services.subscription_primary import PRIMARY_CAPABILITIES
@@ -219,14 +220,12 @@ def _subscription_step_problems(i: int, s: QueueStep, v: QueueVersion) -> list[s
                    f"under {SUBSCRIPTION_MIN_DEADLINE_MS} ms")
     if v.capability not in PRIMARY_CAPABILITIES and v.name != VIDEO_QUEUE:
         out.append(f"step {i}: capability {v.capability} has no subscription route")
-    if s.provider == "opencode-sub":
-        from aibroker.agent.opencode_qa import step_problems
-
-        return out + step_problems(i, s, v)
     if s.follow_latest:
         if not (s.model and s.model.startswith(f"{s.provider}/") and subscription_family(s.model)):
             out.append(f"step {i}: follow_latest needs a fallback pin of a recognized {s.provider} family")
     elif (spec := subscription_model(s.model, queue=v.name)) is None or spec.provider != s.provider:
+        if s.provider == "opencode-sub" and list_unread(s.model):
+            return out
         if off := disabled_reason(s.model):
             out.append(f"step {i}: model {s.model} is switched off: {off}")
             return out

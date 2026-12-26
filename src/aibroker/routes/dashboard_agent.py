@@ -19,12 +19,13 @@ from typing import Any
 from sqlalchemy import text
 
 from aibroker.db import get_session
+from aibroker.providers.subscriptions import PROVIDERS
 from aibroker.routes import dashboard_queries as q
 from aibroker.routes import dashboard_requests as rq
 
 AGENT_RECENT_LIMIT = 50
 # Shown when the run did not report its own provider (result_meta.provider).
-_PROVIDER_BY_CAP = {"agent:codex": "codex-sub", "agent:claude": "claude-sub"}
+_PROVIDER_BY_CAP = {capability: provider for provider, capability in PROVIDERS.items()}
 _NO_MODEL = "(none)"
 # Cache-hit denominator. The Claude CLI reports input_tokens EXCLUDING cache reads
 # (agent/parsers.py: usage.input_tokens vs cache_read_input_tokens), so its
