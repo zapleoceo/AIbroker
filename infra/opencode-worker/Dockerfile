@@ -1,4 +1,4 @@
-# Image of the agent-opencode container (docs/opencode-login.md): the official OpenCode CLI, Python and two
+# Image of the agent-opencode container (docs/opencode-login.md): the official OpenCode CLI, Python and three
 # files of ours. No Broker package, configuration or secret. To update the CLI change the version and the
 # checksum together (SHA256SUMS of the release).
 FROM python:3.12-slim AS cli
@@ -12,7 +12,7 @@ RUN python -c "import sys, urllib.request as u; u.urlretrieve(sys.argv[1], '/cli
 FROM python:3.12-slim
 COPY --from=cli /cli/opencode /usr/local/bin/opencode
 # Where `python -I` finds them, under the same names as in the Broker.
-COPY src/aibroker/agent/opencode_box.py src/aibroker/agent/opencode_runner.py /usr/local/lib/python3.12/site-packages/aibroker/agent/
+COPY src/aibroker/agent/opencode_box.py src/aibroker/agent/opencode_runner.py src/aibroker/agent/opencode_tools.py /usr/local/lib/python3.12/site-packages/aibroker/agent/
 # Group 10001 is the api's: it may call the socket. The login volume belongs to 10003 alone.
 RUN mkdir -m 0755 /etc/opencode \
     && python -I -m aibroker.agent.opencode_box --print-policy > /etc/opencode/opencode.json \

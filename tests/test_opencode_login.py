@@ -23,7 +23,7 @@ from aibroker.agent import opencode_box as ob
 from aibroker.agent import opencode_login as ol
 from aibroker.agent.account_choices import ACCOUNT_CHOICES, CAPABILITY_PROVIDER, login_choices
 from aibroker.agent.login_status import account_logins
-from aibroker.config import get_settings
+from aibroker.config import Settings, get_settings
 from aibroker.db import get_session
 from aibroker.db.models import AgentLoginSessionRow, AgentLoginStatusRow
 from aibroker.main import app
@@ -48,7 +48,7 @@ def make(monkeypatch, tmp_path):
     monkeypatch.setattr(get_settings(), "AGENT_OPENCODE_ENABLED", True)
     if os.name == "nt":             # Python itself does not start on Windows without it
         real = ob.Box._env
-        monkeypatch.setattr(ob.Box, "_env", lambda self, data: real(self, data) | {
+        monkeypatch.setattr(ob.Box, "_env", lambda self, data, space: real(self, data, space) | {
             "SYSTEMROOT": os.environ["SYSTEMROOT"], "PYTHONIOENCODING": "utf-8"})
 
     def build(mode: str = "ok") -> ob.Box:
@@ -337,7 +337,8 @@ def test_the_policy_file_must_be_alone_and_only_root_may_change_it(make, monkeyp
 def test_the_policy_allows_only_the_go_subscription() -> None:
     allowed = {(p["action"], p["resource"]) for p in ob.POLICY["policies"] if p["effect"] == "allow"}
     assert allowed == {("provider.use", "opencode-go"), ("integration.connect", "opencode"),
-                       ("integration.use", "opencode"), ("integration.use", "opencode#*")}
+                       ("integration.use", "opencode"), ("integration.use", "opencode#*"),
+                       ("mcp.use", "broker")}      # the client's tools, from the box itself
     first = {}
     for p in ob.POLICY["policies"]:
         first.setdefault(p["action"], (p["resource"], p["effect"]))
@@ -544,11 +545,12 @@ def test_the_image_pins_the_cli_and_holds_nothing_of_the_broker(tmp_path) -> Non
     assert re.search(r"OPENCODE_VERSION=\d+\.\d+\.\d+\n", text)
     assert re.search(r"OPENCODE_SHA256=[0-9a-f]{64}\n", text) and "sha256sum -c" in text
     assert re.findall(r"^COPY (?!--from=cli)(.+) \S+$", text, re.M) == [
-        "src/aibroker/agent/opencode_box.py src/aibroker/agent/opencode_runner.py"]
-    # as in the image: the two files alone, without the Broker's package or its libraries
+        "src/aibroker/agent/opencode_box.py src/aibroker/agent/opencode_runner.py "
+        "src/aibroker/agent/opencode_tools.py"]
+    # as in the image: the three files alone, without the Broker's package or its libraries
     package = tmp_path / "aibroker" / "agent"
     package.mkdir(parents=True)
-    for name in ("opencode_box.py", "opencode_runner.py"):
+    for name in ("opencode_box.py", "opencode_runner.py", "opencode_tools.py"):
         shutil.copy(ROOT / "src/aibroker/agent" / name, package)
     code = (f"import runpy, sys; sys.path.insert(0, {str(tmp_path)!r}); sys.argv[1:] = ['--print-policy']; "
             "runpy.run_module('aibroker.agent.opencode_box', run_name='__main__')")
@@ -568,4 +570,6 @@ def test_compose_gives_the_container_nothing_to_reach() -> None:
     assert {"mem_limit", "memswap_limit", "pids_limit", "ulimits"} <= set(box)
     assert api["volumes"] == ["agent_opencode_rpc:/run/aibroker-agent-opencode:ro"]
     assert api["environment"] == {"AGENT_OPENCODE_ENABLED": "${AGENT_OPENCODE_ENABLED:-false}",
-                                  "AGENT_OPENCODE_RUNS_ENABLED": "${AGENT_OPENCODE_RUNS_ENABLED:-false}"}
+                                  "AGENT_OPENCODE_RUNS_ENABLED": "${AGENT_OPENCODE_RUNS_ENABLED:-false}",
+                                  "AGENT_CONCURRENCY_OPENCODE": "${AGENT_CONCURRENCY_OPENCODE:-3}"}
+    assert Settings.model_fields["AGENT_CONCURRENCY_OPENCODE"].default == ob.RUNS_MAX == 3

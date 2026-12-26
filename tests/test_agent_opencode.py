@@ -16,9 +16,11 @@ from aibroker.agent import opencode_cli as oc
 from aibroker.agent import opencode_login as ol
 from aibroker.agent import opencode_runner as runner
 from aibroker.agent.account_choices import ACCOUNT_CHOICES, CAPABILITY_PROVIDER
+from aibroker.agent.client_tools import submit_result
 from aibroker.agent.constants import AGENT_CAPABILITIES, AGENT_SCOPE, OPENCODE_CAPABILITY
 from aibroker.agent.executor import ExecConfig, execute_run
 from aibroker.agent.lock import session_lock
+from aibroker.agent.opencode_tools import ToolServer, clean_tools
 from aibroker.agent.registry import clear_adapters, register_adapter
 from aibroker.agent.runs import cancel_run, create_run, list_events
 from aibroker.auth import generate_project_key, hash_project_key
@@ -75,6 +77,10 @@ def signed_in(make, tmp_path, cfg):  # noqa: F811
         (tmp_path / "home" / "plan.json").write_text(json.dumps({"limits": limits(), "lines": GOOD} | plan))
         return make("ok")
     return build
+
+
+def _last(box: ob.Box) -> runner.Run:
+    return next(reversed(box.runs.values()))
 
 
 async def _submit(**kw) -> int:
@@ -165,7 +171,7 @@ async def test_a_used_up_limit_waits_for_its_reset_and_then_runs(signed_in, cfg,
                 await s.delete(event)
     plan = tmp_path / "home" / "plan.json"
     plan.write_text(json.dumps({"limits": limits(), "lines": GOOD}))
-    assert box.run is None
+    assert not box.runs
     await oc.run_next(cfg)
     assert (await _row(run_id))[0].outcome == "completed"
 
@@ -200,7 +206,7 @@ async def test_another_provider_is_kept_when_the_rest_of_the_record_fails(rest) 
 
     models: set[tuple[str, str]] = set()
     with pytest.raises(runner.Refused):
-        await runner.answered_models(Server(), models)
+        await runner.answered_models(Server(), models, lambda item: True)
     assert models == {("opencode", "kimi")}
 
 
@@ -240,13 +246,13 @@ async def test_a_cancel_ends_the_cli_and_leaves_nothing(signed_in, cfg, tmp_path
     assert (await box.status())["logged_in"] is True            # a run does not hide the account
     with pytest.raises(ob.Refused, match="task_running"):
         await box.start(7)
-    async with session_lock(*oc.LANE) as second:                # one run for all web workers
+    async with session_lock(*oc._lane(0)) as second:                # one run in a lane
         assert second is None
     run, _ = await _row(run_id)
     await cancel_run(run_id, run.project_id)
     await asyncio.wait_for(lane, 30)
     assert (await _row(run_id))[0].outcome == "cancelled"
-    assert box.run.over and not box.lock.locked() and "deleted ses_1" in _calls(tmp_path)
+    assert _last(box).over and not box.lock.locked() and "deleted ses_1" in _calls(tmp_path)
     assert not any(box.scratch.iterdir())
 
 
@@ -254,7 +260,7 @@ async def test_the_wall_time_ends_it(signed_in, cfg) -> None:
     box = await signed_in(lines=[text("a")], hang=True)
     run_id = await _submit(wall_timeout_s=2)
     await oc.run_next(cfg)
-    assert (await _row(run_id))[0].outcome == "timed_out" and box.run.over
+    assert (await _row(run_id))[0].outcome == "timed_out" and _last(box).over
 
 
 async def test_a_restarted_container_fails_the_run_once(signed_in, cfg, make, tmp_path) -> None:  # noqa: F811
@@ -267,7 +273,7 @@ async def test_a_restarted_container_fails_the_run_once(signed_in, cfg, make, tm
     failed = (await _events(run_id))["run.failed"]
     assert len(failed) == 1 and failed[0]["error_class"] == "worker_lost"
     assert _calls(tmp_path).count("run ") == 1
-    await box.cancel_run(box.run.id)
+    await box.cancel_run(_last(box).id)
 
 
 @pytest.mark.parametrize(("limit", "value", "plan", "error"), [
@@ -282,22 +288,20 @@ async def test_the_container_stops_a_run_by_itself(
     monkeypatch.setattr(ob, limit, value)
     monkeypatch.setattr(ob, "WATCH_S", 0.1)
     await box.start_run(5, "opencode-go/kimi", "x")
-    await asyncio.wait_for(box.run_task, 40)
-    assert box.run.events[-1]["error"] == error
+    await asyncio.wait_for(_last(box).task, 40)
+    assert _last(box).events[-1]["error"] == error
     assert not any(box.scratch.iterdir())
 
 
 async def test_a_repeated_request_never_runs_twice_and_events_are_numbered(signed_in, tmp_path) -> None:
     box = await signed_in()
     await box.start_run(5, "opencode-go/kimi", "x")
-    with pytest.raises(ob.Refused, match="busy"):
-        await box.start_run(6, "opencode-go/kimi", "x")
-    await box.run_task
+    await _last(box).task
     await box.start_run(5, "opencode-go/kimi", "x")
     assert _calls(tmp_path).count("run ") == 1
-    first = box.run.poll(0)
-    assert box.run.poll(0) == first and first["events"][-1]["type"] == "end"
-    assert box.run.poll(first["next"]) == {"events": [], "next": first["next"]}
+    first = _last(box).poll(0)
+    assert _last(box).poll(0) == first and first["events"][-1]["type"] == "end"
+    assert _last(box).poll(first["next"]) == {"events": [], "next": first["next"]}
     with pytest.raises(ob.Refused, match="unknown_run"):
         await box.cancel_run(9)
 
@@ -403,9 +407,192 @@ async def test_the_api_takes_a_plain_prompt_only_when_it_is_on(monkeypatch) -> N
     assert (await _submit(key, **body)).status_code == 202
 
 
-def test_a_task_gets_no_shell_web_or_foreign_path() -> None:
+def test_a_task_gets_no_shell_web_or_foreign_path() -> None:   # `broker_*`: what the client declared
     rules = {}
     for rule in ob.POLICY["permissions"]:       # the last matching rule wins
         rules[rule["action"]] = rule["effect"]
     assert next(iter(rules)) == "*" and rules["*"] == rules["external_directory"] == "deny"
-    assert {a for a, effect in rules.items() if effect == "allow"} == {"read", "edit", "glob", "grep"}
+    assert {a for a, effect in rules.items() if effect == "allow"} == {"read", "edit", "glob", "grep", "broker_*"}
+
+
+# ─── several at once ─────────────────────────────────────────────────────────
+
+
+async def test_tasks_go_side_by_side_and_do_not_touch_each_other(signed_in, tmp_path) -> None:
+    box = await signed_in(lines=[text("a")], hang=True, files={"out/a.txt": "hello"})
+    for number in range(ob.RUNS_MAX):
+        await box.start_run(number, "opencode-go/kimi", "x")
+    with pytest.raises(ob.Refused, match="busy"):
+        await box.start_run(9, "opencode-go/kimi", "x")
+    for _ in range(600):
+        if all(any(e["type"] == "text" for e in run.events) for run in box.runs.values()):
+            break
+        await asyncio.sleep(0.05)
+    folders = {run.folder for run in box.runs.values()}
+    assert len(folders) == ob.RUNS_MAX and all((folder / "out" / "a.txt").exists() for folder in folders)
+    assert (await box.check())["problem"] is None and (await box.status())["logged_in"] is True
+    with pytest.raises(ob.Refused, match="busy"):
+        await box.logout()
+    await box.cancel_run(0)                     # the others go on, and so does the shared lock of the sign-in
+    assert not box.runs[1].over and box.runs[1].folder.exists() and (box.scratch / "state").exists()
+    await asyncio.gather(box.cancel_run(1), box.cancel_run(2))
+    assert not any(box.scratch.iterdir()) and box.account is None
+    assert _calls(tmp_path).count("run ") == ob.RUNS_MAX
+
+
+async def test_only_the_oldest_finished_tasks_are_forgotten(signed_in, monkeypatch) -> None:
+    box = await signed_in()
+    monkeypatch.setattr(ob, "RUNS_KEPT", 1)
+    for number in (1, 2, 3):
+        await box.start_run(number, "opencode-go/kimi", "x")
+        await _last(box).task
+    assert list(box.runs) == [2, 3]
+
+
+async def test_a_task_reads_and_deletes_only_its_own_sessions() -> None:
+    deleted = []
+
+    class Server:
+        async def ask(self, method: str, path: str) -> dict:
+            if method == "DELETE":
+                deleted.append(path.rsplit("/", 1)[1])
+            return {"data": [{"id": "s1"}, {"id": "s2", "title": "run 2"}, {"id": "s3", "title": "run 30"}]}
+
+    run = runner.Run(2, "opencode-go/kimi", "x", session="s1")
+    await runner.forget_sessions(Server(), run.owns)
+    assert deleted == ["s1", "s2"]
+
+
+async def test_the_lanes_run_at_the_same_time(signed_in, cfg, tmp_path) -> None:
+    box = await signed_in(lines=[text("a")], hang=True)
+    ids = [await _submit(), await _submit()]
+    lanes = [asyncio.create_task(oc.run_next(cfg, lane)) for lane in (0, 1)]
+    for run_id in ids:
+        await _until_text(run_id)
+    assert len(box._running()) == 2
+    for run_id in ids:
+        await cancel_run(run_id, (await _row(run_id))[0].project_id)
+    await asyncio.wait_for(asyncio.gather(*lanes), 40)
+    assert [(await _row(run_id))[0].outcome for run_id in ids] == ["cancelled"] * 2
+
+
+# ─── the client's tools ──────────────────────────────────────────────────────
+
+
+def _tool(name: str, **properties) -> dict:
+    return {"type": "function", "function": {"name": name, "description": name, "parameters": {
+        "type": "object", "properties": properties, "required": list(properties), "additionalProperties": False}}}
+
+
+CATALOG = [_tool("catalog_search"), _tool("lookup", id={"type": "integer"})]
+
+
+async def _with_tools(monkeypatch, choice: object = "required", terminal: tuple = ()) -> int:
+    monkeypatch.setattr("aibroker.agent.executor.subscription_tools_accepted", lambda model, project: True)
+    monkeypatch.setattr(oc, "TOOL_S", 0.05)
+    run_id = await _submit()
+    async with get_session() as s:
+        job = await s.get(DeepJobRow, run_id)
+        job.request = {**job.request, "client_job": {"tools": CATALOG, "tool_choice": choice, "provider": "opencode-sub",
+                                                     "model": "opencode-sub/kimi", "terminal_tools": list(terminal)}}
+    return run_id
+
+
+async def _give(run_id: int, content: str, **kw) -> str:
+    """The client's answer to the call that waits now -> the tool's name."""
+    for _ in range(600):
+        run, job = await _row(run_id)
+        call = (job.result_meta or {}).get("client_tool")
+        if call and call["state"] == "waiting":
+            await submit_result(run_id, run.project_id, call["call_id"], kw.pop("ok", True), content, **kw)
+            return call["name"]
+        await asyncio.sleep(0.05)
+    raise AssertionError("no tool call")
+
+
+async def test_the_model_uses_the_tools_of_the_client(signed_in, cfg, monkeypatch, tmp_path) -> None:
+    box = await signed_in(lines=[text("looking"), step()], calls=[["catalog_search", {}], ["lookup", {"id": 7}]])
+    run_id = await _with_tools(monkeypatch)
+    lane = asyncio.create_task(oc.run_next(cfg))
+    assert {await _give(run_id, "flat 1"), await _give(run_id, "none", ok=False)} == {"catalog_search", "lookup"}
+    await asyncio.wait_for(lane, 30)
+    run, job = await _row(run_id)
+    assert run.outcome == "completed" and "looking" not in job.result_text
+    assert sorted(line.split(": ")[1] for line in job.result_text.splitlines()) == ["flat 1 False", "none True"]
+    calls = _calls(tmp_path)
+    assert "Call at least one of the broker tools" in calls and "tools catalog_search,lookup" in calls
+    events = await _events(run_id)
+    assert len(events["tool.call"]) == 2 and "SECRET" not in json.dumps(events)
+    assert not any(box.scratch.iterdir())
+
+
+async def test_wrong_arguments_go_back_to_the_model(signed_in, cfg, monkeypatch) -> None:
+    await signed_in(lines=[step()], calls=[["lookup", {"id": "x"}]])
+    run_id = await _with_tools(monkeypatch, "auto")
+    await asyncio.wait_for(oc.run_next(cfg), 30)
+    run, job = await _row(run_id)
+    assert run.outcome == "completed" and "Tool arguments rejected" in job.result_text
+    assert (await _events(run_id))["tool.result"][0]["ok"] is False
+
+
+@pytest.mark.parametrize(("calls", "message"), [
+    ([], "required client tool was not called"), ([["other", {}]], "outside the declared schema")])
+async def test_a_broken_exchange_fails_the_run(signed_in, cfg, monkeypatch, calls, message) -> None:
+    await signed_in(lines=[text("a"), step()], calls=calls)
+    run_id = await _with_tools(monkeypatch)
+    await asyncio.wait_for(oc.run_next(cfg), 30)
+    failed = (await _events(run_id))["run.failed"][0]
+    assert failed["error_class"] == "client_tool_protocol" and message in failed["message"]
+
+
+async def test_a_terminal_result_ends_the_turn(signed_in, cfg, monkeypatch) -> None:
+    await signed_in(lines=[text("a"), step()], calls=[["catalog_search", {}]])
+    run_id = await _with_tools(monkeypatch, terminal=("catalog_search",))
+    lane = asyncio.create_task(oc.run_next(cfg))
+    await _give(run_id, "done", terminal=True)
+    await asyncio.wait_for(lane, 30)
+    run, job = await _row(run_id)
+    assert (run.outcome, job.result_text or "") == ("completed", "")
+
+
+async def test_a_cancel_while_the_client_thinks(signed_in, cfg, monkeypatch) -> None:
+    box = await signed_in(lines=[step()], calls=[["catalog_search", {}]])
+    run_id = await _with_tools(monkeypatch)
+    lane = asyncio.create_task(oc.run_next(cfg))
+    for _ in range(600):
+        if "tool.call" in await _events(run_id):
+            break
+        await asyncio.sleep(0.05)
+    await cancel_run(run_id, (await _row(run_id))[0].project_id)
+    await asyncio.wait_for(lane, 40)
+    assert (await _row(run_id))[0].outcome == "cancelled" and not any(box.scratch.iterdir())
+
+
+async def test_the_tool_server_answers_only_its_own_run() -> None:
+    tools = [{"name": "a", "description": "a", "inputSchema": {}}]
+    async with ToolServer(tools, lambda *_: None) as server:
+        url = server.config()["mcp"]["servers"]["broker"]["url"]
+        port = int(url.split(":")[2].split("/")[0])
+
+        async def ask(head: str, body: str = "") -> int:
+            reader, writer = await asyncio.open_connection("127.0.0.1", port)
+            writer.write(f"{head}\r\nContent-Length: {len(body)}\r\n\r\n{body}".encode())
+            code = int((await reader.readline()).split()[1])
+            writer.close()
+            return code
+
+        key = f"Authorization: Bearer {server._token}"
+        assert await ask("POST /mcp HTTP/1.1", "{}") == 401
+        assert await ask(f"GET /mcp HTTP/1.1\r\n{key}") == 405
+        assert await ask(f"POST /mcp HTTP/1.1\r\n{key}", "[]") == 400
+        assert await ask(f"POST /mcp HTTP/1.1\r\n{key}", '{"id": 1, "method": "ping"}') == 200
+        assert (await server.reply({"id": 1, "method": "x"}))["error"]["code"] == -32601
+        assert server.answer(1, "x", False) is False
+
+
+@pytest.mark.parametrize("tools", [
+    {}, [1], [{"name": "a b", "description": "", "inputSchema": {}}], [{"name": "a", "inputSchema": {}}],
+    [{"name": "a", "description": "", "inputSchema": {}}] * 2])
+def test_only_well_formed_tools_reach_the_cli(tools) -> None:
+    with pytest.raises(ValueError):
+        clean_tools(tools)

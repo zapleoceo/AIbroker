@@ -5,6 +5,7 @@ services:
     environment:
       AGENT_OPENCODE_ENABLED: ${AGENT_OPENCODE_ENABLED:-false}
       AGENT_OPENCODE_RUNS_ENABLED: ${AGENT_OPENCODE_RUNS_ENABLED:-false}
+      AGENT_CONCURRENCY_OPENCODE: ${AGENT_CONCURRENCY_OPENCODE:-3}   # at most RUNS_MAX of opencode_box.py
     volumes:
       - agent_opencode_rpc:/run/aibroker-agent-opencode:ro
 
@@ -22,16 +23,16 @@ services:
       - agent_opencode_auth:/var/lib/opencode
       - agent_opencode_rpc:/run/aibroker-agent-opencode
     tmpfs:                       # counted in mem_limit
-      - /scratch:size=128m,uid=10003,gid=10001,mode=0700
+      - /scratch:size=384m,uid=10003,gid=10001,mode=0700
     ulimits: {fsize: 67108864, core: 0}      # opencode_box.py also stops at 256 MB of login home
     read_only: true
     init: true
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]
-    cpus: 1
-    mem_limit: 512m              # in CI: 14 MiB idle, 317 MiB at the peak with the CLI
-    memswap_limit: 512m
-    pids_limit: 128
+    cpus: 2
+    mem_limit: 1280m             # three tasks and a question about the login; one task peaks at 317 MiB in CI
+    memswap_limit: 1280m
+    pids_limit: 384
     stop_grace_period: 5s
     restart: unless-stopped
     logging: {driver: json-file, options: {max-size: 1m, max-file: 2}}

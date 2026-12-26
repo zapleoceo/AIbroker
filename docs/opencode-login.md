@@ -2,7 +2,7 @@
 
 ## What it is
 
-The owner signs the Broker in to the official OpenCode CLI with an OpenCode Go subscription. The Broker can show the sign-in status, sign out again, and run one task at a time through the CLI.
+The owner signs the Broker in to the official OpenCode CLI with an OpenCode Go subscription. The Broker can show the sign-in status, sign out again, and run up to three tasks at a time through the CLI, with the tools of the client (see [Tools of the client](#tools-of-the-client)).
 
 A task starts only when `AGENT_OPENCODE_RUNS_ENABLED` is on and a project with the `llm:agent` scope asks for it (see [Running a task](#running-a-task)). The Broker's jobs and chains can use the subscription's models too (see [Models](#models)).
 
@@ -16,12 +16,13 @@ Provider id: `opencode-sub`, account id `owner`. The models of a task are `openc
 
 | Part | Where | Role |
 |---|---|---|
-| Box | `src/aibroker/agent/opencode_box.py`, container `agent-opencode` | Runs the CLI, owns its login home, runs one task at a time, answers the api on a Unix socket |
+| Box | `src/aibroker/agent/opencode_box.py`, container `agent-opencode` | Runs the CLI, owns its login home, runs up to `RUNS_MAX` (3) tasks at a time, answers the api on a Unix socket |
 | Runner | `src/aibroker/agent/opencode_runner.py` | Runs in the box beside the CLI: reads its answers, checks the limits, builds the task events |
+| Tools | `src/aibroker/agent/opencode_tools.py` | `ToolServer`: the MCP server of a task that offers the client's tools to the CLI, on the loopback of the box |
 | Driver | `src/aibroker/agent/opencode_login.py` | `opencode_login_loop()` in every web worker; moves sessions between the database and the box, and reads the list of models into the model table |
-| Lane | `src/aibroker/agent/opencode_cli.py` | `OpenCodeCLI`, the adapter of `agent:opencode`, and `opencode_run_loop()`, which claims the runs |
+| Lanes | `src/aibroker/agent/opencode_cli.py` | `OpenCodeCLI`, the adapter of `agent:opencode`, and `opencode_run_loop()`, which runs `AGENT_CONCURRENCY_OPENCODE` lanes that claim the runs |
 | Models | `src/aibroker/agent/opencode_qa.py` | The OpenCode rules of the queues: list checks, the image rule, the answer format of a PR review (`workflow` `office-qa`) |
-| Image | `infra/opencode-worker/Dockerfile` | Official CLI, Python, `opencode_box.py` and `opencode_runner.py`, nothing else |
+| Image | `infra/opencode-worker/Dockerfile` | Official CLI, Python, `opencode_box.py`, `opencode_runner.py` and `opencode_tools.py`, nothing else |
 | Compose | `docker-compose.opencode.yml` | Container, network, volumes and limits |
 
 The api sits between the database and the box because the box has no database, no secret and no Docker socket. The driver reads the session row, sends the step over the socket and writes the result back. Each step reads both sides again, and each change is a compare-and-swap. Two web workers, or a restart in the middle, do no harm.
@@ -46,7 +47,7 @@ Other ends:
 
 ## Requests of the box
 
-Socket `/run/aibroker-agent-opencode/box.sock`, HTTP/1.1, JSON. Bodies are at most 256 bytes, except `POST /v1/run`, which takes up to 2 MB (`TASK_LIMIT`). A body must arrive within 2 s.
+Socket `/run/aibroker-agent-opencode/box.sock`, HTTP/1.1, JSON. Bodies are at most 256 bytes, except `POST /v1/run` and `POST /v1/run/answer`, which take up to 2 MB (`TASK_LIMIT`). A body must arrive within 2 s.
 
 | Request | Answer |
 |---|---|
@@ -54,15 +55,16 @@ Socket `/run/aibroker-agent-opencode/box.sock`, HTTP/1.1, JSON. Bodies are at mo
 | `POST /v1/login` `{"id": n}` | Starts sign-in `n`. A different running sign-in is cancelled first. A repeat returns the current one. Refused with `task_running` while a task runs |
 | `POST /v1/login/install` `{"id": n}` | Makes a ready sign-in the live login. A repeat changes nothing |
 | `POST /v1/login/cancel` `{"id": n}` | Cancels `n`. `{"state": null}` if `n` is not the current sign-in |
-| `GET /v1/status` | `logged_in`, `label`, `reason` (`signed_out`, `api_key`, `needs_auth`). During a task it answers with the account found when the task started |
-| `POST /v1/logout` | Revokes the token at OpenCode if the CLI can, then deletes the live home. Refused while a task or a sign-in runs |
-| `GET /v1/run/check` | Checks that a task may start: sign-in and no used-up limit. Starts the CLI for it, no model is called. Answers `problem` (`null` or `limit`), `reset_at` and `windows` |
+| `GET /v1/status` | `logged_in`, `label`, `reason` (`signed_out`, `api_key`, `needs_auth`). While tasks run it answers with the account found when they started |
+| `POST /v1/logout` | Revokes the token at OpenCode if the CLI can, then deletes the live home. Refused with `busy` while a task or a sign-in runs |
+| `GET /v1/run/check` | Checks that a task may start: sign-in and no used-up limit. Starts the CLI for it, no model is called. Answers `problem` (`null` or `limit`), `reset_at` and `windows`. While tasks run, it answers the last limits a task read, and starts no CLI |
 | `GET /v1/models` | `{"models": [{"id", "context_tokens"}]}`: the models of the subscription (see [Models](#models)). Asks the CLI's list; no model is called |
-| `POST /v1/run` `{"id": n, "model": "opencode-go/<name>", "prompt": "..."}` | Starts task `n`. A repeat of the current `n` changes nothing. Refused while another task or a sign-in runs |
-| `POST /v1/run/poll` `{"id": n, "after": k}` | The events after number `k`: `{"events": [...], "next": m}`. Events before `k` are forgotten. At most 1 MB of events per answer |
+| `POST /v1/run` `{"id": n, "model": "opencode-go/<name>", "prompt": "...", "tools": [...]}` | Starts task `n`. `tools` is optional: the client's tools (see [Tools of the client](#tools-of-the-client)). A repeat of a remembered `n` (the 8 latest finished tasks, `RUNS_KEPT`) changes nothing. Refused with `busy` while three tasks (`RUNS_MAX`) or a sign-in run |
+| `POST /v1/run/poll` `{"id": n, "after": k}` | The events after number `k`: `{"events": [...], "next": m}`. Events before `k` are forgotten. At most 1 MB of events per answer. A `call` event asks the api for the client's result of a tool call |
 | `POST /v1/run/cancel` `{"id": n}` | Stops task `n` and answers when its sessions are deleted: `{"id": n}` |
+| `POST /v1/run/answer` `{"id": n, "call": c, "text": "...", "error": false}` | The client's result of tool call `c` that task `n` waits for: `{"id": n}`. `409 no_call` when no call waits for it. See [Tools of the client](#tools-of-the-client) |
 
-Errors: `409` with a fixed code (`busy`, `policy`, `disk`, `not_ready`, `unknown_login`, `no_answer`, `cli_failed`, `not_connected`, `task_running`, `unknown_run`, `provider`, `no_limits`, `no_models`, `api_key`, `signed_out`, `needs_auth`), `400 bad_request` (also for an empty prompt), `404 not_found`, `500 internal`. The errors of a task are events of that task, not answers of these requests.
+Errors: `409` with a fixed code (`busy`, `policy`, `disk`, `not_ready`, `unknown_login`, `no_answer`, `cli_failed`, `not_connected`, `task_running`, `unknown_run`, `no_call`, `provider`, `no_limits`, `no_models`, `api_key`, `signed_out`, `needs_auth`), `400 bad_request` (also for an empty prompt), `404 not_found`, `500 internal`. The errors of a task are events of that task, not answers of these requests.
 
 ## Isolation
 
@@ -70,7 +72,7 @@ Errors: `409` with a fixed code (`busy`, `policy`, `disk`, `not_ready`, `unknown
 - The socket is in volume `agent_opencode_rpc`, owned by 10003 with group 10001 (the api), mode 0660.
 - Network `opencode_egress`: a bridge with internet access only. No other service is on it.
 - No environment variables, secrets, database or Docker socket. The CLI gets its own environment, built from nothing: a fixed PATH and locale, home and XDG paths in scratch, autoupdate and model fetching off.
-- Read-only root filesystem. Scratch is a 128 MB tmpfs, emptied before and after every CLI run. All capabilities dropped, `no-new-privileges`.
+- Read-only root filesystem. Scratch is a 384 MB tmpfs. Each task has its own folder in it (`home`, `tmp`, `config`, `cache` and `run`), removed when the task ends. The folder `state` is shared, because the CLI keeps there the lock that lets only one process renew the sign-in. Scratch is emptied when no task is left. All capabilities dropped, `no-new-privileges`.
 - The numbers are in [Limits](#limits).
 - Idle, the container is only the small Python server. The CLI runs only while a sign-in, a check or a task needs it.
 
@@ -78,7 +80,7 @@ Errors: `409` with a fixed code (`busy`, `policy`, `disk`, `not_ready`, `unknown
 
 `POLICY` in `opencode_box.py` is written to `/etc/opencode/opencode.json` at image build (`--print-policy`), mode 0444, root-owned. It allows only the `opencode-go` provider and the `opencode` integration.
 
-For a task it allows four tools only: `read`, `edit`, `glob` and `grep`. It denies every other action, including the shell, web access, subagents and any path outside the task folder. A shell could read the login. It also denies MCP servers, plugins, skills, web search and server pairing. It turns off autoupdate, sharing and snapshots. Snapshots would copy the task's files to the login volume.
+For a task it allows four file tools, `read`, `edit`, `glob` and `grep`, and the client's tools of the MCP server `broker` (see [Tools of the client](#tools-of-the-client)). It denies every other action, including the shell, web access, subagents and any path outside the task folder. A shell could read the login. It denies every other MCP server, plugins, skills, web search and server pairing. It turns off autoupdate, sharing and snapshots. Snapshots would copy the task's files to the login volume.
 
 `policy_in_place()` runs before every CLI start. It requires the exact policy in a root-owned file that nobody else can write, and that is the only file in its directory. If the check fails, the CLI does not start: sign-in fails with `policy`, and status answers `409`.
 
@@ -107,7 +109,7 @@ The card shows this notice (`notice`, `notice_url`). The Broker does not check i
 
 `OPENCODE_VERSION` and `OPENCODE_SHA256` are build arguments in `infra/opencode-worker/Dockerfile`. Change both together, using the release's SHA256SUMS. The build stops on a checksum mismatch.
 
-The workflow `.github/workflows/opencode-image.yml` builds the image and runs `infra/opencode-worker/check_image.py`. The check asks for status, a sign-in link and then cancels; nobody signs in. It checks that the CLI loaded every policy and permission statement. It also starts the CLI's server and one task without a sign-in, which must be refused. Last, it prints image size and memory. The image is about 410 MB unpacked: the CLI is 271 MB, the Python base is shared with the other images. It runs on pull requests that touch these files. It is not a deploy gate.
+The workflow `.github/workflows/opencode-image.yml` builds the image and runs `infra/opencode-worker/check_image.py`. The check asks for status, a sign-in link and then cancels; nobody signs in. It checks that the CLI loaded every policy and permission statement. It also starts the CLI's server and one task without a sign-in, which must be refused. Then it runs three tasks at once, each with the tools of a client, and checks that the CLI connects to the tool server in every one. Last, it prints image size and memory. The image is about 410 MB unpacked: the CLI is 271 MB, the Python base is shared with the other images. It runs on pull requests that touch these files. It is not a deploy gate.
 
 ## Turning it on
 
@@ -116,7 +118,7 @@ This needs the owner's OK. The deploy script does not build, start or update thi
 1. Add `docker-compose.opencode.yml` to `COMPOSE_FILE` in `.env`, after `docker-compose.yml`.
 2. `docker compose --profile opencode build agent-opencode`. Build the image again from this version, even if sign-in was on before: the box needs the task requests.
 3. Set `AGENT_OPENCODE_ENABLED=true` in `.env`.
-4. Only for tasks: set `AGENT_OPENCODE_RUNS_ENABLED=true` in `.env`. The run loop starts only when both flags are on.
+4. Only for tasks: set `AGENT_OPENCODE_RUNS_ENABLED=true` in `.env`. The run loop starts only when both flags are on. `AGENT_CONCURRENCY_OPENCODE` (1 to 3, default 3) sets how many tasks run at a time.
 5. `docker compose --profile opencode up -d agent-opencode`
 6. Recreate the api: `docker compose up -d --force-recreate api`. It needs the flags and the socket volume.
 
@@ -131,15 +133,15 @@ A task is one prompt sent to an OpenCode Go model through the CLI. Only `POST /v
 ### Who starts and claims it
 
 - The api stores the run as a pending job of `agent:opencode`.
-- `opencode_run_loop()` runs in the api, in every web worker. When no run is waiting, it checks again after `CLAIM_S` (2 s). It waits while a sign-in is active.
-- Before it claims a run, it takes the lease `LANE` (`__opencode__`, `run`). The lease is shared by all web workers, so only one run goes at a time.
+- `opencode_run_loop()` runs one loop per lane in the api, in every web worker. When no run is waiting, a loop checks again after `CLAIM_S` (2 s). The loops wait while a sign-in is active.
+- Each lane has its own lease, `__opencode__` with `run-0`, `run-1` and so on, up to `AGENT_CONCURRENCY_OPENCODE`. Before it claims a run, a lane takes its lease. The leases are shared by all web workers, so at most that many runs go at a time.
 - It claims one run and executes it with `OpenCodeCLI`.
 
 ### The steps
 
 1. The executor checks the switch. A run with the switch off ends as `route_disabled`.
 2. `billing_mode()` asks the box for `GET /v1/run/check`. A refusal ends the run with its class. A used-up limit makes the run wait.
-3. The box checks the sign-in and the account. Then it starts the task with `POST /v1/run`.
+3. The box checks the sign-in and the account. Then it starts the task with `POST /v1/run`. A box that runs three tasks, or a sign-in, refuses it with `busy`, and the run fails as `account_unavailable`.
 4. The box checks the limits again, deletes the CLI's old sessions, and runs the CLI in the task folder.
 5. When the CLI ends, the box reads the models that answered, deletes the sessions again, reads the limits, and lists the files of the task folder.
 6. The api polls `POST /v1/run/poll` and writes the events to the run. When nothing new came, it waits 0.5 s (`POLL_S`) before the next poll.
@@ -151,6 +153,7 @@ A task is one prompt sent to an OpenCode Go model through the CLI. Only `POST /v
 | The session id | `session.assigned` |
 | Text | `message.delta` |
 | A tool call and its result | `tool.call` and `tool.result` (outputs cut at 16 KB) |
+| A call of a client tool | `tool.call` with its call id, and `tool.result` with the output withheld. See [Tools of the client](#tools-of-the-client) |
 | A step's token counts | run usage (`usage`) |
 | The model that answered | `model.observed` (`opencode_session`) |
 | A file left in the task folder | `file.changed`, with its content if it is within the caps |
@@ -161,7 +164,7 @@ The billing check that passed before the run is a `billing.attested` event. The 
 
 ### What a run accepts
 
-- Only a prompt. `allowed_tools`, client tools, attachments, `session_id` and a profile other than `ephemeral` are refused: `422` at the api, `tool_invalid` in the run.
+- A prompt, and the client's tools when the job has them (see [Tools of the client](#tools-of-the-client)). `allowed_tools`, attachments, `session_id` and a profile other than `ephemeral` are refused: `422` at the api, `tool_invalid` in the run.
 - The prompt is at most 200,000 characters at the api.
 - The model must be `opencode-go/<name>`. Any other model is refused as `provider`.
 - Who may start it is the rule of [Who may use it](#who-may-use-it). The project's model and account lists do not limit it.
@@ -170,7 +173,7 @@ The billing check that passed before the run is a `billing.attested` event. The 
 
 ### Cancel, time and loss
 
-- **Cancel**: the api asks the box to stop the run (`cancel()`, `POST /v1/run/cancel`). The CLI gets SIGTERM and 5 s to cancel its session. Then its process group is killed. The box deletes the sessions and reads the limits, which takes at most 30 s. The api waits up to 60 s for the answer. The lane's own grace is at least 65 s (`CANCEL_S` + 5, in `lane_config()`), so the stop is not cut off by `AGENT_CANCEL_GRACE_S` (15 s). The run ends as `cancelled`.
+- **Cancel**: the api asks the box to stop the run (`cancel()`, `POST /v1/run/cancel`). The CLI gets SIGTERM and 5 s to cancel its session. Then its process group is killed. The box deletes the sessions and reads the limits, which takes at most 30 s. The api waits up to 60 s for the answer. The lane's own grace is at least 65 s (`CANCEL_S` + 5, in `lane_config()`), so the stop is not cut off by `AGENT_CANCEL_GRACE_S` (15 s). The run ends as `cancelled`, also while it waits for a client tool result.
 - **Wall time**: the run's `wall_timeout_s` ends it as `timed_out`. The container also stops any task after 7500 s.
 - **Idle**: the run's `idle_timeout_s` ends it as `timed_out` when no event comes for that long.
 - **Lost api**: the container stops a task when the api has not polled for 60 s. The run is recorded as `worker_lost`.
@@ -180,6 +183,22 @@ The billing check that passed before the run is a `billing.attested` event. The 
 ### Quota waiting
 
 A used-up limit before the run, or a limit reached in the middle of it, makes the run wait (`run.waiting_quota`). The run is queued again and starts later. With a reset time, it waits until that time plus a margin. Without one, it waits with backoff. This is the same wait as for the other agent runs.
+
+## Tools of the client
+
+A task can offer the client's tools to the model, as Claude and Codex do. The job names them with `tools` (and `tool_choice`). The model calls a tool, the api gets the client's result for that call, and the task goes on with it.
+
+- **The server.** For each task the box starts `ToolServer` (`opencode_tools.py`) on a free port of its loopback. The server takes a bearer key made for the task, answers `POST` only, and reads a body of at most 256 KB (`BODY_LIMIT`). The CLI gets it in `OPENCODE_CONFIG_CONTENT` as the MCP server `broker` (`SERVER`). The CLI names each tool `broker_<name>` (`PREFIX`). `clean_tools()` checks the declared tools: at most 64 (`TOOLS_MAX`), each with a name of letters, digits, `_` and `-` of up to 51 characters, an object as `inputSchema`, and a description. Two tools cannot have the same name.
+- **A call.** A call of the model becomes a `call` event of the poll. The api publishes it with the same exchange as for Claude and Codex (`publish_call` and `take_result` in `client_tools.py`), waits for the client's result, and returns it with `POST /v1/run/answer`. One call is open at a time: the next one waits for the answer to the last.
+- **Wrong arguments.** When the arguments do not match the schema, the model gets the error text and may call again. This happens at most `AGENT_TOOL_ARG_RETRIES` times in a run. After that the run fails as `client_tool_protocol`.
+- **Terminal result.** A result that the client marks as terminal (only for a tool in the job's `terminal_tools`, see [subscription-tool-loop.md](subscription-tool-loop.md)) ends the task. The api stops the CLI, and the run completes with no final text. A call after that fails the run as `client_tool_protocol`.
+- **Required tool.** With `tool_choice` `required` or a named tool, the prompt gets one more sentence that asks for a call. A run that ends without a call of the client's tools fails as `client_tool_protocol`, and the job goes on to the next step.
+- **Stopping.** If the CLI ends while a call waits, the run fails as `client_tool_protocol`. A cancel ends the wait as `cancelled`.
+- **Limits.** The arguments and results have the limits of `client_tools.py` (`MAX_CALLS`, `MAX_ARGUMENT_BYTES`, `MAX_RESULT_BYTES`). A request waits for the client's result for up to 7500 s (`EXECUTION_MS`).
+- **Switches.** OpenCode has no switch of its own for these tools, and no list of verified models. They are on for every OpenCode model while OpenCode runs are on (`subscription_tools_enabled` and `subscription_tools_accepted` in `providers/subscriptions.py`). `job_contract.py` does not refuse `tools` for an `opencode-sub` pin.
+- **Use.** The tools let an OpenCode step serve the Sniffer catalog handoff of `chat:sales` and `agent.sniffer`, as the Claude and Codex steps do (see [api.md](api.md)).
+- **Not taken.** Attachments, `allowed_tools` and session resume are refused (see [What a run accepts](#what-a-run-accepts)).
+- **Checks.** CI runs the real CLI with three tasks at once, each with the tools of a client, and checks that each connects to the tool server (see [Updating the CLI](#updating-the-cli)). A tool call by a live model is not verified.
 
 ## Models
 
@@ -209,8 +228,8 @@ Two switches turn it on: `AGENT_OPENCODE_ENABLED` and `AGENT_OPENCODE_RUNS_ENABL
 
 ### Waiting and skipping
 
-- Text only: no tools and no attachments. For a request with an image, the OpenCode steps are left out, and the models that see images answer (`subscription_primary.hand_off()`, `subscription_only.request_problem()`). If none is left, the step is skipped as "image input, no vision".
-- One task runs at a time for everybody. A job waits for its turn at least 60 s (`OPENCODE_QUEUE_TIMEOUT_S`, `services/subscription_primary.py`), or longer if the queue sets a longer wait. The wait is never longer than the step's time budget. Then the next step answers.
+- No attachments. For a request with an image, the OpenCode steps are left out, and the models that see images answer (`subscription_primary.hand_off()`, `subscription_only.request_problem()`). If none is left, the step is skipped as "image input, no vision".
+- The tasks share the lanes of all web workers, at most `AGENT_CONCURRENCY_OPENCODE` at a time. A job waits for a lane at least 60 s (`OPENCODE_QUEUE_TIMEOUT_S`, `services/subscription_primary.py`), or longer if the queue sets a longer wait. The wait is never longer than the step's time budget. Then the next step answers.
 - A signed-out account or a known limit skips the step (`account_block()`, `services/subscription_chain.py`).
 - The dispatcher's second look (`workflow` `server-dispatcher`) on `agent.office.qa` runs the chain without OpenCode. It waits under 9 s, less than the CLI needs to start (`for_request()`).
 
@@ -260,15 +279,16 @@ The three windows (`5h`, `week` and `month`) are stored in `agent_login_status.q
 ## Limits
 
 - **Login home**: 256 MB (`HOME_LIMIT`). The box checks it before each CLI start, and every second while a task runs. Over the limit the run fails as `workspace_disk_full`.
-- **Task folder**: 32 MB (`WORK_LIMIT`), inside the 128 MB scratch tmpfs. Over the limit the run fails as `workspace_disk_full`.
-- **Container memory**: 512 MB, tmpfs included (`mem_limit`). In CI it was 14 MB idle and 317 MB at the peak with the CLI. The CLI gets `oom_score_adj` 1000, so it is the first process the kernel kills.
+- **Task folder**: 32 MB (`WORK_LIMIT`) per task, inside the 384 MB scratch tmpfs. Over the limit the run fails as `workspace_disk_full`.
+- **Container memory**: 1280 MB, tmpfs included (`mem_limit`), for three tasks and a sign-in. In CI it was 14 MB idle and 317 MB at the peak of one task with the CLI. The container has 2 CPUs (`cpus`). The CLI gets `oom_score_adj` 1000, so it is the first process the kernel kills.
 - **File size**: 64 MB at most for any file (`fsize`).
-- **Processes**: 128 at most (`pids_limit`).
+- **Processes**: 384 at most (`pids_limit`).
 - **Request**: a task request is at most 2 MB (`TASK_LIMIT`). The api takes at most 200,000 characters of prompt.
 - **Output**: a tool output or argument is cut at 16 KB (`OUTPUT_LIMIT`).
 - **Answers of the CLI's server**: at most 8 MB (`ANSWER_LIMIT`). One line of CLI output: at most 8 MB (`LINE_LIMIT`).
 - **Files reported**: at most 100 files are listed (`5 * FILES_MAX`). Content is sent for the first 20 (`FILES_MAX`), each at most 256 KB (`FILE_LIMIT`), at most 1 MB together (`FILES_LIMIT`).
 - **Sessions**: the CLI's sessions are deleted before and after every run (`forget_sessions`).
+- **Client tools**: at most 64 tools (`TOOLS_MAX`) and 256 KB per request to the tool server (`BODY_LIMIT`). The calls and results have the limits of `client_tools.py` (`MAX_CALLS`, `MAX_ARGUMENT_BYTES`, `MAX_RESULT_BYTES`).
 - **Time**: a task runs at most 7500 s (`RUN_MAX_S`). Without a poll for 60 s it is stopped (`LOST_S`). The clean-up after a stop takes at most 30 s (`SETTLE_S`). The CLI gets 5 s after SIGTERM (`STOP_S`). The box looks at the limits and the sizes every second (`WATCH_S`).
 
 ## Known limits
@@ -276,7 +296,7 @@ The three windows (`5h`, `week` and `month`) are stored in `agent_login_status.q
 - No Telegram alert for this login. The subscription alerts do not cover it, because the monitor does not get `AGENT_OPENCODE_ENABLED`.
 - Sign-out deletes the token here even when the Console did not confirm the revocation.
 - The external console front end must show `user_code` and `notice`, and offer the sign-out action. The api only returns them.
-- The task path has not been tried with the real subscription.
+- The task path has not been tried with the real subscription, and the client's tools have not been tried with a live model.
 - Files over the caps are listed without content.
 - The review quality and speed of a live model are not verified (see [Models](#models)).
 
@@ -295,31 +315,42 @@ See [api.md](api.md#subscription-accounts): `user_code`, `can_sign_out`, `notice
 | `ANSWER_LIMIT`, `OUTPUT_LIMIT`, `POLL_LIMIT` | `opencode_runner.py` | Sizes of the CLI's answers, tool outputs and polled events |
 | `FILES_MAX`, `FILE_LIMIT`, `FILES_LIMIT` | `opencode_runner.py` | Caps of the files sent with a run |
 | `Refused` | `opencode_runner.py` | A refusal with a fixed code |
-| `Server` | `opencode_runner.py` | The CLI's own server of one task; `ask()` calls it |
+| `Server` | `opencode_runner.py` | The CLI's own server of one task; `ask()` calls it, `space` is its folder |
+| `Session` | `opencode_runner.py` | The filter that selects the CLI sessions of a task |
 | `server_url` | `opencode_runner.py` | Reads the loopback address of the CLI's server |
 | `Limits` | `opencode_runner.py` | The three windows and the reset time; `problem` and `view()` |
 | `read_limits` | `opencode_runner.py` | Reads the limits answer of the CLI |
 | `ask_limits` | `opencode_runner.py` | Asks the CLI for the limits |
 | `read_models`, `ask_models`, `MODELS_PATH`, `MODELS_TRIES`, `MODELS_PAUSE_S` | `opencode_runner.py` | Reads the CLI's model list and keeps the text models of `opencode-go`; asks until the CLI has filled it |
 | `error_code` | `opencode_runner.py` | Maps an error of the CLI to a fixed code |
-| `answered_models` | `opencode_runner.py` | Reads the models that answered from the CLI's session record |
-| `forget_sessions` | `opencode_runner.py` | Deletes the CLI's sessions |
-| `Run` | `opencode_runner.py` | One task in the box: `add()`, `end()`, `poll()`, `set_limits()`, `feed()` |
+| `answered_models` | `opencode_runner.py` | Reads the models that answered from the CLI's session record, of the sessions `ours` selects |
+| `forget_sessions` | `opencode_runner.py` | Deletes the CLI's sessions that `which` selects (`Run.owns` for a task) |
+| `Run` | `opencode_runner.py` | One task in the box: `add()`, `call()`, `end()`, `poll()`, `set_limits()`, `feed()`, `owns()`, `title` |
 | `work_files` | `opencode_runner.py` | Lists the files of the task folder |
 | `add_files` | `opencode_runner.py` | Adds the file events of a task |
-| `AWAY_S`, `POLL_S`, `CLAIM_S`, `CANCEL_S`, `LANE` | `opencode_cli.py` | Times of the api's polls, claims and stops, and the lease of the lane |
+| `AWAY_S`, `POLL_S`, `CLAIM_S`, `CANCEL_S`, `TOOL_S` | `opencode_cli.py` | Times of the api's polls, claims and stops, and of the wait for a client tool result |
 | `OpenCodeCLI` | `opencode_cli.py` | The adapter of `agent:opencode`: `billing_mode()`, `attestation()`, `list_models()`, `export_artifacts()`, `start()`, `cancel()` |
 | `failure` | `opencode_cli.py` | Maps a fixed code to a run failure |
 | `lane_config` | `opencode_cli.py` | The execution settings of the lane |
-| `run_next` | `opencode_cli.py` | Claims and executes one run, if the lane is free |
-| `opencode_run_loop` | `opencode_cli.py` | The lane's loop in the api |
+| `run_next` | `opencode_cli.py` | `run_next(cfg, lane)`: claims and executes one run, if the lane is free |
+| `opencode_run_loop` | `opencode_cli.py` | Starts one loop per lane in the api |
 | `SETTLE_S`, `LINE_LIMIT`, `LOST_S`, `RUN_MAX_S`, `STOP_S`, `TASK_LIMIT`, `WATCH_S`, `WORK_LIMIT` | `opencode_box.py` | Times and sizes of a task in the box |
 | `Box.check` | `opencode_box.py` | `GET /v1/run/check` |
-| `Box.start_run` | `opencode_box.py` | `POST /v1/run` |
+| `Box.start_run` | `opencode_box.py` | `POST /v1/run`, with the optional `tools` |
+| `Box.answer_run` | `opencode_box.py` | `POST /v1/run/answer` |
+| `RUNS_MAX`, `RUNS_KEPT` | `opencode_box.py` | Tasks at a time in the container (3), and finished tasks remembered (8) |
 | `Box.cancel_run` | `opencode_box.py` | `POST /v1/run/cancel` |
 | `Box.models` | `opencode_box.py` | `GET /v1/models` |
 | `MODELS_S`, `MODELS_RETRY_S`, `Driver.read_models` | `opencode_login.py` | The hourly list read (retry after 120 s) and its call of `sync_offered` |
+| `AGENT_CONCURRENCY_OPENCODE` | `config.py` | Lanes of tasks in the api, 1 to 3, default 3 |
 | `AGENT_OPENCODE_RUNS_ENABLED` | `config.py` | The switch of tasks, default `false` |
+| `ToolServer` | `opencode_tools.py` | The MCP server of a task: `config()` for the CLI, `answer()` for the client's result, `reply()` for one JSON-RPC message |
+| `clean_tools` | `opencode_tools.py` | Checks the declared tools and returns them as MCP lists them; `ValueError` otherwise |
+| `SERVER`, `PREFIX`, `PROTOCOL` | `opencode_tools.py` | The server name `broker`, the prefix `broker_` of its tools, the MCP protocol version |
+| `TOOLS_MAX`, `BODY_LIMIT`, `EXECUTION_MS` | `opencode_tools.py` | At most 64 tools, 256 KB per request, 7500 s for one call |
+| `SUBSCRIPTION_CAPABILITIES` | `constants.py` | The capabilities of the subscription providers: the worker lanes and `agent:opencode` |
+| `subscription_tools_enabled`, `subscription_tools_accepted` | `providers/subscriptions.py` | For `opencode-sub`, the tools are on while OpenCode runs are on |
+| `tools` | `infra/opencode-worker/check_image.py` | The CI check: three tasks at once connect to the tool server |
 | `Settings.opencode_runs` | `config.py` | True when both switches are on: OpenCode may take jobs |
 | `sync_offered`, `NOT_OFFERED` | `services/model_refresh.py` | Writes the subscription's list to `broker_models`; the reason of a model that left it |
 | `OPENCODE_QUEUE_TIMEOUT_S` | `services/subscription_primary.py` | The least wait of an OpenCode job for its turn, 60 s |

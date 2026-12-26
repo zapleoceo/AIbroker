@@ -86,7 +86,7 @@ BATCH_DEFER_S = 15           # recheck a full subscription lane share this often
 # worker slot before it falls back to the API walk (both overridable per project entry).
 DEFAULT_MAX_CONCURRENT = 2
 DEFAULT_QUEUE_TIMEOUT_S = 20
-OPENCODE_QUEUE_TIMEOUT_S = 60    # it runs one task at a time for everybody
+OPENCODE_QUEUE_TIMEOUT_S = 60    # its few places are shared by all projects
 _LOCK_NAMESPACE = 0x5B5C   # two-int advisory lock: (namespace, project id)
 _AGENT_CAPABILITIES = tuple(PROVIDERS.values())
 

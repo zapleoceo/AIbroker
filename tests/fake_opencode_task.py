@@ -2,7 +2,8 @@
 
 `plan.json` beside the login home says what happens: `limits` (the answer's `data`), `lines` (what `run`
 prints; SID stands for the session), `cost` and `provider` (what the CLI recorded), `files` (written to the
-task's folder), `home` (bytes added to the login home), `hang`, `exit`.
+task's folder), `home` (bytes added to the login home), `hang`, `exit`, `calls` (tools of the client
+`run` calls after its lines; it prints what they answered).
 """
 import base64
 import json
@@ -11,6 +12,7 @@ import pathlib
 import sys
 import time
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 DATA = pathlib.Path(os.environ["XDG_DATA_HOME"])
@@ -44,6 +46,7 @@ class Handler(BaseHTTPRequestHandler):
             answer = {"data": answers[min(self.asked[0], len(answers)) - 1]}
         elif path == "/fake/run":
             self.sessions["ses_1"] = {"id": "ses_1", "cost": plan().get("cost", 0)}
+            answer = json.loads(os.environ.get("OPENCODE_CONFIG_CONTENT", "{}"))
         elif path == "/api/session":
             if plan().get("silent_sessions"):
                 self.send_error(500, "tok_SECRET")
@@ -65,6 +68,28 @@ class Handler(BaseHTTPRequestHandler):
     do_GET = do_POST = do_DELETE = do
 
 
+def call_tools(config: dict, calls: list) -> None:
+    server = config["mcp"]["servers"]["broker"]
+    assert server["type"] == "remote" and server["oauth"] is False and server["codemode"] is False
+
+    def ask(method: str, params: dict, ident: int | None = 1) -> dict:
+        body = json.dumps({"jsonrpc": "2.0", "method": method, "params": params} | ({"id": ident} if ident else {}))
+        with urllib.request.urlopen(urllib.request.Request(server["url"], body.encode(), server["headers"])) as r:
+            return json.loads(r.read() or b"{}")
+
+    assert ask("initialize", {"protocolVersion": "2025-06-18"})["result"]["capabilities"] == {"tools": {}}
+    assert ask("notifications/initialized", {}, None) == {}
+    note("tools " + ",".join(t["name"] for t in ask("tools/list", {})["result"]["tools"]))
+    with ThreadPoolExecutor() as pool:          # a model may ask for several at once
+        for (name, _), reply in zip(calls, pool.map(
+                lambda c: ask("tools/call", {"name": c[0], "arguments": c[1]}), calls), strict=True):
+            result = reply["result"]
+            print(json.dumps({"sessionID": "ses_1", "type": "tool_use", "part": {
+                "id": "x", "tool": f"broker_{name}", "state": {"status": "completed", "output": "SECRET"}}}))
+            print(json.dumps({"sessionID": "ses_1", "type": "text", "part": {
+                "text": f"{name}: {result['content'][0]['text']} {result['isError']}"}}), flush=True)
+
+
 def main(mode: str, args: list[str]) -> int:
     if args[0] == "serve":
         assert args == ["serve", "--stdio", "--port", "0"], args
@@ -74,8 +99,8 @@ def main(mode: str, args: list[str]) -> int:
     assert args[2:6] == ["run", "--format", "json", "--model"] and args[7] == "--title", args
     note(f"run {args[6]} {sys.stdin.read()}")
     todo = plan()
-    urllib.request.urlopen(urllib.request.Request(args[1] + "/fake/run", method="POST",
-                                                  headers={"Authorization": TOKEN})).read()
+    config = json.loads(urllib.request.urlopen(urllib.request.Request(
+        args[1] + "/fake/run", method="POST", headers={"Authorization": TOKEN})).read())
     for name, text in todo.get("files", {}).items():
         pathlib.Path(name).parent.mkdir(parents=True, exist_ok=True)
         pathlib.Path(name).write_text(text, encoding="utf-8")
@@ -83,6 +108,8 @@ def main(mode: str, args: list[str]) -> int:
         (DATA / "grown").write_bytes(b"x" * size)
     for line in todo["lines"]:
         print(line if isinstance(line, str) else json.dumps({"sessionID": "ses_1", **line}), flush=True)
+    if todo.get("calls"):
+        call_tools(config, todo["calls"])
     if todo.get("hang"):
         time.sleep(60)
     return todo.get("exit", 0)

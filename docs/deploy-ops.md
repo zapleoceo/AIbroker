@@ -704,6 +704,7 @@ relaxation is required.
 |---|---|---|---|---|
 | `agent-worker` (Claude) | 1 | 1g | 256 | unchanged |
 | `agent-worker-codex` | 3 | 3g | 768 | 1024m (was 512m) |
+| `agent-opencode` | 2 | 1280m | 384 | 384m (`/scratch`, all tasks) |
 
 `AGENT_CONCURRENCY_CODEX` (`.env`; code default and compose default `1`, production plan `7`)
 sets parallel Codex runs per container. The Codex limits above are sized for 7 (measured 2026-10-14 at 4 parallel: peak 174% CPU,
@@ -716,6 +717,8 @@ after reading the auth-refresh guard in `agent-runs.md`: when `last_refresh` in 
 `__codex_auth__` lease, held until the first completed model event, so that two processes should not
 rotate the refresh token at once (the exact refresh timing inside Codex is UNVERIFIED); otherwise
 runs are fully parallel. A two-run live canary is still worth doing as a smoke test.
+
+`AGENT_CONCURRENCY_OPENCODE` (`.env`, 1 to 3, default 3) sets how many OpenCode tasks run at a time, for all web workers together. The container takes at most three (`RUNS_MAX`). See [opencode-login.md](opencode-login.md#running-a-task).
 
 ## Subscription-first chat lanes (2026-11-26)
 

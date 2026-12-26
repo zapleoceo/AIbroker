@@ -39,6 +39,8 @@ from tests.test_agent_opencode import (  # noqa: F401 - the fixtures `cfg`, `mak
     SOON,
     _calls,
     _events,
+    _give,
+    _last,
     _submit,
     cfg,
     limits,
@@ -48,7 +50,14 @@ from tests.test_agent_opencode import (  # noqa: F401 - the fixtures `cfg`, `mak
     step,
     text,
 )
-from tests.test_queue_subscription_steps import subscriptions  # noqa: F401 - a fixture
+from tests.test_queue_subscription_steps import (  # noqa: F401 - a fixture
+    PID,
+    _sniffer_request,
+    subscriptions,
+)
+from tests.test_queue_subscription_steps import (
+    _job as _new_job,
+)
 from tests.test_subscription_jobs import _image_block
 
 OPENCODE, SONNET, SOL = "opencode-sub/kimi", "claude-sub/claude-sonnet-5-5", "codex-sub/gpt-6.1-sol"
@@ -154,6 +163,21 @@ async def test_another_chain_and_project_get_it_too(signed_in, on, cfg, tmp_path
     job = await _job(901)
     assert (job.status, job.result_text) == ("done", "Hello.")
     assert _calls(tmp_path).startswith("run opencode-go/glm-5.3 ")
+
+
+async def test_the_sniffer_answers_with_its_tools(signed_in, on, cfg, monkeypatch) -> None:  # noqa: F811
+    monkeypatch.setattr(on, "SNIFFER_SUBSCRIPTION_PROJECT_ID", PID)
+    monkeypatch.setattr(oc, "TOOL_S", 0.05)
+    await signed_in(lines=[step()], calls=[["catalog_search", {}]])
+    request = _sniffer_request()
+    row, project = await _new_job(990980, request, "chat:sales")
+    assert subscription_primary.wants_subscription(PID, row.capability, request, (OPENCODE,))
+    assert await subscription_primary.hand_off(row, project, request, models=(OPENCODE,))
+    lane = asyncio.create_task(oc.run_next(cfg))
+    assert await _give(row.id, "two flats") == "catalog_search"
+    await asyncio.wait_for(lane, 30)
+    job = await _job(row.id)
+    assert (job.status, job.capability) == ("done", OPENCODE_CAPABILITY) and "two flats" in job.result_text
 
 
 @pytest.mark.parametrize("change", [
@@ -274,7 +298,7 @@ async def test_a_restarted_container_goes_on_to_sonnet(signed_in, on, cfg, make,
     assert (await _job(901)).request["subscription_tried"]["error"].startswith("worker_lost")
     assert await _dispatch(901) == SONNET
     assert _calls(tmp_path).count("run ") == 1
-    await box.cancel_run(box.run.id)
+    await box.cancel_run(_last(box).id)
 
 
 async def test_switched_off_after_the_hand_off(signed_in, on, cfg, monkeypatch, tmp_path) -> None:  # noqa: F811
@@ -371,9 +395,9 @@ async def test_an_unreadable_state(on, monkeypatch) -> None:
 # ─── the lane and the client's wait ─────────────────────────────────────────
 
 
-async def test_the_lane_lock_keeps_one_run_at_a_time(on, cfg) -> None:  # noqa: F811
+async def test_a_lane_another_worker_holds_is_left_alone(on, cfg) -> None:  # noqa: F811
     assert await _dispatch(901) == OPENCODE
-    async with session_lock(*oc.LANE):
+    async with session_lock(*oc._lane(0)):
         assert await oc.run_next(cfg) is False
     assert (await _job(901)).capability == OPENCODE_CAPABILITY
 

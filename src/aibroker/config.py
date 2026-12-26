@@ -120,6 +120,7 @@ class Settings(BaseSettings):
     AGENT_WORKER_ENABLED: bool = False
     AGENT_CONCURRENCY_CODEX: int = 1       # per capability, independent of LLM jobs
     AGENT_CONCURRENCY_CLAUDE: int = 1
+    AGENT_CONCURRENCY_OPENCODE: int = Field(3, ge=1, le=3)     # RUNS_MAX of agent/opencode_box.py
     # Slots a worker keeps for interactive (priority 0) runs: once free slots <= this, it claims
     # only interactive runs. Effective value is min(this, concurrency - 1), so concurrency 1 reserves 0.
     AGENT_INTERACTIVE_RESERVE: int = Field(1, ge=0, le=8)

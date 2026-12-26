@@ -141,14 +141,20 @@ def _tool_model_ids(field: str, provider: str) -> list[str]:
 
 
 def subscription_tools_enabled(provider: str) -> bool:
-    """The per-provider client-tools switch (Codex App Server / Claude stream-json)."""
+    """The per-provider client-tools switch (Codex App Server / Claude stream-json). OpenCode has none of its
+    own: its tools go with its runs."""
+    if provider == "opencode-sub":
+        return get_settings().opencode_runs
     key = _TOOL_SETTINGS.get(provider)
     return bool(key and getattr(get_settings(), f"AGENT_SUBSCRIPTION_{key}_TOOLS_ENABLED"))
 
 
 def subscription_tool_model_verified(model: str) -> bool:
-    """Advertise client tools only after a live callback for this exact subscription id."""
+    """Advertise client tools only after a live callback for this exact subscription id. Every model of
+    OpenCode has them: the CLI offers them to the model, whichever it is."""
     provider = model.partition("/")[0]
+    if provider == "opencode-sub":
+        return subscription_model_verified(model)
     key = _TOOL_SETTINGS.get(provider)
     return bool(key) and model in _tool_model_ids(
         f"AGENT_SUBSCRIPTION_{key}_TOOLS_VERIFIED_MODELS", provider)

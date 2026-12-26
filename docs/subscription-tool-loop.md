@@ -6,7 +6,7 @@ catalog reports `supports_tools: false`. Claude subscription jobs have the same
 loop behind `AGENT_SUBSCRIPTION_CLAUDE_TOOLS_ENABLED=false` and an empty
 `AGENT_SUBSCRIPTION_CLAUDE_TOOLS_VERIFIED_MODELS` (see
 [Claude transport](#claude-transport)). Native API-provider tools retain their
-existing contract.
+existing contract. OpenCode tasks have a loop of the same kind, with no switch of their own: it is on while OpenCode runs are on, and no verified-model list applies (see [Tools of the client](opencode-login.md#tools-of-the-client)).
 
 ## Verified transport capability
 

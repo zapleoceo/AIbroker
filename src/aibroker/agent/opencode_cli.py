@@ -3,7 +3,7 @@ its runs (docs/opencode-login.md, "Running a task").
 
 The CLI and its login stay in the container; this side only talks to the socket. The container answers
 with fixed codes. The lane runs inside the api, which is the only
-process with the socket, one run at a time for all web workers.
+process with the socket. AGENT_CONCURRENCY_OPENCODE runs go at a time, for all web workers together.
 """
 from __future__ import annotations
 
@@ -32,6 +32,14 @@ from aibroker.agent.adapter import (
     StreamEvent,
 )
 from aibroker.agent.billing import BILLING_REFUSED
+from aibroker.agent.client_tools import (
+    ClientToolCancelled,
+    ClientToolConflict,
+    ClientToolInvalidArguments,
+    next_call_id,
+    publish_call,
+    take_result,
+)
 from aibroker.agent.constants import OPENCODE_CAPABILITY
 from aibroker.agent.executor import ExecConfig, exec_config_from_settings, execute_run
 from aibroker.agent.lock import session_lock
@@ -39,6 +47,7 @@ from aibroker.agent.opencode_runner import PROVIDER
 from aibroker.agent.quota_reading import store_reading
 from aibroker.agent.registry import register_adapter
 from aibroker.agent.worker import claim_agent_runs
+from aibroker.config import get_settings
 from aibroker.db import get_session
 from aibroker.db.models import DeepJobRow
 
@@ -47,7 +56,7 @@ POLL_S = 0.5
 AWAY_S = 20.0           # no answer for that long: the container and its run are gone
 CANCEL_S = 60.0         # for the container to stop the CLI and to delete its sessions
 CLAIM_S = 2.0
-LANE = ("__opencode__", "run")
+TOOL_S = 1.0            # between two looks for the client's answer to a tool call
 _CLASSES = {
     "provider": (BILLING_REFUSED, "only models of the OpenCode Go subscription may be used"),
     "api_key": (BILLING_REFUSED, "an API key is stored in the CLI instead of a subscription sign-in"),
@@ -57,7 +66,7 @@ _CLASSES = {
     "policy": ("adapter_error", "the CLI was not started: its policy file is missing or changed"),
     "disk": ("workspace_disk_full", "the disk space of the OpenCode login is used up"),
     "workspace": ("workspace_disk_full", "the task's files are over the limit of its folder"),
-    "busy": ("account_unavailable", "the OpenCode container is busy with a sign-in or another run"),
+    "busy": ("account_unavailable", "the OpenCode container is busy with a sign-in or other runs"),
     "unavailable": ("worker_lost", "the OpenCode container does not answer"),
     "unknown_run": ("worker_lost", "the OpenCode container was restarted during the run"),
     "abandoned": ("worker_lost", "the container stopped the run because the Broker did not ask for it"),
@@ -88,6 +97,30 @@ def _usage(tokens: dict[str, Any]) -> ev.Usage:
                     total_tokens=fresh + visible + reasoning + read + write, turns=1)
 
 
+def _lane(number: int) -> tuple[str, str]:
+    return "__opencode__", f"run-{number}"
+
+
+def _tools(run: AgentRunSpec) -> list[dict[str, Any]]:
+    """The client's tools, as the container's MCP server lists them."""
+    if run.tool_choice == "none":
+        return []
+    return [{"name": f["name"], "description": f.get("description") or f["name"], "inputSchema": f["parameters"]}
+            for f in (tool["function"] for tool in run.client_tools)]
+
+
+def _must_call(run: AgentRunSpec) -> bool:
+    return bool(run.client_tools) and (run.tool_choice == "required" or isinstance(run.tool_choice, dict))
+
+
+def _prompt(run: AgentRunSpec) -> str:
+    if not _must_call(run):
+        return run.prompt
+    named = run.tool_choice["function"]["name"] if isinstance(run.tool_choice, dict) else None
+    which = f"the {named} tool" if named else "at least one of the broker tools"
+    return f"{run.prompt}\n\nCall {which} before you answer."
+
+
 class OpenCodeCLI:
     """One run. `refusal` says why `billing_mode()` was not "subscription"."""
     supports_resume = False
@@ -100,6 +133,9 @@ class OpenCodeCLI:
         self._attempt = secrets.randbits(48)
         self._active = False                # the container may be running it
         self._reply: list[str] = []         # the text since the last tool call
+        self._after = 0                     # events of the container already handled
+        self._calls = self._rejected = 0
+        self._terminal = False              # the client's result ended the turn
 
     # ─── before the run ─────────────────────────────────────────────────────
 
@@ -140,9 +176,9 @@ class OpenCodeCLI:
     # ─── the run ────────────────────────────────────────────────────────────
 
     async def start(self, run: AgentRunSpec) -> AsyncIterator[StreamEvent]:
-        if run.allowed_tools or run.client_tools or run.attachments or run.session_id:
-            yield ev.RunFailed(error_class="tool_invalid", message="an OpenCode run takes only a prompt: no "
-                               "tools, attachments or session")
+        if run.allowed_tools or run.attachments or run.session_id:
+            yield ev.RunFailed(error_class="tool_invalid", message="an OpenCode run takes a prompt and the "
+                               "client's tools: no tools of the CLI, attachments or session")
             return
         model = run.model or ""
         self._active = True
@@ -150,7 +186,7 @@ class OpenCodeCLI:
         try:
             try:
                 await ol.call("POST", "/v1/run", {
-                    "id": self._attempt, "prompt": run.prompt,
+                    "id": self._attempt, "prompt": _prompt(run), "tools": _tools(run),
                     "model": model if "/" in model else f"{PROVIDER}/{model}"}, timeout=20)
             except ol.BoxError as exc:
                 if str(exc) not in ("unavailable", "internal"):     # a plain refusal: nothing was started
@@ -162,31 +198,80 @@ class OpenCodeCLI:
                     yield event
         except ol.BoxError as exc:
             yield failure(exc)
+        except ClientToolCancelled:
+            yield ev.RunCancelled()
+        except ClientToolConflict as exc:
+            yield ev.RunFailed(error_class="client_tool_protocol", message=str(exc)[:500])
         finally:
             if over:
                 self._active = False
             else:
                 await self.cancel()
 
-    async def _events(self) -> AsyncIterator[dict[str, Any]]:
-        after, answered = 0, time.monotonic()
+    async def _poll(self) -> dict[str, Any]:
+        """The events not handled yet. Asking also tells the container that somebody still wants the run."""
+        asked = time.monotonic()
         while True:
             try:
-                reply = await ol.call("POST", "/v1/run/poll", {"id": self._attempt, "after": after},
-                                      timeout=10)
+                return await ol.call("POST", "/v1/run/poll", {"id": self._attempt, "after": self._after},
+                                     timeout=10)
             except ol.BoxError as exc:
-                if str(exc) != "unavailable" or time.monotonic() - answered > AWAY_S:
+                if str(exc) != "unavailable" or time.monotonic() - asked > AWAY_S:
                     raise
                 await asyncio.sleep(POLL_S)
-                continue
-            answered = time.monotonic()
+
+    async def _events(self) -> AsyncIterator[dict[str, Any]]:
+        while True:
+            reply = await self._poll()
             for item in reply["events"]:
                 yield item
                 if item["type"] == "end":
                     return
-            if reply["next"] == after:
+            if reply["next"] == self._after:
                 await asyncio.sleep(POLL_S)
-            after = reply["next"]
+            self._after = reply["next"]
+
+    async def _client_call(self, run: AgentRunSpec, item: dict[str, Any]) -> AsyncIterator[StreamEvent]:
+        """One call of a client's tool: the same exchange as for Claude and Codex (client_tools.py)."""
+        if self._terminal:
+            raise ClientToolConflict("model requested another tool after terminal output")
+        self._reply.clear()
+        name, arguments = item["name"], item["arguments"]
+        call_id = await next_call_id(run.run_id, run.fence_leases)
+        try:
+            await publish_call(run.run_id, call_id, name, arguments, run.fence_leases)
+        except ClientToolInvalidArguments as exc:
+            if self._rejected >= get_settings().AGENT_TOOL_ARG_RETRIES:
+                raise
+            self._rejected += 1
+            await self._answer(item["id"], f"Tool arguments rejected: {exc.detail or exc.label}. Call {name[:80]} "
+                               "again with arguments that satisfy its schema.", True)
+            yield ev.ToolResult(call_id=call_id, ok=False, output="[arguments rejected]")
+            return
+        self._calls += 1
+        yield ev.ToolCall(call_id=call_id, name=name, input=arguments if isinstance(arguments, dict) else {})
+        while (result := await take_result(run.run_id, call_id, run.fence_leases)) is None:
+            if any(event["type"] == "end" for event in (await self._poll())["events"]):
+                raise ClientToolConflict("OpenCode stopped while waiting for client tool")
+            await asyncio.sleep(TOOL_S)
+        success, content, self._terminal = result
+        if self._terminal:                  # the result is the output: the model does not go on
+            await ol.call("POST", "/v1/run/cancel", {"id": self._attempt}, timeout=CANCEL_S)
+        else:
+            await self._answer(item["id"], content, not success)
+        yield ev.ToolResult(call_id=call_id, ok=success, output="[client tool result withheld]")
+
+    async def _answer(self, call: int, text: str, error: bool) -> None:
+        await ol.call("POST", "/v1/run/answer", {"id": self._attempt, "call": call, "text": text, "error": error})
+
+    def _end(self, run: AgentRunSpec, item: dict[str, Any]) -> StreamEvent:
+        if self._terminal and item["error"] == "cancelled":
+            return ev.RunCompleted(final_text="")
+        if item["error"] is not None:
+            return failure(item["error"], item["reset_at"])
+        if _must_call(run) and not self._calls:
+            raise ClientToolConflict("required client tool was not called")
+        return ev.RunCompleted(final_text="\n".join(self._reply))
 
     async def _translate(self, run: AgentRunSpec, item: dict[str, Any]) -> AsyncIterator[StreamEvent]:
         kind = item["type"]
@@ -199,6 +284,9 @@ class OpenCodeCLI:
             self._reply.clear()
             yield ev.ToolCall(call_id=item["id"], name=item["name"], input=item["input"])
             yield ev.ToolResult(call_id=item["id"], ok=item["ok"], output=item["output"])
+        elif kind == "call":
+            async for event in self._client_call(run, item):
+                yield event
         elif kind == "usage":
             yield _usage(item["tokens"])
         elif kind == "model":
@@ -210,10 +298,7 @@ class OpenCodeCLI:
                 await asyncio.to_thread(_write, Path(run.workspace), item["path"], item["data"])
             yield ev.FileChanged(path=item["path"], action="created")
         elif kind == "end":
-            if item["error"] is None:
-                yield ev.RunCompleted(final_text="\n".join(self._reply))
-            else:
-                yield failure(item["error"], item["reset_at"])
+            yield self._end(run, item)
 
     async def cancel(self) -> None:
         """Idempotent. The container ends the CLI and deletes its sessions."""
@@ -233,7 +318,7 @@ def _write(root: Path, name: str, data: str) -> None:
         target.write_bytes(base64.b64decode(data))
 
 
-# ─── the lane ────────────────────────────────────────────────────────────────
+# ─── the lanes ────────────────────────────────────────────────────────────────
 
 
 def lane_config() -> ExecConfig:
@@ -243,8 +328,8 @@ def lane_config() -> ExecConfig:
                    workspace_root=str(Path(tempfile.gettempdir(), "opencode-runs")))
 
 
-async def run_next(cfg: ExecConfig) -> bool:
-    """Claim and finish one run, if there is one and nobody else is at it."""
+async def run_next(cfg: ExecConfig, lane: int = 0) -> bool:
+    """Claim and finish one run, if there is one and no other web worker holds this lane."""
     async with get_session() as s:
         waiting = await s.scalar(select(DeepJobRow.id).where(
             DeepJobRow.capability == OPENCODE_CAPABILITY, DeepJobRow.status == "pending").limit(1))
@@ -253,7 +338,7 @@ async def run_next(cfg: ExecConfig) -> bool:
     sign_in = await ls.latest_session(*ol.ACCOUNT)
     if sign_in is not None and sign_in.state in ls.ACTIVE:
         return False
-    async with session_lock(*LANE, ttl_s=cfg.lease_ttl_s, heartbeat_s=cfg.lease_heartbeat_s) as lease:
+    async with session_lock(*_lane(lane), ttl_s=cfg.lease_ttl_s, heartbeat_s=cfg.lease_heartbeat_s) as lease:
         if lease is None:
             return False
         for run_id in await claim_agent_runs(OPENCODE_CAPABILITY, 1):
@@ -265,11 +350,16 @@ async def run_next(cfg: ExecConfig) -> bool:
 async def opencode_run_loop(stop: asyncio.Event) -> None:
     register_adapter(OPENCODE_CAPABILITY, OpenCodeCLI)
     cfg = lane_config()
+    await asyncio.gather(*(_lane_loop(stop, cfg, lane)
+                           for lane in range(get_settings().AGENT_CONCURRENCY_OPENCODE)))
+
+
+async def _lane_loop(stop: asyncio.Event, cfg: ExecConfig, lane: int) -> None:
     while not stop.is_set():
         try:
-            if await run_next(cfg):
+            if await run_next(cfg, lane):
                 continue
         except Exception:  # noqa: BLE001 - the run stays `running` until the stale sweep fails it
-            log.exception("OpenCode run lane failed")
+            log.exception("OpenCode run lane %s failed", lane)
         with contextlib.suppress(TimeoutError):
             await asyncio.wait_for(stop.wait(), CLAIM_S)

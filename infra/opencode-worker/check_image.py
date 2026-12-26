@@ -15,6 +15,7 @@ from pathlib import Path
 
 from aibroker.agent import opencode_box as ob
 from aibroker.agent import opencode_runner as runner
+from aibroker.agent.opencode_tools import SERVER, ToolServer
 
 
 def ask(method, path, body=None):
@@ -35,9 +36,10 @@ async def cli():
     assert ob.account_status(await box._accounts(box.live))["reason"] == "signed_out"
     print(f"status by the CLI: {time.monotonic() - started:.1f} s, home {ob._size(box.live)} bytes")
     assert not any(box.scratch.iterdir()), "files are left after a run"
-    env, run = box._env(box.live), box.scratch / "run"
-    for folder in (run, box.scratch / "tmp"):
-        folder.mkdir()
+    space = box.scratch / "space"
+    env, run = box._env(box.live, space), space / "run"
+    for folder in (run, space / "tmp"):
+        folder.mkdir(parents=True)
 
     def run_cli(*args):
         done = subprocess.run(["opencode", *args], env=env, cwd=run, stdin=subprocess.DEVNULL, timeout=60,
@@ -70,18 +72,48 @@ async def task():
             print("task without a sign-in:", exc, run.steps, sorted({e["type"] for e in run.events}))
         assert run.steps == 0
         models: set[tuple[str, str]] = set()
-        await runner.answered_models(server, models)
+        await runner.answered_models(server, models, run.owns)
         print("models:", models)
-        await runner.forget_sessions(server)
+        await runner.forget_sessions(server, run.owns)
         assert (await server.ask("GET", "/api/session?limit=200"))["data"] == []
         print("memory with a task", int(Path("/sys/fs/cgroup/memory.current").read_text()) >> 20, "MiB")
     print("home after a task", ob._size(box.live), "bytes")
+
+
+async def tools():
+    """The most tasks at a time, each with tools of a client: every CLI takes our server and its tools."""
+    box = ob.Box(Path("/scratch/check/home"), Path("/scratch/check/run"))
+    declared = [{"name": "catalog_search", "description": "Search", "inputSchema": {"type": "object"}}]
+
+    async def one():
+        async with ToolServer(declared, lambda *call: None) as mine, box._server(mine.config()) as server:
+            asked, reply = [], mine.reply
+
+            async def spy(message):
+                asked.append(message.get("method"))
+                return await reply(message)
+
+            mine.reply = spy
+            for _ in range(60):
+                listed = (await server.ask("GET", "/api/mcp"))["data"]
+                if [s["status"]["status"] for s in listed if s["name"] == SERVER] == ["connected"]:
+                    break
+                await asyncio.sleep(0.5)
+            else:
+                raise AssertionError(f"tools of the client: {listed} {asked}")
+            assert "tools/list" in asked, asked
+            await everyone.wait()       # all of them are alive at this moment
+
+    everyone = asyncio.Barrier(ob.RUNS_MAX)
+    await asyncio.gather(*(one() for _ in range(ob.RUNS_MAX)))
+    print("tools of a client: connected in", ob.RUNS_MAX, "tasks at a time")
 
 
 assert ob.policy_in_place(ob.POLICY_FILE)
 assert ask("GET", "/v1/status")["reason"] == "signed_out"
 asyncio.run(cli())
 asyncio.run(task())
+asyncio.run(tools())
 assert ask("GET", "/v1/run/check")["error"] == "signed_out"
 login = ask("POST", "/v1/login", {"id": 1})
 for _ in range(120):

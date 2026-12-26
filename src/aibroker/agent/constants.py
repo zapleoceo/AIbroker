@@ -7,6 +7,7 @@ AGENT_CAPABILITIES = ("agent:codex", "agent:claude")
 # Not in AGENT_CAPABILITIES, which are the lanes of the worker containers: the api runs this one itself
 # (agent/opencode_cli.py, docs/opencode-login.md).
 OPENCODE_CAPABILITY = "agent:opencode"
+SUBSCRIPTION_CAPABILITIES = (*AGENT_CAPABILITIES, OPENCODE_CAPABILITY)
 AGENT_SCOPE = "llm:agent"
 # Private sockets between the API and the workers (agent/rpc.py); the Codex sandbox denies its own.
 RPC_SOCKETS = {
