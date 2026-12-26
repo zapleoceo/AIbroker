@@ -38,6 +38,7 @@ from typing import Any
 import asyncpg
 from sqlalchemy import func, select, text, update
 
+from aibroker.agent import opencode_qa
 from aibroker.agent.failover import failover_waiting_runs
 from aibroker.agent.runs import fail_disabled_project_runs
 from aibroker.config import get_settings
@@ -646,6 +647,7 @@ async def _job_queue_version(row: DeepJobRow, req: dict[str, Any]):
     queue = await route_queues.resolve(name, fresh=True)
     if queue is None:
         return None, f"unknown route queue {name!r}"
+    queue = opencode_qa.lead(queue, row.project_id, req, (row.result_meta or {}).get("route"))
     served = route_queues.for_job(queue, row.capability, req.get("messages") or [])
     return served, None if served else f"route queue {name!r} has no model for {row.capability}"
 

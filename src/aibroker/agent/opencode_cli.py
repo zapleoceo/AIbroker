@@ -31,7 +31,7 @@ from aibroker.agent.adapter import (
     ModelInfo,
     StreamEvent,
 )
-from aibroker.agent.billing import BILLING_REFUSED
+from aibroker.agent.billing import BILLING_REFUSED, OPENCODE_CHARGED
 from aibroker.agent.constants import OPENCODE_CAPABILITY
 from aibroker.agent.executor import ExecConfig, exec_config_from_settings, execute_run
 from aibroker.agent.lock import session_lock
@@ -48,7 +48,7 @@ AWAY_S = 20.0           # no answer for that long: the container and its run are
 CLAIM_S = 2.0
 LANE = ("__opencode__", "run")
 _CLASSES = {
-    "balance": (BILLING_REFUSED, "OpenCode charged this run, or tried to, to the balance; it was stopped"),
+    "balance": (BILLING_REFUSED, OPENCODE_CHARGED),
     "balance_open": (BILLING_REFUSED, "the OpenCode workspace has no $0 budget for all spend, so usage could "
                                       "be charged to its balance"),
     "provider": (BILLING_REFUSED, "only models of the OpenCode Go subscription may be used"),

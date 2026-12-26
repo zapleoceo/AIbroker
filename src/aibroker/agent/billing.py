@@ -13,6 +13,8 @@ from aibroker.agent.constants import OPENCODE_CAPABILITY
 from aibroker.agent.events import RunFailed
 
 BILLING_REFUSED = "billing_mode_refused"
+# Also read back by agent/opencode_qa.py: such a run pauses the PR reviews on OpenCode.
+OPENCODE_CHARGED = "OpenCode charged this run, or tried to, to the balance; it was stopped"
 
 FORBIDDEN_ENV: dict[str, tuple[str, ...]] = {
     "agent:claude": ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN",

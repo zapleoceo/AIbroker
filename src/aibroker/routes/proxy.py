@@ -32,6 +32,7 @@ from fastapi.encoders import jsonable_encoder
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field, StrictBool, field_validator, model_validator
 
+from aibroker.agent import opencode_qa
 from aibroker.agent.accounts import pick_account
 from aibroker.agent.auth_health import codex_auth_available
 from aibroker.agent.client_tools import (
@@ -1413,7 +1414,8 @@ async def jobs_submit(
         chain = await route_queues.resolve(queue)
         if chain is not None and chain.is_agent and queue != NIGHTLY_QUEUE:
             capability, body = _on_agent_chain(chain, asked, body)
-            wait_s = math.ceil(chain.longest_run_ms / 1000)
+            led = opencode_qa.lead(chain, ctx.project.id, _client_request(body, queue))
+            wait_s = math.ceil(led.longest_run_ms / 1000)
         if queue == NIGHTLY_QUEUE:
             if not ctx.has_scope(AGENT_SCOPE) or not any(
                     subscription_chain.nightly_allowed(ctx.project, model) for model in NIGHTLY_MODELS):

@@ -43,7 +43,8 @@ DISTINCT_HEAD = 3
 MIN_STEP_TIMEOUT_MS = 200
 # Flat-rate subscription routes; allowed only with an explicit flag and never as the first step
 # of a queue with a deadline under 30 s (a CLI run takes seconds to start).
-SUBSCRIPTION_PROVIDERS = frozenset({"codex-sub", "claude-sub"})
+# No stored queue can name an opencode-sub step (it has no catalog model): agent/opencode_qa.py adds it.
+SUBSCRIPTION_PROVIDERS = frozenset({"codex-sub", "claude-sub", "opencode-sub"})
 SUBSCRIPTION_MIN_DEADLINE_MS = 30_000
 
 # Capabilities a queue may serve: the chat-shaped job lanes run_chat handles. chat:deep is
