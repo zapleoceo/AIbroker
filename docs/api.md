@@ -2064,6 +2064,7 @@ active version has no compatible media step, an already queued job keeps that
 version and records the excluded candidates in its error receipt. When a version
 change interrupts an interleaved route, the error keeps the receipt from the
 original version. Older jobs without a route receipt return `job.route: null`.
+The broker keeps each exclusion in a `SkippedStep` before writing the receipt.
 The candidate plan and excluded-step details are available through management
 observability. The client-facing job response keeps its existing route fields.
 
