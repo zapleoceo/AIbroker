@@ -48,8 +48,8 @@ _MESSAGES = {
 
 CONSOLE_URL = "https://opencode.ai/console"
 _OPENCODE_NOTICE = (
-    "Before signing in, open the OpenCode Console: turn off Use balance on the Go subscription page and "
-    "set a $0 budget. The budget also stops every other paid call of the workspace.")
+    "Before signing in, open the OpenCode Console: turn off Use balance on the Go subscription page, so that "
+    "only the subscription is used.")
 
 
 class LoginPanel(BaseModel):

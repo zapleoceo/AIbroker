@@ -1,5 +1,5 @@
 """What the agent-opencode container knows about one task of the OpenCode CLI: reading the CLI's answers,
-the spend checks and the events for the api (docs/opencode-login.md, "Running a task").
+the limits and the events for the api (docs/opencode-login.md, "Running a task").
 
 Standard library only, like opencode_box.py, which starts the processes. The text the model wrote and its
 tool calls leave this file; the CLI's own errors do not, only fixed codes.
@@ -74,19 +74,16 @@ def server_url(line: bytes) -> str:
     return f"http://127.0.0.1:{parts.port}"
 
 
-# ─── limits and spend ────────────────────────────────────────────────────────
+# ─── limits ────────────────────────────────────────────────────────
 
 
 @dataclass(frozen=True)
 class Limits:
     windows: list[dict[str, Any]]       # as agent/quota_probe.py returns them
     reset_at: str | None                # set when a window is used up: when all of them are free again
-    balance_closed: bool                # a $0 budget for all spend: nothing can be charged to the balance
 
     @property
     def problem(self) -> str | None:
-        if not self.balance_closed:
-            return "balance_open"
         return "limit" if self.reset_at else None
 
     def view(self) -> dict[str, Any]:
@@ -100,7 +97,7 @@ def _number(value: Any) -> float:
 
 
 def read_limits(answer: Any) -> Limits:
-    """All three windows of the Go subscription, or Refused: a run needs to know every one of them."""
+    """All three windows of the Go subscription, or Refused."""
     try:
         info = answer["data"]
         windows, resets = [], []
@@ -112,10 +109,9 @@ def read_limits(answer: Any) -> Limits:
                             "resets_at": reset.isoformat()})
             if meter["limited"] is not False or percent >= 100:
                 resets.append(reset)
-        closed = any(b["coverage"] == "all" and _number(b["limit"]) == 0 for b in info["budgets"])
     except (KeyError, TypeError, ValueError, OverflowError, OSError) as exc:
         raise Refused("no_limits") from exc
-    return Limits(windows, max(resets).isoformat() if resets else None, closed)
+    return Limits(windows, max(resets).isoformat() if resets else None)
 
 
 async def ask_limits(server: Server) -> Limits:
@@ -126,42 +122,32 @@ async def ask_limits(server: Server) -> Limits:
 
 
 def error_code(error: Any) -> str:
-    """Our code for an error of the CLI. A budget refusal means that the request was about to be paid."""
+    """Our code for an error of the CLI. A budget refusal or a 402 means that the subscription is used up."""
     error = error if isinstance(error, dict) else {}
     kind = error.get("type")
     if (kind in ("provider.budget-limit", "provider.model-budget-limit") or error.get("status") == 402
             or "go_balance" in json.dumps(error)):
-        return "balance"
+        return "limit"
     return {"provider.go-limit": "limit", "provider.quota": "limit", "provider.auth": "needs_auth",
             "provider.go-access": "needs_auth", "provider.no-route": "model"}.get(str(kind), "model_failed")
 
 
-async def audit(server: Server, session: str | None) -> tuple[str | None, set[str]]:
-    """(what is wrong with the spend, models that answered) from the CLI's own record of the run. Every
-    session is this run's: they are deleted before and after it."""
+async def answered_models(server: Server) -> set[str]:
+    """The models that answered, from the CLI's own record of the run. Every session is this run's: they
+    are deleted before and after it."""
     models: set[str] = set()
     try:
-        sessions = (await server.ask("GET", "/api/session?limit=200"))["data"]
-        if session is not None and session not in [s["id"] for s in sessions]:
-            return "unverified", models
-        for item in sessions:
-            if _number(item["cost"]) > 0:
-                return "balance", models
+        for item in (await server.ask("GET", "/api/session?limit=200"))["data"]:
             path = f"/api/session/{quote(item['id'], safe='')}/message?limit=200"
             page = await server.ask("GET", path)
             while True:
-                for message in page["data"]:
-                    if message["type"] == "assistant" or message.get("model"):
-                        model = message["model"]
-                        if model["providerID"] != PROVIDER:
-                            return "provider", models
-                        models.add(str(model["id"]))
+                models |= {str(m["model"]["id"]) for m in page["data"] if m.get("model")}
                 if not (cursor := (page.get("cursor") or {}).get("next")):
                     break
                 page = await server.ask("GET", f"{path}&cursor={quote(cursor, safe='')}")
-    except (Refused, KeyError, TypeError, ValueError, AttributeError):
-        return "unverified", models
-    return None, models
+    except (KeyError, TypeError, AttributeError) as exc:
+        raise Refused("no_answer") from exc
+    return models
 
 
 async def forget_sessions(server: Server) -> None:
@@ -195,7 +181,6 @@ class Run:
     settling: bool = False
     steps: int = 0
     session: str | None = None
-    spend: str | None = None            # balance | provider | unverified: outranks any other end
     reset_at: str | None = None
     cancelled: asyncio.Event = field(default_factory=asyncio.Event, repr=False)
     polled: float = field(default_factory=time.monotonic)
@@ -250,9 +235,7 @@ class Run:
             self._step(part)
         elif kind in ("error", "retry"):
             code = error_code(item.get("error"))
-            if code == "balance":
-                self.spend = code
-            if kind == "error" or code in ("balance", "limit"):
+            if kind == "error" or code == "limit":
                 raise Refused(code)
 
     def _tool(self, part: dict[str, Any]) -> None:
@@ -265,17 +248,10 @@ class Run:
                  output=_clip(str(state.get("output" if ok else "error") or "")))
 
     def _step(self, part: dict[str, Any]) -> None:
-        """`cost` is what OpenCode charged: 0 for usage inside the subscription."""
         self.steps += 1
         tokens = part.get("tokens")
         if isinstance(tokens, dict):
             self.add("usage", tokens=tokens)
-        try:
-            self.spend = "balance" if _number(part.get("cost")) > 0 else None
-        except ValueError:
-            self.spend = "unverified"
-        if self.spend:
-            raise Refused(self.spend)
 
 
 def work_files(root: Path) -> Iterator[tuple[str, Path]]:

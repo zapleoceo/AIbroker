@@ -6,6 +6,7 @@ import asyncio
 import json
 import time
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -133,22 +134,20 @@ async def test_a_task_runs_and_reports_events_usage_files_and_limits(signed_in, 
 # ─── only the subscription pays ──────────────────────────────────────────────
 
 
-@pytest.mark.parametrize(("plan", "error", "message"), [
-    ({"limits": None}, "quota_unknown", "did not report"),
-    ({"limits": {"budgets": [{"limit": 0, "coverage": "all"}]}}, "quota_unknown", "did not report"),
-    ({"limits": limits(monthly={"percent": 1})}, "quota_unknown", "did not report"),
-    ({"limits": limits(budgets=[])}, "billing_mode_refused", "$0 budget"),
-    ({"limits": limits(budgets=[{"limit": 5, "coverage": "all"}])}, "billing_mode_refused", "$0 budget"),
-    ({"limits": limits(budgets=[{"limit": 0, "coverage": "models"}])}, "billing_mode_refused", "$0 budget"),
+@pytest.mark.parametrize("plan", [
+    {"limits": None}, {"limits": limits(monthly={"percent": 1})}, {"limits": {"go": limits()["go"]}},
+    {"limits": limits(budgets=[{"limit": 5, "coverage": "all"}])},
+    {"lines": [text("done"), step(0.01)]}, {"lines": [text("done"), step(None)]}, {"cost": 0.5},
+    {"silent_sessions": True},
 ])
-async def test_without_limits_or_a_closed_balance_nothing_starts(
-        signed_in, cfg, tmp_path, plan, error, message) -> None:
-    await signed_in(**plan)
+async def test_neither_unknown_limits_nor_a_budget_nor_a_price_stop_a_run(signed_in, cfg, monkeypatch, plan) -> None:
+    """The CLI estimates a price also inside the subscription."""
+    if plan.get("silent_sessions"):         # the clean-up before the run asks for the same list
+        monkeypatch.setattr(runner, "forget_sessions", AsyncMock())
+    await signed_in(**{"lines": GOOD, **plan})
     run_id = await _submit()
     await oc.run_next(cfg)
-    failed = (await _events(run_id))["run.failed"][0]
-    assert failed["error_class"] == error and message in failed["message"]
-    assert _calls(tmp_path) == ""
+    assert (await _row(run_id))[0].outcome == "completed"
 
 
 async def test_a_used_up_limit_waits_for_its_reset_and_then_runs(signed_in, cfg, tmp_path) -> None:
@@ -169,39 +168,13 @@ async def test_a_used_up_limit_waits_for_its_reset_and_then_runs(signed_in, cfg,
     assert (await _row(run_id))[0].outcome == "completed"
 
 
-async def test_a_limit_reached_in_the_middle_waits(signed_in, cfg) -> None:
-    await signed_in(lines=[text("a"), {"type": "error", "error": {"type": "provider.go-limit"}}], exit=1)
+@pytest.mark.parametrize("error", [
+    {"type": "provider.go-limit"}, {"type": "provider.budget-limit"}, {"type": "x", "status": 402}])
+async def test_a_limit_reached_in_the_middle_waits(signed_in, cfg, error) -> None:
+    await signed_in(lines=[text("a"), {"type": "error", "error": error}], exit=1)
     run_id = await _submit()
     await oc.run_next(cfg)
     assert "run.waiting_quota" in await _events(run_id) and (await _row(run_id))[0].outcome is None
-
-
-@pytest.mark.parametrize(("plan", "message"), [
-    ({"lines": [text("a"), step(0.01), text("b"), step()], "hang": True}, "to the balance"),
-    ({"lines": [text("a"), step(None)], "hang": True}, "did not confirm"),
-    ({"lines": [{"type": "error", "error": {"type": "provider.budget-limit"}}], "exit": 1}, "to the balance"),
-    ({"lines": [{"type": "retry", "error": {"type": "x", "status": 402}}], "hang": True}, "to the balance"),
-    ({"cost": 0.5}, "to the balance"),              # a hidden request: only the CLI's record shows it
-    ({"provider": "opencode"}, "only models of the OpenCode Go"),
-    ({"silent_audit": True}, "did not confirm"),
-])
-async def test_any_sign_of_a_charge_stops_and_reports(signed_in, cfg, plan, message, capfd) -> None:
-    await signed_in(**plan)
-    if plan.get("silent_audit"):            # the clean-up before the run asks for the same list
-        async def nothing(server):
-            pass
-        box_forget, runner.forget_sessions = runner.forget_sessions, nothing
-    try:
-        run_id = await _submit()
-        await asyncio.wait_for(oc.run_next(cfg), 50)
-    finally:
-        if plan.get("silent_audit"):
-            runner.forget_sessions = box_forget
-    events = await _events(run_id)
-    failed = events["run.failed"][0]
-    assert failed["error_class"] == "billing_mode_refused" and message in failed["message"]
-    assert "run.completed" not in events
-    assert "tok_SECRET" not in json.dumps(events) + "".join(capfd.readouterr())
 
 
 async def test_only_go_models_and_no_api_key(signed_in, cfg, tmp_path) -> None:
