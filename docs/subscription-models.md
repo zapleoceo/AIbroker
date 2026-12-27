@@ -387,20 +387,24 @@ From 2026-12-18 a listed lane may name an ordered `"models"` list (codex-sub and
 ### Vera nightly analyst
 
 `GET /v1/queues/agent.office.nightly/readiness?require_subscription=true` reports configuration
-readiness for version 1 without reserving a slot or starting inference. Both `llm:chat` and
+readiness for version 2 without reserving a slot or starting inference. Both `llm:chat` and
 `llm:agent` are required. Readiness needs at least one configured subscription and does not
 promise current quota or capacity.
 
 Submit with `POST /v1/jobs?queue=agent.office.nightly`, `workflow=office.nightly`,
 `labels.agent=nightly-analyst` and text messages. Omit model, key tier and tools. The
-built-in chat:smart route is fixed to `codex-sub/gpt-6.2-astra` then
-`claude-sub/claude-opus-5-5`, with up to 240 s per leg and 480 s total from job creation.
+built-in chat:smart route is fixed to `opencode-sub/glm-5.4`, then
+`codex-sub/gpt-6.2-astra`, then `claude-sub/claude-opus-5-5`, with up to 160 s per leg and
+480 s total from job creation. The OpenCode leg has no paid-continuation switch. It is closed
+when OpenCode runs are off (`AGENT_OPENCODE_RUNS_ENABLED`) or the model is not in the
+subscription's list; then the queue goes on to Astra. When all three OpenCode places are busy
+or the account is paused, the queue also goes on to the next leg.
 Only Vera's already allowed owner account can run these exact models through this queue.
 The queue-specific authorization does not grant direct model pins or extend any other route.
 The worker rechecks the subscription and paid-continuation guard before launch. A skipped or
 failed final leg ends the job without a key-based API walk, including on the last retry.
 Use the normal job poll route for the outcome and route evidence.
 The project needs `llm:agent` and `llm:chat`, at admission and again when the worker starts the run.
-The `nightly_allowed` check ties `NIGHTLY_QUEUE` to `NIGHTLY_PROJECT` and the two
-`NIGHTLY_MODELS` of the immutable `NIGHTLY` version. Disabling either account's paid
-continuation verification makes the corresponding leg ineligible.
+The `nightly_allowed` check ties `NIGHTLY_QUEUE` to `NIGHTLY_PROJECT` and the three
+`NIGHTLY_MODELS` of the immutable `NIGHTLY` version. For the Codex and Claude legs, disabling
+the account's paid continuation verification makes the corresponding leg ineligible.

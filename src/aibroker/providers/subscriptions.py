@@ -211,7 +211,7 @@ def subscription_tools_advertised(model: str, project_id: int | None) -> bool:
 # Queue-specific pins. They must never widen the ordinary project model policy.
 NIGHTLY_QUEUE = "agent.office.nightly"
 NIGHTLY_PROJECT = 2
-NIGHTLY_MODELS = ("codex-sub/gpt-6.2-astra", "claude-sub/claude-opus-5-5")
+NIGHTLY_MODELS = ("opencode-sub/glm-5.4", "codex-sub/gpt-6.2-astra", "claude-sub/claude-opus-5-5")
 
 # Scoped verification: this model was proven with native PNG input. It must not enter
 # the general candidate list (wildcard projects and follow_latest consume that list).

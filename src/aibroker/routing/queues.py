@@ -149,8 +149,8 @@ class QueueVersion:
 
 
 NIGHTLY = QueueVersion(
-    name=NIGHTLY_QUEUE, version=1, capability="chat:smart", kind="agent", owner_project_id=NIGHTLY_PROJECT,
-    deadline_ms=480_000, steps=tuple(QueueStep(m.split("/")[0], m, timeout_ms=240_000) for m in NIGHTLY_MODELS),
+    name=NIGHTLY_QUEUE, version=2, capability="chat:smart", kind="agent", owner_project_id=NIGHTLY_PROJECT,
+    deadline_ms=480_000, steps=tuple(QueueStep(m.split("/")[0], m, timeout_ms=160_000) for m in NIGHTLY_MODELS),
 )
 
 
