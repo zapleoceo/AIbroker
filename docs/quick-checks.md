@@ -66,6 +66,10 @@ The content search is pattern based and best effort. Two consequences are certai
 files contain realistic fake keys, or files named like `tokens.json` or `.npmrc`, is refused until those files
 change. Only the names and the allowlist are the firm nets; the content search can miss things.
 
+Broker test fixtures generate credential-shaped dummy values at test runtime, and CI generates its
+throwaway Fernet key inside each test step. This preserves redaction tests without putting matching test
+credentials into the snapshot. Real or ambiguous credentials still refuse the check; the filter is unchanged.
+
 ## How a check runs
 
 1. The worker checks the request (profile, path rules, regular project files). A bad request is refused at once.

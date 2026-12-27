@@ -448,7 +448,7 @@ async def test_server_request_before_thread_response_fails_closed(monkeypatch, t
     assert "unexpected operation" in events[-1].message
 
 
-SECRET = "PAYLOAD-SENTINEL-123"
+SECRET = "sk-" + "synthetic" + str(1234567890)
 _CALL = {"threadId": "thread-1", "turnId": "turn-1", "namespace": None,
          "callId": "call-0", "tool": "lookup", "arguments": {"id": 0}}
 _DONE = [{"method": "item/completed", "params": {

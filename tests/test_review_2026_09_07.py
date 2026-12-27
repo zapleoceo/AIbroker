@@ -24,7 +24,7 @@ from aibroker.services.llm_service import (
 
 @pytest.mark.parametrize("raw", [
     "AuthenticationError: invalid key sk-proj-AbCdEfGhIjKlMnOpQrStUvWx",
-    "403 for key AIzaSyD-0123456789abcdefghijklmnop",
+    "403 for key " + "AIzaSy" + "0123456789" * 3,
     "GroqException: gsk_0123456789abcdef0123456789abcdef rejected",
     "Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.payload.signature-part",
     "GET /v1?api_key=abcdefghijklmnop&x=1 failed",

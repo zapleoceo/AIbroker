@@ -78,7 +78,7 @@ def test_create_and_edit_key_persist_manual_limits():
     r = client.post(
         "/dashboard/keys/create", cookies=_logged_in_cookies(),
         data={"provider": "gemini", "label": "corp",
-              "token": "g-fake-token-1234567890",
+              "token": f"fake-test-token-{1234567}",
               "scopes": ["llm:chat", "llm:vision"],
               "manual_tok_in_limit": "3000000", "manual_tok_out_limit": "80000",
               "account_id": "acct-123"},

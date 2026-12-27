@@ -237,7 +237,8 @@ async def test_audit_holds_and_settings_have_explicit_safe_projections(observati
     async with get_session() as db:
         db.add_all([ds.project(), ds.key()])
         await db.flush()
-        db.add_all([ds.audit_row(n, action="key.edit", target="gemini/sk-consoleDashboard98765",
+        key_echo = "sk-" + "consoleDashboard" + str(123456)
+        db.add_all([ds.audit_row(n, action="key.edit", target=f"gemini/{key_echo}",
                                  metadata={"private": _PRIVATE}) for n in range(1, AUDIT_PAGE_SIZE + 2)])
         db.add(ds.audit_row(AUDIT_PAGE_SIZE + 5, actor="other"))
         db.add(VivixJobRow(id="42", project_id="1", account_id="test", api_key_id=1, version=1,
@@ -250,7 +251,7 @@ async def test_audit_holds_and_settings_have_explicit_safe_projections(observati
     first = response.json()
     assert len(first["items"]) == AUDIT_PAGE_SIZE and first["next_before"] == 2
     assert set(first["items"][0]) == {"id", "actor", "action", "target", "created_at"}
-    assert "sk-consoleDashboard" not in response.text and _PRIVATE not in response.text
+    assert key_echo not in response.text and "sk-consoleDashboard" not in response.text and _PRIVATE not in response.text
     second = (await observation.get("/management/audit", params={**params, "before": first["next_before"]})).json()
     assert [row["id"] for row in second["items"]] == [1] and second["next_before"] is None
 

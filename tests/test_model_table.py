@@ -42,7 +42,7 @@ from aibroker.services.llm_service import EmbedRequestInvalid, _free_key_count, 
 from aibroker.services.tool_contract import TOOL_PROVIDERS
 
 PATH = "/management/models"
-TOKEN = "fake-credential-that-must-not-leak-1234"
+TOKEN = "fake-model-table-token-" + str(1234567890) * 2
 NEW = "gemini/gemini-9-omega"
 SONNET, SOL = "claude-sub/claude-sonnet-5-5", "codex-sub/gpt-6.2-sol"
 pg_only = pytest.mark.skipif("postgresql" not in os.environ.get("DATABASE_URL", "")

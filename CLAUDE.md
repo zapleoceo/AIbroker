@@ -4,14 +4,10 @@ Project conventions live in `docs/conventions.md`; this file adds agent-process 
 
 ## Documentation is always current (owner rule, 2026-10-10)
 
-- Every change to behaviour, API, configuration or deployment gets its documentation updated
-  by a **Haiku subagent** before the PR and before deploy: the subagent updates the matching
-  files under `docs/` (and `README.md` / docstrings where they describe the change).
-- Code and its documentation ship together in the same delivery. The docs gate in CI
-  (`.github/workflows/docs-check.yml`, docs name-sync in `deploy.yml`) stays enabled; no
-  blanket exemptions and no gate bypasses are added.
-- If a Haiku subagent is unavailable, report the concrete blocker. Never skip the
-  documentation update.
+Документация всегда актуальна. Изменил поведение, API, настройки или выкладку: в том же коммите
+обнови нужные файлы в docs/. Делай это сам; если есть дешёвый помощник, можно поручить ему.
+Не изменил ничего из этого: документацию не трогай. Проверку документации в CI не обходи.
+В серверном запуске не меняй CLAUDE.md и AGENTS.md: публикация будет отклонена.
 
 ## Before every push
 

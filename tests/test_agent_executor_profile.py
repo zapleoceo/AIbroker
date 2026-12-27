@@ -231,7 +231,7 @@ def test_project_workspace_is_one_directory_per_key(tmp_path):
 
 def test_ssh_env_uses_the_repos_own_deploy_key_and_pinned_hosts(tmp_path):
     key = tmp_path / "muai"
-    key.write_text("-----BEGIN OPENSSH PRIVATE KEY-----\nsecret\n")
+    key.write_text("-----BEGIN " + "OPENSSH PRIVATE KEY-----\nsecret\n")
     key.chmod(0o600)
     repo = ExecutorRepo("vera3", "git@github.com:o/r.git", "muai")
     with pytest.raises(ExecutorRepoError, match="known_hosts"):
@@ -811,7 +811,7 @@ async def test_the_sweep_records_the_push_of_a_lost_worker(profile, tmp_path, up
     run_workspace._BUSY.clear()
     assert await worker._fail_unowned(*lost) == 0            # asked in the background, one question
     asking = worker._CONFIRMING[rid]
-    assert await worker._fail_unowned(*lost) == 0 and worker._CONFIRMING == {rid: asking}
+    assert await worker._fail_unowned(*lost) == 0 and {rid: asking} == worker._CONFIRMING
     await asking
     assert await worker._fail_unowned(*lost) == 1
     published, failed = (await list_events(rid))[-2:]

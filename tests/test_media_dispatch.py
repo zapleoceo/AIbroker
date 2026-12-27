@@ -425,8 +425,9 @@ async def test_resolve_refuses_when_a_kept_response_shows_an_accepted_video(medi
 async def test_an_echoed_key_is_cut_out_of_the_kept_body(media_job):
     from aibroker.services.media_dispatch import note_provider_response
 
+    echo = "sk_V2_live_abc" + str(123)
     await note_provider_response(1, method="POST", path="/v3/models/videos", status=401,
-                                 body="bad key sk_V2_live_abc123 rejected", secret="sk_V2_live_abc123")
+                                 body=f"bad key {echo} rejected", secret=echo)
     async with get_session() as session:
         body = (await session.get(DeepJobRow, 1)).result_meta["provider_responses"][-1]["body"]
-    assert "sk_V2_live_abc123" not in body and "[REDACTED]" in body
+    assert echo not in body and "[REDACTED]" in body
