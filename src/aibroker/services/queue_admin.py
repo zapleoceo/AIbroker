@@ -26,6 +26,7 @@ from aibroker.routing.queues import (
     AGENT_LANES,
     MAX_SYSTEM_STEPS,
     NAME_RE,
+    NIGHTLY,
     NO_RETRY_DEADLINE_MS,
     QueueInvalid,
     QueueVersion,
@@ -143,6 +144,29 @@ def _queue_view(q: RouteQueueRow | None, name: str, versions: list[RouteQueueVer
             "versions": views}
 
 
+def _nightly_view() -> dict[str, Any]:
+    """The immutable route used by the runtime, never a versioned database queue."""
+    b = NIGHTLY
+    version = {
+        "version": b.version, "status": "builtin", "capability": b.capability,
+        "steps": [{"provider": s.provider, "model": s.model, "timeout_ms": s.timeout_ms}
+                  for s in b.steps],
+        "deadline_ms": b.deadline_ms, "run_deadline_ms": b.run_deadline_ms,
+        "max_concurrency": b.max_concurrency, "budget_usd_day": b.budget_usd_day,
+        "data_policy": b.data_policy, "json_required": b.json_required,
+        "note": "immutable built-in subscription chain", "created_by": None,
+        "created_at": None, "problems": [],
+    }
+    return {"name": b.name, "kind": b.kind, "active_version": b.version,
+            "editable": False, "owner_project_id": b.owner_project_id,
+            "rollback_to": None, "versions": [version]}
+
+
+def _require_editable(name: str) -> None:
+    if name == NIGHTLY.name:
+        raise HTTPException(409, "Queue is immutable")
+
+
 async def list_queues() -> list[dict[str, Any]]:
     try:
         async with get_session() as db:
@@ -151,14 +175,17 @@ async def list_queues() -> list[dict[str, Any]]:
             for v in await db.scalars(select(RouteQueueVersionRow).order_by(
                     RouteQueueVersionRow.name, RouteQueueVersionRow.version)):
                 versions.setdefault(v.name, []).append(v)
-            names = sorted(set(rows) | {"chat-fast", "chat-smart"})
-            return [_queue_view(rows.get(n), n, versions.get(n, []),
+            names = sorted(set(rows) | {"chat-fast", "chat-smart", NIGHTLY.name})
+            return [_nightly_view() if n == NIGHTLY.name else
+                    _queue_view(rows.get(n), n, versions.get(n, []),
                                 await _rollback_to(db, n, rows.get(n), versions.get(n, []))) for n in names]
     except SQLAlchemyError as exc:
         raise HTTPException(503, _UNAVAILABLE) from exc
 
 
 async def get_queue(name: str) -> dict[str, Any]:
+    if name == NIGHTLY.name:
+        return _nightly_view()
     try:
         async with get_session() as db:
             q = await db.get(RouteQueueRow, name)
@@ -250,6 +277,7 @@ def _new_version(q: RouteQueueRow, body: VersionIn, versions: list[RouteQueueVer
 
 async def create_version(name: str, body: VersionIn) -> dict[str, Any]:
     """Save a draft, or refuse it with the full list of rule violations."""
+    _require_editable(name)
     try:
         async with get_session() as db:
             q = await _locked_queue(db, name, body)
@@ -274,6 +302,7 @@ def _set_active(q: RouteQueueRow, active: RouteQueueVersionRow, versions: list[R
 
 async def save(name: str, body: SaveIn) -> dict[str, Any]:
     """Validate and replace the active configuration as a single audited change."""
+    _require_editable(name)
     try:
         async with get_session() as db:
             q = await _locked_queue(db, name, body)
@@ -306,6 +335,7 @@ async def _load_for_change(db, name: str, version: int) -> tuple[RouteQueueRow, 
 
 
 async def activate(name: str, version: int, op: str | None = None) -> dict[str, Any]:
+    _require_editable(name)
     try:
         async with get_session() as db:
             q, v = await _load_for_change(db, name, version)
@@ -372,6 +402,7 @@ async def rollback(name: str, expected_current: int, to: int, op: str) -> dict[s
     rollback is a new request with the other version as the target. A version that was never
     active (a draft) cannot be a target. `op` is the caller's operation id: one already applied to
     this queue writes nothing, however the versions have moved since."""
+    _require_editable(name)
     try:
         async with get_session() as db:
             q = await db.get(RouteQueueRow, name, with_for_update=True)
