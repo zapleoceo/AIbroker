@@ -369,7 +369,8 @@ def test_a_failed_gate_still_raises_the_deploy_alert():
     jobs = dict(zip(parts[1::2], parts[2::2], strict=True))
     notify = jobs.pop("notify-failure")
     needs = re.search(r"needs: \[([^\]]*)\]", notify).group(1)
-    assert set(needs.replace(" ", "").split(",")) == set(jobs)
+    assert "github.event_name == 'pull_request'" in jobs["tested-tree"]
+    assert set(needs.replace(" ", "").split(",")) == set(jobs) - {"tested-tree"}
     assert "always()" in notify and "contains(needs.*.result, 'failure')" in notify
     assert "Notify on failure" not in jobs["deploy"]
 
