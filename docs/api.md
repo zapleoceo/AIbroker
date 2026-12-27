@@ -1294,6 +1294,8 @@ Poll `GET /v1/jobs/{id}`. A finished image job has `text: null` and carries `ima
 
 WebSocket-based real-time speech-to-speech via Gemini Live. The caller streams audio and receives
 the model's voice + transcript in real time. Chain: `gemini` only. Scope `llm:live`.
+An explicit `model` pin of `gpt-live-1.2` (2026-12-27) runs OpenAI GPT-Live instead; its differences
+are in "OpenAI GPT-Live pin" below.
 
 **Protocol** (one socket = one call; `X-Project-Key` header on handshake):
 
@@ -1331,7 +1333,7 @@ Errors: `{"type": "error", "code": ..., "detail": "..."}` then close with `4000 
 
 - **start.** `voice` (one of 30 prebuilt voices, default `Kore`; a replicated `voice_…` id is `422`, since Live needs Paid Quota Tier 3 for replicated voices on `gemini-4-live`, see [history](history/provider-choices.md)); `system` (system prompt, max 60k chars);
   `language` (BCP-47, e.g. `ru-RU`); `greeting` (optional typed first user turn — model speaks first);
-  `model` (optional pin: `gemini-4-live` is a valid pin besides the default `gemini-3.8-live`, 2026-12-06); `workflow` (optional tag); `max_seconds` (session ceiling in seconds, default/max `LIVE_MAX_SESSION_S`=540); `key_tier` (optional: `auto` default, `paid` accepted and changes nothing since live runs on paid keys only; `free` or any unknown value is `422` and the socket closes, see [Key tier](#key-tier-2026-11-21));
+  `model` (optional pin: `gemini-4-live` is a valid pin besides the default `gemini-3.8-live`, 2026-12-06; `gpt-live-1.2` or `openai/gpt-live-1.2` pins OpenAI, 2026-12-27); `video` (optional, default `false`; `true` only with the OpenAI pin, else `422`); `workflow` (optional tag); `max_seconds` (session ceiling in seconds, default/max `LIVE_MAX_SESSION_S`=540); `key_tier` (optional: `auto` default, `paid` accepted and changes nothing since live runs on paid keys only; `free` or any unknown value is `422` and the socket closes, see [Key tier](#key-tier-2026-11-21));
   `tools` (optional, default `[]`; max 16, names unique). Each item: `name` (regex `^[A-Za-z_][A-Za-z0-9_.-]{0,63}$`), `description` (max 1000 chars), `parameters` (JSON Schema object, default `{"type":"object","properties":{}}`). Validated by the `LiveTool` model (`src/aibroker/routes/live.py`); sent to Gemini as function declarations. The caller's answer is built by `tool_response_message` (`src/aibroker/providers/gemini_live.py`). Invalid tools are `422` and the socket closes with `4422`. Without `tools` nothing changes.
 - **tool_call.** `id`, `name`, `args` (the model's arguments object). Reply with one `tool_result`.
 - **tool_cancel.** `id`. The model cancelled that pending call (e.g. caller talked over it); do not answer it.
@@ -1351,6 +1353,50 @@ Errors: `{"type": "error", "code": ..., "detail": "..."}` then close with `4000 
 - **Billing covers what was sent and received.** Audio is counted from PCM bytes as well as Google's usage frames, so `tokens_in`, `tokens_out` and `cost_usd` in `done` and in usage_log can exceed what Google reported (e.g. a turn cut off by hang-up or the time limit, or trailing silence after the last frame). Per direction, booked audio is the larger of Google-reported audio tokens plus uncovered local estimate and the local estimate for the whole session; the exact rule is in [pricing.md](pricing.md). The counting is deliberately conservative; the WebSocket protocol is unchanged.
 - **Connect timeout.** `LIVE_CONNECT_TIMEOUT_S` (default 15 s) per key attempt (socket open + setup).
 - **Errors.** `403` without `llm:live`; `422` invalid start body or unknown voice; `400` pinned model that does not serve live; `408` start message did not arrive in time; `429` project/global cap exhausted; `503` no paid key carries `llm:live`; `502` all paid keys failed to open.
+
+#### OpenAI GPT-Live pin (`gpt-live-1.2`, 2026-12-27)
+
+Not verified against the real service: no live call, no account entitlement check and no video test
+have been run for this pin. Source: `providers/openai_live.py`, `providers/openai_live_webrtc.py`,
+`routes/live.py`, `services/live_service.py`.
+
+- **Selection.** Only by `start.model`: `gpt-live-1.2` or `openai/gpt-live-1.2`. It is not in the default
+  `live` chain (`gemini` stays first and only; `routing/chains.py` `live_pin_providers()`). A key is a
+  paid `openai` key with scope `llm:live`; the project needs `llm:live` too. One key attempt: a failed
+  open or session ends the call with `502` / `4502`; there is no rotation to another key and no fallback.
+- **Start.** `voice` default `marin`; one of the 48 names in `VOICES` (other names `422`). `greeting` and
+  `tools` are `422` (socket closes `4422`). `video: true` is accepted only with this pin.
+- **Audio.** Caller sends binary frames of PCM 24 kHz mono 16-bit little-endian; the broker sends the same
+  format back. `ready` carries `input_rate_hz` 24000 and `output_rate_hz` 24000 for this pin (Gemini: 16000 in).
+  Broker to caller events: `transcript` and `delegation_required` (`{"type": "delegation_required", "id"}`,
+  only when upstream creates a delegation for the client; answer it with `tool_result`, which the broker
+  forwards upstream as a commentary append; an unknown id is dropped). This pin does not emit
+  `interrupted`, `turn_complete`, `tool_call` or `tool_cancel`. A typed `{"type": "text"}` message mid-call is
+  refused by the audio adapter and ends the call with `end_reason` `caller_error`.
+- **Upstream session.** The broker opens `wss://api.openai.com/v1/live/sessions` with the paid key as a
+  bearer token and sends `session.start` (model `gpt-live-1.2`, `audio/pcm` at 24000, client delegation,
+  `store: false`). The served model must be `gpt-live-1.2`, else startup fails. The connect and startup
+  share `LIVE_CONNECT_TIMEOUT_S`.
+- **Video (`video: true`).** The broker, not the caller, owns a WebRTC peer to the upstream: it creates
+  the upstream session by `POST https://api.openai.com/v1/live/sessions` with a `transport` of type
+  `webrtc` and its own SDP, then attaches a WebSocket at `/v1/live/sessions/{id}/attach` for events. No SDP
+  and no key reach the caller. The peer uses no ICE servers (`iceServers=[]`). Caller messages:
+  `{"type": "video_frame", "jpeg": "<base64 JPEG>"}` and `{"type": "video_stop"}`. `ready` then carries
+  `"video_input": "jpeg"`. Caps: a decoded JPEG of at most 256 KiB, at most 1280x720 pixels, at most one
+  frame per 0.2 s, and only the newest frame is kept. On this path a caller audio message longer than 2 s ends the call
+  with `caller_error`, and the audio buffer keeps only the newest one second.
+- **Finish.** On hang-up, `end`, or the session ceiling (`max_seconds`, capped by `LIVE_MAX_SESSION_S`), the
+  broker sends `session.close` and waits up to 15 s for the final usage (`session.closed`), then closes the
+  socket. If the final usage is not confirmed, `done` has `usage_finalized: false`, `end_reason`
+  `upstream_finalization_unconfirmed`, and the cost stays the conservative estimate. `done` carries
+  `usage_finalized` for this pin only. A startup failure after `session.start` closes upstream and books the
+  estimate, with a 15 s startup floor. A failure before `session.start` (socket not opened) books nothing.
+- **Cost and hold.** See [pricing.md](pricing.md) (rates, booked cost) and
+  [budget-reservations.md](budget-reservations.md) (pre-call hold). The hold does not depend on
+  `CONSERVATIVE_RESERVATIONS`.
+- **Errors (this pin).** `400` unknown model; `422` unknown voice, or `video` without this pin; `4422`
+  `greeting` or `tools` on this pin; `4503` no paid `openai` key carries `llm:live`; `4502` startup or the
+  session failed upstream.
 
 ### Vision (`?capability=vision`)
 
@@ -1626,7 +1672,7 @@ whether a signed-in account lists the model now. Use it only to leave a model ou
 changes neither `available` nor whether a request is accepted. See [subscription-models.md](subscription-models.md#what-a-chooser-sees).
 
 `modalities` lists input types accepted on this route's configured Broker lanes:
-`["text", "image"]` for a vision lane, `["audio"]` for transcription and live, and
+`["text", "image"]` for a vision lane, `["audio"]` for transcription and live (`["audio", "video"]` for the OpenAI GPT-Live pin, 2026-12-27), and
 `["text"]` for chat, embedding and speech, `["text", "image"]` for video, and `["text", "image"]` for image jobs (their output is `output_modalities: ["image"]`). The gemini vision models list `["text", "image", "video", "pdf"]`. It is `null` when the lane does not define
 one of these inputs. For API models, `supports_tools` is `true` only when native
 tools are enabled for the provider in Broker and the installed LiteLLM model
