@@ -1,11 +1,13 @@
 """Local media and SDP contract checks; no paid provider call."""
 from __future__ import annotations
 
+import asyncio
 import base64
 import io
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
+import httpx
 import pytest
 from PIL import Image
 
@@ -84,6 +86,7 @@ async def test_offer_and_sideband_never_expose_credentials_or_sdp_to_caller(monk
     peer.setLocalDescription = AsyncMock()
     peer.localDescription = SimpleNamespace(sdp="v=0\r\nm=audio 9 RTP/SAVPF 111\r\nm=video 9 RTP/SAVPF 96")
     peer.setRemoteDescription = AsyncMock()
+    peer.connectionState = "connected"
     peer.close = AsyncMock()
     peer.on.side_effect = lambda _event: lambda callback: callback
     monkeypatch.setattr(rtc, "RTCPeerConnection", lambda _config: peer)
@@ -240,3 +243,187 @@ async def test_attach_failure_only_reattaches_same_session_to_close(monkeypatch)
     assert closed.sent == [{"type": "session.close"}]
     assert billed_usage_of(error.value)["cost_usd"] == pytest.approx(0.0125)
     peer.close.assert_awaited_once()
+
+
+@pytest.fixture
+def startup(monkeypatch):
+    peer = Mock()
+    sender = Mock()
+    peer.addTrack.side_effect = [Mock(), sender]
+    peer.getTransceivers.return_value = [SimpleNamespace(sender=sender, setCodecPreferences=Mock())]
+    peer.createOffer = AsyncMock(return_value="offer")
+    peer.setLocalDescription = AsyncMock()
+    peer.localDescription = SimpleNamespace(sdp="offer")
+    peer.setRemoteDescription = AsyncMock()
+    peer.close = AsyncMock()
+    peer.connectionState = "connected"
+    callbacks = {}
+    def on(event):
+        def register(callback):
+            callbacks[event] = callback
+            return callback
+        return register
+    peer.on.side_effect = on
+    monkeypatch.setattr(rtc, "RTCPeerConnection", lambda _config: peer)
+    response = Mock()
+    response.json.return_value = {"session": {"id": "live_test"}, "transport": {"sdp": "answer"}}
+    client = AsyncMock()
+    client.post.return_value = response
+    context = AsyncMock()
+    context.__aenter__.return_value = client
+    monkeypatch.setattr(rtc.httpx, "AsyncClient", lambda **_kw: context)
+    socket = FakeSocket([{"type": "session.started", "session": {"model": "gpt-live-1.2"}},
+                         {"type": "session.closed", "usage": {"seconds": 15}}])
+    connect = AsyncMock(return_value=socket)
+    monkeypatch.setattr(rtc.websockets, "connect", connect)
+    return SimpleNamespace(peer=peer, callbacks=callbacks, response=response, client=client,
+                           socket=socket, connect=connect)
+
+
+async def start_rtc(timeout=0.1):
+    return await rtc.connect_openai_webrtc(voice="marin", system="", language=None,
+                                           api_key="synthetic-test-token", timeout=timeout)
+
+
+@pytest.mark.parametrize("status", [400, 401, 429, 408, 500])
+async def test_create_http_status_preserves_refusal_or_unknown(startup, status):
+    request = httpx.Request("POST", rtc.CREATE_URL)
+    startup.client.post.return_value = httpx.Response(status, request=request)
+    if status in (400, 401, 429):
+        from aibroker.providers.provider_errors import classify_provider_error
+        with pytest.raises(httpx.HTTPStatusError) as error:
+            await start_rtc()
+        assert not getattr(error.value, "may_still_bill", False)
+        assert classify_provider_error(error.value) == {400: "error", 401: "auth", 429: "rate_limit"}[status]
+    else:
+        with pytest.raises(RuntimeError) as error:
+            await start_rtc()
+        assert error.value.may_still_bill
+    startup.client.post.assert_awaited_once()
+    startup.connect.assert_not_awaited()
+    startup.peer.close.assert_awaited_once()
+
+
+@pytest.mark.parametrize("exc_type,unknown", [
+    (httpx.ConnectError, False), (httpx.ConnectTimeout, False), (httpx.PoolTimeout, False),
+    (httpx.ReadTimeout, True), (httpx.WriteTimeout, True), (httpx.ReadError, True),
+])
+async def test_create_network_failure_distinguishes_before_send(startup, exc_type, unknown):
+    startup.client.post.side_effect = exc_type("synthetic")
+    with pytest.raises(RuntimeError if unknown else exc_type) as error:
+        await start_rtc()
+    assert getattr(error.value, "may_still_bill", False) == unknown
+    startup.client.post.assert_awaited_once()
+    startup.connect.assert_not_awaited()
+    startup.peer.close.assert_awaited_once()
+
+
+async def test_cancel_before_create_releases_hold(startup):
+    startup.peer.createOffer.side_effect = asyncio.CancelledError
+    with pytest.raises(asyncio.CancelledError) as error:
+        await start_rtc()
+    assert not getattr(error.value, "may_still_bill", False)
+    startup.client.post.assert_not_awaited()
+    startup.peer.close.assert_awaited_once()
+
+
+async def test_cancel_during_create_retains_hold(startup):
+    startup.client.post.side_effect = asyncio.CancelledError
+    with pytest.raises(asyncio.CancelledError) as error:
+        await start_rtc()
+    assert error.value.may_still_bill
+    startup.client.post.assert_awaited_once()
+    startup.connect.assert_not_awaited()
+    startup.peer.close.assert_awaited_once()
+
+
+@pytest.mark.parametrize("final_seconds", [0, 15])
+async def test_cancel_after_id_recovers_same_session_and_final_receipt(startup, final_seconds):
+    from aibroker.providers.provider_errors import billed_usage_of
+    closed = FakeSocket([{"type": "session.closed", "usage": {"seconds": final_seconds}}])
+    startup.connect.side_effect = [asyncio.CancelledError, closed]
+    with pytest.raises(asyncio.CancelledError) as error:
+        await start_rtc()
+    assert not getattr(error.value, "may_still_bill", False)
+    receipt = billed_usage_of(error.value)
+    assert (receipt["cost_usd"] if receipt else 0) == pytest.approx(final_seconds * 0.05 / 60)
+    startup.client.post.assert_awaited_once()
+    assert startup.connect.await_count == 2
+    assert startup.connect.call_args_list[0].args == startup.connect.call_args_list[1].args
+    assert closed.sent == [{"type": "session.close"}]
+    startup.peer.close.assert_awaited_once()
+
+
+async def test_cancel_during_error_cleanup_retains_hold(startup):
+    startup.connect.side_effect = [OSError("attach failed"), asyncio.CancelledError()]
+    with pytest.raises(asyncio.CancelledError) as error:
+        await start_rtc()
+    assert error.value.may_still_bill
+    startup.client.post.assert_awaited_once()
+    assert startup.connect.await_count == 2
+    startup.peer.close.assert_awaited_once()
+
+
+async def test_cancel_after_id_without_receipt_keeps_hold(startup):
+    startup.connect.side_effect = [asyncio.CancelledError, OSError("attach unavailable")]
+    with pytest.raises(asyncio.CancelledError) as error:
+        await start_rtc()
+    assert error.value.may_still_bill
+    startup.client.post.assert_awaited_once()
+    startup.peer.close.assert_awaited_once()
+
+
+async def test_started_waits_for_real_peer_connection(startup):
+    startup.peer.connectionState = "connecting"
+    task = asyncio.create_task(start_rtc(timeout=1))
+    for _ in range(100):
+        await asyncio.sleep(0)
+        if len(startup.socket.incoming) == 1:
+            break
+    assert len(startup.socket.incoming) == 1 and not task.done()
+    startup.peer.connectionState = "connected"
+    startup.callbacks["connectionstatechange"]()
+    session = await task
+    assert session.model_served == "gpt-live-1.2"
+    await session.close()
+    startup.client.post.assert_awaited_once()
+
+
+@pytest.mark.parametrize("state", ["failed", "closed", "connecting"])
+async def test_failed_or_timed_out_peer_cannot_return_ready(startup, state):
+    from aibroker.providers.provider_errors import billed_usage_of
+    startup.peer.connectionState = state
+    with pytest.raises(RuntimeError) as error:
+        await start_rtc(timeout=0.02)
+    assert billed_usage_of(error.value)["cost_usd"] == pytest.approx(0.0125)
+    startup.client.post.assert_awaited_once()
+    startup.connect.assert_awaited_once()
+    assert startup.socket.sent == [{"type": "session.close"}]
+    startup.peer.close.assert_awaited_once()
+
+
+@pytest.mark.parametrize("peer_state", ["connected", "failed"])
+async def test_live_video_entry_point_only_emits_ready_for_connected_peer(startup, monkeypatch, peer_state):
+    from aibroker.services import live_service as svc
+    from tests.test_live import PROJECT, FakeCaller, _paid_key, _req, _wire
+
+    startup.peer.connectionState = peer_state
+    key = _paid_key()
+    key.provider = "openai"
+    calls = _wire(monkeypatch, picks=[key, _paid_key(2)], opener=AsyncMock())
+    caller = FakeCaller(hang=True)
+    req = _req(model=live.MODEL, voice="marin", video=True, max_seconds=1)
+    if peer_state == "connected":
+        result = await svc.run_live(project=PROJECT, req=req, client=caller)
+        assert result and result.usage_finalized is True
+        assert caller.events[0]["type"] == "ready"
+        assert caller.events[0]["input_rate_hz"] == 24000
+        assert caller.events[0]["output_rate_hz"] == 24000
+        assert caller.events[0]["video_input"] == "jpeg"
+    else:
+        with pytest.raises(svc.LiveFailed):
+            await svc.run_live(project=PROJECT, req=req, client=caller)
+        assert caller.events == []
+    assert len(calls["pick"]) == 1
+    startup.client.post.assert_awaited_once()
+    startup.connect.assert_awaited_once()

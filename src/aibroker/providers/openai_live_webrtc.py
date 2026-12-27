@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import contextlib
 import io
 import math
 import time
@@ -44,6 +45,8 @@ AUDIO_BYTES = 2 * AUDIO_SAMPLES
 MAX_JPEG_BYTES = 256 * 1024
 MAX_VIDEO_PIXELS = 1280 * 720
 VIDEO_INTERVAL = 0.2  # camera input at up to 5 fps, no accumulating image queue
+# Explicit provider refusal, not a timeout or an ambiguous server failure.
+_CREATE_REFUSED = frozenset({400, 401, 402, 403, 404, 405, 413, 415, 422, 429})
 
 
 class CallerAudioTrack(MediaStreamTrack):
@@ -239,80 +242,143 @@ async def connect_openai_webrtc(*, voice: str, system: str, language: str | None
 
     session: OpenAIWebRTCSession | None = None
     session_id: str | None = None
-    sent = False
+    # Unknown once POST may have left the broker; known pre-send failures and
+    # explicit refusals clear it immediately, preserving the original status.
+    may_bill = False
     start = time.monotonic()
+    peer_changed = asyncio.Event()
+
+    @peer.on("connectionstatechange")
+    def on_connection_state_change() -> None:
+        peer_changed.set()
+
+    async def confirm_peer() -> None:
+        while True:
+            peer_changed.clear()
+            state = peer.connectionState
+            if state == "connected":
+                return
+            if state in ("failed", "closed"):
+                raise RuntimeError("OpenAI WebRTC peer connection failed")
+            await peer_changed.wait()
+
+    async def confirm_started(opened: OpenAIWebRTCSession) -> None:
+        while True:
+            event = await opened._recv()
+            opened._meter(event)
+            if event.get("type") == "session.started":
+                if (event.get("session") or {}).get("model") != MODEL.split("/", 1)[1]:
+                    raise RuntimeError("OpenAI Live resolved an unexpected model")
+                opened.model_served = MODEL.split("/", 1)[1]
+                return
+            if event.get("type") in ("error", "session.closed"):
+                raise RuntimeError("OpenAI WebRTC startup not confirmed")
+
+    recovered: OpenAILiveSession | None = None
+
+    async def cleanup() -> None:
+        nonlocal recovered
+        # Stop the owned tracks and peer even if the sideband is unavailable.
+        if session is not None:
+            await session.close()
+            return
+        audio.stop()
+        video.stop()
+        try:
+            await peer.close()
+        finally:
+            # Never create again. The real ID is enough to attempt finalization
+            # even if cancellation interrupted the original attach.
+            if session_id:
+                with contextlib.suppress(Exception):
+                    async with asyncio.timeout(3):
+                        recovery_ws = await websockets.connect(
+                            ATTACH_URL.format(session_id=quote(session_id, safe="")),
+                            additional_headers={"Authorization": f"Bearer {api_key}"},
+                            open_timeout=3, close_timeout=2, max_size=2**20)
+                        recovered = OpenAILiveSession(recovery_ws)
+                        recovered.started_at = start
+                        await recovered.close()
+
+    def final_receipt() -> OpenAILiveSession | None:
+        closed = session or recovered
+        return closed if closed is not None and closed.finalized else None
+
+    def mark_cancelled(exc: asyncio.CancelledError) -> None:
+        receipt = final_receipt()
+        if receipt is not None:
+            cost = receipt.billed_cost()
+            if cost:
+                exc.billed_usage = {"model": MODEL, "tokens_in": 0, "tokens_out": 0,
+                                    "cost_usd": cost}  # type: ignore[attr-defined]
+        elif may_bill:
+            exc.may_still_bill = True  # type: ignore[attr-defined]
+
     try:
         async with asyncio.timeout(timeout):
             offer = await peer.createOffer()
             await peer.setLocalDescription(offer)
             assert peer.localDescription is not None
             headers = {"Authorization": f"Bearer {api_key}"}
+            payload = webrtc_setup(voice=voice, system=system, language=language,
+                                   sdp=peer.localDescription.sdp)
             async with httpx.AsyncClient(timeout=timeout) as client:
-                sent = True
-                response = await client.post(CREATE_URL, headers=headers, json=webrtc_setup(
-                    voice=voice, system=system, language=language, sdp=peer.localDescription.sdp))
-                response.raise_for_status()
+                may_bill = True
+                try:
+                    response = await client.post(CREATE_URL, headers=headers, json=payload)
+                    response.raise_for_status()
+                except (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout):
+                    may_bill = False
+                    raise
+                except httpx.HTTPStatusError as exc:
+                    if exc.response.status_code in _CREATE_REFUSED:
+                        may_bill = False
+                    raise
                 data = response.json()
-            session_id = str(data["session"]["id"])
-            answer = str(data["transport"]["sdp"])
+                identifier = data["session"]["id"]
+                if not isinstance(identifier, str) or not identifier:
+                    raise ValueError("OpenAI WebRTC create returned no session ID")
+                session_id = identifier
+                answer = str(data["transport"]["sdp"])
             ws = await websockets.connect(ATTACH_URL.format(session_id=quote(session_id, safe="")),
                                           additional_headers=headers, open_timeout=timeout, close_timeout=2,
                                           max_size=2**20)
             session = OpenAIWebRTCSession(ws, peer, audio, video, sender, session_id)
             session.started_at = start
             await peer.setRemoteDescription(RTCSessionDescription(sdp=answer, type="answer"))
-            while True:
-                event = await session._recv()
-                session._meter(event)
-                if event.get("type") == "session.started":
-                    if (event.get("session") or {}).get("model") != MODEL.split("/", 1)[1]:
-                        raise RuntimeError("OpenAI Live resolved an unexpected model")
-                    session.model_served = MODEL.split("/", 1)[1]
-                    return session
-                if event.get("type") in ("error", "session.closed"):
-                    raise RuntimeError("OpenAI WebRTC startup not confirmed")
-    except asyncio.CancelledError as exc:
-        if sent:
-            exc.may_still_bill = True  # type: ignore[attr-defined]
-        if session:
-            await session.close()
-        else:
-            await peer.close()
-        raise
-    except Exception as exc:
-        if session:
-            await session.close()
-            cost = session.billed_cost()
-        else:
-            await peer.close()
-            # The offer never reached the caller and the Broker peer is closed.
-            # If creation returned an ID, try the SAME session's sideband solely
-            # to close it, never submit another paid create request.
-            if session_id:
-                try:
-                    async with asyncio.timeout(3):
-                        recovery_ws = await websockets.connect(
-                            ATTACH_URL.format(session_id=quote(session_id, safe="")),
-                            additional_headers={"Authorization": f"Bearer {api_key}"},
-                            open_timeout=3, close_timeout=2, max_size=2**20)
-                    recovered = OpenAILiveSession(recovery_ws)
-                    recovered.started_at = start
-                    await recovered.close()
-                    if recovered.finalized:
-                        raise with_billed_usage(RuntimeError("OpenAI WebRTC startup not confirmed"), {
-                            "model": MODEL, "tokens_in": 0, "tokens_out": 0,
-                            "cost_usd": recovered.billed_cost(),
-                        }) from exc
-                except Exception as recovery_error:
-                    if getattr(recovery_error, "billed_usage", None) is not None:
-                        raise
-            if sent:
-                failure = RuntimeError("OpenAI WebRTC create outcome or finalization uncertain")
-                failure.may_still_bill = True  # type: ignore[attr-defined]
-                raise failure from exc
+            # Both the trusted sideband and ICE/DTLS must be ready. The outer
+            # startup deadline bounds the pair; cancel both readers before cleanup.
+            checks = [asyncio.create_task(confirm_started(session)), asyncio.create_task(confirm_peer())]
+            try:
+                await asyncio.gather(*checks)
+            finally:
+                for check in checks:
+                    check.cancel()
+                await asyncio.gather(*checks, return_exceptions=True)
+            if peer.connectionState != "connected":
+                raise RuntimeError("OpenAI WebRTC peer connection failed")
+            return session
+    except (Exception, asyncio.CancelledError) as exc:
+        try:
+            await cleanup()
+        except asyncio.CancelledError as cancelled:
+            mark_cancelled(cancelled)
             raise
-        if sent:
+        except Exception:
+            # A cleanup failure cannot replace the original refusal or erase
+            # a conservative hold; receipt validity determines settlement.
+            pass
+        if isinstance(exc, asyncio.CancelledError):
+            mark_cancelled(exc)
+            raise
+        receipt = final_receipt()
+        if receipt is not None:
             raise with_billed_usage(RuntimeError("OpenAI WebRTC startup not confirmed"), {
-                "model": MODEL, "tokens_in": 0, "tokens_out": 0, "cost_usd": cost,
+                "model": MODEL, "tokens_in": 0, "tokens_out": 0,
+                "cost_usd": receipt.billed_cost(),
             }) from exc
+        if may_bill:
+            failure = RuntimeError("OpenAI WebRTC create outcome or finalization uncertain")
+            failure.may_still_bill = True  # type: ignore[attr-defined]
+            raise failure from exc
         raise

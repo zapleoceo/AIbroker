@@ -1380,7 +1380,8 @@ have been run for this pin. Source: `providers/openai_live.py`, `providers/opena
 - **Video (`video: true`).** The broker, not the caller, owns a WebRTC peer to the upstream: it creates
   the upstream session by `POST https://api.openai.com/v1/live/sessions` with a `transport` of type
   `webrtc` and its own SDP, then attaches a WebSocket at `/v1/live/sessions/{id}/attach` for events. No SDP
-  and no key reach the caller. The peer uses no ICE servers (`iceServers=[]`). Caller messages:
+  and no key reach the caller. The peer uses no ICE servers (`iceServers=[]`). The broker sends `ready` only
+  after both the served model and WebRTC peer connection are confirmed within the startup deadline. Caller messages:
   `{"type": "video_frame", "jpeg": "<base64 JPEG>"}` and `{"type": "video_stop"}`. `ready` then carries
   `"video_input": "jpeg"`. Caps: a decoded JPEG of at most 256 KiB, at most 1280x720 pixels, at most one
   frame per 0.2 s, and only the newest frame is kept. On this path a caller audio message longer than 2 s ends the call
@@ -1392,8 +1393,10 @@ have been run for this pin. Source: `providers/openai_live.py`, `providers/opena
   `usage_finalized` for this pin only. A startup failure after `session.start` closes upstream and books the
   estimate, with a 15 s startup floor. If WebRTC creation may have been accepted but the sideband fails,
   the broker closes its own peer and tries only the same returned session ID for finalization, never
-  creates a second session; without confirmed finalization it retains the budget hold for reconciliation.
-  A failure before `session.start` (socket not opened) books nothing.
+  creates a second session. This also applies on startup cancellation. Explicit create rejection (including
+  400/401/429) or a connect/pool failure before a request is sent releases the hold; a write/read timeout
+  or unconfirmed finalization retains it for reconciliation. A confirmed final receipt settles actual cost
+  even when startup is cancelled. A failure before `session.start` (socket not opened) books nothing.
 - **Cost and hold.** See [pricing.md](pricing.md) (rates, booked cost) and
   [budget-reservations.md](budget-reservations.md) (pre-call hold). The hold does not depend on
   `CONSERVATIVE_RESERVATIONS`.
