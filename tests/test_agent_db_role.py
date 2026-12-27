@@ -442,9 +442,11 @@ def _queue_case(model: str, queue: str, **client) -> dict:
         "route": {"queue": queue, "steps": []}, "fallback_request": {"queue": queue}, **client}}
 
 
+# The OpenCode leg runs in the API process, not under the restricted role of the agent worker.
+WORKER_MODELS = tuple(m for m in NIGHTLY_MODELS if not m.startswith("opencode-sub/"))
 QUEUE_CASES = {
     **{m: _queue_case(m, NIGHTLY_QUEUE, capability="chat:smart", workflow="office.nightly")
-       for m in NIGHTLY_MODELS},
+       for m in WORKER_MODELS},
     VIDEO_QUEUE: _queue_case(VIDEO_MODEL, VIDEO_QUEUE, capability="vision", confirm_video_model=True) | {
         "attachments": [{"name": "frame.png", "media_type": "image/png",
                          "data_b64": base64.b64encode(b"\x89PNG\r\n\x1a\nx").decode()}]},
@@ -542,7 +544,7 @@ async def test_scopes_are_checked_again_after_the_start_up_wait(role, queues, tm
 
 @pg_only
 @pytest.mark.parametrize("local, stored", [
-    (QUEUE_CASES[NIGHTLY_MODELS[0]], VIDEO_QUEUE), (QUEUE_CASES[NIGHTLY_MODELS[1]], VIDEO_QUEUE),
+    (QUEUE_CASES[WORKER_MODELS[0]], VIDEO_QUEUE), (QUEUE_CASES[WORKER_MODELS[1]], VIDEO_QUEUE),
     (QUEUE_CASES[VIDEO_QUEUE], NIGHTLY_QUEUE)], ids=["nightly-codex", "nightly-claude", "video"])
 async def test_a_queue_changed_after_the_request_was_loaded_is_refused(
         role, queues, tmp_path, monkeypatch, local, stored):
@@ -624,7 +626,7 @@ async def test_scopes_do_not_replace_any_other_check(role, queues, tmp_path, cas
 
 @pg_only
 async def test_the_scope_function_answers_only_for_a_running_nightly_or_video_run(role, queues):
-    case = QUEUE_CASES[NIGHTLY_MODELS[0]]
+    case = QUEUE_CASES[WORKER_MODELS[0]]
     await _project(NIGHTLY_PROJECT)
     every = sorted({scope for scopes in FULL.values() for scope in scopes})
     await _set_scopes(every)
