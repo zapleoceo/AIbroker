@@ -4,6 +4,10 @@ aiohappyeyeballs==2.6.2
     # via aiohttp
 aiohttp==3.14.3
     # via litellm
+aioice==0.15.1
+    # via aiortc
+aiortc==1.18.0
+    # via aibroker
 aiosignal==1.4.0
     # via aiohttp
 annotated-doc==0.0.4
@@ -25,6 +29,8 @@ attrs==26.1.0
     #   aiohttp
     #   jsonschema
     #   referencing
+av==19.1.0
+    # via aiortc
 boto3==1.43.108
     # via litellm
 botocore==1.43.108
@@ -36,8 +42,10 @@ certifi==2026.6.17
     #   httpcore
     #   httpx
     #   requests
-cffi==2.0.0 ; platform_python_implementation != 'PyPy'
-    # via cryptography
+cffi==2.0.0
+    # via
+    #   cryptography
+    #   pylibsrtp
 charset-normalizer==3.4.7
     # via requests
 click==8.4.2
@@ -52,9 +60,14 @@ colorama==0.4.6 ; sys_platform == 'win32'
     #   tqdm
     #   uvicorn
 cryptography==49.0.0
-    # via aibroker
+    # via
+    #   aibroker
+    #   aiortc
+    #   pyopenssl
 distro==1.9.0
     # via openai
+dnspython==2.9.2
+    # via aioice
 fastapi==0.138.1
     # via aibroker
 fastuuid==0.14.0
@@ -67,6 +80,8 @@ frozenlist==1.8.0
     #   aiosignal
 fsspec==2026.6.0
     # via huggingface-hub
+google-crc32c==1.9.1
+    # via aiortc
 greenlet==3.5.2
     # via sqlalchemy
 h11==0.16.0
@@ -99,6 +114,8 @@ idna==3.18
     #   httpx
     #   requests
     #   yarl
+ifaddr==0.2.0
+    # via aioice
 importlib-metadata==8.9.0
     # via litellm
 jinja2==3.1.6
@@ -141,7 +158,7 @@ propcache==0.5.2
     # via
     #   aiohttp
     #   yarl
-pycparser==3.0 ; implementation_name != 'PyPy' and platform_python_implementation != 'PyPy'
+pycparser==3.0 ; implementation_name != 'PyPy'
     # via cffi
 pydantic==2.13.4
     # via
@@ -156,8 +173,14 @@ pydantic-settings==2.14.2
     # via
     #   aibroker
     #   litellm
+pyee==16.1.2
+    # via aiortc
 pygments==2.20.0
     # via rich
+pylibsrtp==1.2.0
+    # via aiortc
+pyopenssl==26.5.1
+    # via aiortc
 python-dateutil==2.9.0.post0
     # via botocore
 python-dotenv==1.2.2
@@ -221,6 +244,8 @@ typing-extensions==4.15.0
     #   openai
     #   pydantic
     #   pydantic-core
+    #   pyee
+    #   pyopenssl
     #   referencing
     #   sqlalchemy
     #   starlette

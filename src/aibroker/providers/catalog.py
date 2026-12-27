@@ -154,7 +154,9 @@ def input_modalities(spec: ModelSpec) -> list[str] | None:
         return ["text", "image", *(k for k in ("video", "pdf") if k in spec.media_inputs)]
     if "image" in spec.capabilities:
         return ["text", "image"]
-    if "transcription" in spec.capabilities or "live" in spec.capabilities:
+    if "live" in spec.capabilities:
+        return ["audio", *(["video"] if "video" in spec.media_inputs else [])]
+    if "transcription" in spec.capabilities:
         return ["audio"]
     if "speech" in spec.capabilities:
         return ["text"]

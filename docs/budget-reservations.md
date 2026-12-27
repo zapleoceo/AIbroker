@@ -190,8 +190,14 @@ unchanged.
   `conservative_text_tokens` (providers/context_limits.py). The hold is never below the
   routing estimate, and tool declarations are included. Routing and size
   learning keep `estimate_prompt_tokens`.
-- Live: `estimate_live_cost` adds the system instruction and tool declarations as
+- Live (Gemini): `estimate_live_cost` adds the system instruction and tool declarations as
   text input, counted once per 10 s of the session ceiling.
+- Live (OpenAI GPT-Live pin, 2026-12-27): `reserve_cost` in `providers/openai_live.py`, not
+  affected by `CONSERVATIVE_RESERVATIONS`. It holds the session ceiling plus the connect timeout and a
+  15 s close window, plus 15 s startup, at $0.07/min with video and $0.05/min without. The pin takes no
+  system instruction term, no tools and no greeting, so none is added. If an upstream WebRTC create
+  may have been accepted but finalization cannot be confirmed, the ordinary hold remains open for
+  reconciliation; no second paid creation is attempted.
 
 Embeddings, decisions, TTS, image and video holds still use 4 chars/token.
 

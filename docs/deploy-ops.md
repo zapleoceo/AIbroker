@@ -74,6 +74,11 @@ runtime installs the production-only `requirements.lock` exported from that same
 lock. Do not install floating project dependencies in a release gate; the
 85% repo-wide coverage floor is checked before deployment.
 
+The native OpenAI GPT-Live video-input path uses locked `aiortc`/PyAV runtime
+dependencies and an outbound Broker-owned WebRTC peer. No default third-party
+STUN/TURN service is configured; real ICE/UDP reachability must be verified on
+the deployment host before treating video input as production-ready.
+
 The PR checks compare the tested merge tree with its base. A normal deployment validates
 that receipt against the landed tree and the last verified deployment. Manual recovery uses
 the last verified deployment as its cumulative baseline, so Ruff, Vulture, and the

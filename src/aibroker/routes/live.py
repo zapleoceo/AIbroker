@@ -31,14 +31,18 @@ import logging
 from typing import Any
 
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect
-from pydantic import BaseModel, Field, ValidationError, field_validator
+from pydantic import BaseModel, Field, ValidationError, field_validator, model_validator
 
 from aibroker.auth import project_by_key
 from aibroker.config import get_settings
 from aibroker.providers.catalog import UnknownModel, resolve_pin
 from aibroker.providers.gemini_tts import is_replicated_voice
+from aibroker.providers.openai_live import MODEL as OPENAI_LIVE_MODEL
+from aibroker.providers.openai_live import VOICE as OPENAI_LIVE_VOICE
+from aibroker.providers.openai_live import VOICES as OPENAI_LIVE_VOICES
 from aibroker.routes.proxy import SPEECH_VOICES
-from aibroker.routing import chain_for, scope_for
+from aibroker.routing import scope_for
+from aibroker.routing.chains import live_pin_providers
 from aibroker.routing.key_tier import KeyTier, paid_lane
 from aibroker.services.agent_attribution import observe_live
 from aibroker.services.live_service import LiveFailed, LiveRequest, run_live
@@ -72,6 +76,7 @@ class LiveStart(BaseModel):
     # docs/api.md "Key tier": live runs on paid keys only, so "free" is refused (422).
     key_tier: KeyTier = "auto"
     tools: list[LiveTool] = Field(default_factory=list, max_length=LIVE_MAX_TOOLS)
+    video: bool = False
 
     @field_validator("tools")
     @classmethod
@@ -86,14 +91,24 @@ class LiveStart(BaseModel):
     def _paid_lane_tier(_cls, v: str) -> str:
         return paid_lane(v, "live")
 
-    @field_validator("voice")
-    @classmethod
-    def _known_voice(_cls, v: str) -> str:
+    @model_validator(mode="after")
+    def _known_voice(self) -> LiveStart:
+        v = self.voice
+        if self.model in (OPENAI_LIVE_MODEL, OPENAI_LIVE_MODEL.split("/", 1)[1]):
+            if "voice" not in self.model_fields_set:
+                self.voice = OPENAI_LIVE_VOICE
+            if self.voice not in OPENAI_LIVE_VOICES:
+                raise ValueError(f"unknown OpenAI Live voice {self.voice!r}")
+            if self.tools or self.greeting:
+                raise ValueError("OpenAI Live audio does not support Gemini function tools or typed greeting")
+            return self
+        if self.video:
+            raise ValueError("video input requires an explicit OpenAI GPT-Live-1.2 model")
         if is_replicated_voice(v):     # Google: replicated voices on Live need paid tier 3
             raise ValueError(f"replicated voice {v!r} is not served on live; use a prebuilt one")
         if v not in SPEECH_VOICES:
             raise ValueError(f"unknown voice {v!r}")
-        return v
+        return self
 
 
 class _Refused(Exception):
@@ -144,7 +159,7 @@ async def _read_start(client: SocketClient) -> LiveStart:
         raise _Refused(422, e.errors(include_url=False, include_context=False)[0]["msg"]) from e
     if start.model:
         try:
-            resolve_pin(start.model, "live", chain_for("live"))
+            resolve_pin(start.model, "live", live_pin_providers())
         except UnknownModel as e:
             raise _Refused(400, str(e)) from e
     return start
@@ -172,11 +187,13 @@ async def live_endpoint(ws: WebSocket) -> None:
                 voice=start.voice, system=start.system, language=start.language,
                 model=start.model, workflow=start.workflow, greeting=start.greeting,
                 max_seconds=start.max_seconds,
-                tools=[t.model_dump() for t in start.tools] or None))
+                tools=[t.model_dump() for t in start.tools] or None, video=start.video))
         except LiveFailed as e:
             raise _Refused(502, f"live failed: {e}") from e
         if outcome is None:
-            raise _Refused(503, "no paid gemini key carries llm:live")
+            raise _Refused(503, "no paid key carries llm:live for the selected model"
+                           if start.model in (OPENAI_LIVE_MODEL, OPENAI_LIVE_MODEL.split("/", 1)[1])
+                           else "no paid gemini key carries llm:live")
     except _Refused as r:
         await _close(ws, {"type": "error", "code": r.code, "detail": r.detail}, 4000 + r.code)
         return
@@ -186,6 +203,8 @@ async def live_endpoint(ws: WebSocket) -> None:
         "tokens_in": outcome.tokens_in, "tokens_out": outcome.tokens_out,
         "cost_usd": outcome.cost_usd, "key_label": outcome.key_label,
         "request_id": outcome.request_id, "end_reason": outcome.end_reason,
+        **({"usage_finalized": outcome.usage_finalized}
+           if getattr(outcome, "usage_finalized", None) is not None else {}),
     }, 1000)
 
 
