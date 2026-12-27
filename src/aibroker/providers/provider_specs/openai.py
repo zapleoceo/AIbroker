@@ -29,12 +29,17 @@ _PINNED_TEXT_MODELS = {
 
 SPEC = build_provider(
     "openai", rank=220, paid=True, cooldown_base_s=120, native_tools=True,
+    transport_factories={"openai_live": "aibroker.providers.openai_live:OpenAILiveTransport"},
     cache_key_param="prompt_cache_key",   # docs: platform.openai.com/docs/guides/prompt-caching
     quota_headers="openai", quota=Quota(doc="https://platform.openai.com/docs/guides/rate-limits"),
     probe=chat_probe("https://api.openai.com/v1/chat/completions", "gpt-4o-mini"),
     defaults={"chat:fast": "openai/gpt-5-mini", "chat:smart": "openai/gpt-5",
               "chat:code": "openai/gpt-5", "structured": "openai/gpt-5-mini",
-              "vision": "openai/gpt-5-mini", "transcription": "openai/whisper-1"},
+              "vision": "openai/gpt-5-mini", "transcription": "openai/whisper-1",
+              "live": "openai/gpt-live-1.2"},
     model_meta={"openai/whisper-1": {"pricing": "per_minute", "usd_per_minute": 0.006},
+                "openai/gpt-live-1.2": {"transport": "openai_live", "pricing": "per_minute",
+                                        "usd_per_minute": 0.05, "media_inputs": frozenset({"video"}),
+                                        "note": "Native GPT-Live, explicit pin; video $0.07, standby $0.02/min"},
                 **_PINNED_TEXT_MODELS},
 )

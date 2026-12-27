@@ -361,3 +361,19 @@ async def test_the_failed_call_log_line_is_scrubbed_and_bounded(caplog):
     line = next(r.getMessage() for r in caplog.records if "failed (" in r.getMessage())
     assert secret not in line and len(line) < 800
 
+
+
+@pytest.mark.parametrize("booking_fails", [False, True])
+async def test_cancelled_call_with_authoritative_receipt_settles_hold(rig, booking_fails):
+    cancelled = asyncio.CancelledError()
+    cancelled.billed_usage = {"model": "groq/m", "tokens_in": 0, "tokens_out": 0, "cost_usd": 0.25}
+    if booking_fails:
+        rig.record.side_effect = ConnectionError("db gone")
+    with pytest.raises(asyncio.CancelledError):
+        await run_attempt(rig.attempt(key=_key("paid"), estimated_cost=0.5,
+                                      call=AsyncMock(side_effect=cancelled)))
+    rig.record.assert_awaited_once()
+    assert rig.record.await_args.kwargs["reservation_id"] == "fixture-reservation"
+    assert rig.record.await_args.kwargs["cost_usd"] == 0.25
+    rig.release.assert_not_awaited()
+    rig.penalize.assert_not_awaited()

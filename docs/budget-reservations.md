@@ -56,6 +56,13 @@ call is cancelled. If that row cannot be written, the hold is released instead, 
 carries billed usage: then the hold is kept. The Gemini image and speech transports attach the reported usage to the error with `with_billed_usage`, and `services/attempt.py` reads it with `billed_usage_of` (both in `providers/provider_errors.py`). Only a
 full database outage can still leave such a hold, with no automatic expiry.
 
+GPT-Live WebRTC startup can be cancelled after the provider has created a session.
+If same-session cleanup obtains a final billed receipt, `run_attempt` uses its
+ordinary shielded error booking to settle that receipt and still propagates
+cancellation, without a key penalty. Missing finalization retains the hold;
+a proven pre-send failure or explicit unbilled create rejection does not.
+See [api.md](api.md), OpenAI GPT-Live pin.
+
 An image call that times out with a possible charge (`ImagePaidTimeout`, `services/image_unknown.py`) is the exception: its usage row books $0 but does not settle the hold. The reservation stays `held`, tied to the job by a `media_dispatch` row in phase `unknown`, and counts against the key, project (daily and monthly) and global caps until an operator resolves it: released when Google did not bill (`resolve_unknown_without_submission`), or settled at the held estimate as spend when it did (`resolve_unknown_billed`, usage booked on the day of resolution). A held hold never expires, and it outlives the job row: the nightly retention script can delete the job (see deploy-ops.md, Retention), but the receipt and the hold survive and resolve without it.
 
 Queued speech (`/v1/speech/jobs`): after the send fence, a direct Google HTTP
@@ -190,8 +197,14 @@ unchanged.
   `conservative_text_tokens` (providers/context_limits.py). The hold is never below the
   routing estimate, and tool declarations are included. Routing and size
   learning keep `estimate_prompt_tokens`.
-- Live: `estimate_live_cost` adds the system instruction and tool declarations as
+- Live (Gemini): `estimate_live_cost` adds the system instruction and tool declarations as
   text input, counted once per 10 s of the session ceiling.
+- Live (OpenAI GPT-Live pin, 2026-12-27): `reserve_cost` in `providers/openai_live.py`, not
+  affected by `CONSERVATIVE_RESERVATIONS`. It holds the session ceiling plus the connect timeout and a
+  15 s close window, plus 15 s startup, at $0.07/min with video and $0.05/min without. The pin takes no
+  system instruction term, no tools and no greeting, so none is added. If an upstream WebRTC create
+  may have been accepted but finalization cannot be confirmed, the ordinary hold remains open for
+  reconciliation; no second paid creation is attempted.
 
 Embeddings, decisions, TTS, image and video holds still use 4 chars/token.
 

@@ -31,9 +31,14 @@ from aibroker.providers.gemini_live import (
     estimate_live_cost,
     live_cost,
 )
+from aibroker.providers.openai_live import MODEL as OPENAI_LIVE_MODEL
+from aibroker.providers.openai_live import RATE_HZ as OPENAI_LIVE_RATE
+from aibroker.providers.openai_live import reserve_cost as reserve_openai_live_cost
+from aibroker.providers.provider_errors import with_billed_usage
 from aibroker.providers.registry import model_for
 from aibroker.providers.transport import open_live
 from aibroker.routing import chain_for, pick_and_reserve, scope_for
+from aibroker.routing.chains import live_pin_providers
 from aibroker.services.attempt import Attempt, Flow, run_attempt
 from aibroker.services.llm_service import _failure_text, _max_keys
 
@@ -58,6 +63,7 @@ class LiveRequest:
     # Function declarations ({name, description, parameters}) the caller answers over
     # the socket: tool_call -> caller, tool_cancel -> caller, tool_result <- caller.
     tools: list[dict[str, Any]] | None = None
+    video: bool = False  # OpenAI only; Broker-owned upstream WebRTC peer
 
 
 class LiveClient(Protocol):
@@ -98,6 +104,7 @@ class LiveOutcome:
     key_label: str
     request_id: int
     end_reason: str
+    usage_finalized: bool | None = None
 
 
 _ROLE_OF = {"input_text": "user", "output_text": "assistant"}
@@ -123,6 +130,8 @@ async def _forward(event: LiveEvent, client: LiveClient, transcript: Transcript)
     elif event.kind == "tool_call":
         await client.send_event({"type": "tool_call", "id": event.tool_id,
                                  "name": event.name, "args": event.args})
+    elif event.kind == "delegation_required":
+        await client.send_event({"type": "delegation_required", "id": event.tool_id})
     elif event.kind == "tool_cancel":
         await client.send_event({"type": "tool_cancel", "id": event.tool_id})
 
@@ -141,6 +150,14 @@ async def _pump_client(session: Any, client: LiveClient) -> str:
             await session.send_text(str(message["text"]))
         elif message.get("type") == "tool_result" and message.get("id"):
             await session.send_tool_result(str(message["id"]), str(message.get("result") or ""))
+        elif message.get("type") == "video_frame":
+            if not hasattr(session, "send_video"):
+                raise ValueError("video input not negotiated")
+            await session.send_video(str(message.get("jpeg") or ""))
+        elif message.get("type") == "video_stop":
+            if not hasattr(session, "stop_video"):
+                raise ValueError("video input not negotiated")
+            await session.stop_video()
 
 
 async def relay(session: Any, client: LiveClient, *, max_seconds: float) -> tuple[Transcript, str]:
@@ -199,25 +216,53 @@ async def _greet(session: Any, client: LiveClient, ready: dict[str, Any],
 def _session_call(req: LiveRequest, model: str, client: LiveClient, max_seconds: float,
                   ) -> Callable[[str], Awaitable[tuple[Any, dict[str, Any]]]]:
     async def call(plain: str) -> tuple[Any, dict[str, Any]]:
-        session = await open_live(model=model, voice=req.voice, system=req.system,
-                                  language=req.language, api_key=plain,
-                                  timeout=get_settings().LIVE_CONNECT_TIMEOUT_S,
-                                  tools=req.tools or None)
-        ready = {"type": "ready", "model": model, "voice": req.voice,
-                 "input_rate_hz": INPUT_RATE_HZ, "output_rate_hz": OUTPUT_RATE_HZ,
-                 "max_seconds": max_seconds}
-        answered = await _greet(session, client, ready, req.greeting)
-        t0 = time.monotonic()
-        if answered:
-            transcript, reason = await relay(session, client, max_seconds=max_seconds)
+        if req.video:
+            from aibroker.providers.openai_live_webrtc import connect_openai_webrtc
+
+            session = await connect_openai_webrtc(voice=req.voice, system=req.system,
+                                                  language=req.language, api_key=plain,
+                                                  timeout=get_settings().LIVE_CONNECT_TIMEOUT_S)
         else:
-            transcript, reason = Transcript(), "caller_hung_up"
+            session = await open_live(model=model, voice=req.voice, system=req.system,
+                                      language=req.language, api_key=plain,
+                                      timeout=get_settings().LIVE_CONNECT_TIMEOUT_S,
+                                      tools=req.tools or None)
+        ready = {"type": "ready", "model": model, "voice": req.voice,
+                 "input_rate_hz": OPENAI_LIVE_RATE if model == OPENAI_LIVE_MODEL else INPUT_RATE_HZ,
+                 "output_rate_hz": OUTPUT_RATE_HZ,
+                 "max_seconds": max_seconds}
+        if req.video:
+            ready["video_input"] = "jpeg"
+        t0 = time.monotonic()
+        try:
+            answered = await _greet(session, client, ready, req.greeting)
+            if answered:
+                transcript, reason = await relay(session, client, max_seconds=max_seconds)
+            else:
+                transcript, reason = Transcript(), "caller_hung_up"
+        except asyncio.CancelledError as exc:
+            if model == OPENAI_LIVE_MODEL:
+                exc.may_still_bill = True  # type: ignore[attr-defined]
+                await session.close()
+            raise
+        except Exception as exc:
+            if model == OPENAI_LIVE_MODEL:
+                await session.close()
+                raise with_billed_usage(RuntimeError("OpenAI Live session failed"), {
+                    "model": model, "tokens_in": 0, "tokens_out": 0,
+                    "cost_usd": session.billed_cost(),
+                }) from exc
+            raise
         duration = time.monotonic() - t0
         usage = session.billed_usage()
+        finalized = session.finalized if model == OPENAI_LIVE_MODEL else None
+        if finalized is False:
+            reason = "upstream_finalization_unconfirmed"
         return (transcript, reason), {
             "model": model, "model_served": session.model_served,
             "tokens_in": usage.tokens_in, "tokens_out": usage.tokens_out,
-            "cost_usd": live_cost(model, usage),
+            "cost_usd": session.billed_cost() if model == OPENAI_LIVE_MODEL else live_cost(model, usage),
+            "usage_finalized": finalized,
             "latency_ms": int(duration * 1000), "duration_s": round(duration, 1),
         }
     return call
@@ -228,17 +273,25 @@ async def run_live(*, project: ProjectRow, req: LiveRequest,
     """One call. None → no paid key carries llm:live (route: 4503); LiveFailed →
     no key could open a session (4502)."""
     provider = chain_for(CAPABILITY)[0]
-    model = (resolve_pin(req.model, CAPABILITY, [provider])[0].model if req.model
-             else model_for(provider, CAPABILITY))
+    if req.model:
+        target = resolve_pin(req.model, CAPABILITY, live_pin_providers())[0]
+        provider, model = target.provider, target.model
+    else:
+        model = model_for(provider, CAPABILITY)
     if not model:
         return None
+    if req.video and model != OPENAI_LIVE_MODEL:
+        raise LiveFailed("video input requires the explicit OpenAI GPT-Live model")
     settings = get_settings()
     ceiling = settings.LIVE_MAX_SESSION_S
     max_seconds = min(req.max_seconds or ceiling, ceiling)
     conservative = settings.CONSERVATIVE_RESERVATIONS
-    hold_usd = estimate_live_cost(model, max_seconds,
-                                  system=req.system if conservative else "",
-                                  tools=req.tools if conservative else None)
+    if model == OPENAI_LIVE_MODEL:
+        hold_usd = reserve_openai_live_cost(max_seconds, settings.LIVE_CONNECT_TIMEOUT_S, video=req.video)
+    else:
+        hold_usd = estimate_live_cost(model, max_seconds,
+                                      system=req.system if conservative else "",
+                                      tools=req.tools if conservative else None)
     any_key_seen = False
     last_error: str | None = None
     for _ in range(_max_keys(provider)):
@@ -263,9 +316,10 @@ async def run_live(*, project: ProjectRow, req: LiveRequest,
                 tokens_in=meta["tokens_in"], tokens_out=meta["tokens_out"],
                 cost_usd=meta["cost_usd"], key_label=key.label,
                 request_id=res.usage_id or 0, end_reason=reason,
+                usage_finalized=meta.get("usage_finalized"),
             )
         last_error = _failure_text(res)
-        if res.flow is Flow.BUDGET_EXHAUSTED:
+        if res.flow is Flow.BUDGET_EXHAUSTED or model == OPENAI_LIVE_MODEL:
             raise LiveFailed(last_error)
     if not any_key_seen:
         return None

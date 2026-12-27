@@ -38,6 +38,7 @@ from aibroker.providers.provider_errors import (
     is_request_rejected,
     is_timeout,
     rejection_message,
+    with_billed_usage,
 )
 from aibroker.providers.public_errors import scrub_secrets as _scrub_secrets
 from aibroker.providers.registry import model_spec
@@ -452,6 +453,16 @@ async def run_attempt(a: Attempt) -> AttemptResult:
         # unless the provider may still charge for it (_hold_stays).
         # A transport can attest a cancelled call was already in flight.
         if not isinstance(e, Exception):
+            if isinstance(e, asyncio.CancelledError) and (receipt := billed_usage_of(e)) is not None:
+                # Transport obtained an authoritative final receipt during cancellation.
+                # Settle with the ordinary shielded error booking, without key penalty;
+                # if booking fails the paid reservation remains held.
+                billed = with_billed_usage(RuntimeError("provider call cancelled after final receipt"), receipt)
+                try:
+                    await _shield_booking(_book_failed_attempt(a, billed), a)
+                except Exception:
+                    log.exception("cancelled billed call could not be booked; hold retained")
+                raise
             if a.reservation_id is not None and not _hold_stays(a, e):
                 await _release_reservation(a.key, a.estimated_cost, a.reservation_id)
             raise

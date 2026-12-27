@@ -129,6 +129,7 @@ CAPABILITY_SCOPE: dict[Capability, str] = {
 
 
 _EXPLICIT_SYNC_SPEECH = ("elevenlabs",)
+_EXPLICIT_LIVE = ("openai",)
 _COMPATIBLE_SCOPES = frozenset({"llm:chat", "llm:edit", "llm:vision", "llm:embed"})
 
 
@@ -137,15 +138,22 @@ def speech_pin_providers() -> list[str]:
     return [*chain_for("speech"), *_EXPLICIT_SYNC_SPEECH]
 
 
+def live_pin_providers() -> list[str]:
+    """Live providers reachable only by explicit pin in addition to the default."""
+    return [*chain_for("live"), *_EXPLICIT_LIVE]
+
+
 def usable_scopes_for_provider(provider: str, *, default_only: bool = False) -> frozenset[str]:
     """Scopes served by default chains and, unless requested otherwise, explicit speech pins."""
     if is_compatible_provider(provider):      # added by address, used by pin only: in no default chain
         return frozenset() if default_only else _COMPATIBLE_SCOPES
     explicit_speech = () if default_only else _EXPLICIT_SYNC_SPEECH
+    explicit_live = () if default_only else _EXPLICIT_LIVE
     return frozenset(
         CAPABILITY_SCOPE[cap]
         for cap, chain in CAPABILITY_CHAINS.items()
-        if (provider in chain or (cap == "speech" and provider in explicit_speech))
+        if (provider in chain or (cap == "speech" and provider in explicit_speech)
+            or (cap == "live" and provider in explicit_live))
         and model_for(provider, cap)
     )
 
