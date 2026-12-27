@@ -32,10 +32,18 @@ class QuotaWindow:
 
 
 @dataclass(frozen=True)
+class AbsentWindow:
+    """The provider's own answer says this login has no such window."""
+    window: Window
+    measured_at: str
+    not_applicable: bool = True
+
+
+@dataclass(frozen=True)
 class ExecutorAccount:
     account_id: str
     plan: str | None
-    quota_windows: list[QuotaWindow]
+    quota_windows: list[QuotaWindow | AbsentWindow]
     quota_unknown: QuotaUnknown | None = None
     #: equal for two logins of one real subscription; None = not known, and the API omits the field
     account_fingerprint: str | None = None
@@ -81,18 +89,24 @@ def spent_windows(limits: list[ConfirmedLimit], since: datetime) -> list[QuotaWi
             for window, limit in sorted(newest.items())]
 
 
-def measured_windows(reading: QuotaReading | None, now: datetime) -> list[QuotaWindow]:
-    """The measured windows that have not reset since: past the reset the share is unknown."""
+def measured_windows(reading: QuotaReading | None,
+                     now: datetime) -> list[QuotaWindow | AbsentWindow]:
+    """The measured windows that have not reset since: past the reset the share is unknown.
+    A window the plan does not have is named only next to such a measurement."""
     if reading is None:
         return []
-    windows = [QuotaWindow(w["window"], w["percent_used"], w["resets_at"],
-                           _iso(reading.measured_at)) for w in reading.windows]
-    return [w for w in windows if datetime.fromisoformat(w.resets_at) > now.replace(tzinfo=UTC)]
+    at = _iso(reading.measured_at)
+    windows = [QuotaWindow(w["window"], w["percent_used"], w["resets_at"], at)
+               for w in reading.windows if not w.get("not_applicable")]
+    live = [w for w in windows if datetime.fromisoformat(w.resets_at) > now.replace(tzinfo=UTC)]
+    absent = [AbsentWindow(w["window"], at) for w in reading.windows if w.get("not_applicable")]
+    return sorted([*live, *absent], key=lambda w: w.window) if live else []
 
 
-def newest_windows(windows: list[QuotaWindow]) -> list[QuotaWindow]:
+def newest_windows(
+        windows: list[QuotaWindow | AbsentWindow]) -> list[QuotaWindow | AbsentWindow]:
     """One entry per window, the one measured last."""
-    newest: dict[Window, QuotaWindow] = {}
+    newest: dict[Window, QuotaWindow | AbsentWindow] = {}
     for w in windows:
         old = newest.get(w.window)
         if old is None or (datetime.fromisoformat(w.measured_at)
@@ -101,7 +115,7 @@ def newest_windows(windows: list[QuotaWindow]) -> list[QuotaWindow]:
     return [newest[name] for name in sorted(newest)]
 
 
-def _account(account_id: str, plan: str | None, windows: list[QuotaWindow],
+def _account(account_id: str, plan: str | None, windows: list[QuotaWindow | AbsentWindow],
              reading: QuotaReading | None) -> ExecutorAccount:
     known = reading.subject if reading is not None else None
     fingerprint = account_fingerprint(known) if known else None

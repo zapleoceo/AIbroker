@@ -1640,7 +1640,8 @@ branch or commit and fails the run with `workspace_sync_failed` before the CLI s
   is off for the capability, serves no repo of the caller's project, or has no single login
   (`executor_account_id`). A Claude executor that is only not ready still has it. Shape:
   `{account_id, plan, quota_windows, quota_unknown, account_fingerprint}`, each window
-  `{window: "5h"|"week", percent_used, resets_at, measured_at}` with ISO UTC times.
+  `{window: "5h"|"week", percent_used, resets_at, measured_at}` with ISO UTC times (or the
+  `not_applicable` form below).
   - `account_id` is the broker's worker id: `claude-2` for `agent:claude`, `owner` for `agent:codex`
     (`executor_account_id`). The mailbox is stored in `agent_login_status` and is never returned.
   - `plan` comes from the login probe (`agent_login_status.plan`). `public_plan` keeps only the plan word: it
@@ -1649,10 +1650,14 @@ branch or commit and fails the run with `workspace_sync_failed` before the CLI s
     or logged out; `quota_windows` is then empty too, and `quota_unknown` is `login_unconfirmed`. The
     `account` object itself stays.
   - `account_fingerprint`: 16 hex characters, the same for two logins of one real subscription (and for two members of one ChatGPT workspace). Absent when unknown, never null. It changes if `TOKEN_SECRET` is rotated. See [subscription-logins.md](subscription-logins.md#which-subscription-a-login-is).
-  - `quota_windows` holds the two account windows, `5h` and `week`, that the worker measured itself
+  - `quota_windows` holds the account windows, `5h` and `week`, that the worker measured itself
     ([subscription-logins.md](subscription-logins.md#quota-measurement)), or that a limit message proved.
     A measurement is left out when it is older than `QUOTA_STALE_AFTER` (1 h), was taken before the
     current login (`current_reading`), or its window has already reset (`measured_windows`).
+  - A window the provider says the login does not have is sent as
+    `{window, not_applicable: true, measured_at}` (`AbsentWindow`
+    in `agent/executor_account.py`), without `percent_used` and `resets_at`, and only
+    next to a measured window that has not reset. A reader must not take it for an unknown limit.
   - For Claude, a limit message counts next to the measurement, and the later one wins per window
     (`newest_windows`). Without a measurement, a limit message is the only evidence for a Claude window:
     it is shown as `percent_used: 100` with `measured_at` = the time of the message, and only while its
