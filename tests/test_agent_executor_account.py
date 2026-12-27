@@ -12,6 +12,7 @@ from sqlalchemy import insert
 
 from aibroker.agent.constants import AGENT_SCOPE
 from aibroker.agent.executor_account import (
+    AbsentWindow,
     ExecutorAccount,
     QuotaWindow,
     executor_account,
@@ -207,6 +208,23 @@ async def test_the_measured_share_is_shown_for_both_clis(profile):
     await _project(BOTH)
     assert await _account() == ExecutorAccount("claude-2", "max", shown)
     assert await _account("agent:codex") == ExecutorAccount("owner", "pro", shown)
+
+
+async def test_a_window_the_plan_does_not_have_is_said_so(profile):
+    reading = _measured(timedelta(minutes=9), ("week", 75.0, timedelta(days=3)))
+    reading["windows"].insert(0, {"window": "5h", "not_applicable": True})
+    await _login("codex-sub", "owner", plan="pro", quota_reading=reading)
+    await _project(BOTH)
+    at = _iso(-timedelta(minutes=9))
+    assert (await _account("agent:codex")).quota_windows == [
+        AbsentWindow("5h", at), QuotaWindow("week", 75.0, _iso(timedelta(days=3)), at)]
+
+
+async def test_an_absent_window_is_not_shown_alone(profile):
+    reading = _measured(timedelta(minutes=9), ("week", 75.0, -timedelta(minutes=1)))
+    reading["windows"].insert(0, {"window": "5h", "not_applicable": True})
+    await _login(quota_reading=reading)
+    assert await _account() == ExecutorAccount("claude-2", "max", [], "not_measured")
 
 
 @pytest.mark.parametrize("reading, reason", [

@@ -286,7 +286,9 @@ for Claude.
 
 - Codex: `account/rateLimits/read` over `codex app-server`. `parse_codex_limits` takes the `codex`
   limit (`rateLimitsByLimitId`, else `rateLimits`). Its primary and secondary windows of 300 and 10080
-  minutes become `5h` and `week`. Other lengths and other limits are left out.
+  minutes become `5h` and `week`. Other lengths and other limits are left out. A weekly window next
+  to an explicit `null` (the Codex Pro answer names the week only) adds `{window: "5h",
+  not_applicable: true}`: the plan has no 5-hour window. A missing key or an unstarted window does not.
 - Claude Code: the `get_usage` control request of a `claude -p` stream-json session that never gets a
   prompt. The worker sends `initialize`, then `get_usage`, closes the input and gives the CLI 5 s to exit
   by itself. It kills the process group in any case. `parse_claude_usage` takes `five_hour` and

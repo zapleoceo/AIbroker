@@ -61,7 +61,8 @@ def _iso(value: Any) -> datetime | None:
 
 def parse_codex_limits(result: dict[str, Any]) -> list[dict[str, Any]] | None:
     """The 5-hour and weekly windows of the `codex` limit; other lengths and limits are left out.
-    None when the answer holds no rate limits at all."""
+    A weekly window next to an explicit null means the plan has no 5-hour window: it is returned as
+    `not_applicable`. None when the answer holds no rate limits at all."""
     by_id = result.get("rateLimitsByLimitId")
     limits = by_id.get("codex") if isinstance(by_id, dict) else None
     if not isinstance(limits, dict):
@@ -76,6 +77,9 @@ def parse_codex_limits(result: dict[str, Any]) -> list[dict[str, Any]] | None:
         window = _window(name, raw.get("usedPercent"), _epoch(raw.get("resetsAt"))) if name else None
         if window:
             found[window["window"]] = window
+    pair = [limits.get(key, {}) for key in ("primary", "secondary")]     # a missing key is not null
+    if "week" in found and None in pair:
+        found["5h"] = {"window": "5h", "not_applicable": True}
     return [found[name] for name in sorted(found)]
 
 

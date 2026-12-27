@@ -19,6 +19,7 @@ _REAL_EXEC = asyncio.create_subprocess_exec
 RESET = 1_798_000_000
 RESET_ISO = datetime.fromtimestamp(RESET, UTC).isoformat()
 WINDOWS = [{"window": "week", "percent_used": 81.0, "resets_at": RESET_ISO}]
+ABSENT = {"window": "5h", "not_applicable": True}
 
 
 def _codex(primary: Any, secondary: Any = None) -> dict[str, Any]:
@@ -39,7 +40,15 @@ def test_codex_prefers_its_own_limit_over_another_one() -> None:
     assert quota_probe.parse_codex_limits({
         "rateLimits": _codex(_bucket(3, 10080)),
         "rateLimitsByLimitId": {"other": _codex(_bucket(5, 10080)),
-                                "codex": _codex(_bucket(81, 10080))}}) == WINDOWS
+                                "codex": _codex(_bucket(81, 10080))}}) == [ABSENT, *WINDOWS]
+
+
+@pytest.mark.parametrize("limits", [
+    {"primary": _bucket(81, 10080)},                                   # no second key at all
+    _codex(_bucket(81, 10080), _bucket(0, 300, None)),                 # a 5-hour window not started
+    _codex(_bucket(81, 10080), _bucket(5, 60))])
+def test_only_an_explicit_null_says_there_is_no_five_hour_window(limits) -> None:
+    assert quota_probe.parse_codex_limits({"rateLimits": limits}) == WINDOWS
 
 
 @pytest.mark.parametrize("bucket", [
@@ -105,7 +114,7 @@ for raw in sys.stdin:
 async def test_both_clis_are_asked_without_a_prompt(monkeypatch, tmp_path) -> None:
     monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path))
     seen = _fake_exec(monkeypatch, _CODEX_CLI)
-    assert await quota_probe.probe_quota("codex-sub") == WINDOWS
+    assert await quota_probe.probe_quota("codex-sub") == [ABSENT, *WINDOWS]
     assert seen[0][:2] == ["codex", "app-server"]
     seen = _fake_exec(monkeypatch, _CLAUDE_CLI)
     assert await quota_probe.probe_quota("claude-sub") == WINDOWS
