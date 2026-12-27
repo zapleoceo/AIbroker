@@ -99,6 +99,7 @@ def test_premerge_receipt_requires_deployed_parent_and_complete_current_attempt(
         }],
         f"{api}/actions/workflows/deploy.yml/runs?head_sha={topic}&event=pull_request&per_page=50":
             {"total_count": 1, "workflow_runs": [run]},
+        f"{api}/actions/runs/42": dict(run),
         f"{api}/actions/runs/42/artifacts?per_page=100": {
             "total_count": 1,
             "artifacts": [{"name": f"tested-tree-{tree}-attempt-1-pr-13-base-{deployed}", "expired": False}],
@@ -121,6 +122,10 @@ def test_premerge_receipt_requires_deployed_parent_and_complete_current_attempt(
     run["run_attempt"] = 1
 
     jobs[3]["completed_at"] = "2026-12-26T22:01:01Z"
+    assert verify() == 1
+    jobs[3]["completed_at"] = "2026-12-26T22:00:00Z"
+
+    responses[f"{api}/actions/runs/42"]["run_attempt"] = 2
     assert verify() == 1
 
 

@@ -32,33 +32,6 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
-      - name: Verify /docs updated alongside code
-        shell: bash
-        run: |
-          set -euo pipefail
-          BASE="${{ github.event.pull_request.base.sha || github.event.before }}"
-          HEAD="${{ github.sha }}"
-          if [ -z "${BASE:-}" ] || [ "$BASE" = "0000000000000000000000000000000000000000" ] \
-             || ! git cat-file -e "${BASE}^{commit}" 2>/dev/null; then
-            BASE="$(git rev-parse "${HEAD}~1" 2>/dev/null || echo "$HEAD")"
-          fi
-          CHANGED="$(git diff --name-only "$BASE" "$HEAD")"
-          echo "changed files:"; echo "$CHANGED"
-
-          if git log --format=%B "${BASE}..${HEAD}" 2>/dev/null | grep -iF "docs-not-needed" >/dev/null; then
-            echo "::notice::'docs-not-needed' marker found, skipping docs gate"
-            exit 0
-          fi
-
-          CODE="$(echo "$CHANGED" | grep -E '^(src|infra|services|monitor)/' || true)"
-          DOCS="$(echo "$CHANGED" | grep -E '^docs/' || true)"
-          if [ -n "$CODE" ] && [ -z "$DOCS" ]; then
-            echo "::error::Code changed in src|infra|services|monitor but /docs was not updated."
-            echo "Update the relevant doc OR add 'docs-not-needed' to a commit message."
-            exit 1
-          fi
-          echo "docs gate passed"
-
       - name: Compute the quality-check baseline
         id: base
         shell: bash
@@ -103,6 +76,10 @@ jobs:
           echo "base=$BASE" >> "$GITHUB_OUTPUT"
           echo "head=$HEAD" >> "$GITHUB_OUTPUT"
           echo "Quality-check baseline: $BASE → $HEAD"
+
+      - name: Verify /docs updated alongside code
+        shell: bash
+        run: bash scripts/docs_gate.sh "${{ steps.base.outputs.base }}" "${{ steps.base.outputs.head }}"
 
   # ─── 2. Test gate ────────────────────────────────────────────────────────
   test:

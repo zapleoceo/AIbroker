@@ -102,7 +102,11 @@ def verified_premerge(
         artifacts = fetch(f"{base}/artifacts?per_page=100")
         if not has_receipt(artifacts, tree, attempt, pull, base_sha):
             continue
-        if completed_jobs(fetch(f"{base}/attempts/{attempt}/jobs?per_page=100"), merged_at):
+        if not completed_jobs(fetch(f"{base}/attempts/{attempt}/jobs?per_page=100"), merged_at):
+            continue
+        current = fetch(base)
+        if (current["id"] == run_id and current["run_attempt"] == attempt
+                and verified_run(current, repo, topic)):
             print(f"Premerge CI {run_id} attempt {attempt} verified PR #{pull} tree {tree}")
             return True
     return False
