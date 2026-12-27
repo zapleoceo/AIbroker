@@ -1655,7 +1655,8 @@ branch or commit and fails the run with `workspace_sync_failed` before the CLI s
     A measurement is left out when it is older than `QUOTA_STALE_AFTER` (1 h), was taken before the
     current login (`current_reading`), or its window has already reset (`measured_windows`).
   - A window the provider says the login does not have is sent as
-    `{window, not_applicable: true, measured_at}`, without `percent_used` and `resets_at`, and only
+    `{window, not_applicable: true, measured_at}` (`AbsentWindow`
+    in `agent/executor_account.py`), without `percent_used` and `resets_at`, and only
     next to a measured window that has not reset. A reader must not take it for an unknown limit.
   - For Claude, a limit message counts next to the measurement, and the later one wins per window
     (`newest_windows`). Without a measurement, a limit message is the only evidence for a Claude window:
