@@ -36,10 +36,11 @@ jobs:
       - name: Isolation tests in a real container
         env:
           QUICK_CHECKS_DOCKER: "1"
-          TOKEN_SECRET: ueM0X5-w2TcWVG4gzvh-7oUZPz-YFAm3r4euvEaN1lo=   # throwaway, as in ci.yml
           ADMIN_KEY: admin_test_key_for_ci_only
           INTERNAL_SECRET: internal_test_secret
           SESSION_SECRET: test-session-secret-not-for-prod
           OWNER_TELEGRAM_ID: "169510539"
           TEST_DATABASE_URL: "sqlite+aiosqlite:///:memory:"
-        run: PYTHONPATH=src uv run --no-sync pytest -p no:cacheprovider tests/test_quick_checks_container.py
+        run: |
+          export TOKEN_SECRET="$(python -c 'import os, base64; print(base64.urlsafe_b64encode(os.urandom(32)).decode())')"
+          PYTHONPATH=src uv run --no-sync pytest -p no:cacheprovider tests/test_quick_checks_container.py

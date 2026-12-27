@@ -125,7 +125,7 @@ def test_estimate_llm_cost_cache_write_costs_more_than_flat():
 
 
 def test_estimate_llm_cost_zero_cache_tokens_matches_no_cache_kwargs():
-    """Default cache_read_tokens=0/cache_write_tokens=0 must be a true no-op —
+    """Default cache reads and writes of zero must be a true no-op —
     every non-anthropic call site (which never populates cache) is unaffected."""
     model = "deepseek/deepseek-chat"
     assert estimate_llm_cost(model, 1000, 500) == \

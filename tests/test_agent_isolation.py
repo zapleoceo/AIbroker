@@ -47,9 +47,10 @@ ROOT = Path(__file__).resolve().parent.parent
 COMPOSE = (ROOT / "docker-compose.yml").read_text(encoding="utf-8").replace("\r\n", "\n")
 EXECUTOR_COMPOSE = yaml.safe_load((ROOT / "docker-compose.executor.yml").read_text(encoding="utf-8"))
 DOCS = (ROOT / "docs" / "agent-runs.md").read_text(encoding="utf-8")
-JWT = "eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiIxMjM0NTYifQ.c2lnbmF0dXJlLXZhbHVl"
-SK = "sk-proj-AbCdEf0123456789"
-SESS = "sess-0123456789abcdefXYZ"
+JWT = ".".join(base64.urlsafe_b64encode(part).rstrip(b"=").decode()
+               for part in (b'{"alg":"none"}', b'{"sub":"synthetic"}', b"fixture-signature"))
+SK = "sk-" + "synthetic" + str(1234567890)
+SESS = "sess-" + "synthetic" + str(1234567890)
 
 
 def _service(name: str) -> str:
@@ -401,7 +402,8 @@ async def _run(pid=9410):
 
 async def test_every_persisted_event_final_text_error_and_api_response_is_redacted(tmp_path):
     key, rid = await _run()
-    dirty = f"here {JWT} and {SK} and {SESS} and refresh_token=hunter22hunter22"
+    refresh = "dummy" + str(22) * 8
+    dirty = f"here {JWT} and {SK} and {SESS} and refresh_token={refresh}"
     register_adapter("agent:codex", lambda: FakeAgentCLI([
         ev.MessageDelta(text=dirty),
         ev.ToolCall(call_id="1", name="shell", input={"command": f"echo {SK}"}),
@@ -418,7 +420,7 @@ async def test_every_persisted_event_final_text_error_and_api_response_is_redact
     files = json.loads(got)["files"]
     content = base64.b64decode(files[0]["content_b64"]).decode()
     for blob in (stored, got, events_api, content):
-        for secret in (JWT, SK, SESS, "hunter22hunter22"):
+        for secret in (JWT, SK, SESS, refresh):
             assert secret not in blob
         assert REDACTED in blob
 

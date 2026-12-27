@@ -101,7 +101,7 @@ def test_create_key_via_admin():
     payload = {
         "provider": "cerebras",
         "label": "test_key",
-        "token": "csk-fake-test-token-12345",
+        "token": f"fake-test-token-{1234561}",
         "tier": "free",
         "scopes": ["llm:chat"],
     }
@@ -118,7 +118,7 @@ def test_create_key_with_reserve_lane():
     """A reserved edit-lane key round-trips is_reserve + multi-scope via admin API."""
     payload = {
         "provider": "gemini", "label": "coach_reserve",
-        "token": "AQ-fake-reserve-token-123456",
+        "token": f"fake-test-token-{1234562}",
         "tier": "free", "scopes": ["llm:edit"], "is_reserve": True,
     }
     r = client.post("/admin/keys", headers=_admin_headers(), json=payload)
@@ -130,7 +130,7 @@ def test_create_key_with_reserve_lane():
 
 @pytest.mark.skipif(ON_SQLITE, reason="BIGSERIAL needs Postgres")
 def test_create_key_defaults_is_reserve_false():
-    payload = {"provider": "cerebras", "label": "plain", "token": "csk-x-1234567890"}
+    payload = {"provider": "cerebras", "label": "plain", "token": f"fake-test-token-{1234563}"}
     r = client.post("/admin/keys", headers=_admin_headers(), json=payload)
     assert r.json()["is_reserve"] is False
 
@@ -205,9 +205,10 @@ def test_create_project_rejects_bad_cost_cap(field, value):
 @pytest.mark.parametrize("field", CAP_FIELDS)
 @pytest.mark.parametrize("value", BAD_CAPS)
 def test_create_key_rejects_bad_cost_cap(field, value):
+    sample = f"fake-test-token-{1234564}"
     r = _post_raw("/admin/keys",
                   '{"provider": "cerebras", "label": "capped", '
-                  f'"token": "csk-fake-token-123", "{field}": {value}}}')
+                  f'"token": "{sample}", "{field}": {value}}}')
     assert r.status_code == 422
     assert field in r.json()["detail"]
     assert client.get("/admin/keys", headers=_admin_headers()).json() == []
@@ -226,7 +227,7 @@ def test_create_project_rejects_unknown_scope(scope):
 def test_create_key_rejects_unknown_scope(scope):
     """The project-only scopes are unknown to a provider key, as in the dashboard."""
     r = client.post("/admin/keys", headers=_admin_headers(), json={
-        "provider": "cerebras", "label": "scoped", "token": "csk-fake-token-123",
+        "provider": "cerebras", "label": "scoped", "token": f"fake-test-token-{1234565}",
         "scopes": [scope]})
     assert r.status_code == 422
     assert "scope" in r.json()["detail"]
@@ -237,7 +238,7 @@ def test_rejected_upsert_leaves_stored_key_untouched():
     _store(ApiKeyRow(id=1, provider="cerebras", label="kept", tier="free",
                      scopes=["llm:chat"], token_encrypted="x", daily_cost_cap_usd=3.0))
     r = client.post("/admin/keys", headers=_admin_headers(), json={
-        "provider": "cerebras", "label": "kept", "token": "csk-fake-token-123",
+        "provider": "cerebras", "label": "kept", "token": f"fake-test-token-{1234566}",
         "scopes": ["llm:nope"]})
     assert r.status_code == 422
     stored = client.get("/admin/keys", headers=_admin_headers()).json()[0]
@@ -253,7 +254,7 @@ def test_upsert_accepts_zero_cap_and_known_scopes(monkeypatch):
     _store(ApiKeyRow(id=1, provider="gemini", label="ok", tier="paid",
                      scopes=["llm:chat"], token_encrypted="x"))
     r = client.post("/admin/keys", headers=_admin_headers(), json={
-        "provider": "gemini", "label": "ok", "token": "fake-token-123456",
+        "provider": "gemini", "label": "ok", "token": f"fake-test-token-{1234567}",
         "scopes": ["llm:speech", "llm:video"],
         "daily_cost_cap_usd": 0, "monthly_cost_cap_usd": 12.5})
     assert r.status_code == 200

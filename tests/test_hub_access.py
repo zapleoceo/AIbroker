@@ -26,7 +26,7 @@ from aibroker.routes import management, management_jobs, management_providers
 from aibroker.services import job_media, model_admin
 
 BASE = "/management"
-SECRET = "provider-secret-SYNTHETIC-0123456789"
+SECRET = "synthetic-secret-" + str(1234567890) * 2
 PREFIX = "aib_prj_SYNTH"
 CHAT = {"messages": [{"role": "user", "content": "synthetic"}]}
 

@@ -56,7 +56,7 @@ def test_claude_parser_never_fabricates_a_model():
 
 
 def test_codex_parser_logs_key_names_once_and_never_values(caplog):
-    secret = "sk-SECRET-looking-value-123"
+    secret = "synthetic-secret-" + str(1234567890)
     p = CodexParser()
     with caplog.at_level(logging.INFO, logger="aibroker.agent.parsers"):
         p.feed(_line(type="thread.started", thread_id=secret, extra_key=secret))
@@ -228,7 +228,7 @@ def test_cap_never_drops_the_best_observation():
 
 def test_codex_parser_logs_only_allowlisted_types_and_safe_keys(caplog):
     p = CodexParser()
-    token = "sk-tok_ABCDEF0123456789"
+    token = "sk-" + "synthetic" + str(1234567890)
     with caplog.at_level(logging.INFO, logger="aibroker.agent.parsers"):
         p.feed(json.dumps({"type": token, token: 1, "bad key!": 2, "x" * 80: 3, "usage": 4}))
         p.feed(json.dumps({"type": ["not", "a", "string"]}))
@@ -406,7 +406,7 @@ async def test_the_cache_marks_start_anew_with_the_counts_of_the_run():
 def test_codex_parser_never_logs_token_like_key_names(caplog):
     """Identifier-shaped secrets used as key names (no dash, so any name regex would pass them)
     must not reach the log, at the top level or inside `item`: only allowlisted names are echoed."""
-    names = ["AIzaSYNTHETICPRIVATE0123456789", "Bearer_SYNTHETICPRIVATE", "ghp_SYNTHETICPRIVATE01"]
+    names = ["AIzaSYNTHETICPRIVATE0123456789", "Bearer_SYNTHETICPRIVATE", "ghp_" + "SYNTHETICPRIVATE" + str(123)]
     p = CodexParser()
     with caplog.at_level(logging.INFO, logger="aibroker.agent.parsers"):
         p.feed(json.dumps({"type": "thread.started", "thread_id": "t", **dict.fromkeys(names, 1)}))
