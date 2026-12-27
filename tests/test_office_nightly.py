@@ -42,6 +42,7 @@ def setup(monkeypatch):
     for module in (subscription_chain, proxy):
         monkeypatch.setattr(module, "project_allowed", lambda pid: pid == NIGHTLY_PROJECT)
     monkeypatch.setattr(subscription_chain, "subscription_model_verified", lambda _: True)
+    monkeypatch.setattr(subscription_chain, "subscription_model", lambda model: model)     # listed
     monkeypatch.setattr(subscription_chain, "account_block", AsyncMock(return_value=None))
     monkeypatch.setattr(subscription_primary, "wake_worker", AsyncMock())
     monkeypatch.setattr(job_queue, "run_chat", AsyncMock(side_effect=AssertionError("API attempted")))
