@@ -451,15 +451,20 @@ async def check(name: str, version: int) -> dict[str, Any]:
     """Static check: the rules from routing/queues.py against this version, nothing else. No
     provider call, no cost, no database write — safe under queues:read. A live test against a
     provider is NOT part of this release."""
-    try:
-        async with get_session() as db:
-            q = await db.get(RouteQueueRow, name)
-            v = await db.get(RouteQueueVersionRow, (name, version)) if q else None
-            if q is None or v is None:
-                raise HTTPException(404, "Version not found")
-            queue = _candidate(name, q.kind, v, version)
-    except SQLAlchemyError as exc:
-        raise HTTPException(503, _UNAVAILABLE) from exc
+    if name == NIGHTLY.name:
+        if version != NIGHTLY.version:
+            raise HTTPException(404, "Version not found")
+        queue = NIGHTLY
+    else:
+        try:
+            async with get_session() as db:
+                q = await db.get(RouteQueueRow, name)
+                v = await db.get(RouteQueueVersionRow, (name, version)) if q else None
+                if q is None or v is None:
+                    raise HTTPException(404, "Version not found")
+                queue = _candidate(name, q.kind, v, version)
+        except SQLAlchemyError as exc:
+            raise HTTPException(503, _UNAVAILABLE) from exc
     found = problems(queue)
     steps = [{"step": i, "provider": st.provider, "model": st.model, "timeout_ms": st.timeout_ms}
              for i, st in enumerate(queue.steps, 1)]

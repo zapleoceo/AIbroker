@@ -127,6 +127,46 @@ async def test_nightly_management_rejects_all_mutations(console, stale_row):
         assert list(await db.scalars(select(AuditLogRow))) == []
 
 
+@pytest.mark.parametrize("stale_row", [False, True])
+async def test_nightly_static_check_uses_runtime_version_only(console, monkeypatch, stale_row):
+    name = NIGHTLY.name
+    path = f"{PATH}/{name}"
+    if stale_row:
+        async with get_session() as db:
+            db.add(RouteQueueRow(name=name, kind="agent", active_version=NIGHTLY.version))
+            await db.flush()
+            for version in (1, NIGHTLY.version):
+                db.add(RouteQueueVersionRow(name=name, version=version, status="active",
+                                            capability="chat:fast", steps=_body()["steps"], deadline_ms=30_000))
+
+    # Static validation receives the identical runtime object, not a stale management DB candidate.
+    seen = []
+    validate = queue_admin.problems
+
+    def inspect(queue):
+        seen.append(queue)
+        return validate(queue)
+
+    monkeypatch.setattr(queue_admin, "problems", inspect)
+    monkeypatch.setattr(get_settings(), "CONSOLE_MANAGEMENT_SCOPES", "queues:read")
+    reply = await console.post(f"{path}/versions/{NIGHTLY.version}/check")
+    assert reply.status_code == 200, reply.text
+    assert len(seen) == 1 and seen[0] is NIGHTLY
+    assert reply.json() == {
+        "name": name, "version": NIGHTLY.version, "problems": [], "ok": True, "live": False,
+        "steps": [{"step": i, "provider": step.provider, "model": step.model, "timeout_ms": step.timeout_ms}
+                  for i, step in enumerate(NIGHTLY.steps, 1)],
+    }
+    for version in (1, NIGHTLY.version + 1):
+        assert (await console.post(f"{path}/versions/{version}/check")).status_code == 404
+    assert len(seen) == 1
+    async with get_session() as db:
+        versions = list(await db.scalars(select(RouteQueueVersionRow).where(RouteQueueVersionRow.name == name)))
+        assert len(versions) == (2 if stale_row else 0)
+        assert all(v.capability == "chat:fast" and v.deadline_ms == 30_000 for v in versions)
+        assert list(await db.scalars(select(AuditLogRow))) == []
+
+
 async def test_draft_activate_rollback_cycle(console):
     made = await console.post(f"{PATH}/agent.t/versions", json=_body())
     assert made.status_code == 200, made.text

@@ -2180,7 +2180,9 @@ and `Cache-Control: no-store` as above. Viewing and validating (the reads and `c
   `routing/queues.py` and lists the steps. It makes no provider call, costs nothing, bills no project
   and writes nothing (not even the journal), so `queues:read` is enough. The response has `ok`,
   `problems`, `steps` and `live: false`. A live test against a provider is not part of this release;
-  it will need its own right, an explicitly chosen test project and a cost limit.
+  it will need its own right, an explicitly chosen test project and a cost limit. The immutable
+  `agent.office.nightly` check validates its actual runtime version and ignores database shadows;
+  other version numbers for that name give 404.
 - `POST /management/queues/{name}/versions/{v}/activate` makes the version active. Rules are
   checked again (422 on failure) and the previous active version is retired.
 - `POST /management/queues/{name}/rollback` takes the body `{"expected_current": <version>, "to": <version>, "op": <operation id>}` (`0` means a system queue's built-in chain, or, for any other queue, back to inactive: its versions are kept and it can be activated again). The queue view also has `extra_models`: models this queue may use that are not in `GET /v1/models` (empty for most queues). The console reads the target from `rollback_to` in the queue view, which is the version that was active just before the current one (from the journal), or `0` when there is none. If `to` is already active the call is a retry: 200 with the same view, nothing written. If `expected_current` is not the active version, 409. `to` must be a version that was active before (a never-active draft gives 409). `op` is an id the console makes once per click (8–64 of `A-Za-z0-9_-`), stored in the journal row; a request whose `op` was already applied to the queue writes nothing and returns the current view, even if the versions match again later. `activate` accepts the same optional body `{"op": ...}`. Undoing a rollback is a new request with the other version as `to`.
