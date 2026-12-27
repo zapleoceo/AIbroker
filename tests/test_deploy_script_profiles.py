@@ -11,6 +11,7 @@ older one than it already has.
 
 import os
 import re
+import runpy
 import shutil
 import subprocess
 from pathlib import Path
@@ -71,6 +72,61 @@ def test_worker_up_and_dry_run_use_active_agent_only():
     for ln in lines:
         assert "$ACTIVE_AGENT" in ln
         assert "$AGENT_SERVICES" not in ln
+
+
+def test_premerge_receipt_requires_deployed_parent_and_complete_current_attempt(monkeypatch):
+    verify = runpy.run_path(str(ROOT / ".github" / "scripts" / "require-tested-tree.py"))["main"]
+    repo = "zapleoceo/AIbroker"
+    api = f"/repos/{repo}"
+    deployed, topic, merge, tree = (letter * 40 for letter in "abcd")
+    commit = {"rev-list": f"{merge} {deployed} {topic}", "rev-parse": tree}
+    run = {
+        "id": 42, "run_attempt": 1, "event": "pull_request", "status": "completed",
+        "conclusion": "success", "path": ".github/workflows/deploy.yml", "head_sha": topic,
+        "repository": {"full_name": repo}, "head_repository": {"full_name": repo},
+    }
+    jobs = [
+        {"name": name, "conclusion": "success", "completed_at": "2026-12-26T22:00:00Z"}
+        for name in ("docs", "quality", "test", "integration (1)", "integration (2)",
+                     "integration (3)", "Tested tree receipt")
+    ]
+    job_list = {"total_count": len(jobs), "jobs": jobs}
+    responses = {
+        f"{api}/commits/{merge}/pulls?per_page=100": [{
+            "number": 13, "merge_commit_sha": merge, "merged_at": "2026-12-26T22:01:00Z",
+            "state": "closed", "base": {"ref": "master", "repo": {"full_name": repo}},
+            "head": {"sha": topic, "repo": {"full_name": repo}},
+        }],
+        f"{api}/actions/workflows/deploy.yml/runs?head_sha={topic}&event=pull_request&per_page=50":
+            {"total_count": 1, "workflow_runs": [run]},
+        f"{api}/actions/runs/42": dict(run),
+        f"{api}/actions/runs/42/artifacts?per_page=100": {
+            "total_count": 1,
+            "artifacts": [{"name": f"tested-tree-{tree}-attempt-1-pr-13-base-{deployed}", "expired": False}],
+        },
+        f"{api}/actions/runs/42/attempts/1/jobs?per_page=100": job_list,
+    }
+    monkeypatch.setitem(verify.__globals__, "git", lambda command, *args: commit[command])
+    monkeypatch.setitem(verify.__globals__, "fetch", responses.__getitem__)
+    monkeypatch.setenv("GITHUB_REPOSITORY", repo)
+    monkeypatch.setenv("GITHUB_SHA", merge)
+    monkeypatch.setenv("DEPLOYED_BASE", deployed)
+    assert verify() == 0
+
+    monkeypatch.setenv("DEPLOYED_BASE", "e" * 40)
+    assert verify() == 1
+    monkeypatch.setenv("DEPLOYED_BASE", deployed)
+
+    run["run_attempt"] = 2
+    assert verify() == 1
+    run["run_attempt"] = 1
+
+    jobs[3]["completed_at"] = "2026-12-26T22:01:01Z"
+    assert verify() == 1
+    jobs[3]["completed_at"] = "2026-12-26T22:00:00Z"
+
+    responses[f"{api}/actions/runs/42"]["run_attempt"] = 2
+    assert verify() == 1
 
 
 # --- behaviour, with a fake docker on PATH -----------------------------------
@@ -313,7 +369,8 @@ def test_a_failed_gate_still_raises_the_deploy_alert():
     jobs = dict(zip(parts[1::2], parts[2::2], strict=True))
     notify = jobs.pop("notify-failure")
     needs = re.search(r"needs: \[([^\]]*)\]", notify).group(1)
-    assert set(needs.replace(" ", "").split(",")) == set(jobs)
+    assert "github.event_name == 'pull_request'" in jobs["tested-tree"]
+    assert set(needs.replace(" ", "").split(",")) == set(jobs) - {"tested-tree"}
     assert "always()" in notify and "contains(needs.*.result, 'failure')" in notify
     assert "Notify on failure" not in jobs["deploy"]
 

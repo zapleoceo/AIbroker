@@ -2,10 +2,11 @@
 
 ## Auto-deploy
 
-`.github/workflows/deploy.yml` is the release check. It runs `docs`, `test`,
-`integration`, and `quality` on pull requests targeting `master` and repeats those
-gates for the exact commit to be deployed from `master`. Only the production run
-starts `deploy`. A new revision of an open PR supersedes its own earlier checks.
+`.github/workflows/deploy.yml` is the release check. It runs `docs` and `quality` on every
+pull request targeting `master` when it is opened, synchronized, or reopened. The explicit
+`ready_for_review` transition runs `docs` and `quality` plus the full `test` and
+`integration` gates, and produces a premerge receipt on success. A new revision of an open
+PR supersedes its own earlier checks.
 
 1. **`docs` job** — any file under `src/`, `infra/`, `services/`, or
    `monitor/` changed must be matched by a `docs/` change. Opt-out per
@@ -19,8 +20,8 @@ starts `deploy`. A new revision of an open PR supersedes its own earlier checks.
    `pg_isready`), so the Postgres-only paths that SQLite skips — selector,
    reserved lane, `SKIP LOCKED` job queue, cost guard — run for real.
    It runs as 3 matrix legs (`pytest-split --splits 3 --group N`, by test count),
-   each with its own Postgres service, installed with uv; `deploy` waits for all
-   three. `ci.yml` runs the standalone suites for PRs targeting branches other
+   each with its own Postgres service, installed with uv. The premerge receipt
+   requires all three. `ci.yml` runs the standalone suites for PRs targeting branches other
    than `master` and can also run them on demand.
 4. **`quality` job** — strict static analysis on the diff:
    - **Ruff** with `E,F,W,I,B,UP,SIM,C4,RET` (simplify, comprehensions,
@@ -38,7 +39,18 @@ starts `deploy`. A new revision of an open PR supersedes its own earlier checks.
      checked against that module even if the name lives elsewhere, including for moved
      functions; any other reference is fine while `src/` still has a function, class,
      module or field of that name. Plain prose never counts. Opt-out: `docs-not-needed` commit message.
-5. **`deploy` job** — `needs: [docs, test, integration, quality]`. SSH to
+5. **Production gate** — for a normal push to `master`, require a successful premerge
+   receipt that uniquely matches the landed tree, PR number, head, base, and run attempt.
+   Missing or mismatched evidence stops deployment before SSH. A normal push to `master`
+   deploys only when the previously deployed SHA equals the first parent of the merge
+   commit. An ordinary release is a two-parent merge commit made only after the responsible
+   release operator manually verifies the required checks and independent Office QA on the
+   exact head and tree; GitHub does not enforce required contexts in this repo. A changed
+   head or base requires a fresh explicit premerge qualification. An explicit
+   `workflow_dispatch` on `master` performs full cumulative recovery from the prior verified
+   deployed SHA, running the full required tests and static gates before deployment.
+
+   SSH to
    `aib.zapleo.com`; key on the server is wired to
    `command="/usr/local/bin/aibroker-deploy"` in `authorized_keys`.
    The job sends `GITHUB_SHA` (the commit whose gates just passed) as the ssh command.
@@ -62,13 +74,11 @@ runtime installs the production-only `requirements.lock` exported from that same
 lock. Do not install floating project dependencies in a release gate; the
 85% repo-wide coverage floor is checked before deployment.
 
-The release workflow runs its gates for every PR to `master`, with deployment
-disabled and independent concurrency. The PR compares with the base of the
-checked merge commit. The production run compares with the last successful
-master deployment, so merged and unshipped changes are covered by Ruff, Vulture
-and the 75% diff-coverage check. The `docs` job computes the baseline once for
-`test` and `quality`, using the GitHub Actions API and `GITHUB_TOKEN`
-(`actions: read`) to verify evidence for production.
+The PR checks compare the tested merge tree with its base. A normal deployment validates
+that receipt against the landed tree and the last verified deployment. Manual recovery uses
+the last verified deployment as its cumulative baseline, so Ruff, Vulture, and the
+applicable diff-coverage check cover merged and unshipped changes. The workflow verifies run
+evidence through the GitHub Actions API.
 
 The deploy-only Ruff (0.7.4), Vulture (2.13) and diff-cover (9.2.0) tools keep
 their existing versions and run in separate uv tool environments. Their tool
@@ -76,12 +86,11 @@ dependencies never override the locked project environment used by pytest.
 
 ### What this guarantees
 
-Anything that reaches production has: passing tests, ≥75% coverage on
-the actual diff, no dead code in the touched files, no syntax/import
-issues, every public name documented, no orphan refs to removed code.
-If any gate fails, deploy is blocked.
+Production requires green tests, the applicable 75% diff-coverage threshold, static checks,
+and documentation name-sync for the exact tree. The release workflow stops before deployment
+when required evidence or a gate fails.
 
-If any gate (docs, test, integration, quality) or the deploy itself fails on `master` (not on pull requests), the `notify-failure` job sends a Telegram alert to `OWNER_TELEGRAM_ID` from the bot
+If a gate, including premerge proof, or the deploy itself fails on `master`, the `notify-failure` job sends a Telegram alert to `OWNER_TELEGRAM_ID` from the bot
 behind the `TELEGRAM_BOT_TOKEN_VERA` GitHub secret (the Vera bot, not
 `@aibzapleo_bot`). `docs-check.yml` provides a quick docs check on feature
 branch pushes and PRs targeting branches other than `master`.
