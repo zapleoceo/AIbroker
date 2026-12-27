@@ -91,6 +91,12 @@ class QueueStep:
 
 
 @dataclass(frozen=True)
+class SkippedStep:
+    step: QueueStep
+    reason: str
+
+
+@dataclass(frozen=True)
 class QueueVersion:
     name: str
     version: int
@@ -110,6 +116,7 @@ class QueueVersion:
     note: str | None = field(default=None, compare=False)
     # Set by `on_lane` for one request of another lane than the chain's own; never stored.
     rerouted: bool = field(default=False, compare=False)
+    skipped_steps: tuple[SkippedStep, ...] = field(default=(), compare=False)
 
     @property
     def is_agent(self) -> bool:
@@ -161,14 +168,16 @@ def builtin_system_version(name: str) -> QueueVersion:
     )
 
 
-def on_lane(v: QueueVersion, capability: str, *, inline_media: bool = False) -> QueueVersion | None:
-    """Chain `v` for a request of another lane: the steps that serve it, in the same order; None
-    when no step does. A subscription reads images, but not an inline video or PDF (`inline_media`)."""
+def on_lane(v: QueueVersion, capability: str, *, inline_media: bool = False) -> QueueVersion:
+    """Chain `v` for a request of another lane. An empty result retains the version and excluded
+    steps for the error receipt. A subscription reads images, but not inline video or PDF."""
     if capability == v.capability:
         return v
     steps = tuple(s for s in v.steps if _step_serves(s, capability)
                   and not (inline_media and s.provider in SUBSCRIPTION_PROVIDERS))
-    return replace(v, capability=capability, steps=steps, rerouted=True) if steps else None
+    skipped = tuple(SkippedStep(s, "media_capability") for s in v.steps if s not in steps)
+    return replace(v, capability=capability, steps=steps, rerouted=True,
+                   skipped_steps=(*v.skipped_steps, *skipped))
 
 
 def _step_serves(s: QueueStep, capability: str) -> bool:

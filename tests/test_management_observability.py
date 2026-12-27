@@ -58,7 +58,16 @@ async def test_requests_detail_csv_and_queue_share_live_db_values(observation):
             ds.job(10, status="error", minutes_ago=40, started_at=ds.now() - timedelta(minutes=39),
                    completed_at=ds.now(), labels={"run_id": "batch-1"},
                    request={"messages": [{"role": "user", "content": _PRIVATE}]},
-                   result_meta={"key_tier": "paid", "raw": _PRIVATE}, result_text=_PRIVATE, error_message=_PRIVATE),
+                   result_meta={"key_tier": "paid", "raw": _PRIVATE, "route": {
+                       "queue": "chat-fast", "version": 0, "chosen": None,
+                       "steps": [{"provider": "groq", "model": "model-a", "outcome": "timeout", "ms": 2000,
+                                  "key_label": _PRIVATE, "upstream_error": _PRIVATE}],
+                       "plan": {"deadline_ms": 10000, "steps": [{"provider": "groq", "model": "model-a",
+                                                                 "timeout_ms": 2000, "tier": "free", "raw": _PRIVATE}]},
+                       "skipped_steps": [{"provider": "opencode-sub", "model": "opencode-sub/model-b",
+                                          "reason": "dispatcher_quick", "timeout_ms": 300000, "raw": _PRIVATE},
+                                         {"reason": _PRIVATE}],
+                   }}, result_text=_PRIVATE, error_message=_PRIVATE),
             ds.job(11, minutes_ago=50, request={"text": _PRIVATE}),
             ds.usage(101, provider="groq", api_key_id=None, request_id="job-10", status="error", cost=0.1,
                      error_kind="TimeoutError", http_status=429),
@@ -81,6 +90,15 @@ async def test_requests_detail_csv_and_queue_share_live_db_values(observation):
     assert reply.status_code == 200 and _PRIVATE not in reply.text
     detail = reply.json()
     assert detail["summary"] == summary and detail["job"]["key_tier"] == "paid"
+    assert detail["job"]["route"] == {
+        "queue": "chat-fast", "version": 0, "chosen": None,
+        "steps": [{"provider": "groq", "model": "model-a", "outcome": "timeout", "ms": 2000}],
+        "plan": {"deadline_ms": 10000, "steps": [{"provider": "groq", "model": "model-a", "timeout_ms": 2000,
+                                                  "tier": "free", "follow_latest": False}]},
+        "skipped_steps": [{"provider": "opencode-sub", "model": "opencode-sub/model-b",
+                           "reason": "dispatcher_quick", "timeout_ms": 300000}],
+    }
+    assert (await observation.get("/management/requests/job-11")).json()["job"]["route"] is None
     assert [a["error_kind"] for a in detail["attempts"]] == ["TimeoutError", "provider_error"]
     assert detail["attempts"][0]["http_status"] == 429
     assert detail["attempts"][1]["key_label"] == "source"

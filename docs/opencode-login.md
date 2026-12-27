@@ -231,7 +231,7 @@ Two switches turn it on: `AGENT_OPENCODE_ENABLED` and `AGENT_OPENCODE_RUNS_ENABL
 - No attachments. For a request with an image, the OpenCode steps are left out, and the models that see images answer (`subscription_primary.hand_off()`, `subscription_only.request_problem()`). If none is left, the step is skipped as "image input, no vision".
 - The tasks share the lanes of all web workers, at most `AGENT_CONCURRENCY_OPENCODE` at a time. A job waits for a lane at least 60 s (`OPENCODE_QUEUE_TIMEOUT_S`, `services/subscription_primary.py`), or longer if the queue sets a longer wait. The wait is never longer than the step's time budget. Then the next step answers.
 - A signed-out account or a known limit skips the step (`account_block()`, `services/subscription_chain.py`).
-- The dispatcher's second look (`workflow` `server-dispatcher`) on `agent.office.qa` runs the chain without OpenCode. It waits under 9 s, less than the CLI needs to start (`for_request()`).
+- The dispatcher's second look (`workflow` `server-dispatcher`) on `agent.office.qa` runs the chain without OpenCode. It waits under 9 s, less than the CLI needs to start (`for_request()`). A Go-only chain returns HTTP 503 on a new submission. An idempotent replay returns the job created by the original submission before this check. A job already queued when such a version becomes active is refused before any provider attempt and ends with a route error that records the skipped steps. Ordinary Office reviews can still use a Go-only chain.
 
 ### PR review format
 

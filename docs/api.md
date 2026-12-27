@@ -2042,6 +2042,31 @@ The `observability:read` scope grants the following server-to-server GET routes,
 
 Request details use the list row's `ref` to read the corresponding request and its
 attempts, including when the client's `X-Request-Id` consists only of digits.
+When the job recorded a route, `job.route` shows the queue and the exact route
+version used at execution time, the selected step, and the ordered step outcomes
+with durations. Built-in system routes report legacy version `0`.
+`job.route.plan` shows configured candidates after the quick review and media
+filters for named, non-legacy routes. A legacy or older receipt can have
+`plan: null`. Each plan candidate shows its key `tier` and whether `follow_latest`
+can replace the displayed model pin. Request policies such as subscription-only
+and runtime availability can narrow the plan further.
+
+The time fields measure different things. `deadline_ms` is the queue's run budget.
+Each candidate's `timeout_ms` is its configured step budget. An attempted step's
+`ms` is the elapsed time of that attempt. When a subscription-first job takes a
+configured subscription before the built-in API walk, that attempt is included
+in the receipt.
+
+`job.route.skipped_steps` lists steps excluded by the dispatcher's quick review or
+the media capability filter. Each entry gives a provider, model, timeout in
+milliseconds, and a reason of `dispatcher_quick` or `media_capability`. If a newly
+active version has no compatible media step, an already queued job keeps that
+version and records the excluded candidates in its error receipt. When a version
+change interrupts an interleaved route, the error keeps the receipt from the
+original version. Older jobs without a route receipt return `job.route: null`.
+The broker keeps each exclusion in a `SkippedStep` before writing the receipt.
+The candidate plan and excluded-step details are available through management
+observability. The client-facing job response keeps its existing route fields.
 
 The request list and CSV accept `range=today|7d|30d|all` (default `7d`) or custom
 `from` and `to` calendar days (YYYY-MM-DD, inclusive). `tz` is an IANA time zone,

@@ -921,6 +921,10 @@ def _job_response(row: Any, files: Any = _SYNC_FILES) -> DeepJobResponse:
     # Subscription runs only: the account is chosen at creation and never changes.
     account_id = request.get("account_id") if request.get("client_job") else None
     named_video_route = video_route_meta(request.get(VIDEO_ROUTE_FIELD))
+    route = meta.get("route") or named_video_route
+    if route:
+        # Candidate configuration is exposed by the scoped observability API.
+        route = {key: value for key, value in route.items() if key not in ("plan", "skipped_steps")}
     now = datetime.now(UTC).replace(tzinfo=None)
     queued_ms, run_ms = job_timing(getattr(row, "created_at", None), meta.get("first_started_at"),
                                    getattr(row, "started_at", None),
@@ -936,7 +940,7 @@ def _job_response(row: Any, files: Any = _SYNC_FILES) -> DeepJobResponse:
                                requested_model=requested_model, account_id=account_id,
                                retry_at=meta.get("quota_resets_at"),
                                evidence=_job_evidence(row.result_meta or {}, request, "failed"),
-                               route=meta.get("route") or named_video_route, **tags)
+                               route=route, **tags)
     if row.status == "cancelled":
         return DeepJobResponse(job_id=row.id, status="cancelled",
                                requested_model=requested_model, account_id=account_id,
@@ -985,7 +989,7 @@ def _job_response(row: Any, files: Any = _SYNC_FILES) -> DeepJobResponse:
                   or meta.get("billing_type") == "subscription" else _served_tier(meta.get("key_tier"))),
         key_label=meta.get("key_label"), request_id=meta.get("request_id"),
         tool_calls=meta.get("tool_calls"), finish_reason=meta.get("finish_reason"),
-        refusal=meta.get("refusal"), route=meta.get("route") or named_video_route,
+        refusal=meta.get("refusal"), route=route,
         files=live_files(meta.get("files")) if files is _SYNC_FILES else files,
         **tags,
     )
@@ -1265,7 +1269,7 @@ def _on_agent_chain(chain: QueueVersion, asked: str | None,
     media = media_kinds(messages)
     sees = bool(media) or asked == "vision" or has_image(messages)
     served = on_lane(chain, "vision", inline_media=bool(media)) if sees else chain
-    if served is None:
+    if not served.steps:
         if media:
             return chain.capability, body      # _require_image_access names the reason
         raise HTTPException(400, f"queue {chain.name!r} has no model with vision")
@@ -1409,13 +1413,16 @@ async def jobs_submit(
     queue = queue if isinstance(queue, str) else None
     capability = capability if isinstance(capability, str) else None
     wait_s = None
+    quick_no_route = False
     if queue is not None:
         asked, capability = capability, await _queue_capability(queue, capability, body.model)
         chain = await route_queues.resolve(queue)
-        if chain is not None and chain.is_agent and queue != NIGHTLY_QUEUE:
-            capability, body = _on_agent_chain(chain, asked, body)
-            own = opencode_qa.for_request(chain, _client_request(body, queue))
-            wait_s = math.ceil(own.longest_run_ms / 1000)
+        if chain is not None:
+            own = opencode_qa.for_request(chain, {"workflow": body.workflow})
+            quick_no_route = not own.steps
+            if chain.is_agent and queue != NIGHTLY_QUEUE:
+                capability, body = _on_agent_chain(chain, asked, body)
+                wait_s = math.ceil(own.longest_run_ms / 1000)
         if queue == NIGHTLY_QUEUE:
             if not ctx.has_scope(AGENT_SCOPE) or not any(
                     subscription_chain.nightly_allowed(ctx.project, model) for model in NIGHTLY_MODELS):
@@ -1545,6 +1552,8 @@ async def jobs_submit(
                                  trace_id=trace_id, labels=body.labels)
     if (known := await known_job_id(ctx.project.id, idempotency_key, client_hash)) is not None:
         return await _replay(ctx, known)
+    if quick_no_route:
+        raise HTTPException(503, opencode_qa.QUICK_NO_ROUTE)
     _validate_pin(body.model, capability)
     if (body.response_format and body.response_format.get("type") == "json_schema"
             and (problem := json_schema_problem(body.response_format))):   # never parse-only

@@ -142,10 +142,10 @@ async def for_capability(capability: str, *, pinned: bool = False) -> QueueVersi
     return await resolve(name)
 
 
-def for_job(queue: QueueVersion, capability: str, messages: list[dict[str, Any]]) -> QueueVersion | None:
+def for_job(queue: QueueVersion, capability: str, messages: list[dict[str, Any]]) -> QueueVersion:
     """`queue` for a job stored on lane `capability`: an image, inline video or PDF sent to an agent
-    chain waits on `vision` (routes/proxy.py) and runs the steps that read it. None when the chain
-    active now has no such step."""
+    chain waits on `vision` (routes/proxy.py) and runs the steps that read it. The active version
+    is kept even when no step can serve the request."""
     if queue.is_agent and capability == "vision":
         return on_lane(queue, "vision", inline_media=bool(media_kinds(messages)))
     return queue
@@ -207,6 +207,19 @@ async def queue_slot(queue: QueueVersion | None, deadline_at: float,
 def route_payload(queue: QueueVersion | None, steps: list[dict[str, Any]],
                   chosen: dict[str, Any] | None) -> dict[str, Any]:
     """The `route` object of a job response (T1 §5.2)."""
-    return {"queue": queue.name if queue else None,
-            "version": queue.version if queue else None,
-            "steps": steps, "chosen": chosen}
+    route = {"queue": queue.name if queue else None,
+             "version": queue.version if queue else None,
+             "steps": steps, "chosen": chosen}
+    if queue and not queue.legacy:
+        route["plan"] = {"deadline_ms": queue.run_deadline_ms, "steps": [
+            {"provider": step.provider, "model": step.model, "timeout_ms": step.timeout_ms,
+             "tier": step.tier, "follow_latest": step.follow_latest}
+            for step in queue.steps
+        ]}
+    if queue and queue.skipped_steps:
+        route["skipped_steps"] = [
+            {"provider": item.step.provider, "model": item.step.model,
+             "timeout_ms": item.step.timeout_ms, "reason": item.reason}
+            for item in queue.skipped_steps
+        ]
+    return route

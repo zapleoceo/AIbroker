@@ -12,11 +12,12 @@ from aibroker.agent.account_choices import OPENCODE
 from aibroker.agent.opencode_runner import MODEL
 from aibroker.agent.opencode_runner import PROVIDER as CLI_PROVIDER
 from aibroker.providers.subscriptions import subscription_models
-from aibroker.routing.queues import QueueVersion
+from aibroker.routing.queues import QueueVersion, SkippedStep
 
 QUEUE = "agent.office.qa"
 WORKFLOW = "office-qa"
 QUICK_WORKFLOW = "server-dispatcher"
+QUICK_NO_ROUTE = "agent.office.qa has no non-OpenCode step for the dispatcher's second look"
 PROJECT = 2                          # Vera
 _PREFIX = f"{OPENCODE.provider}/"
 # What the caller reads from the answer. A reply without it fails the run, so the next model is asked.
@@ -42,11 +43,13 @@ def for_request(queue: QueueVersion, req: dict[str, Any]) -> QueueVersion:
     9 s, less than the CLI needs to start: it runs the chain without OpenCode."""
     if queue.name != QUEUE or req.get("workflow") != QUICK_WORKFLOW:
         return queue
-    left = tuple(s for s in queue.steps if s.provider != OPENCODE.provider)
-    if not left or len(left) == len(queue.steps):
+    skipped = tuple(SkippedStep(s, "dispatcher_quick") for s in queue.steps if s.provider == OPENCODE.provider)
+    if not skipped:
         return queue
-    removed_ms = queue.steps_ms - sum(s.timeout_ms for s in left)
-    return replace(queue, steps=left, deadline_ms=max(1, queue.deadline_ms - removed_ms))
+    left = tuple(s for s in queue.steps if s.provider != OPENCODE.provider)
+    removed_ms = sum(s.step.timeout_ms for s in skipped)
+    return replace(queue, steps=left, deadline_ms=max(1, queue.deadline_ms - removed_ms),
+                   skipped_steps=(*queue.skipped_steps, *skipped))
 
 
 def verdict_format(project_id: int, req: dict[str, Any]) -> dict[str, Any] | None:
