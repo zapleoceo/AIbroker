@@ -2157,9 +2157,13 @@ and `Cache-Control: no-store` as above. Viewing and validating (the reads and `c
 
 - `GET /management/queues` lists every queue. `chat-fast` and `chat-smart` always appear, with
   their built-in version 0 when no row is active. The queue view includes `editable: true`
-  for clients that can edit versioned queues.
+  for clients that can edit versioned queues. The immutable `agent.office.nightly` also always
+  appears, with its actual built-in active version, model pins and timeouts from the runtime
+  definition, `editable: false` and no rollback target. It is not a database queue; any
+  existing database row of that name is ignored. Draft, save, activate and rollback requests
+  for this name return 409 without changes.
 - `GET /management/queues/{name}` returns one queue with its versions, status and `problems`. Each version view, here and in the list, carries `deadline_ms` (stored) and `run_deadline_ms` (read-only: the time a job of that version runs under, see routing.md "Deadline"). For a row whose steps do not parse, `run_deadline_ms` shows the stored `deadline_ms`. The built-in version 0 carries it too.
-  Unknown non-system names give 404.
+  Unknown names other than the built-in queues give 404.
 - `GET /management/queues/{name}/stats?hours=` (1 to 168, default 24) gives jobs, `spend_usd`
   (summed by `chosen.usage_id`), each step's answer share and the attempt outcomes per step.
 - `POST /management/queues/{name}/save` (`console_queue_save`) validates and applies the full

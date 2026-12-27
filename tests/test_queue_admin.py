@@ -12,8 +12,10 @@ from sqlalchemy.exc import SQLAlchemyError
 from aibroker.config import get_settings
 from aibroker.db import get_session
 from aibroker.db.models import AuditLogRow, DeepJobRow
+from aibroker.db.queue_models import RouteQueueRow, RouteQueueVersionRow
 from aibroker.main import app
 from aibroker.routing.chains import CAPABILITY_CHAINS
+from aibroker.routing.queues import NIGHTLY
 from aibroker.services import job_queue, queue_admin, route_queues
 
 PATH = "/management/queues"
@@ -68,6 +70,61 @@ async def test_system_queues_listed_with_builtin_version(console):
     assert rows["chat-fast"]["active_version"] == 0
     assert rows["chat-fast"]["versions"][0]["status"] == "builtin"
     assert rows["chat-fast"]["editable"] is rows["chat-smart"]["editable"] is True
+
+
+async def test_nightly_management_exposes_exact_runtime_route_without_db_row(console):
+    path = f"{PATH}/{NIGHTLY.name}"
+    route = await route_queues.resolve(NIGHTLY.name, fresh=True)
+    assert route is NIGHTLY
+    reply = await console.get(path)
+    assert reply.status_code == 200
+    view = reply.json()
+    assert view == next(q for q in (await console.get(PATH)).json() if q["name"] == route.name)
+    assert view["editable"] is False and view["rollback_to"] is None
+    assert view["active_version"] == route.version and view["kind"] == route.kind
+    assert view["owner_project_id"] == route.owner_project_id
+    active, = view["versions"]
+    assert active["version"] == route.version and active["status"] == "builtin"
+    assert active["capability"] == route.capability
+    assert active["deadline_ms"] == route.deadline_ms
+    assert active["run_deadline_ms"] == route.run_deadline_ms
+    assert active["steps"] == [{"provider": s.provider, "model": s.model, "timeout_ms": s.timeout_ms}
+                              for s in route.steps]
+    async with get_session() as db:
+        assert await db.get(RouteQueueRow, route.name) is None
+
+
+@pytest.mark.parametrize("stale_row", [False, True])
+async def test_nightly_management_rejects_all_mutations(console, stale_row):
+    name = NIGHTLY.name
+    path = f"{PATH}/{name}"
+    before = (await console.get(path)).json()
+    if stale_row:
+        async with get_session() as db:
+            db.add(RouteQueueRow(name=name, kind="agent", active_version=1))
+            await db.flush()
+            db.add(RouteQueueVersionRow(name=name, version=1, status="active",
+                                        capability="chat:fast", steps=_body()["steps"], deadline_ms=30_000))
+    for reply in (
+        await console.post(f"{path}/versions", json=_body()),
+        await console.post(f"{path}/save", json=_save_body(1 if stale_row else None)),
+        await console.post(f"{path}/versions/1/activate"),
+        await _rb(console, name, 1, 0),
+    ):
+        assert reply.status_code == 409
+        assert reply.json()["detail"] == "Queue is immutable"
+    assert (await console.get(path)).json() == before
+    rows = [q for q in (await console.get(PATH)).json() if q["name"] == name]
+    assert rows == [before]
+    assert await route_queues.resolve(name, fresh=True) is NIGHTLY
+    async with get_session() as db:
+        row = await db.get(RouteQueueRow, name)
+        assert (row is not None) == stale_row
+        if row is not None:
+            assert row.active_version == 1
+        assert len(list(await db.scalars(select(RouteQueueVersionRow)
+                                         .where(RouteQueueVersionRow.name == name)))) == int(stale_row)
+        assert list(await db.scalars(select(AuditLogRow))) == []
 
 
 async def test_draft_activate_rollback_cycle(console):
