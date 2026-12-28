@@ -69,6 +69,7 @@ class _RequestRow(_Usage):
     kind: Literal["job", "direct", "agent"]
     tries: int
     wait_ms: int | None
+    queue_age_ms: int | None
     job_retries: int | None
     billing: str | None
 
