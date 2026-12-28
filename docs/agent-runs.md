@@ -1518,13 +1518,22 @@ worker's git, reach the key, or change the next run's files.
 - Left out of the commit: `.agent-home/` always; `out/` and `inputs/` unless the project itself has a
   directory of that name at `base_sha`. If it has, files the broker put there are published too.
 - Refused, nothing is pushed, `error_class` `workspace_path_refused` (`ExecutorPathRefused`): any
-  change under `.github/` (any letter case; additions, edits, deletions and moves), a git
+  change under `office-proposed/` (only the broker writes there), a git
   repository nested below the top of the workspace, a directory the worker cannot list, or more than 100
   directories inside each other. The other edits of that run are not published
   either, and the next run of the project discards them (Codex) or sets them aside (Claude): see "Edits of a run that was not
   published" below.
-  This check protects only the broker's path:
-  the deploy key itself can still push such a change, so the GitHub ruleset stays an owner step.
+- **Proposed as a patch** (`held_change`): `.github/workflows/`, `.github/actions/`, `.github/scripts/`,
+  `.github/dependabot.yml`, `CODEOWNERS` (at the root, in `.github/` or `docs/`) and `.github` itself as a file or link. A workflow of a pushed branch runs with the repository's secrets, deploy keys included,
+  before any review, and these are what it executes. The branch keeps the base version, and the same commit carries the
+  changes (additions, edits, deletions) as one text patch `office-proposed/run-<run_id>.patch`. The rest of `.github/`
+  is published as usual. The reviewer reads the patch and, before the merge, runs
+  `git apply --index office-proposed/run-<run_id>.patch`, `git rm -f office-proposed/run-<run_id>.patch`, commits and
+  pushes: that is a new SHA, which needs its own CI and review. A publish is refused when such a change is a binary
+  file, not UTF-8 or a symbolic link, the patch is over 200 000 bytes or over 50 files, anything in it (removed and
+  context lines too) looks like a secret (`secret_scan.py`), or
+  the path of the patch is already taken in the base. This holds back only the broker's path: the deploy key itself can
+  still push such a change, so the GitHub ruleset stays an owner step.
 - Refused the same way (`refused_change`), in every directory, because these files run or
   configure programs on the machine of whoever checks the branch out: anything in `.claude/`, `.codex/`, `.cursor/`,
   `.devcontainer/`, `.gemini/`, `.githooks/`, `.husky/`, `.idea/`, `.mise/`, `.config/mise/`, `.vscode/`, `.windsurf/`,

@@ -8,6 +8,10 @@ repo of its own do not matter: their files are in the workspace, and the diff is
 base in the trusted store. The default branch is never pushed and no branch is force-pushed: review
 and merge stay with the caller (Office opens the pull request).
 
+Changes of what CI of the branch executes (.github/workflows, actions, scripts) are not committed in
+place: they go into the same commit as one inert text patch, `office-proposed/run-<run_id>.patch`, which
+the reviewer reads and applies (`held_change`).
+
 git never reads the live workspace, because a process of the run may have outlived the CLI and could
 add a repository (whose filters git would run with the worker's rights) after any check. The worker
 hard-links the files into a directory the agent cannot reach, refuses nested repositories while doing
@@ -43,13 +47,19 @@ from aibroker.agent.executor_repo import (
 )
 from aibroker.agent.images import OUT_DIR
 from aibroker.agent.redact import redact
+from aibroker.agent.secret_scan import secret_content
 
 log = logging.getLogger(__name__)
 
 AUTHOR_NAME = "Vera Office executor"
 AUTHOR_EMAIL = "office-executor@users.noreply.github.com"
 MESSAGE_CHARS = 200
-REFUSED_TOP_DIR = ".github"      # workflows run with the repository's own secrets and token
+# A workflow of a pushed branch runs with the repository's own secrets before any review, and these are
+# what the workflows execute: proposed in a patch, never committed in place.
+HELD_UNDER_GITHUB = frozenset({"workflows", "actions", "scripts", "dependabot.yml", "dependabot.yaml"})
+PROPOSED_DIR = "office-proposed"  # only the broker writes here
+MAX_HELD = 50                    # paths in one patch: they are git arguments
+MAX_PATCH_BYTES = 200_000
 # Read by an agent CLI, an editor, a shell or a git hook on the machine of whoever checks the branch out,
 # before anybody reviewed it: refused in every directory.
 REFUSED_DIRS = frozenset({
@@ -106,13 +116,25 @@ def _shown(path: str) -> str:
     return repr(redact(path)[:PATH_CHARS])
 
 
+def _parts(path: str) -> list[str]:
+    return [_plain(part) for part in re.split(r"[/\\]", path)]
+
+
+def held_change(path: str) -> bool:
+    """Whether a change of this path is published only inside the patch."""
+    parts = _parts(path)
+    if parts[-1] == "codeowners" and parts[:-1] in ([], [".github"], ["docs"]):
+        return True              # decides who must review, so it is reviewed before it is in the branch
+    return parts[0] == ".github" and (len(parts) == 1 or parts[1] in HELD_UNDER_GITHUB)
+
+
 def refused_change(path: str) -> str | None:
     """Why an executor may not publish a change of this repo path; None when it may."""
-    parts = [_plain(part) for part in re.split(r"[/\\]", path)]
+    parts = _parts(path)
     if any(_SHORT_NAME.search(part) for part in parts):
         return f"the run changed a path that Windows can take for another file (a short name): {_shown(path)}"
-    if parts[0] == REFUSED_TOP_DIR:
-        return f"the run changed files under .github/: {_shown(path)}"
+    if parts[0] == PROPOSED_DIR:
+        return f"the run changed files under {PROPOSED_DIR}/, which only the broker writes: {_shown(path)}"
     if (REFUSED_DIRS.intersection(parts) or REFUSED_FILES.fullmatch(parts[-1])
             or REFUSED_MISE.search("/".join(parts))):
         return f"the run changed a file that runs on a developer's machine: {_shown(path)}"
@@ -295,6 +317,10 @@ async def _commit_changes(workspace: Path, copy: Path, store: Path, timeout_s: f
     refused = next(filter(None, map(refused_change, paths)), None) or _refused_link(outside, paths)
     if refused is not None:
         raise ExecutorPathRefused(refused)
+    held = [path for path in paths if held_change(path)]
+    if held:
+        await _propose(git, store, f"{workspace.name}.held", base_sha, run_id, held)
+        paths = await changed()
     fixed, reason = await fix_imports(copy, base_sha, paths, git) if lint else ([], None)
     if fixed:
         await git("add", "--", *(f":(top,literal){path}" for path in fixed))
@@ -305,3 +331,49 @@ async def _commit_changes(workspace: Path, copy: Path, store: Path, timeout_s: f
     head = await git("commit-tree", tree, "-p", base_sha, "-m", commit_message(message, run_id))
     await git("update-ref", f"refs/heads/{branch}", head)       # kept if the push fails
     return PublishedBranch(branch=branch, head_sha=head, files=len(paths), lint=reason)
+
+
+async def _propose(git: Callable[..., Awaitable[str]], store: Path, scratch: str, base_sha: str,
+                   run_id: int, held: list[str]) -> None:
+    """Take the `held` changes out of the index and put them back as one patch file. Nothing is written
+    into the copy: its files are hard links into the workspace, and a link there could lead outside.
+    Only small plain text without anything that looks like a secret may travel this way."""
+    if len(held) > MAX_HELD:
+        raise ExecutorPathRefused(f"the run changed too many files for a patch: {len(held)}")
+    specs = [f":(top,literal){path}" for path in held]
+    target = f"{PROPOSED_DIR}/run-{run_id}.patch"
+    taken = (await git("ls-tree", "-r", "-z", "--name-only", base_sha, "--", PROPOSED_DIR)).split("\0")
+    if PROPOSED_DIR in taken or target in taken:
+        raise ExecutorPathRefused(f"the path of the patch is taken in the project: {target}")
+    diff = ("diff", "--cached", "--no-renames", "--no-ext-diff", "--no-textconv")
+    raw = await git(*diff, "--raw", "-z", base_sha, "--", *specs)
+    modes = {mode for entry in raw.split("\0") if entry.startswith(":") for mode in entry[1:].split(" ")[:2]}
+    counts = await git(*diff, "--numstat", "-z", base_sha, "--", *specs)
+    if not modes <= {"000000", "100644", "100755"} or any(e.startswith("-\t") for e in counts.split("\0")):
+        raise ExecutorPathRefused(f"only plain text files may be proposed: {_shown(held[0])}")
+    patch = store.with_name(scratch)
+    patch.unlink(missing_ok=True)
+    try:
+        await git(*diff, "--full-index", f"--output={patch}", base_sha, "--", *specs)
+        if patch.stat().st_size > MAX_PATCH_BYTES:
+            raise ExecutorPathRefused(f"the proposed changes are too large for a patch: {_shown(held[0])}")
+        data = patch.read_bytes()      # all of it: context and removed lines are published too
+        try:
+            data.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise ExecutorPathRefused(f"only plain text files may be proposed: {_shown(held[0])}") from exc
+        if secret_content(data):
+            raise ExecutorPathRefused(f"the proposed changes look like they hold a secret: {_shown(held[0])}")
+        blob = await git("hash-object", "-w", "--no-filters", str(patch))
+    finally:
+        patch.unlink(missing_ok=True)
+
+    async def names() -> set[str]:
+        listed = await git(*diff, "--name-only", "-z", base_sha)
+        return set(filter(None, listed.split("\0")))
+
+    rest = await names() - set(held)
+    await git("reset", "-q", base_sha, "--", *specs)
+    if await names() != rest:        # a file became a directory across the two halves: one would be lost
+        raise ExecutorPathRefused(f"the run changed files in a way a patch cannot hold: {_shown(held[0])}")
+    await git("update-index", "--add", "--cacheinfo", f"100644,{blob},{target}")

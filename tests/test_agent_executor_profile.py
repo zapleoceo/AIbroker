@@ -45,6 +45,7 @@ from aibroker.agent.executor_publish import (
     ExecutorPathRefused,
     ExecutorPublishUnconfirmed,
     PublishedBranch,
+    held_change,
     link_leaves_project,
     publish_project_changes,
     refused_change,
@@ -396,7 +397,7 @@ async def test_a_nested_repo_refuses_the_publish(tmp_path, upstream):
 
 @needs_git
 @pytest.mark.parametrize("path", [
-    ".github/workflows/x.yml", ".GitHub/CODEOWNERS", ".claude/hooks/start.sh", "sub/.VSCode/tasks.json",
+    "office-proposed/run-1.patch", ".claude/hooks/start.sh", "sub/.VSCode/tasks.json",
     ".mcp.json", "sub/.envrc", ".husky/pre-commit", "CLAUDE~1/settings.json", "docs/AGENTS.md"])
 async def test_changes_that_run_elsewhere_refuse_the_whole_publish(profile, cfg, upstream, path):
     _, pid = await _project()
@@ -415,8 +416,8 @@ async def test_changes_that_run_elsewhere_refuse_the_whole_publish(profile, cfg,
 @pytest.mark.parametrize("path", [
     # other spellings of a refused name
     "CLAUDE~1/settings.json", "sub/PRE-CO~1.YAM", ".claude./x", ".claude /x", ".mcp.json. .", ".cla\u200bude/x",
-    ".mcp.json\ufeff", ".claude::$INDEX_ALLOCATION/x", "sub\\.vscode\\tasks.json", ".github./workflows/x.yml",
-    ".git\u200dhub/workflows/x.yml", ".v\u017fcode/tasks.json",
+    ".mcp.json\ufeff", ".claude::$INDEX_ALLOCATION/x", "sub\\.vscode\\tasks.json", "Office-Proposed./x",
+    ".v\u017fcode/tasks.json",
     # files of editors, package managers and tool managers
     ".devcontainer.json", "lefthook.toml", ".lefthook-local.yaml", "lefthook-local.json", ".config/lefthook.yml",
     ".pre-commit-config.yml", "web/.npmrc", ".yarnrc.yml", ".yarn/releases/yarn.cjs", "mise.toml",
@@ -433,12 +434,21 @@ def test_a_refused_path_is_refused_in_every_spelling(path):
 
 
 @pytest.mark.parametrize("path", [
+    ".github/ISSUE_TEMPLATE/x.md", "src/CODEOWNERS", "sub/office-proposed/x",
     "src/app.py", "README.md", "docs/agents.txt", "docs/about-claude.md", "notes~.txt", "a ~b/c", "src/mise.py",
     "mise/plan.md", ".gitignore", ".gitattributes", "github/x.yml", "sub/.github/x.yml", "package.json",
     "idea/x.md", "src/code-workspace.ts", "lefthook.md",
     "src/agents/run.py", "docs/opencode.md", "src/bunfig.py", "continue/x.md"])
 def test_an_ordinary_path_is_published(path):
-    assert refused_change(path) is None
+    assert refused_change(path) is None and not held_change(path)
+
+
+@pytest.mark.parametrize("path", [
+    ".github", ".github/workflows/x.yml", ".GitHub/Actions/x/action.yml", ".github/scripts/check.py",
+    ".github./workflows/x.yml", ".git\u200dhub/workflows/x.yml", ".GitHub/CODEOWNERS", "CODEOWNERS",
+    "docs/CODEOWNERS", ".github/dependabot.yml"])
+def test_what_ci_executes_is_held_in_every_spelling(path):
+    assert held_change(path) and refused_change(path) is None
 
 
 def test_a_refusal_is_bounded_and_hides_secrets():
@@ -501,21 +511,126 @@ async def test_a_nested_repo_under_another_spelling_is_refused(tmp_path, upstrea
         await _publish(tmp_path, repo, ws, base)
 
 
-@needs_git
-@pytest.mark.parametrize("move", [False, True], ids=["delete", "move-out"])
-async def test_removing_a_file_from_github_is_refused_too(tmp_path, upstream, move):
-    url, work = upstream
-    (work / ".github").mkdir()
-    (work / ".github" / "ci.yml").write_text("on: push\njobs: {}\n")
+def _with_workflow(work: Path) -> str:
+    (work / ".github" / "workflows").mkdir(parents=True)
+    (work / ".github" / "workflows" / "ci.yml").write_text("on: push\njobs: {}\n", newline="\n")
     _git(work, "add", ".github")
     _git(work, "commit", "-m", "ci")
     _git(work, "push", "origin", "HEAD:master")
+    return ".github/workflows/ci.yml"
+
+
+@needs_git
+@pytest.mark.parametrize("change", ["edit", "delete", "move-out"])
+async def test_a_workflow_change_is_published_only_as_a_patch(tmp_path, upstream, change):
+    url, work = upstream
+    flow = _with_workflow(work)
     repo, ws, base = await _synced(tmp_path, url)
-    if move:
-        (ws / ".github" / "ci.yml").rename(ws / "ci.yml")
+    if change == "edit":
+        (ws / flow).write_text("on: push\njobs: {a: {}}\n", newline="\n")
+    elif change == "move-out":
+        (ws / flow).rename(ws / "ci.yml")
     else:
-        (ws / ".github" / "ci.yml").unlink()
-    with pytest.raises(ExecutorPathRefused, match="github"):
+        (ws / flow).unlink()
+    (ws / ".github" / "note.md").write_text("x\n")
+    assert await _publish(tmp_path, repo, ws, base) is not None
+    proposed = "office-proposed/run-1.patch"
+    moved = ["ci.yml"] if change == "move-out" else []
+    assert sorted(_pushed_files(work, base)) == sorted([".github/note.md", proposed, *moved])
+
+    _git(work, "checkout", "-q", "--detach", "origin/office/vera3/run-1")
+    assert (work / flow).read_text() == "on: push\njobs: {}\n"      # the workflow of the branch is the base one
+    _git(work, "apply", "--index", proposed)                       # what the reviewer does
+    if change == "edit":
+        assert (work / flow).read_text() == "on: push\njobs: {a: {}}\n"
+    else:
+        assert not (work / flow).exists()
+
+
+@needs_git
+@pytest.mark.parametrize(("content", "why"), [
+    (b"\x00\x01", "plain text"), (b"x" * 300_000, "too large"),
+    (f"key: sk-{'a1' * 20}\n".encode(), "secret"), (b"caf\xe9\n", "plain text"), (None, "plain text")],
+    ids=["binary", "large", "secret", "not-utf8", "link"])
+async def test_only_small_plain_text_may_be_proposed(tmp_path, upstream, content, why):
+    url, work = upstream
+    repo, ws, base = await _synced(tmp_path, url)
+    (ws / ".github" / "workflows").mkdir(parents=True)
+    if content is None:
+        (ws / ".github" / "workflows" / "x.yml").symlink_to("y.yml")
+    else:
+        (ws / ".github" / "workflows" / "x.yml").write_bytes(content)
+    with pytest.raises(ExecutorPathRefused, match=why):
+        await _publish(tmp_path, repo, ws, base)
+    _git(work, "fetch", "origin")
+    assert "office/" not in _git(work, "branch", "-r")
+
+
+@needs_git
+async def test_a_secret_on_a_removed_line_is_not_published_in_the_patch(tmp_path, upstream):
+    url, work = upstream
+    flow = _with_workflow(work)
+    (work / flow).write_text(f"env: sk-{'a1' * 20}\n", newline="\n")
+    _git(work, "commit", "-am", "old")
+    _git(work, "push", "origin", "HEAD:master")
+    repo, ws, base = await _synced(tmp_path, url)
+    (ws / flow).write_text("env: none\n", newline="\n")
+    with pytest.raises(ExecutorPathRefused, match="secret"):
+        await _publish(tmp_path, repo, ws, base)
+
+
+@needs_git
+@pytest.mark.parametrize("count", [50, 51])
+async def test_one_patch_holds_at_most_fifty_files(tmp_path, upstream, count):
+    url, work = upstream
+    repo, ws, base = await _synced(tmp_path, url)
+    (ws / ".github" / "workflows").mkdir(parents=True)
+    for number in range(count):
+        (ws / ".github" / "workflows" / f"w{number}.yml").write_text("on: push\n", newline="\n")
+    if count > 50:
+        with pytest.raises(ExecutorPathRefused, match="too many"):
+            await _publish(tmp_path, repo, ws, base)
+    else:
+        assert await _publish(tmp_path, repo, ws, base) is not None
+        assert _pushed_files(work, base) == ["office-proposed/run-1.patch"]
+
+
+@needs_git
+@pytest.mark.parametrize(("before", "after"), [
+    ("CODEOWNERS", "CODEOWNERS/notes.md"), ("CODEOWNERS/notes.md", "CODEOWNERS")],
+    ids=["held-file-to-directory", "directory-to-held-file"])
+async def test_a_file_and_directory_swap_across_the_patch_is_refused(tmp_path, upstream, before, after):
+    url, work = upstream
+    (work / before).parent.mkdir(parents=True, exist_ok=True)
+    (work / before).write_text("old\n", newline="\n")
+    _git(work, "add", "CODEOWNERS")
+    _git(work, "commit", "-m", "old")
+    _git(work, "push", "origin", "HEAD:master")
+    repo, ws, base = await _synced(tmp_path, url)
+    (ws / before).unlink()
+    if before.startswith(f"{after}/"):
+        (ws / after).rmdir()
+    (ws / after).parent.mkdir(parents=True, exist_ok=True)
+    (ws / after).write_text("new\n", newline="\n")
+    with pytest.raises(ExecutorPathRefused, match="cannot hold"):
+        await _publish(tmp_path, repo, ws, base)
+    _git(work, "fetch", "origin")
+    assert "office/" not in _git(work, "branch", "-r")
+
+
+@needs_git
+@pytest.mark.parametrize("taken", ["office-proposed", "office-proposed/run-1.patch"])
+async def test_the_patch_never_replaces_a_file_of_the_project(tmp_path, upstream, taken):
+    url, work = upstream
+    (work / taken).parent.mkdir(parents=True, exist_ok=True)
+    (work / taken).write_text("mine")
+    _git(work, "add", "office-proposed")
+    _git(work, "commit", "-m", "mine")
+    _git(work, "push", "origin", "HEAD:master")
+    repo, ws, base = await _synced(tmp_path, url)
+    (ws / ".github" / "workflows").mkdir(parents=True)
+    (ws / ".github" / "workflows" / "ci.yml").write_text("on: push\n")
+    with pytest.raises(ExecutorPathRefused, match="taken"):
         await _publish(tmp_path, repo, ws, base)
 
 
