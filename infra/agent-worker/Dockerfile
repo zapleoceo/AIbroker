@@ -29,6 +29,9 @@ RUN ln -s ../lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm \
 # agent-git fixes the imports of a run's files with it before the commit (src/aibroker/agent/executor_lint.py,
 # RUFF_VERSION: the same version, or nothing is fixed).
 RUN pip install --no-cache-dir --no-deps ruff==0.7.4
+# Test tools for executor workspaces; versions match uv.lock's dev dependencies.
+RUN pip install --no-cache-dir pytest==9.1.1 pytest-asyncio==1.4.0 aiosqlite==0.22.1
+COPY infra/agent-worker/test_smoke.py /usr/local/share/aibroker/agent-worker-test-smoke.py
 # CLI auth state: one directory per CLI, each a named volume (never an image layer).
 ENV CLAUDE_CONFIG_DIR=/home/app/claude-state \
     CODEX_HOME=/home/app/codex-state \
@@ -42,6 +45,8 @@ RUN echo agent-worker > /etc/aibroker-agent-worker \
         /var/lib/aibroker/run-workspaces/claude /var/lib/aibroker/run-workspaces/codex \
     && chown -R app:app /home/app /var/lib/aibroker
 USER app
+RUN python -m pytest -q -c /dev/null -p no:cacheprovider \
+    /usr/local/share/aibroker/agent-worker-test-smoke.py
 # The base image's HEALTHCHECK curls :8000, which this worker never binds.
 HEALTHCHECK NONE
 CMD ["python", "-m", "aibroker.agent.run_worker"]

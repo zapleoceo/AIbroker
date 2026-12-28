@@ -1791,6 +1791,16 @@ saves and removes them. The worker logs an error for each.
 
 *Imports before the commit.* Before the commit agent-git runs ruff 0.7.4 (`fix_imports`, `agent/executor_lint.py`) on the regular `.py` files this run changed, except `__init__.py`. It applies only the safe fix of I001 (import order), so a CI stop for it is avoided. Unused imports (F401) stay: one may be a re-export, a pytest fixture or be there for its side effect, and the CI names them. It works on the private copy, and the agent's workspace files stay as they are. The settings (`pyproject.toml`, `ruff.toml`, `.ruff.toml`) come from the base commit; those of the branch do not count. Base settings with `extend` are not used and the fix is skipped. No project code runs, and ruff gets no environment of agent-git except `PATH` and `SYSTEMROOT`. The limit is 30 s (`LINT_TIMEOUT_S`). A failure, another version, a missing ruff or the time limit never stops the commit: the files go in as the run left them, and the reason is in `lint` and the agent-git log. If the fix undoes the whole change, nothing is published. Codex runs that the worker publishes itself (`publish_project_changes`) are not fixed. The agent-worker image (`infra/agent-worker/Dockerfile`) installs ruff in the version of `RUFF_VERSION`; change both together. In an image built before that, a published run with changed Python files reports `ruff is not installed`.
 
+*Tests in the worker image.* The image includes pytest 9.1.1, pytest-asyncio 1.4.0 and
+aiosqlite 0.22.1, matching the dev versions in `uv.lock`. Its build runs an async
+in-memory SQLite smoke test as `app`; a failing test stops the build. After a rebuild
+and worker recreation, verify the deployed image with
+`python -m pytest -q -c /dev/null -p no:cacheprovider /usr/local/share/aibroker/agent-worker-test-smoke.py`.
+This test imports no application code and reads no application configuration. Run
+project suites only in an isolated test environment, following `docs/conventions.md`;
+never run them in a production application container. See
+`../vera3/docs/agent-worker-tests.md` for the acceptance and release checklist.
+
 *What a process of the Claude container can do with the socket.* The CLI has no shell and no network tool, but the socket has the same uid. A
 call names only a run id. agent-git takes the project, repo and message from the database and refuses
 a run that is not running, is not an executor run of this project, or already has its workspace. The base commit comes
