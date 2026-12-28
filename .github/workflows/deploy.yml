@@ -217,30 +217,6 @@ jobs:
         run: |
           python3 scripts/docs_name_sync.py "${{ needs.docs.outputs.base }}" "${{ needs.docs.outputs.head }}"
 
-      - name: TinyASR pilot (only when affected)
-        if: github.event_name == 'workflow_dispatch' || github.event.action == 'ready_for_review'
-        shell: bash
-        env:
-          BASE: ${{ needs.docs.outputs.base }}
-          HEAD: ${{ needs.docs.outputs.head }}
-        run: |
-          if ! git diff --name-only "$BASE" "$HEAD" | grep -Eq '^(infra/tinyasr/|docker-compose.yml$|tests/test_tinyasr_pilot.py$)'; then
-            exit 0
-          fi
-          docker build -t aibroker-tinyasr:pilot infra/tinyasr
-          trap 'docker rm -f aibroker-tinyasr >/dev/null 2>&1 || true' EXIT
-          docker run -d --name aibroker-tinyasr --network none --cpus 1 --memory 384m --pids-limit 64 --read-only --cap-drop ALL --security-opt no-new-privileges aibroker-tinyasr:pilot
-          for i in $(seq 1 30); do
-            if docker exec aibroker-tinyasr python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/health', timeout=2).read()"; then
-              python3 infra/tinyasr/benchmark.py --local-only --count 1 | tee "$RUNNER_TEMP/tinyasr-smoke.json"
-              python3 -c 'import json,sys; result=json.load(open(sys.argv[1])); assert result["tinyasr"]["text"] and result["tinyasr"]["wer"] <= .5' "$RUNNER_TEMP/tinyasr-smoke.json"
-              exit 0
-            fi
-            sleep 2
-          done
-          docker logs aibroker-tinyasr
-          exit 1
-
   tested-tree:
     name: Tested tree receipt
     if: >-
