@@ -580,6 +580,45 @@ async def test_a_secret_on_a_removed_line_is_not_published_in_the_patch(tmp_path
 
 
 @needs_git
+@pytest.mark.parametrize("count", [50, 51])
+async def test_one_patch_holds_at_most_fifty_files(tmp_path, upstream, count):
+    url, work = upstream
+    repo, ws, base = await _synced(tmp_path, url)
+    (ws / ".github" / "workflows").mkdir(parents=True)
+    for number in range(count):
+        (ws / ".github" / "workflows" / f"w{number}.yml").write_text("on: push\n", newline="\n")
+    if count > 50:
+        with pytest.raises(ExecutorPathRefused, match="too many"):
+            await _publish(tmp_path, repo, ws, base)
+    else:
+        assert await _publish(tmp_path, repo, ws, base) is not None
+        assert _pushed_files(work, base) == ["office-proposed/run-1.patch"]
+
+
+@needs_git
+@pytest.mark.parametrize(("before", "after"), [
+    ("CODEOWNERS", "CODEOWNERS/notes.md"), ("CODEOWNERS/notes.md", "CODEOWNERS")],
+    ids=["held-file-to-directory", "directory-to-held-file"])
+async def test_a_file_and_directory_swap_across_the_patch_is_refused(tmp_path, upstream, before, after):
+    url, work = upstream
+    (work / before).parent.mkdir(parents=True, exist_ok=True)
+    (work / before).write_text("old\n", newline="\n")
+    _git(work, "add", "CODEOWNERS")
+    _git(work, "commit", "-m", "old")
+    _git(work, "push", "origin", "HEAD:master")
+    repo, ws, base = await _synced(tmp_path, url)
+    (ws / before).unlink()
+    if before.startswith(f"{after}/"):
+        (ws / after).rmdir()
+    (ws / after).parent.mkdir(parents=True, exist_ok=True)
+    (ws / after).write_text("new\n", newline="\n")
+    with pytest.raises(ExecutorPathRefused, match="cannot hold"):
+        await _publish(tmp_path, repo, ws, base)
+    _git(work, "fetch", "origin")
+    assert "office/" not in _git(work, "branch", "-r")
+
+
+@needs_git
 @pytest.mark.parametrize("taken", ["office-proposed", "office-proposed/run-1.patch"])
 async def test_the_patch_never_replaces_a_file_of_the_project(tmp_path, upstream, taken):
     url, work = upstream
