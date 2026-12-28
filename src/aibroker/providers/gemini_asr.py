@@ -14,14 +14,22 @@ from typing import Any
 import httpx
 
 from aibroker.config import get_settings
-from aibroker.providers.cost import GEMINI_AUDIO_TOKENS_PER_S, _estimate_audio_seconds, whisper_cost
-from aibroker.providers.litellm_client import _audio_mime, _bounded, _transcribe_via_chat
+from aibroker.providers.cost import (
+    GEMINI_AUDIO_TOKENS_PER_S,
+    _estimate_audio_seconds,
+    whisper_cost,
+)
+from aibroker.providers.litellm_client import (
+    _audio_mime,
+    _bounded,
+    _transcribe_via_chat,
+)
 from aibroker.providers.model_identity import served_model
 
 log = logging.getLogger(__name__)
 
 _GEMINI_ASR_MODEL = "gemini/gemini-3.5-transcribe"
-_GEMINI_ASR_FALLBACK = "gemini/gemini-2.5-flash"
+_GEMINI_ASR_FALLBACK = "gemini/gemini-3.5-flash-lite"
 _GEMINI_ASR_URL = "https://generativelanguage.googleapis.com/v1beta/models/{name}:generateContent"
 
 
@@ -91,7 +99,7 @@ async def _transcribe_via_gemini_asr(
 
 class GeminiAsrTransport:
     """TranscribeTransport for gemini-3.5-transcribe, with an in-transport
-    fallback to gemini-2.5-flash via chat (run_transcribe walks ONE model per
+    fallback to gemini-3.5-flash-lite via chat (run_transcribe walks ONE model per
     provider, so a rotation cannot carry it)."""
 
     async def transcribe(
@@ -104,7 +112,7 @@ class GeminiAsrTransport:
         except Exception as e:  # noqa: BLE001 — fall back unless the key itself is bad
             # A bad key fails the fallback identically -> surface it at once;
             # anything else (429 on the ASR model's own quota, 5xx, empty) tries
-            # gemini-2.5-flash on the same key.
+            # gemini-3.5-flash-lite on the same key.
             from aibroker.providers.provider_errors import classify_provider_error
             if classify_provider_error(e, "gemini") == "auth":
                 raise

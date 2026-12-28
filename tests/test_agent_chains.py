@@ -307,7 +307,7 @@ async def test_two_chains_do_not_share_the_answer_to_one_image(monkeypatch):
         return await real(**kw)
 
     monkeypatch.setattr(svc, "call_llm", call)
-    for name, model in (("agent.a", LITE), ("agent.b", "gemini/gemini-2.5-flash")):
+    for name, model in (("agent.a", LITE), ("agent.b", "gemini/gemini-3.5-flash-lite")):
         chain = on_lane(QueueVersion(name, 1, "chat:fast", kind="agent", deadline_ms=1000,
                                      steps=(QueueStep("gemini", model, timeout_ms=1000),)), "vision")
         assert await svc.run_chat(project=PROJECT, capability="vision", messages=IMAGE, model=None, max_tokens=64,

@@ -23,7 +23,7 @@ async def test_models_lists_every_pinnable_model_with_provider_and_price():
     body = r.json()
     assert body["object"] == "list"
     by_id = {m["id"]: m for m in body["data"]}
-    flash = by_id["gemini/gemini-2.5-flash"]
+    flash = by_id["gemini/gemini-3.5-flash-lite"]
     assert flash["object"] == "model" and flash["owned_by"] == "gemini"
     assert "chat:fast" in flash["capabilities"] and "vision" in flash["capabilities"]
     assert flash["price"]["kind"] in ("litellm", "unknown")
@@ -48,7 +48,7 @@ def test_missing_api_price_is_unknown_not_zero(monkeypatch):
         raise LookupError("price unavailable")
 
     monkeypatch.setattr(litellm, "get_model_info", missing_price)
-    model = model_spec("gemini/gemini-2.5-flash")
+    model = model_spec("gemini/gemini-3.5-flash-lite")
     assert model is not None
     assert price_info(model) == {"kind": "unknown"}
 
@@ -59,7 +59,7 @@ def test_tool_metadata_requires_broker_adapter_and_verified_model_map(monkeypatc
     from aibroker.providers.catalog import supports_tools
     from aibroker.providers.registry import model_spec
 
-    gemini = model_spec("gemini/gemini-2.5-flash")
+    gemini = model_spec("gemini/gemini-3.5-flash-lite")
     assert gemini is not None
     monkeypatch.setattr(litellm, "get_model_info", lambda _mid: {"supports_function_calling": True})
     assert supports_tools(gemini) is True
@@ -72,9 +72,9 @@ def test_tool_metadata_requires_broker_adapter_and_verified_model_map(monkeypatc
 async def test_unknown_pinned_model_is_a_400_with_suggestions_before_anything_is_queued():
     plain, _ = await _make_project(["llm:chat"])
     r = client.post("/v1/jobs?capability=chat:fast", headers={"X-Project-Key": plain},
-                    json={"messages": _MSGS, "model": "gemini/gemini-2.5-flsh"})
+                    json={"messages": _MSGS, "model": "gemini/gemini-3.5-flash-lte"})
     assert r.status_code == 400
-    assert "gemini/gemini-2.5-flash" in r.json()["detail"]
+    assert "gemini/gemini-3.5-flash-lite" in r.json()["detail"]
     assert "/v1/models" in r.json()["detail"]
 
 

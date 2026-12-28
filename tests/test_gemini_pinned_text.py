@@ -13,9 +13,8 @@ from aibroker.routing.chains import CAPABILITY_CHAINS
 
 PINNED = {  # id -> (input, output, cache read) USD per 1M tokens
     "gemini/gemini-4-neon": (3.00, 15.00, 0.15),
-    "gemini/gemini-4-carbon": (2.00, 10.00, 0.10),
+    "gemini/gemini-4-carbon": (4.00, 20.00, 0.20),
     "gemini/gemini-4-hydrogen": (1.50, 7.50, 0.075),
-    "gemini/gemini-4-argon": (2.00, 10.00, 0.10),
     "gemini/gemini-3.8-flash": (0.75, 3.75, 0.075),
 }
 

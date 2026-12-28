@@ -469,7 +469,7 @@ def test_terminal_tools_must_name_declared_tools_of_a_subscription_job():
     assert ok.terminal_tools == ["final_result"]
     for bad in ({"model": "codex-sub/gpt-6.1-sol", "terminal_tools": ["other"]},
                 {"model": "codex-sub/gpt-6.1-sol", "terminal_tools": ["final_result"] * 2},
-                {"model": "gemini/gemini-2.5-flash", "terminal_tools": ["final_result"]}):
+                {"model": "gemini/gemini-3.5-flash-lite", "terminal_tools": ["final_result"]}):
         with pytest.raises(ValidationError, match="terminal_tools"):
             proxy.ChatRequest.model_validate({**base, **bad})
     with pytest.raises(ValidationError, match="terminal_tools"):

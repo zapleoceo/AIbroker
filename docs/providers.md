@@ -84,7 +84,7 @@ computed and discarded:
 |---|---|---|---|---|---|---|
 | **cerebras** (keys inactive; no `prefilter`/`translate` since 2026-10-02) | gpt-oss-120b | gpt-oss-120b | — | gpt-oss-120b | — | — |
 | **groq** | openai/gpt-oss-120b | openai/gpt-oss-120b | — | openai/gpt-oss-120b | — | — |
-| **gemini** | gemini-2.5-flash | gemini-2.5-flash | gemini-2.5-flash | gemini-2.5-flash | gemini-2.5-flash (+ rotation 3.5-flash-lite / 3.5-flash / 3.1-flash-lite, 2026-09-12) | — |
+| **gemini** | gemini-3.5-flash-lite | gemini-3.5-flash-lite | gemini-3.5-flash-lite | gemini-3.5-flash-lite | gemini-3.5-flash-lite (+ rotation 3.5-flash / 3.1-flash-lite, 2026-12-28) | — |
 | **deepseek** | deepseek-flash | deepseek-flash | deepseek-flash | deepseek-flash | deepseek-flash (paid tail, 2026-09-12) | — |
 | **openrouter** (not in `chat:fast`/`structured` chains since 2026-10-02) | google/gemma-4-31b-it:free | google/gemma-4-31b-it:free | — | google/gemma-4-31b-it:free | google/gemma-4-31b-it:free | — |
 | **anthropic** | claude-haiku-4-5 | claude-sonnet-5 | **claude-sonnet-5** | claude-sonnet-5 | claude-sonnet-5 | — |
@@ -260,7 +260,7 @@ Errors: every upstream HTTP error is raised as `gemini-video HTTP <status> (...)
 - `gemini/gemini-4-neon` ($3.00 / $15.00 / $0.15, index 61): paid keys only. It thinks about 200 tokens even at reasoning "low", so callers need `max_tokens` of at least about 1024.
 - `gemini/gemini-4-carbon` ($2.00 / $10.00 / $0.10 through 2026-11-30, $4 / $20 / $0.20 from 2026-12-01, index 60): paid keys only. Very slow, 40-110 s per call live, and the broker's per-call timeout is 60 s, so it can time out.
 - `gemini/gemini-4-hydrogen` ($1.50 / $7.50 / $0.075, index 54): GA, free tier exists.
-- `gemini/gemini-4-argon` ($2.00 / $10.00 / $0.10 through 2026-11-30, $4 / $20 / $0.20 from 2026-12-01, index 50): paid keys only.
+- `gemini/gemini-4-argon` is no longer in the code catalog (2026-12-28): Google redirects the retired id to Carbon. Use an explicit current pin; there is no broker-side alias.
 - `gemini/gemini-3.8-flash` ($0.75 / $3.75 / $0.075 through 2026-12-31, $1.50 / $7.50 / $0.15 from 2027-01-01, unscored: no AA row): free tier exists.
 
 A pinned walk tries free-tier keys first. On the three paid-only models a free key answers 429 (quota "limit 0"); the per-(key, model) cooldown parks that pair and the walk falls through to the paid key. `gemini-3.7-flash` is not added: Google serves it as `gemini-3.8-flash` and its pricing page no longer lists it.
