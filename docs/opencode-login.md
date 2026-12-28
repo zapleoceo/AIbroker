@@ -188,6 +188,8 @@ A used-up limit before the run, or a limit reached in the middle of it, makes th
 
 The OpenCode login worker refreshes the three quota windows through the read-only box check without submitting a model turn. Cached readings retain their original timestamp and are never carried across a new sign-in. The owner-only provider response includes used and remaining percentages, reset times, freshness, and recorded runs by observed response model for 24 hours and seven days. Unrecorded values and ambiguous model attribution stay unknown. The journal does not cover traffic outside the Broker or provide statements for the subscription and overage.
 
+Read and write cache tokens are counted separately. A run whose usage spans retries remains in the journal without a model attribution. If any included record lacks a token count, that total is unavailable. A zero in an old OpenCode event may have replaced an omitted field, so only measured zeros from the new events are reported as zero. The Broker does not estimate a USD total from another provider's prices for a model with the same name.
+
 ## Tools of the client
 
 A task can offer the client's tools to the model, as Claude and Codex do. The job names them with `tools` (and `tool_choice`). The model calls a tool, the api gets the client's result for that call, and the task goes on with it.
