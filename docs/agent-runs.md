@@ -1543,6 +1543,8 @@ worker's git, reach the key, or change the next run's files.
     before running the branch.
   - the instructions of coding agents at any level (`REFUSED_AGENT_NOTES`: `CLAUDE.md`, `CLAUDE.local.md`,
     `AGENTS.md`, `AGENTS.override.md`, `GEMINI.md`), because the next agent in the checkout follows them.
+  - The patch never replaces a file of the project: a run is refused when `office-proposed` is a file, or
+    `office-proposed/run-<run_id>.patch` is already a file or a directory, in the base or in the run's edits.
   - A run that changes more than 200 such files, or turns a held file into an ordinary directory (or back), is
     refused: one patch cannot hold it.
   - This holds back only the broker's path: the deploy key itself can still push such a change, so the GitHub

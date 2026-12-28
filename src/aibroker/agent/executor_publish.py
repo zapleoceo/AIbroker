@@ -329,6 +329,12 @@ async def _propose(git: Callable[..., Awaitable[str]], store: Path, scratch: str
     if len(held) > MAX_HELD:
         raise ExecutorPathRefused(f"the run changed too many protected files: {len(held)}")
     specs = [f":(top,literal){path}" for path in held]
+    target = f"{PROPOSED_DIR}/run-{run_id}.patch"
+    # the patch never takes the place of a file of the project: neither of the base nor of this run
+    taken = await git("ls-tree", "-r", "-z", "--name-only", base_sha, "--", PROPOSED_DIR)
+    taken += "\0" + await git("ls-files", "-z", "--cached", "--", PROPOSED_DIR)
+    if any(name in (PROPOSED_DIR, target) or name.startswith(f"{target}/") for name in taken.split("\0")):
+        raise ExecutorPathRefused(f"the path of the patch is taken in the project: {target}")
     patch = store.with_name(scratch)
     patch.unlink(missing_ok=True)
     try:
@@ -346,5 +352,4 @@ async def _propose(git: Callable[..., Awaitable[str]], store: Path, scratch: str
     await git("reset", "-q", base_sha, "--", *specs)
     if await names() != rest:        # a file became a directory across the two halves: one would be lost
         raise ExecutorPathRefused(f"the run changed protected files in a way a patch cannot hold: {_shown(held[0])}")
-    await git("update-index", "--add", "--replace", "--cacheinfo",
-              f"100644,{blob},{PROPOSED_DIR}/run-{run_id}.patch")
+    await git("update-index", "--add", "--cacheinfo", f"100644,{blob},{target}")

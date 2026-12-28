@@ -544,6 +544,30 @@ async def test_a_workflow_change_is_published_only_as_a_patch(tmp_path, upstream
 
 
 @needs_git
+@pytest.mark.parametrize("taken", [
+    "office-proposed", "office-proposed/run-1.patch", "office-proposed/run-1.patch/notes.txt"])
+@pytest.mark.parametrize("in_base", [True, False], ids=["in-base", "made-by-the-run"])
+async def test_the_patch_never_replaces_a_file_of_the_project(tmp_path, upstream, taken, in_base):
+    url, work = upstream
+    if in_base:
+        (work / taken).parent.mkdir(parents=True, exist_ok=True)
+        (work / taken).write_text("mine")
+        _git(work, "add", "office-proposed")
+        _git(work, "commit", "-m", "mine")
+        _git(work, "push", "origin", "HEAD:master")
+    repo, ws, base = await _synced(tmp_path, url)
+    if not in_base:
+        (ws / taken).parent.mkdir(parents=True, exist_ok=True)
+        (ws / taken).write_text("mine")
+    (ws / ".github" / "workflows").mkdir(parents=True)
+    (ws / ".github" / "workflows" / "ci.yml").write_text("on: push\n")
+    with pytest.raises(ExecutorPathRefused, match="taken"):
+        await _publish(tmp_path, repo, ws, base)
+    _git(work, "fetch", "origin")
+    assert "office/" not in _git(work, "branch", "-r")
+
+
+@needs_git
 async def test_the_brokers_own_files_stay_out_of_the_commit(tmp_path, upstream):
     url, work = upstream
     repo, ws, base = await _synced(tmp_path, url)
