@@ -244,7 +244,7 @@ def _csv_cell(v: Any) -> Any:
 _CSV_COLUMNS = ("request_id", "created_at", "type", "project", "workflow", "capability",
                 "status", "tries", "provider", "model", "model_served", "tokens_in",
                 "tokens_out", "cache_read_tokens", "cache_write_tokens", "cost_usd", "billing",
-                "wait_ms", "latency_ms", "retries", "labels", "error")
+                "wait_ms", "latency_ms", "retries", "labels", "error", "queue_age_ms")
 
 
 def _csv_row(r: dict[str, Any]) -> list[Any]:

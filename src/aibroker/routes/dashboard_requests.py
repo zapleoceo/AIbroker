@@ -468,9 +468,16 @@ def _shape(r: Any, now: datetime) -> dict[str, Any]:
     d["ref"] = f"{_JOB_PREFIX}{d['job_id']}" if d["is_job"] else str(d["first_id"])
     d["request_id"] = d["gk"]
     d["wait_ms"] = None
-    if d["is_job"]:
-        end = d["job_started"] if d["state"] != "pending" and d["job_started"] else now
-        d["wait_ms"] = max(0, int((end - d["job_created"]).total_seconds() * 1000))
+    d["queue_age_ms"] = None
+    if d["is_job"] and d["job_created"]:
+        end = d["job_started"] or d["job_completed"]
+        waiting = end is None and d["state"] == "pending"
+        if waiting:
+            end = now
+        if end is not None:
+            d["wait_ms"] = max(0, (end - d["job_created"]) // timedelta(milliseconds=1))
+            if waiting:
+                d["queue_age_ms"] = d["wait_ms"]
     d["cost_usd"] = float(d["cost_usd"] or 0.0)
     d["is_agent"] = bool(d["is_agent"])
     d["billing"] = "subscription" if d["is_agent"] else None

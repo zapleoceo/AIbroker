@@ -102,6 +102,32 @@ def test_a_job_with_attempts_is_one_row_and_a_job_without_any_still_appears():
     assert sum(1 for r in _rows() if r["request_id"].startswith("job-")) == 4   # no duplicates
 
 
+def test_only_pending_wait_grows_in_list_and_detail(monkeypatch):
+    created = datetime(2026, 12, 26, 10, 38, 53, 902000)
+    started = created + timedelta(seconds=10)
+    finished = created + timedelta(milliseconds=113_547)
+    ds.seed(ds.project(1, "vera"))
+    ds.seed(
+        ds.job(1, "cancelled", created_at=created, completed_at=finished),
+        ds.job(2, "cancelled", created_at=created, started_at=started, completed_at=finished),
+        ds.job(3, "error", created_at=created, completed_at=finished),
+        ds.job(4, "running", created_at=created, started_at=started),
+        ds.job(5, "pending", created_at=created),
+        ds.job(6, "done", created_at=created),
+        ds.job(7, "running", created_at=created),
+    )
+    for days in (0, 1):
+        now = finished + timedelta(days=days)
+        monkeypatch.setattr(rq, "_utc_now", lambda now=now: now)
+        rows = _by_id(_rows())
+        age = 113_547 + days * 86_400_000
+        for i, wait in enumerate((113_547, 10_000, 113_547, 10_000, age, None, None), 1):
+            ref = f"job-{i}"
+            for row in (rows[ref], ds.run(rq.request_detail(ref))["summary"]):
+                assert row["wait_ms"] == wait
+                assert row["queue_age_ms"] == (age if i == 5 else None)
+
+
 def test_a_cancelled_job_is_its_own_state_even_when_an_attempt_succeeded():
     _seed_mixed()
     now = ds.now()
@@ -354,6 +380,8 @@ def test_csv_has_one_row_per_client_request_with_job_columns():
     by = {x["request_id"]: x for x in rows}
     assert by["rq-walk"]["tries"] == "3" and by["rq-walk"]["type"] == "direct"
     assert by["job-11"]["type"] == "job" and by["job-11"]["retries"] == "1"
+    assert by["job-11"]["queue_age_ms"] == ""
+    assert by["job-10"]["queue_age_ms"] == by["job-10"]["wait_ms"] != ""
     assert by["job-12"]["error"] == "all providers failed" and by["job-10"]["status"] == "pending"
     assert float(by["rq-walk"]["cost_usd"]) == pytest.approx(0.007)
     only = list(csv.DictReader(io.StringIO(_get(
@@ -430,7 +458,7 @@ def test_cards_are_translated_and_do_not_print_empty_placeholders():
     assert "· —" not in body
     row = [r for r in body.split("<tr class=") if "no attempt yet" in r][0]
     assert "—</td>" not in row.split('data-label="Time"')[1].split("</td>")[0]   # no lone dash
-    assert 'data-ru="ждала"' in row
+    assert 'data-ru="в очереди"' in row
 
 
 def test_job_wait_uses_the_bilingual_duration_helper():
@@ -438,7 +466,7 @@ def test_job_wait_uses_the_bilingual_duration_helper():
     ds.seed(ds.job(5, "pending", minutes_ago=1))
     body = _get("/dashboard/requests", params={"range": "all"}).text
     assert 'data-ru="1 мин"' in body or 'data-ru="1 мин 0' in body
-    assert "ждала 1m" not in body
+    assert "в очереди 1m" not in body
 
 
 def test_done_job_joined_by_a_prod_format_id_and_direct_calls_by_uuid_hex():
