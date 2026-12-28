@@ -184,6 +184,44 @@ async def test_direct_run_served_model_needs_unambiguous_response(responses, exp
         assert job.result_meta.get("model_served") == expected
 
 
+@pytest.mark.parametrize("field", ["model", "source"])
+@pytest.mark.parametrize("invalid_first", [True, False])
+async def test_invalid_direct_response_cannot_leak_or_confirm_another_model(field, invalid_first):
+    key, _ = await _project([AGENT_SCOPE])
+    rid = (await _submit(key)).json()["run_id"]
+    marker = "sk" + "-" + "synthetic" * 3
+    values = {"model": "unconfirmed", "source": "worker", field: marker}
+    bad = ev.ModelObserved(kind="response", **values)
+    good = ev.ModelObserved(kind="response", model="answered", source="worker")
+    for event in ([bad, good] if invalid_first else [good, bad]):
+        await append_event(rid, event)
+        async with get_session() as s:
+            meta = (await s.get(DeepJobRow, rid)).result_meta
+            assert marker not in str(meta)
+            assert all("source" not in o for o in meta.get("model_observations", []))
+    assert meta["observations_truncated"]
+    await append_event(rid, ev.RunCompleted(final_text="ok"))
+    result = await _get(key, f"/{rid}")
+    assert result.json()["model_served"] is None and marker not in result.text
+    assert marker not in (await _get(key, f"/{rid}/events")).text
+    async with get_session() as s:
+        meta = (await s.get(DeepJobRow, rid)).result_meta
+        assert not meta.get("model_served") and marker not in str(meta)
+
+
+async def test_direct_poll_filters_preexisting_invalid_model():
+    key, _ = await _project([AGENT_SCOPE])
+    rid = (await _submit(key)).json()["run_id"]
+    await append_event(rid, ev.RunCompleted(final_text="ok"))
+    marker = "sess" + "-" + "synthetic" * 2
+    async with get_session() as s:
+        job = await s.get(DeepJobRow, rid)
+        job.result_meta = {"model_served": marker, "model_served_kind": "response"}
+        await s.commit()
+    result = await _get(key, f"/{rid}")
+    assert result.json()["model_served"] is None and marker not in result.text
+
+
 # --- dedupe ------------------------------------------------------------------
 
 

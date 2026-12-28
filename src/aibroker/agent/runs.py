@@ -5,6 +5,7 @@ the dispatcher for LLM jobs never claims it (job_queue excludes `agent:%`).
 """
 from __future__ import annotations
 
+import re
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -27,7 +28,7 @@ from aibroker.agent.events import (
 )
 from aibroker.agent.job_files import store_files
 from aibroker.agent.lock import Lease, check_fence, reap_attempt_session
-from aibroker.agent.redact import redact, redact_final_text, redact_obj
+from aibroker.agent.redact import REDACTED, redact, redact_final_text, redact_obj
 from aibroker.agent.subscription_job import output_problem
 from aibroker.config import get_settings
 from aibroker.db import get_session
@@ -282,12 +283,21 @@ _MAX_MODEL_OBSERVATIONS = 10
 _EVIDENCE_RANK = {"response": 3, "thread_config": 2, "session_init": 1}
 
 
+def safe_observation_label(value: Any) -> str | None:
+    """Only unmasked identifiers may become evidence. Never report a redaction as a model."""
+    if not isinstance(value, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.:/-]{0,199}", value):
+        return None
+    return value if redact(value) == value else None
+
+
 def _fold_observation(existing: Any, model: str, kind: str,
-                      source: str) -> tuple[list[dict[str, str]], bool]:
+                      source: str | None) -> tuple[list[dict[str, str]], bool]:
     """Fold one observation in: (items, truncated). `truncated` is True when an observation was
     dropped or an entry was evicted to make room (the list is then incomplete)."""
     items = [o for o in (existing or []) if isinstance(o, dict)]
-    entry = {"model": model, "kind": kind, "source": source}
+    entry = {"model": model, "kind": kind}
+    if source is not None:
+        entry["source"] = source
     if any(o.get("kind") == kind and o.get("model") == model for o in items):
         return items, False               # one entry per (kind, model)
     if len(items) < _MAX_MODEL_OBSERVATIONS:
@@ -402,6 +412,10 @@ async def append_event(run_id: int, event: AnyEvent, lease: Lease | None = None,
         run.last_seq += 1
         run.last_event_at = now
         payload = event.model_dump(mode="json")
+        if event.type == "model.observed" and not client_job:
+            for field in ("model", "source"):
+                if safe_observation_label(payload[field]) is None:
+                    payload[field] = REDACTED
         if event.type == "run.failed":
             # the pool the failure belongs to, frozen now: the run row may move pools later
             # (subscription rotation), so a quota or account-down pause and a Codex 401
@@ -433,8 +447,11 @@ async def append_event(run_id: int, event: AnyEvent, lease: Lease | None = None,
         if event.type == "model.observed" and job is not None and (client_job or event.kind == "response"):
             # Direct runs only need response evidence. Client jobs also expose weaker observations.
             meta = dict(job.result_meta or {})
-            meta["model_observations"], cut = _fold_observation(
-                meta.get("model_observations"), event.model, event.kind, event.source)
+            if not client_job and REDACTED in (payload["model"], payload["source"]):
+                cut = True  # a different answer may be hidden, even if another model looks valid
+            else:
+                meta["model_observations"], cut = _fold_observation(
+                    meta.get("model_observations"), event.model, event.kind, event.source if client_job else None)
             if cut:
                 meta["observations_truncated"] = True
             job.result_meta = meta
@@ -519,8 +536,9 @@ async def append_event(run_id: int, event: AnyEvent, lease: Lease | None = None,
                     job.error_message = event.type
                 if not client_job and observations and not truncated:
                     # A direct run has a single served-model field, never choose among mixed answers.
-                    responses = {o["model"] for o in observations if o["kind"] == "response"}
-                    if len(responses) == 1:
+                    responses = {safe_observation_label(o.get("model")) for o in observations
+                                 if o.get("kind") == "response"}
+                    if len(responses) == 1 and None not in responses:
                         job.result_meta.update(model_served=responses.pop(), model_served_kind="response")
                 if first_started_at:
                     job.result_meta["first_started_at"] = first_started_at

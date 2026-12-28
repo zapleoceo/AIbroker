@@ -40,6 +40,7 @@ from aibroker.agent.runs import (
     get_run,
     idempotency_key_used,
     list_events,
+    safe_observation_label,
 )
 from aibroker.agent.tools import tool_problem
 from aibroker.auth import ProjectCtx, require_project
@@ -199,7 +200,8 @@ def _shape(run: Any, job: Any, attested: dict[str, Any] | None = None,
         cancel_requested=run.cancel_requested, final_text=job.result_text,
         files=files, error=job.error_message, model=run.model,
         requested_model=run.model,
-        model_served=meta.get("model_served") if meta.get("model_served_kind") == "response" else None,
+        model_served=(safe_observation_label(meta.get("model_served"))
+                      if meta.get("model_served_kind") == "response" else None),
         quota_waits=run.quota_waits,
         not_before=job.run_after.isoformat() if state == "waiting_quota" and job.run_after else None,
         billing_mode=run.billing_mode, usage=usage, usage_source=run.usage_source,
