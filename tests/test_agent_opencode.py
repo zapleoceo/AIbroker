@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import time
-from datetime import timedelta
+from datetime import UTC, timedelta
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -22,6 +22,7 @@ from aibroker.agent.constants import AGENT_CAPABILITIES, AGENT_SCOPE, OPENCODE_C
 from aibroker.agent.executor import ExecConfig, execute_run
 from aibroker.agent.lock import session_lock
 from aibroker.agent.opencode_tools import ToolServer, clean_tools
+from aibroker.agent.quota_reading import store_box_reading, stored_reading
 from aibroker.agent.registry import clear_adapters, register_adapter
 from aibroker.agent.runs import cancel_run, create_run, list_events
 from aibroker.auth import generate_project_key, hash_project_key
@@ -175,6 +176,38 @@ async def test_a_task_runs_and_reports_events_usage_files_and_limits(signed_in, 
     assert missing.input_tokens is None and missing.output_tokens == 0 and missing.cache_read_tokens is None
     assert not any(box.scratch.iterdir()) and not box.lock.locked()
     assert await oc.run_next(cfg) is False
+
+
+async def test_quota_box_preserves_the_latest_measurement_for_the_current_login() -> None:
+    changed_at = ol._now() - timedelta(minutes=10)
+    provider, account = ol.ACCOUNT
+    async with get_session() as s:
+        s.add(AgentLoginStatusRow(provider=provider, account_id=account, logged_in=True,
+                                 checked_at=changed_at, changed_at=changed_at))
+
+    def reply(offset: timedelta, used: float) -> dict:
+        measured_at = (changed_at + offset).replace(tzinfo=UTC)
+        return {"measured_at": measured_at.isoformat(),
+                "windows": [{"window": "5h", "percent_used": used}]}
+
+    # An answer from before the new sign-in must not populate this login's quota.
+    assert not await store_box_reading(provider, account, reply(-timedelta(seconds=1), 80))
+    async with get_session() as s:
+        login = await s.get(AgentLoginStatusRow, ol.ACCOUNT)
+        assert login is not None and login.quota_reading is None
+
+    fresh = timedelta(minutes=2)
+    assert await store_box_reading(provider, account, reply(fresh, 20))
+    # The busy box repeats the original timestamp. Do not replace or refresh that measurement.
+    assert not await store_box_reading(provider, account, reply(fresh, 90))
+    assert not await store_box_reading(provider, account, reply(timedelta(minutes=1), 70))
+    async with get_session() as s:
+        login = await s.get(AgentLoginStatusRow, ol.ACCOUNT)
+        assert login is not None
+        saved = stored_reading(login)
+    assert saved is not None
+    assert saved.measured_at == changed_at + fresh
+    assert saved.windows == [{"window": "5h", "percent_used": 20}]
 
 
 # ─── only the subscription pays ──────────────────────────────────────────────
