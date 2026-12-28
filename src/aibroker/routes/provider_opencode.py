@@ -35,6 +35,7 @@ class GoUsageRow(BaseModel):
     input_tokens: int | None
     output_tokens: int | None
     cache_read_tokens: int | None
+    cache_write_tokens: int | None
     runs_with_usage: int
 
 
@@ -83,22 +84,40 @@ async def _usage(db: AsyncSession, since: datetime) -> list[GoUsageRow]:
     recent = (select(run.run_id).where(run.capability == PROVIDERS[OPENCODE.provider],
               run.account_id == OPENCODE.account_id, run.billing_mode == "subscription",
               run.outcome.is_not(None), run.last_event_at >= since).subquery())
-    start = (select(event.run_id, func.max(event.seq).label("seq")).join(recent, recent.c.run_id == event.run_id)
+    start = (select(event.run_id, func.max(event.seq).label("seq"), func.count().label("attempts"))
+             .join(recent, recent.c.run_id == event.run_id)
              .where(event.type == "run.started").group_by(event.run_id).subquery())
     named = event.payload["model"].as_string()
-    # Only one observed response model can own the run's combined usage. Never use the requested ID.
+    # Totals span attempts, while response evidence can be incomplete for a retry. Only a
+    # single attempt with one observed response model can own its totals.
     observed = (select(event.run_id, case((func.count(distinct(named)) == 1, func.min(named))).label("model"))
                 .join(start, (start.c.run_id == event.run_id) & (start.c.seq < event.seq))
-                .where(event.type == "model.observed", event.payload["kind"].as_string() == "response")
+                .where(start.c.attempts == 1, event.type == "model.observed",
+                       event.payload["kind"].as_string() == "response")
                 .group_by(event.run_id).subquery())
+
+    def complete_sum(column):
+        return case((func.count(column) == func.count(), func.sum(column)))
+
+    def reported_tokens(key: str):
+        value = event.payload[key].as_integer()
+        # Old CLI records could substitute zero for an absent token field.
+        explicit = event.payload["source"].as_string() == "opencode_reported"
+        return case((explicit | (value > 0), value))
+
+    keys = ("input_tokens", "output_tokens", "cache_read_tokens", "cache_write_tokens")
+    usage = (select(event.run_id, *(complete_sum(reported_tokens(key)).label(key) for key in keys))
+             .join(recent, recent.c.run_id == event.run_id).where(event.type == "usage")
+             .group_by(event.run_id).subquery())
     rows = await db.execute(select(
-        observed.c.model, func.count(), func.sum(run.usage_turns), func.sum(run.usage_input_tokens),
-        func.sum(run.usage_output_tokens), func.sum(run.usage_cache_read_tokens), func.count(run.usage_source),
+        observed.c.model, func.count(), complete_sum(run.usage_turns),
+        *(complete_sum(usage.c[key]) for key in keys), func.count(usage.c.run_id),
     ).join(recent, recent.c.run_id == run.run_id).outerjoin(observed, observed.c.run_id == run.run_id)
+        .outerjoin(usage, usage.c.run_id == run.run_id)
         .select_from(run).group_by(observed.c.model).order_by(func.count().desc(), observed.c.model))
     return [GoUsageRow(model=model, runs=runs, calls=calls, input_tokens=tin, output_tokens=tout,
-                       cache_read_tokens=cache, runs_with_usage=reported)
-            for model, runs, calls, tin, tout, cache, reported in rows]
+                       cache_read_tokens=read, cache_write_tokens=write, runs_with_usage=reported)
+            for model, runs, calls, tin, tout, read, write, reported in rows]
 
 
 async def opencode_go_stats(now: datetime) -> OpenCodeGoStats:

@@ -101,7 +101,8 @@ def _usage(tokens: dict[str, Any]) -> ev.Usage:
     read, write = count(cache.get("read")), count(cache.get("write"))
     return ev.Usage(input_tokens=fresh, output_tokens=reported_sum(visible, reasoning), reasoning_tokens=reasoning,
                     cache_read_tokens=read, cache_write_tokens=write, cache_in_input=False,
-                    total_tokens=reported_sum(fresh, visible, reasoning, read, write), turns=1)
+                    total_tokens=reported_sum(fresh, visible, reasoning, read, write), turns=1,
+                    source="opencode_reported")
 
 
 def _lane(number: int) -> tuple[str, str]:

@@ -28,7 +28,13 @@ from aibroker.auth import generate_project_key, hash_project_key
 from aibroker.config import get_settings
 from aibroker.db import get_session
 from aibroker.db.model_models import BrokerModelRow
-from aibroker.db.models import AgentLoginStatusRow, AgentRunRow, DeepJobRow, ProjectRow
+from aibroker.db.models import (
+    AgentLoginStatusRow,
+    AgentRunEventRow,
+    AgentRunRow,
+    DeepJobRow,
+    ProjectRow,
+)
 from aibroker.providers.subscriptions import subscription_model, subscription_model_verified
 from aibroker.routes.provider_opencode import opencode_go_stats
 from tests.test_opencode_login import _sign_in, make  # noqa: F401 - `make` is a fixture
@@ -147,7 +153,21 @@ async def test_a_task_runs_and_reports_events_usage_files_and_limits(signed_in, 
     model, = stats.periods[0].models
     assert (model.model, model.calls, model.input_tokens, model.output_tokens, model.cache_read_tokens) == (
         "kimi", 2, 200, 50, 14)
+    assert model.cache_write_tokens == 6
     assert stats.subscription_cost_usd is stats.overage_cost_usd is stats.estimated_token_cost_usd is None
+    async with get_session() as s:
+        s.add_all([
+            AgentRunEventRow(run_id=run_id, seq=run.last_seq + 1, ts=ol._now(), type="run.started", payload={}),
+            AgentRunEventRow(run_id=run_id, seq=run.last_seq + 2, ts=ol._now(), type="model.observed",
+                             payload={"model": "another-model", "kind": "response"}),
+        ])
+    retried, = (await opencode_go_stats(ol._now())).periods[0].models
+    assert retried.model is None and retried.input_tokens == 200
+    async with get_session() as s:
+        s.add(AgentRunEventRow(run_id=run_id, seq=run.last_seq + 3, ts=ol._now(), type="usage",
+                              payload={"source": "cli_reported", "input_tokens": 0, "output_tokens": 10}))
+    incomplete, = (await opencode_go_stats(ol._now())).periods[0].models
+    assert incomplete.input_tokens is None and incomplete.output_tokens == 60
     stale = await opencode_go_stats(ol._now() + timedelta(hours=2))
     assert stale.last_success_at == stats.last_success_at
     assert all(window.state == "stale" for window in stale.windows)
