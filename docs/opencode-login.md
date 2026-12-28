@@ -57,7 +57,7 @@ Socket `/run/aibroker-agent-opencode/box.sock`, HTTP/1.1, JSON. Bodies are at mo
 | `POST /v1/login/cancel` `{"id": n}` | Cancels `n`. `{"state": null}` if `n` is not the current sign-in |
 | `GET /v1/status` | `logged_in`, `label`, `reason` (`signed_out`, `api_key`, `needs_auth`). While tasks run it answers with the account found when they started |
 | `POST /v1/logout` | Revokes the token at OpenCode if the CLI can, then deletes the live home. Refused with `busy` while a task or a sign-in runs |
-| `GET /v1/run/check` | Checks that a task may start: sign-in and no used-up limit. Starts the CLI for it, no model is called. Answers `problem` (`null` or `limit`), `reset_at` and `windows`. While tasks run, it answers the last limits a task read, and starts no CLI |
+| `GET /v1/run/check` | Checks that a task may start: sign-in and no used-up limit. Starts the CLI for it, no model is called. Answers `problem` (`null` or `limit`), `reset_at`, `windows` and the original `measured_at`. While tasks run, it answers the last limits a task read, and starts no CLI |
 | `GET /v1/models` | `{"models": [{"id", "context_tokens"}]}`: the models of the subscription (see [Models](#models)). Asks the CLI's list; no model is called |
 | `POST /v1/run` `{"id": n, "model": "opencode-go/<name>", "prompt": "...", "tools": [...]}` | Starts task `n`. `tools` is optional: the client's tools (see [Tools of the client](#tools-of-the-client)). A repeat of a remembered `n` (the 8 latest finished tasks, `RUNS_KEPT`) changes nothing. Refused with `busy` while three tasks (`RUNS_MAX`) or a sign-in run |
 | `POST /v1/run/poll` `{"id": n, "after": k}` | The events after number `k`: `{"events": [...], "next": m}`. Events before `k` are forgotten. At most 1 MB of events per answer. A `call` event asks the api for the client's result of a tool call |
@@ -184,6 +184,12 @@ The billing check that passed before the run is a `billing.attested` event. The 
 
 A used-up limit before the run, or a limit reached in the middle of it, makes the run wait (`run.waiting_quota`). The run is queued again and starts later. With a reset time, it waits until that time plus a margin. Without one, it waits with backoff. This is the same wait as for the other agent runs.
 
+### Quota in the provider console
+
+The OpenCode login worker refreshes the three quota windows through the read-only box check without submitting a model turn. Cached readings retain their original timestamp and are never carried across a new sign-in. The owner-only provider response includes used and remaining percentages, reset times, freshness, and recorded runs by observed response model for 24 hours and seven days. Unrecorded values and ambiguous model attribution stay unknown. The journal does not cover traffic outside the Broker or provide statements for the subscription and overage.
+
+Read and write cache tokens are counted separately. A run whose usage spans retries remains in the journal without a model attribution. If any included record lacks a token count, that total is unavailable. A zero in an old OpenCode event may have replaced an omitted field, so only measured zeros from the new events are reported as zero. The Broker does not estimate a USD total from another provider's prices for a model with the same name.
+
 ## Tools of the client
 
 A task can offer the client's tools to the model, as Claude and Codex do. The job names them with `tools` (and `tool_choice`). The model calls a tool, the api gets the client's result for that call, and the task goes on with it.
@@ -274,7 +280,7 @@ The models that answered are sent as `model.observed` events.
 
 ### Limits in the login status
 
-The three windows (`5h`, `week` and `month`) are stored in `agent_login_status.quota_reading`, with the time they were measured. `store_reading()` writes them. It writes only for a logged-in account.
+The three windows (`5h`, `week` and `month`) are stored in `agent_login_status.quota_reading`, with the time they were measured. `store_box_reading()` accepts newer readings only for the current sign-in.
 
 ## Limits
 

@@ -49,6 +49,18 @@ def test_registered_overrides():
     assert is_priced("cloudflare/@cf/google/gemma-4-26b-a4b-it")
 
 
+def test_cloudflare_inkling_price_is_registered_when_litellm_map_is_empty(monkeypatch):
+    model = "cloudflare/@cf/thinkingmachines/inkling-2-small"
+    monkeypatch.setattr(a.litellm, "model_cost", {})
+    a.register_price_overrides()
+
+    price = a.litellm.model_cost[model]
+    assert price["input_cost_per_token"] * 1_000_000 == pytest.approx(0.30)
+    assert price["output_cost_per_token"] * 1_000_000 == pytest.approx(1.00)
+    assert price["cache_read_input_token_cost"] * 1_000_000 == pytest.approx(0.10)
+    assert a.estimate_llm_cost(model, 2_000_000, 1_000_000, cache_read_tokens=500_000) == pytest.approx(1.50)
+
+
 def test_groq_whisper_bills_ten_second_minimum():
     one = a.whisper_cost("groq/whisper-large-v3-turbo", 1.0)
     assert one == pytest.approx(a.whisper_cost("groq/whisper-large-v3-turbo", 10.0))

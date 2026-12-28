@@ -126,7 +126,15 @@ def test_pin_resolves_by_bare_name_and_only_on_the_video_lane():
             resolve_pin("gemini-omni-1.2-flash", "video", ["gemini"])] == [("gemini", MODEL)]
     with pytest.raises(UnknownModel, match="does not serve"):
         resolve_pin("gemini-omni-1.2-flash", "chat:fast", ["gemini"])
+    text_model = "gemini-3.8-flash"
+    targets = resolve_pin(text_model, "chat:fast", ["gemini"])
+    assert [target.model for target in targets] == [f"gemini/{text_model}"]
     with pytest.raises(UnknownModel, match="does not serve"):
+        resolve_pin(text_model, "video", ["gemini"])
+
+
+def test_retired_flash_is_unknown_on_the_video_lane() -> None:
+    with pytest.raises(UnknownModel, match="unknown model"):
         resolve_pin("gemini-2.5-flash", "video", ["gemini"])
 
 

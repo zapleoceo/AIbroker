@@ -119,6 +119,26 @@ async def test_requests_detail_csv_and_queue_share_live_db_values(observation):
     assert queue["oldest_pending"].endswith("Z") and queue["oldest_running"] is None
 
 
+async def test_live_video_detail_returns_only_safe_completion_fields(observation):
+    media = {"end_reason": "caller_error", "audio_bytes_in": 80, "audio_bytes_out": 0,
+             "video_frames_in": 1, "usage_finalized": False, "failed_command": "audio",
+             "video_frames_rejected": 1, "video_stop_timeouts": 1, "last_camera_issue": "video_stop_timeout"}
+    async with get_session() as db:
+        db.add(ds.project(1))
+        await db.flush()
+        db.add_all([
+            ds.usage(210, provider="openai", model="openai/gpt-live-1.2", capability="live", api_key_id=None),
+            ds.usage(211, provider="openai", model="openai/gpt-live-1.2", capability="live", api_key_id=None),
+            ds.audit_row(1, action="live_video_ended", target="usage:210",
+                         metadata={**media, "upstream_error": _PRIVATE}),
+            ds.audit_row(2, action="another_action", target="usage:211", metadata=media),
+        ])
+    result = await observation.get("/management/requests/210")
+    assert result.status_code == 200 and _PRIVATE not in result.text
+    assert result.json()["live_media"] == media
+    assert "live_media" not in (await observation.get("/management/requests/211")).json()
+
+
 async def test_request_filters_and_pagination(observation):
     async with get_session() as db:
         db.add_all([ds.project(), ds.key()])

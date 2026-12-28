@@ -1,6 +1,7 @@
 """Read-only owner observability for the console, backed by dashboard queries."""
 from __future__ import annotations
 
+import contextlib
 import csv
 import io
 import re
@@ -9,11 +10,13 @@ from decimal import Decimal
 from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, HTTPException, Path, Query, Request, Response
-from pydantic import AfterValidator, BaseModel
+from pydantic import AfterValidator, BaseModel, Field, ValidationError
 
 from aibroker import __version__
 from aibroker.agent.redact import redact
 from aibroker.config import get_settings
+from aibroker.providers.live_camera import CameraIssue
+from aibroker.providers.openai_live import MODEL as OPENAI_LIVE_MODEL
 from aibroker.providers.public_errors import scrub_secrets
 from aibroker.routes import dashboard_queries, dashboard_requests
 from aibroker.routes.dashboard_pages import _csv_cell
@@ -23,7 +26,9 @@ from aibroker.routes.dashboard_time import client_tz
 from aibroker.routes.management import _require
 from aibroker.routes.management_overview import _overview_data
 from aibroker.services.job_queue import _USAGE_RETENTION_DAYS
+from aibroker.services.live_service import CallerCommand
 from aibroker.services.unknown_holds import AGE_AFTER, list_holds
+from aibroker.telemetry.audit import live_video_completion
 
 router = APIRouter(prefix="/management", include_in_schema=False,
                    dependencies=[_require("observability:read")])
@@ -146,10 +151,24 @@ class _Job(BaseModel):
     route: _JobRoute | None = None
 
 
+class _LiveMedia(BaseModel):
+    end_reason: Literal["caller_hung_up", "caller_ended", "caller_error", "upstream_error",
+                        "upstream_closed", "upstream_go_away", "time_limit"]
+    audio_bytes_in: int
+    audio_bytes_out: int
+    video_frames_in: int
+    usage_finalized: bool
+    video_frames_rejected: int | None = Field(default=None, exclude_if=lambda value: value is None)
+    video_stop_timeouts: int | None = Field(default=None, exclude_if=lambda value: value is None)
+    last_camera_issue: CameraIssue | None = Field(default=None, exclude_if=lambda value: value is None)
+    failed_command: CallerCommand | None = Field(default=None, exclude_if=lambda value: value is None)
+
+
 class _RequestDetail(BaseModel):
     summary: _RequestRow
     job: _Job | None
     attempts: list[_Attempt]
+    live_media: _LiveMedia | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
 class _AuditEntry(BaseModel):
@@ -279,8 +298,17 @@ async def _request_detail(ref: Annotated[str, Path(pattern=r"^(job-)?[0-9]{1,19}
     row = await dashboard_requests.request_detail(ref)
     if row is None:
         raise HTTPException(404, "Request not found")
+    media = None
+    if row["summary"]["capability"] == "live" and row["summary"]["model"] == OPENAI_LIVE_MODEL:
+        for attempt in reversed(row["attempts"]):
+            if attempt["model"] == OPENAI_LIVE_MODEL and attempt["status"] == "ok":
+                metadata = await live_video_completion(attempt["id"])
+                if metadata is not None:
+                    with contextlib.suppress(ValidationError):
+                        media = _LiveMedia.model_validate(metadata)
+                break
     return _RequestDetail(summary=_summary(row["summary"]), job=_job(row["job"]),
-                          attempts=[_attempt(attempt) for attempt in row["attempts"]])
+                          attempts=[_attempt(attempt) for attempt in row["attempts"]], live_media=media)
 
 
 @router.get("/audit")

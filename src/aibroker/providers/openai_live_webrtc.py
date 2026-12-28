@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import binascii
 import contextlib
 import io
 import math
@@ -29,6 +30,7 @@ from aiortc.mediastreams import MediaStreamError
 from av import AudioFrame, VideoFrame
 from PIL import Image
 
+from aibroker.providers.live_camera import CameraInputError
 from aibroker.providers.openai_live import (
     MODEL,
     RATE_HZ,
@@ -92,30 +94,43 @@ class CallerVideoTrack(MediaStreamTrack):
         self.stopped = asyncio.Event()
         self.started_at = time.monotonic()
         self.last_frame_at = 0.0
-        self.last_accepted_at = 0.0
+        self.last_decode_at = -math.inf
         self.last_pts = -1
 
-    def feed(self, payload: str) -> None:
+    def feed(self, payload: str) -> bool:
         if self.readyState != "live":
-            raise ValueError("camera track has stopped")
+            raise CameraInputError("camera_track_stopped")
         if len(payload) > (MAX_JPEG_BYTES * 4 // 3 + 8):
-            raise ValueError("video frame exceeds JPEG size cap")
-        raw = base64.b64decode(payload, validate=True)
-        if not raw or len(raw) > MAX_JPEG_BYTES:
-            raise ValueError("video frame exceeds JPEG size cap")
+            raise CameraInputError("jpeg_size")
         now = time.monotonic()
-        if now - self.last_accepted_at < VIDEO_INTERVAL:
-            return  # do not decode an unbounded frame rate from the project
-        # Decode/validate here, not in aiortc sender: a malformed JPEG surfaces
-        # a caller error and closes the paid session instead of killing RTP silently.
-        with Image.open(io.BytesIO(raw), formats=("JPEG",)) as image:
-            if not 0 < image.width * image.height <= MAX_VIDEO_PIXELS:
-                raise ValueError("video frame exceeds pixel cap")
-            frame = VideoFrame.from_image(image.convert("RGB"))
-        self.last_accepted_at = now
+        if now - self.last_decode_at < VIDEO_INTERVAL:
+            return False
+        self.last_decode_at = now
+        try:
+            raw = base64.b64decode(payload, validate=True)
+        except (binascii.Error, ValueError) as exc:
+            raise CameraInputError("invalid_base64") from exc
+        if not raw or len(raw) > MAX_JPEG_BYTES:
+            raise CameraInputError("jpeg_size")
+
+        try:
+            with Image.open(io.BytesIO(raw), formats=("JPEG",)) as image:
+                width, height = image.size
+                if min(width, height) < 2 or width * height > MAX_VIDEO_PIXELS:
+                    raise CameraInputError("jpeg_dimensions")
+                rgb = image.convert("RGB")
+        except Image.DecompressionBombError as exc:
+            raise CameraInputError("jpeg_dimensions") from exc
+        except OSError as exc:
+            raise CameraInputError("invalid_jpeg") from exc
+        if width % 2 or height % 2:
+            # libx264 cannot encode odd dimensions in the negotiated YUV420 format.
+            rgb = rgb.crop((0, 0, width - width % 2, height - height % 2))
+        frame = VideoFrame.from_image(rgb)
         if self.latest.full():
             self.latest.get_nowait()
         self.latest.put_nowait(frame)
+        return True
 
     async def recv(self) -> VideoFrame:
         self.receiving = True
@@ -171,21 +186,29 @@ class OpenAIWebRTCSession(OpenAILiveSession):
         self.audio.feed(pcm)
 
     async def send_video(self, payload: str) -> None:
+        if not self.video.feed(payload):
+            return
         if not self.video_enabled:
-            self.video = CallerVideoTrack()
             self.video_sender.replaceTrack(self.video)
             self.video_enabled = True
-        self.video.feed(payload)
         self.video_seen = True
 
     async def stop_video(self) -> None:
         if self.video_enabled:
             self.video_sender.replaceTrack(None)
-            self.video.stop()
+            old = self.video
+            old.stop()
             self.video_enabled = False
+            self.video = CallerVideoTrack()
+            self.video.last_decode_at = old.last_decode_at
+            self.video.started_at = old.started_at
+            self.video.last_pts = old.last_pts
             # Wake a sender blocked on the old track and let it enter the
             # replaced-track wait, before a subsequent video_frame resumes.
-            await asyncio.wait_for(self.video.stopped.wait(), VIDEO_INTERVAL + 0.5)
+            try:
+                await asyncio.wait_for(old.stopped.wait(), VIDEO_INTERVAL + 0.5)
+            except TimeoutError as exc:
+                raise CameraInputError("video_stop_timeout") from exc
             await asyncio.sleep(0)
 
     def billed_cost(self) -> float:

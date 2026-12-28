@@ -276,7 +276,7 @@ def test_gemini_rotations_are_measured_sets():
     three measured calls took 29s against a 60s cloud vision timeout."""
     from aibroker.providers.registry import rotation_for
     assert set(rotation_for("gemini", "vision")) == {
-        "gemini/gemini-3.5-flash-lite", "gemini/gemini-3.5-flash",
+        "gemini/gemini-3.5-flash",
         "gemini/gemini-3.1-flash-lite"}
     assert "gemini/gemini-3.5-flash" in rotation_for("gemini", "chat:smart")
     assert model_for("gemini", "vision") not in rotation_for("gemini", "vision")
@@ -289,7 +289,7 @@ def test_gemini_smart_is_flash_not_starved_pro():
     actual invariant) rather than one frozen version string."""
     smart = model_for("gemini", "chat:smart")
     assert "flash" in smart and "pro" not in smart
-    assert smart == "gemini/gemini-2.5-flash"
+    assert smart == "gemini/gemini-3.5-flash-lite"
 
 
 def test_gemini_utility_lanes_use_flash_lite_quota_bucket():
@@ -306,7 +306,7 @@ def test_gemini_utility_lanes_use_flash_lite_quota_bucket():
     for cap in ("prefilter", "translate"):
         assert model_for("gemini", cap) == "gemini/gemini-2.5-flash-lite", cap
     for cap in ("chat:smart", "structured", "vision", "chat:edit", "chat:sales"):
-        assert model_for("gemini", cap) == "gemini/gemini-2.5-flash", cap
+        assert model_for("gemini", cap) == "gemini/gemini-3.5-flash-lite", cap
 
 
 def test_cohere_smart_is_cheap_r7b_not_flagship_command_a():
@@ -516,7 +516,7 @@ async def test_call_llm_forwards_json_schema_verbatim():
     with patch("aibroker.providers.litellm_client.litellm.acompletion",
                 side_effect=fake_acompletion):
         await call_llm(
-            model="gemini/gemini-2.5-flash",
+            model="gemini/gemini-3.5-flash-lite",
             messages=[{"role": "user", "content": "x"}], api_key="k",
             response_format=schema, max_tokens=256, temperature=0.0,
         )
@@ -539,7 +539,7 @@ async def test_call_llm_disables_gemini_thinking_for_json():
     with patch("aibroker.providers.litellm_client.litellm.acompletion",
                 side_effect=fake_acompletion):
         await call_llm(
-            model="gemini/gemini-2.5-flash",
+            model="gemini/gemini-3.5-flash-lite",
             messages=[{"role": "user", "content": "x"}], api_key="k",
             response_format={"type": "json_object"},
         )
@@ -566,7 +566,7 @@ async def test_call_llm_thinking_disable_is_gemini_only():
         assert "reasoning_effort" not in captured
         captured.clear()
         # gemini + no JSON → NOW disabled unconditionally (2026-07-10)
-        await call_llm(model="gemini/gemini-2.5-flash",
+        await call_llm(model="gemini/gemini-3.5-flash-lite",
                        messages=[{"role": "user", "content": "x"}], api_key="k")
     assert captured["reasoning_effort"] == "disable"
 
@@ -817,13 +817,13 @@ async def test_transcribe_dispatch_asr_model_skips_chat_path():
 
 async def test_gemini_asr_failure_falls_back_to_flash_chat():
     fake = SimpleNamespace(status_code=429, text="RESOURCE_EXHAUSTED")
-    chat = AsyncMock(return_value=("из чата", {"model": "gemini/gemini-2.5-flash"}))
+    chat = AsyncMock(return_value=("из чата", {"model": "gemini/gemini-3.5-flash-lite"}))
     with patch("aibroker.providers.gemini_asr._post_gemini_asr",
                AsyncMock(return_value=fake)), \
          patch("aibroker.providers.gemini_asr._transcribe_via_chat", chat):
         text, _ = await transcribe(model=_ASR, audio=b"x", filename="a.ogg", api_key="K")
     assert text == "из чата"
-    assert chat.await_args.kwargs["model"] == "gemini/gemini-2.5-flash"
+    assert chat.await_args.kwargs["model"] == "gemini/gemini-3.5-flash-lite"
 
 
 async def test_gemini_asr_auth_error_does_not_fall_back():
@@ -916,11 +916,11 @@ async def test_call_llm_echoing_provider_adds_no_served_model():
     """gemini/groq/etc. echo the requested id, which is already exact — the
     log keeps showing the routing name and nothing is duplicated."""
     async def fake(**_kw):
-        return _chat_resp("gemini-2.5-flash")
+        return _chat_resp("gemini-3.5-flash-lite")
 
     with patch("aibroker.providers.litellm_client.litellm.acompletion", side_effect=fake):
         _text, meta = await call_llm(
-            model="gemini/gemini-2.5-flash",
+            model="gemini/gemini-3.5-flash-lite",
             messages=[{"role": "user", "content": "x"}], api_key="k")
     assert meta["model_served"] is None
 

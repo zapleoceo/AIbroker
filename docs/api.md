@@ -1356,8 +1356,8 @@ Errors: `{"type": "error", "code": ..., "detail": "..."}` then close with `4000 
 
 #### OpenAI GPT-Live pin (`gpt-live-1.2`, 2026-12-27)
 
-Not verified against the real service: no live call, no account entitlement check and no video test
-have been run for this pin. Source: `providers/openai_live.py`, `providers/openai_live_webrtc.py`,
+Provider readiness has been observed in a live video session. End-to-end camera and playback
+verification is pending. Source: `providers/openai_live.py`, `providers/openai_live_webrtc.py`,
 `routes/live.py`, `services/live_service.py`.
 
 - **Selection.** Only by `start.model`: `gpt-live-1.2` or `openai/gpt-live-1.2`. It is not in the default
@@ -1384,8 +1384,10 @@ have been run for this pin. Source: `providers/openai_live.py`, `providers/opena
   after both the served model and WebRTC peer connection are confirmed within the startup deadline. Caller messages:
   `{"type": "video_frame", "jpeg": "<base64 JPEG>"}` and `{"type": "video_stop"}`. `ready` then carries
   `"video_input": "jpeg"`. Caps: a decoded JPEG of at most 256 KiB, at most 1280x720 pixels, at most one
-  frame per 0.2 s, and only the newest frame is kept. On this path a caller audio message longer than 2 s ends the call
-  with `caller_error`, and the audio buffer keeps only the newest one second.
+  frame decoded per 0.2 s, and only the newest frame is kept. The broker trims one edge pixel from
+  odd dimensions for the H.264 encoder. Invalid JPEG input and a camera stop timeout leave the voice
+  stream running. On this path a caller audio message longer than 2 s ends the call with `caller_error`,
+  and the audio buffer keeps only the newest one second.
 - **Finish.** On hang-up, `end`, or the session ceiling (`max_seconds`, capped by `LIVE_MAX_SESSION_S`), the
   broker sends `session.close` and waits up to 15 s for the final usage (`session.closed`), then closes the
   socket. If the final usage is not confirmed, `done` has `usage_finalized: false`, `end_reason`
@@ -1397,6 +1399,18 @@ have been run for this pin. Source: `providers/openai_live.py`, `providers/opena
   400/401/429) or a connect/pool failure before a request is sent releases the hold; a write/read timeout
   or unconfirmed finalization retains it for reconciliation. A confirmed final receipt settles actual cost
   even when startup is cancelled. A failure before `session.start` (socket not opened) books nothing.
+- **Video diagnostics.** For `video: true`, `done.media` carries the relay's `end_reason` even
+  if the final billing receipt is absent, along with `audio_bytes_in`, `audio_bytes_out` and
+  `video_frames_in`. These counts are at the Broker boundary: audio accepted by the upstream
+  adapter or sent to the client, and JPEG messages handled by the adapter, including
+  rate-limited frames. RTP delivery and Telegram playback require separate verification.
+  When applicable, `media` includes `video_frames_rejected`, `video_stop_timeouts`, and
+  `last_camera_issue` (`invalid_base64`, `jpeg_size`, `jpeg_dimensions`, `invalid_jpeg`,
+  `camera_track_stopped`, or `video_stop_timeout`). Caller errors include `failed_command`
+  (`receive`, `audio`, `text`, `tool_result`, `video_frame`, or `video_stop`).
+  A best-effort `live_video_ended` audit entry retains these fields and `usage_finalized`
+  against the usage ID. The matching management request detail exposes them as `live_media`.
+  Media bytes, transcripts and provider error text stay out of this audit entry.
 - **Cost and hold.** See [pricing.md](pricing.md) (rates, booked cost) and
   [budget-reservations.md](budget-reservations.md) (pre-call hold). The hold does not depend on
   `CONSERVATIVE_RESERVATIONS`.
@@ -1444,7 +1458,7 @@ Limits: each attachment is at most 20 MB decoded, and all video and PDF bytes of
 
 Gate (`routes/proxy.py` `_require_image_access`): any `video_url` block, or a `file` block with video, needs `llm:vision` (`403` without it) and `capability=vision` (`400` otherwise). Validation is `inline_media_problem` (`services/vision_payload.py`, `400`). A pinned `model` must read the media (`_validate_media_pin`, `400` "does not read inline ..."). `inline_image_problem` now hints "send video as a video_url block" or "send a PDF as a file block" when an `image_url` block actually holds a video or PDF.
 
-Routing (`services/llm_service.run_chat`): when a request carries video or PDF, the walk keeps only the models whose `ModelSpec.media_inputs` cover those kinds (`reads_media`, `providers/registry.py`). Today that is the gemini vision models only: gemini-2.5-flash, gemini-3.5-flash-lite, gemini-3.5-flash and gemini-3.1-flash-lite (`GEMINI_MEDIA_INPUTS`). The other chain providers (sambanova, openrouter, deepseek and openai) are skipped. Free gemini keys go first; the paid gemini key is taken only on the final retry (see Chain above). Image-only vision requests are unchanged and start at `gemini`. `GET /v1/models` shows the gemini vision models with `"modalities": ["text","image","video","pdf"]`.
+Routing (`services/llm_service.run_chat`): when a request carries video or PDF, the walk keeps only the models whose `ModelSpec.media_inputs` cover those kinds (`reads_media`, `providers/registry.py`). Today that is the gemini vision models only: gemini-3.5-flash-lite, gemini-3.5-flash and gemini-3.1-flash-lite (`GEMINI_MEDIA_INPUTS`). The other chain providers (sambanova, openrouter, deepseek and openai) are skipped. Free gemini keys go first; the paid gemini key is taken only on the final retry (see Chain above). Image-only vision requests are unchanged and start at `gemini`. `GET /v1/models` shows the gemini vision models with `"modalities": ["text","image","video","pdf"]`.
 
 Gemini adapter: `gemini_media_messages` (`providers/media_inputs.py`) rewrites `video_url` blocks into litellm `file` blocks inside `_GeminiAdapter.prepare` (`providers/adapters.py`). It works on a copy and never mutates the stored request. The leaf helpers in that module are `data_url_of`, `declared_mime`, `block_kind`, `media_kinds` and `media_chars`; `media_chars` is the token proxy that `estimate_prompt_tokens` uses (about 1000 tokens per MB of video, 4000 per MB of PDF, at least 1000). The constants are `VIDEO_MIMES`, `PDF_MIME`, `GEMINI_MEDIA_INPUTS` and `MEDIA_BLOCK_TYPES`.
 
@@ -1603,13 +1617,13 @@ Implementation: `services/project_usage.py` builds the response in `project_usag
 
 `model` in the body of `POST /v1/jobs` (`/v1/deep`, `/v1/embed`, `/v1/decisions`, `/v1/speech`, `/v1/video/jobs`)
 pins **exactly that model**. Valid values are the ids and names listed by
-`GET /v1/models` (below): a routing id (`"gemini/gemini-2.5-flash"`) or a bare
+`GET /v1/models` (below): a routing id (`"gemini/gemini-3.5-flash-lite"`) or a bare
 canonical name (`"gpt-oss-120b"`, which several providers serve).
 
 | `model` | effect |
 |---|---|
 | absent | normal walk: the chain's providers in policy order, each with its default model and rotation |
-| `gemini/gemini-2.5-flash` | exactly that model on its provider; never another provider, never rotated |
+| `gemini/gemini-3.5-flash-lite` | exactly that model on its provider; never another provider, never rotated |
 | `gpt-oss-120b` (served by cerebras, groq, cloudflare) | exactly that model on each provider that serves it, in a **fixed order**: free-tier keys of every provider first (providers by `ProviderSpec.rank`), then paid keys. No shuffling — the same request walks the same way every time |
 | not in the catalog | **`400`** with close-match suggestions, before anything is queued |
 | in the catalog but not a model for that capability, or no provider of the capability's pin chain serves it (see the next section) | **`400`** (`does not serve …` / `not served by any provider of the … chain`) |
@@ -2085,7 +2099,7 @@ The `observability:read` scope grants the following server-to-server GET routes,
 | --- | --- |
 | `/management/overview?period=24h` | Also requires `usage:read`. Rolling 24h (hourly), 7d or 30d (daily) in UTC. Each series entry reports logical requests, errors (final failed state) and succeeded, plus provider attempts, failed attempts, spend, latency and cache metrics. The two edge buckets can be partial. `activity.chains` and `activity.models` each list all active groups as `{name,calls,errors}` with integer arrays aligned to `series` (zero for empty buckets). Chains count logical requests and final failures, including jobs without attempts. Group by requested queue (including the keyed video snapshot), else system capability mapping (chat-fast/chat-smart), else capability or Без цепочки. This is request attribution, not proof of which version ran. Models count attempts and non-ok attempts by model (fallback provider), including failed retries. Legacy `models` still groups the tail as other. |
 | `/management/requests` | `items` and `next_page` for grouped requests. Rows include `ref`, outcome, project, provider, model, tokens, spend, wait and latency. Subscription agent runs use `kind: "agent"` and `billing: "subscription"`. |
-| `/management/requests/{ref}` | `summary`, `job` (if queued) and the ordered `attempts`. Use the `ref` returned by the list. |
+| `/management/requests/{ref}` | `summary`, `job` (if queued) and the ordered `attempts`, plus `live_media` when a GPT-Live video completion audit exists. Use the `ref` returned by the list. |
 | `/management/requests.csv` | Up to 20,000 matching rows with the same summary columns and spreadsheet formula protection. |
 | `/management/requests/queue` | Counts by job state, oldest pending/running timestamps, stuck flags and failures in the last 24 hours. |
 | `/management/audit` | `items` with event ID, actor, action, target and timestamp, plus `next_before`. Accepts `before`, exact `actor` and `action` prefix. |

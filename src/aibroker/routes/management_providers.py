@@ -12,6 +12,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from aibroker.auth import client_ip
+from aibroker.config import get_settings
 from aibroker.crypto import decrypt, encrypt
 from aibroker.db import get_session
 from aibroker.db.models import ApiKeyRow, AuditLogRow
@@ -27,6 +28,7 @@ from aibroker.routes.dashboard_scopes import _KNOWN_SCOPES, _is_known_provider, 
 from aibroker.routes.dashboard_time import UTC_TZ
 from aibroker.routes.management import _require
 from aibroker.routes.management_secret import SecretManagementRoute
+from aibroker.routes.provider_opencode import OpenCodeGoStats, opencode_go_stats
 from aibroker.routing.chains import usable_scopes_for_provider
 from aibroker.telemetry.management_actor import management_actor
 
@@ -165,6 +167,7 @@ class Providers(BaseModel):
     providers: list[Provider]
     scopes: list[str]
     catalogue: list[CatalogueEntry]
+    opencode_go: OpenCodeGoStats | None = None
 
 
 class ProbeResult(BaseModel):
@@ -267,6 +270,7 @@ async def console_providers() -> Providers:
     return Providers(
         providers=[Provider.model_validate({**card, "keys": [
             _key(view["key"], now, view=view) for view in card["rows"]]}) for card in cards],
+        opencode_go=await opencode_go_stats(now) if get_settings().AGENT_OPENCODE_ENABLED else None,
         scopes=list(_KNOWN_SCOPES), catalogue=[
             *provider_catalogue(),
             CatalogueEntry(provider=_VIVIX, capabilities=[], default_scope=_VIVIX_SCOPE,

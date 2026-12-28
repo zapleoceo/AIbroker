@@ -135,7 +135,7 @@ async def test_video_stop_unblocks_pending_track_and_can_resume():
     session.video.stop()
 
 
-async def test_actual_local_peer_negotiates_h264_and_opus():
+async def test_actual_local_peer_negotiates_h264_and_opus_and_resumes_camera():
     """Real aiortc media path, loopback only; CI must not silently skip it."""
     import asyncio
     import os
@@ -151,11 +151,13 @@ async def test_actual_local_peer_negotiates_h264_and_opus():
     transceiver.setCodecPreferences([c for c in RTCRtpSender.getCapabilities("video").codecs
                                     if c.mimeType.lower() == "video/h264"])
     frames = {}
+    tracks = {}
     ready = asyncio.Event()
     tasks = []
 
     @b.on("track")
     def track(t):
+        tracks[t.kind] = t
         async def recv():
             f = await t.recv()
             frames[t.kind] = (getattr(f, "sample_rate", None), getattr(f, "width", None), getattr(f, "height", None))
@@ -174,7 +176,7 @@ async def test_actual_local_peer_negotiates_h264_and_opus():
                 raise
             pytest.skip("local sandbox prohibits ICE network interface enumeration")
         img = io.BytesIO()
-        Image.new("RGB", (320, 240), "red").save(img, "JPEG")
+        Image.new("RGB", (321, 241), "red").save(img, "JPEG")
         jpeg = base64.b64encode(img.getvalue()).decode()
         for _ in range(40):
             video.feed(jpeg)
@@ -185,6 +187,23 @@ async def test_actual_local_peer_negotiates_h264_and_opus():
         await asyncio.wait_for(ready.wait(), timeout=5)
         assert frames["audio"][0] == 48000  # Opus decoded RTP clock
         assert frames["video"][1:] == (320, 240)
+        session = rtc.OpenAIWebRTCSession(FakeSocket(), a, audio, video, sender, "live_test")
+        await session.stop_video()
+        img = io.BytesIO()
+        Image.new("RGB", (160, 120), "blue").save(img, "JPEG")
+        resumed = base64.b64encode(img.getvalue()).decode()
+
+        async def feed_resumed():
+            for _ in range(20):
+                await session.send_video(resumed)
+                await asyncio.sleep(0.25)
+
+        tasks.append(asyncio.create_task(feed_resumed()))
+        async with asyncio.timeout(5):
+            while True:
+                frame = await tracks["video"].recv()
+                if (frame.width, frame.height) == (160, 120):
+                    break
     finally:
         await a.close()
         await b.close()
@@ -193,14 +212,85 @@ async def test_actual_local_peer_negotiates_h264_and_opus():
         await asyncio.gather(*tasks, return_exceptions=True)
 
 
-async def test_invalid_jpeg_is_refused_before_sender_receives_frame():
-    from PIL import UnidentifiedImageError
-
+@pytest.mark.parametrize(("payload", "code"), [("!", "invalid_base64"), ("õ", "invalid_base64"),
+                                             ("", "jpeg_size"), ("bm90IGEgSlBFRw==", "invalid_jpeg")])
+async def test_invalid_jpeg_is_refused_and_decode_is_rate_limited(payload, code, monkeypatch):
+    monkeypatch.setattr(rtc, "time", SimpleNamespace(monotonic=lambda: 1.0))
     video = rtc.CallerVideoTrack()
-    with pytest.raises(UnidentifiedImageError):
-        video.feed(base64.b64encode(b"not a JPEG").decode())
+    with pytest.raises(rtc.CameraInputError, match=code):
+        video.feed(payload)
+    assert video.feed(payload) is False
     assert video.latest.empty()
     video.stop()
+
+
+async def test_jpeg_pixel_cap_is_checked_before_frame_is_queued():
+    video = rtc.CallerVideoTrack()
+    image = io.BytesIO()
+    Image.new("RGB", (1281, 720)).save(image, "JPEG")
+    with pytest.raises(rtc.CameraInputError, match="jpeg_dimensions"):
+        video.feed(base64.b64encode(image.getvalue()).decode())
+    assert video.latest.empty()
+
+
+async def test_relay_keeps_duplex_audio_after_camera_rejection_and_stop_timeout(monkeypatch):
+    from aibroker.services import live_service as svc
+    from tests.test_live import E, FakeCaller
+
+    clock = iter(range(1, 100))
+    monkeypatch.setattr(rtc, "time", SimpleNamespace(monotonic=lambda: next(clock)))
+    image = io.BytesIO()
+    Image.new("RGB", (321, 241)).save(image, "JPEG")
+    jpeg = {"type": "video_frame", "jpeg": base64.b64encode(image.getvalue()).decode()}
+    after_camera = asyncio.Event()
+
+    class Session(rtc.OpenAIWebRTCSession):
+        async def send_audio(self, pcm):
+            await super().send_audio(pcm)
+            if pcm == b"after!":
+                after_camera.set()
+
+        async def events(self):
+            await after_camera.wait()
+            yield E("audio", audio=b"reply!")
+            await asyncio.Event().wait()
+
+    audio, camera = rtc.CallerAudioTrack(), rtc.CallerVideoTrack()
+    camera.receiving = True  # A stuck sender never confirms old-track shutdown.
+    peer = SimpleNamespace(close=AsyncMock())
+    sender = SimpleNamespace(replaceTrack=Mock())
+    session = Session(FakeSocket([{"type": "session.closed", "usage": {"seconds": 1}}]),
+                      peer, audio, camera, sender, "live_test")
+    caller = FakeCaller([b"before", jpeg, {"type": "video_frame", "jpeg": "!"},
+                         {"type": "video_stop"}, jpeg, b"after!", {"type": "end"}], hang=True)
+    media = svc.LiveMedia()
+    _, reason = await svc.relay(session, caller, max_seconds=3, media=media)
+    assert reason == "caller_ended" and session.finalized
+    assert caller.audio == [b"reply!"] and audio.pending == b"beforeafter!"
+    assert media.summary(reason) == {
+        "end_reason": "caller_ended", "audio_bytes_in": 12, "audio_bytes_out": 6,
+        "video_frames_in": 2, "video_frames_rejected": 1,
+        "video_stop_timeouts": 1, "last_camera_issue": "video_stop_timeout",
+    }
+    assert sender.replaceTrack.call_args_list[0].args == (None,)
+    assert sender.replaceTrack.call_args_list[1].args == (session.video,)
+
+
+@pytest.mark.parametrize("command", ["audio", "video_frame", "video_stop"])
+async def test_unexpected_caller_failures_keep_fixed_failed_command(command):
+    from aibroker.services import live_service as svc
+    from tests.test_live import FakeCaller, FakeSession
+
+    session = FakeSession(hang=True)
+    error = AsyncMock(side_effect=RuntimeError("private detail"))
+    session.send_audio = session.send_video = session.stop_video = error
+    message = b"PCM!" if command == "audio" else {"type": command, "jpeg": "test"}
+    media = svc.LiveMedia()
+    _, reason = await svc.relay(session, FakeCaller([message]), max_seconds=1, media=media)
+    assert reason == "caller_error"
+    assert media.summary(reason) == {"end_reason": "caller_error", "audio_bytes_in": 0,
+                                     "audio_bytes_out": 0, "video_frames_in": 0,
+                                     "failed_command": command}
 
 
 async def test_fractional_usage_receipt_does_not_silently_fall_back():
@@ -408,6 +498,7 @@ async def test_live_video_entry_point_only_emits_ready_for_connected_peer(startu
     from tests.test_live import PROJECT, FakeCaller, _paid_key, _req, _wire
 
     startup.peer.connectionState = peer_state
+    monkeypatch.setattr(svc, "audit", AsyncMock())
     key = _paid_key()
     key.provider = "openai"
     calls = _wire(monkeypatch, picks=[key, _paid_key(2)], opener=AsyncMock())
@@ -427,3 +518,44 @@ async def test_live_video_entry_point_only_emits_ready_for_connected_peer(startu
     assert len(calls["pick"]) == 1
     startup.client.post.assert_awaited_once()
     startup.connect.assert_awaited_once()
+
+
+async def test_live_video_reports_media_cause_even_without_final_usage(monkeypatch):
+    from aibroker.services import live_service as svc
+    from tests.test_live import PROJECT, E, FakeCaller, FakeSession, _paid_key, _req, _wire
+
+    got_picture = asyncio.Event()
+
+    class Session(FakeSession):
+        finalized = False
+        model_served = "gpt-live-1.2"
+
+        async def events(self):
+            yield E("audio", audio=b"out!")
+            await got_picture.wait()
+            raise RuntimeError("private provider body")
+
+        async def send_video(self, encoded):
+            assert encoded == "synthetic_jpeg"
+            got_picture.set()
+
+        def billed_cost(self):
+            return 0.02
+
+    session = Session()
+    key = _paid_key()
+    key.provider = "openai"
+    _wire(monkeypatch, picks=[key], opener=AsyncMock())
+    monkeypatch.setattr(rtc, "connect_openai_webrtc", AsyncMock(return_value=session))
+    audit = AsyncMock()
+    monkeypatch.setattr(svc, "audit", audit)
+    caller = FakeCaller([b"pcm!", {"type": "video_frame", "jpeg": "synthetic_jpeg"}], hang=True)
+    outcome = await svc.run_live(project=PROJECT, req=_req(model=live.MODEL, voice="marin", video=True),
+                                 client=caller)
+    assert outcome and outcome.end_reason == "upstream_finalization_unconfirmed"
+    assert outcome.usage_finalized is False and outcome.cost_usd == pytest.approx(0.02)
+    assert caller.audio == [b"out!"] and session.audio == [b"pcm!"]
+    assert outcome.media == {"end_reason": "upstream_error", "audio_bytes_in": 4,
+                             "audio_bytes_out": 4, "video_frames_in": 1}
+    audit.assert_awaited_once_with(actor="project:sim", action="live_video_ended", target="usage:91",
+                                   metadata={**outcome.media, "usage_finalized": False})

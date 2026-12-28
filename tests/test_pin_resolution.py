@@ -30,8 +30,8 @@ _CHAT_CHAIN = ["cerebras", "groq", "gemini", "sambanova", "zai", "cloudflare"]
 
 def test_routing_id_resolves_to_its_own_provider():
     assert [(t.provider, t.model) for t in
-            resolve_pin("gemini/gemini-2.5-flash", "chat:fast", _CHAT_CHAIN)] == [
-        ("gemini", "gemini/gemini-2.5-flash")]
+            resolve_pin("gemini/gemini-3.5-flash-lite", "chat:fast", _CHAT_CHAIN)] == [
+        ("gemini", "gemini/gemini-3.5-flash-lite")]
 
 
 def test_bare_name_resolves_to_every_provider_serving_it_in_rank_order():
@@ -64,8 +64,8 @@ def test_model_whose_provider_is_outside_the_chain_is_refused():
 
 def test_unknown_model_carries_suggestions():
     with pytest.raises(UnknownModel) as e:
-        resolve_pin("gemini/gemini-2.5-flsh", "chat:fast", _CHAT_CHAIN)
-    assert "gemini/gemini-2.5-flash" in e.value.suggestions
+        resolve_pin("gemini/gemini-3.5-flash-lte", "chat:fast", _CHAT_CHAIN)
+    assert "gemini/gemini-3.5-flash-lite" in e.value.suggestions
     assert "GET /v1/models" in str(e.value)
 
 
@@ -128,7 +128,7 @@ async def test_pinned_walk_is_identical_on_every_call(monkeypatch):
 
 
 async def test_final_retry_pinned_walk_is_paid_only(monkeypatch):
-    picked = await _walk(monkeypatch, model="gemini/gemini-2.5-flash", paid_only=True)
+    picked = await _walk(monkeypatch, model="gemini/gemini-3.5-flash-lite", paid_only=True)
     assert picked == [("gemini", "paid")]
 
 
@@ -143,7 +143,7 @@ async def test_unknown_pin_raises_instead_of_walking(monkeypatch):
         await _walk(monkeypatch, model="not-a-model")
 
 
-@pytest.mark.parametrize("model", ["gemini/gemini-2.5-flash", None])
+@pytest.mark.parametrize("model", ["gemini/gemini-3.5-flash-lite", None])
 async def test_pin_and_the_tools_filter_compose(monkeypatch, model):
     """Both filters apply and neither resurrects what the other excluded: the
     tools filter narrows to TOOL_PROVIDERS, the pin to the owning provider."""
