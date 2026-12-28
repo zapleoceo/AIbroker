@@ -1423,6 +1423,47 @@ Obsolete `SIGNUP_*` variables (settings of the removed public registration) may 
 - `https://aib.zapleo.com/v1/health` — alive/cooldown/dead: one aggregate row for anonymous callers, per-provider rows with `X-Admin-Key` or the owner session
 - Logs: `docker compose logs -f api` on the server.
 
+### Linux CPU and memory baseline
+
+From a Linux checkout with Python 3.12+, sample an existing workload without starting
+services or jobs. Run in the same host and cgroup namespace each time. The optional
+`--group` path selects one existing cgroup v2 directory relative to `/sys/fs/cgroup`.
+Omitting it measures the visible mount root, which on a host can cover **all**
+workloads and in a container can cover just that container. Use the same worker
+scope across windows and recheck the path after restarts. Do not add a group's
+usage to host totals or sum overlapping groups.
+
+```sh
+PYTHONPATH=src python3 -B -S -m aibroker.scripts.resource_baseline \
+  --group "$GROUP_PATH" --interval 5 --samples 120 > before-idle.jsonl
+tail -n 1 before-idle.jsonl
+```
+
+1. Set `GROUP_PATH` to the existing relative directory (or `.` for the mount root).
+   Capture ten minutes during a known idle period and repeat as `before-busy.jsonl`
+   during representative traffic. Note the workload mix and concurrency separately.
+2. After the change repeat both windows as `after-idle.jsonl` and `after-busy.jsonl`
+   with the same interval, sample count, hardware, CPU/memory limits and similar
+   traffic. Compare idle to idle and busy to busy. Discard interrupted windows,
+   windows spanning restarts and those without a final summary. Check that each
+   metric's `valid` matches `samples` before comparing.
+3. For each metric compare the idle mean and the busy p95 and max. Report
+   after minus before in the original units. Compare the UTC samples around
+   spikes. A busy window can include unrelated host activity.
+
+Only aggregate counters are read from `/proc/stat`, `/proc/meminfo`,
+`cpu.stat` and `memory.current`. JSON lines contain UTC sample times, elapsed
+seconds and measurements, without host, process, account or group identifiers.
+`host_busy_pct` is a percentage across all CPUs excluding idle and iowait.
+`group_cpu_cores` is the change in usage_usec divided by elapsed microseconds
+(1.5 means one and a half cores). Both are interval averages.
+`host_used_bytes` is MemTotal minus MemAvailable and `group_memory_bytes`
+is memory.current including charged cache, both at the end of each interval.
+Missing cgroup counters and invalid deltas give null and are excluded from
+summaries. A missing host reading ends collection. The summary gives the
+sample mean, nearest-rank p95, minimum and maximum. These observed peaks can
+miss short bursts. They do not measure configured limits or safe concurrency.
+
 ## Disaster recovery
 
 The Postgres volume (`aibroker_pgdata`) is the only persistent state. Backups
