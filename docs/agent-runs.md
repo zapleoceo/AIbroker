@@ -1517,38 +1517,35 @@ change file contents while they are read, so the commit may mix two moments. It 
 worker's git, reach the key, or change the next run's files.
 - Left out of the commit: `.agent-home/` always; `out/` and `inputs/` unless the project itself has a
   directory of that name at `base_sha`. If it has, files the broker put there are published too.
-- Refused, nothing is pushed, `error_class` `workspace_path_refused` (`ExecutorPathRefused`): a git
-  repository nested below the top of the workspace, a directory the worker cannot list, more than 100
-  directories inside each other, a short name (below) or a link that leaves the project (below). The other edits of
-  that run are not published either, and the next run of the project discards them (Codex) or sets them aside
-  (Claude): see "Edits of a run that was not published" below.
-- **Held back as a proposal** (`held_change`): the run may change these files, but the branch keeps the base version
-  of each, and the same commit carries the changes as one git patch `office-proposed/run-<run_id>.patch`
-  (additions, edits and deletions; `git diff --binary --full-index`). Nothing in the patch runs or is read as
-  instructions. The reviewer reads it and, before the merge, runs
+- Refused, nothing is pushed, `error_class` `workspace_path_refused` (`ExecutorPathRefused`): any
+  change under `office-proposed/` (only the broker writes there), a git
+  repository nested below the top of the workspace, a directory the worker cannot list, or more than 100
+  directories inside each other. The other edits of that run are not published
+  either, and the next run of the project discards them (Codex) or sets them aside (Claude): see "Edits of a run that was not
+  published" below.
+- **Proposed as a patch** (`held_change`): `.github/workflows/`, `.github/actions/`, `.github/scripts/` (and `.github`
+  itself as a file or link). A workflow of a pushed branch runs with the repository's secrets, deploy keys included,
+  before any review, and these are what it executes. The branch keeps the base version, and the same commit carries the
+  changes (additions, edits, deletions) as one text patch `office-proposed/run-<run_id>.patch`. The rest of `.github/`
+  is published as usual. The reviewer reads the patch and, before the merge, runs
   `git apply --index office-proposed/run-<run_id>.patch`, `git rm -f office-proposed/run-<run_id>.patch`, commits and
-  pushes; CI of the changed workflow then runs on a commit a reviewer has read. Until then CI judges the branch with
-  the base files. Held:
-  - `.github/workflows/` (also `.github` itself as a file or link). A workflow of a pushed branch runs with the
-    repository's secrets, deploy keys included, before any review. The rest of `.github/` is published as usual.
-  - in every directory, files that run or configure programs on the machine of whoever checks the branch out:
-    anything in `.claude/`, `.codex/`, `.cursor/`, `.devcontainer/`, `.gemini/`, `.githooks/`, `.husky/`, `.idea/`,
-    `.mise/`, `.config/mise/`, `.vscode/`, `.windsurf/`, `.yarn/`, `.zed/`, `.agents/`, `.clinerules` (file or
-    directory), `.continue/`, `.kiro/`, `.opencode/`, `.roo/`, and the files `.devcontainer.json`, `.envrc`,
-    `.mcp.json`, `.npmrc`, `.yarnrc`, `.yarnrc.yml`, `.tool-versions`, `.pre-commit-config.yaml` and `.yml`,
-    `lefthook` and `lefthook-local` in every format (also with a leading dot), `mise.toml` and its variants,
-    `*.code-workspace`, `.cursorrules`, `.windsurfrules`, `.exrc`, `.vimrc`, `.nvimrc`, `.nvim.lua`,
-    `opencode.json` and `.jsonc`, `.aider.conf.yml` and `.yaml`, `.pnpmfile.cjs`, `.mjs` and `.js`, `bunfig.toml`. It
-    is not a complete list: `package.json` scripts, a `Makefile` or a test can run code too, so read the pull request
-    before running the branch.
-  - the instructions of coding agents at any level (`REFUSED_AGENT_NOTES`: `CLAUDE.md`, `CLAUDE.local.md`,
-    `AGENTS.md`, `AGENTS.override.md`, `GEMINI.md`), because the next agent in the checkout follows them.
-  - The patch never replaces a file of the project: a run is refused when `office-proposed` is a file, or
-    `office-proposed/run-<run_id>.patch` is already a file or a directory, in the base or in the run's edits.
-  - A run that changes more than 200 such files, or turns a held file into an ordinary directory (or back), is
-    refused: one patch cannot hold it.
-  - This holds back only the broker's path: the deploy key itself can still push such a change, so the GitHub
-    ruleset stays an owner step.
+  pushes: that is a new SHA, which needs its own CI and review. A publish is refused when such a change is a binary
+  file or a symbolic link, the patch is over 200 000 bytes or over 50 files, an added line looks like a secret, or
+  the path of the patch is already taken in the base. This holds back only the broker's path: the deploy key itself can
+  still push such a change, so the GitHub ruleset stays an owner step.
+- Refused the same way (`refused_change`), in every directory, because these files run or
+  configure programs on the machine of whoever checks the branch out: anything in `.claude/`, `.codex/`, `.cursor/`,
+  `.devcontainer/`, `.gemini/`, `.githooks/`, `.husky/`, `.idea/`, `.mise/`, `.config/mise/`, `.vscode/`, `.windsurf/`,
+  `.yarn/`, `.zed/`, `.agents/`, `.clinerules` (file or directory), `.continue/`, `.kiro/`, `.opencode/`, `.roo/`, and the files `.devcontainer.json`, `.envrc`, `.mcp.json`, `.npmrc`, `.yarnrc`, `.yarnrc.yml`,
+  `.tool-versions`, `.pre-commit-config.yaml` and `.yml`, `lefthook` and `lefthook-local` in every format (also with a leading dot),
+  `mise.toml` and its variants, `*.code-workspace`, `.cursorrules`, `.windsurfrules`, `.exrc`, `.vimrc`, `.nvimrc`,
+  `.nvim.lua`, `opencode.json` and `.jsonc`, `.aider.conf.yml` and `.yaml`, `.pnpmfile.cjs`, `.mjs` and `.js`, `bunfig.toml`. A person makes such a change. It is not a complete
+  list: `package.json` scripts, a `Makefile` or a test can run code too, so read the pull request before
+  running the branch.
+- Refused too: the instructions of coding agents at any level (`REFUSED_AGENT_NOTES`: `CLAUDE.md`, `CLAUDE.local.md`,
+  `AGENTS.md`, `AGENTS.override.md`, `GEMINI.md`), because the next agent in the checkout follows them. This is the safe default.
+  The owner may relax it: a reviewed change takes the name out of `REFUSED_AGENT_NOTES`. One such file stops the whole
+  publish, so the caller's prompt should tell the agent to leave these files alone.
 - Names are compared as Windows and macOS open them: any letter case, without invisible characters, trailing dots or
   spaces, and an NTFS stream name. Any changed path with `~` and a digit in it (`CLAUDE~1`) is refused, because
   Windows can take it for the short name of another file. That also stops a harmless name such as `notes~1.txt`.
