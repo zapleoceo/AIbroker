@@ -1259,7 +1259,7 @@ and the chat:fast proofreading pass that only served it. After a 15-clip
 bake-off on real voice notes it was the slowest (16-84 s, one 180 s timeout)
 and the worst in quality, while `gemini-3.5-transcribe` (1-3.4 s, most
 faithful) now leads the transcription chain with groq as the fallback — see
-`docs/routing.md`. Nothing is self-hosted now: `vision-local` was removed on 2026-12-23 (see above).
+`docs/routing.md`. No local provider is in the production chain: `vision-local` was removed on 2026-12-23 (see above).
 
 **One-time server cleanup after the deploy** (compose does not remove the
 orphan container or image by itself):
@@ -1520,3 +1520,45 @@ This code deployment does not provision credentials, register an upstream or ena
 The raw value is stored only encrypted, as the secret of the hub upstream `aib/broker`, never in a
 file or a message. The commands to issue it are in Vera's `docs/mcp-hub.md`.
 To disable the hub, unset both variables and recreate the API container. The console key stays active.
+
+
+## TinyASR short-voice CPU pilot (2026-12-28)
+
+Separate GPL-3.0-or-later process/container, not a Broker provider and not in the transcription chain.
+Normal Compose deploy creates and health-checks it. No public or Compose-network port, no credentials,
+no data volume, one CPU, 384 MiB cap, non-root and read-only filesystem; only loopback inside the
+container. Source: https://github.com/dkaraush/tinyasr/tree/39021c5372df3d311c9968583c60331e03ab097b,
+model repository https://huggingface.co/TelegramMessenger/TinyASR/tree/7a22af6ecb5b28aab96afb92be6b528b079a4d7d.
+All three runtime packs are pinned and SHA256-verified before decompression; source/license are in
+the image, separated from AIbroker. A tiny local HTTP service recognizes one language per recording;
+TinyLID picks one of en, ru, uk when language is auto. Mixed-language switching and long/streaming
+Listener audio are **not** supported. It accepts complete audio up to 2 MiB / 30 seconds, converts
+in memory to mono 16 kHz float, and rejects invalid/oversize input; no audio or transcript logs.
+
+Operator health check (no secrets):
+```sh
+docker compose ps tinyasr
+docker exec aibroker-tinyasr python -c "import urllib.request; print(urllib.request.urlopen('http://127.0.0.1:8080/health').read().decode())"
+python3 infra/tinyasr/benchmark.py --local-only
+```
+
+The image contains six *natural* Google FLEURS test clips (two en, ru, uk), exact references, source
+revision, original and converted checksums in fixtures/samples.json. The original dataset is CC BY 4.0
+(https://huggingface.co/datasets/google/fleurs); clips are downmixed/resampled and encoded as Opus.
+This small public read-speech set is not a representative full accuracy benchmark. The operator
+can compare the six identical bytes against the existing production route, once per sample, only
+using an already-authorized project key (scope llm:audio) supplied securely in
+`AIBROKER_BENCHMARK_PROJECT_KEY`; never put it on the command line, in logs or in Git:
+```sh
+python3 infra/tinyasr/benchmark.py
+```
+The script uses the actual standard `/v1/transcribe` endpoint and its existing budget/chain,
+stops on failure, does not retry unknown results, reports both transcripts, normalized WER, wall
+time, RTF, provider/model and actual reported API cost. It includes request_id for authorized
+management usage lookup; absent input/output/audio token counters are null (N/A), not invented.
+TinyASR API tokens and marginal external API cost are zero, but measured process CPU, peak RAM and
+container memory are separate measures; existing hosting is not free compute. Compare the actual
+production provider cost/latency by request_id if not included in the response.
+Temporary stop: `docker compose stop tinyasr`; subsequent normal deploy starts it again. Durable
+rollback removes this one Compose service in a normal reviewed deploy (orphan removal); no chain,
+storage or credentials to undo.
