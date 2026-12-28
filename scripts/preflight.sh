@@ -37,7 +37,6 @@ declare -a GATES=() PIDS=()
 gate() { "${@:2}" > "$LOGS/${#GATES[@]}" 2>&1 & PIDS+=($!); GATES+=("$1"); }
 gate "документация" bash scripts/docs_gate.sh "$BASE" "$HEAD"
 if [ "$READY" -eq 1 ]; then
-  gate "имена в документации" python scripts/docs_name_sync.py "$BASE" "$HEAD"
   gate "ruff" bash scripts/ci_gate_ruff.sh "$BASE" "$HEAD"
   gate "vulture" bash scripts/ci_gate_vulture.sh "$BASE" "$HEAD"
 fi

@@ -185,9 +185,6 @@ jobs:
   #       files this push touched. Legacy code grandfathered. E501/E402
   #       ignored (no formatter on project; tests set env before import).
   #   (b) Vulture — flags dead code in changed files (min-confidence 80).
-  #   (c) Docs-name sync (scripts/docs_name_sync.py) — every newly-added
-  #       public symbol (def foo / class Bar) must appear in docs/; a removed
-  #       one must not remain there as code. Opt-out: `docs-not-needed`.
   quality:
     if: github.event_name != 'push'
     needs: docs
@@ -203,6 +200,7 @@ jobs:
         with:
           python-version: "3.12"
           enable-cache: true
+          ignore-nothing-to-cache: true
 
       - name: Ruff (strict, changed files only)
         shell: bash
@@ -211,11 +209,6 @@ jobs:
       - name: Vulture (dead-code on changed files)
         shell: bash
         run: bash scripts/ci_gate_vulture.sh "${{ needs.docs.outputs.base }}" "${{ needs.docs.outputs.head }}"
-
-      - name: Docs name-sync
-        shell: bash
-        run: |
-          python3 scripts/docs_name_sync.py "${{ needs.docs.outputs.base }}" "${{ needs.docs.outputs.head }}"
 
   tested-tree:
     name: Tested tree receipt

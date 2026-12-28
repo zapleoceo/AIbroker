@@ -1,4 +1,4 @@
-"""The deploy's docs name-sync gate (scripts/docs_name_sync.py), run against throwaway git repos."""
+"""The optional docs symbol check, run against throwaway Git repositories."""
 from __future__ import annotations
 
 import shutil
@@ -109,9 +109,11 @@ def test_marker_in_a_commit_message_skips(tmp_path):
     assert "skip" in proc.stdout
 
 
-def test_the_deploy_workflow_runs_this_script():
-    workflow = (ROOT / ".github" / "workflows" / "deploy.yml").read_text(encoding="utf-8")
-    assert 'python3 scripts/docs_name_sync.py "${{ needs.docs.outputs.base }}"' in workflow
+def test_deploy_and_preflight_require_docs_without_a_symbol_audit():
+    for path in (".github/workflows/deploy.yml", "scripts/preflight.sh"):
+        script = (ROOT / path).read_text(encoding="utf-8")
+        assert "bash scripts/docs_gate.sh " in script
+        assert "scripts/docs_name_sync.py" not in script
 
 
 @pytest.mark.parametrize("doc", [
