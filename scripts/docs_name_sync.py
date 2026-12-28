@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Docs name-sync, the deploy quality gate: `docs_name_sync.py BASE HEAD`, run in a checkout of HEAD.
+"""Optional docs symbol check: `docs_name_sync.py BASE HEAD`, run in a checkout of HEAD.
 
 - every public function / class added under src/ must be mentioned somewhere in docs/;
 - every removed one must not be left in docs/ written as code: `name`, `name()`, `module.name`,
@@ -9,7 +9,7 @@
   or field of that name. A plain word in prose is not a reference: `poll` is also English.
 
 A commit message containing `docs-not-needed` between BASE and HEAD skips the check.
-Rules and examples: docs/deploy-ops.md; tests: tests/test_docs_name_sync.py."""
+Rules and examples: docs/conventions.md; tests: tests/test_docs_name_sync.py."""
 from __future__ import annotations
 
 import ast

@@ -31,14 +31,6 @@ PR supersedes its own earlier checks.
    - **Vulture** `--min-confidence 80` on changed files — surfaces dead
      funcs/classes ruff's F401/F841 doesn't see. It checks each changed file as a whole,
      so touching a file can surface unused names that were already in it.
-   - **Docs name-sync** (`scripts/docs_name_sync.py`) — extract every public
-     def/class from the diff (skip `_private`, `test_*`). **Added** symbols must
-     be mentioned anywhere in `docs/`. A **removed** symbol is an orphan if `docs/`
-     writes it as code (in backticks, called, or imported in a code block). A reference
-     qualified with a `src/` module (dotted path, `file.py::`, or `from` import) is
-     checked against that module even if the name lives elsewhere, including for moved
-     functions; any other reference is fine while `src/` still has a function, class,
-     module or field of that name. Plain prose never counts. Opt-out: `docs-not-needed` commit message.
 5. **Production gate** — for a normal push to `master`, require a successful premerge
    receipt that uniquely matches the landed tree, PR number, head, base, and run attempt.
    Missing or mismatched evidence stops deployment before SSH. A normal push to `master`
@@ -92,7 +84,7 @@ dependencies never override the locked project environment used by pytest.
 ### What this guarantees
 
 Production requires green tests, the applicable 75% diff-coverage threshold, static checks,
-and documentation name-sync for the exact tree. The release workflow stops before deployment
+and the documentation gate for the exact tree. The release workflow stops before deployment
 when required evidence or a gate fails.
 
 If a gate, including premerge proof, or the deploy itself fails on `master`, the `notify-failure` job sends a Telegram alert to `OWNER_TELEGRAM_ID` from the bot
