@@ -161,6 +161,29 @@ async def test_other_project_cannot_see_run():
     assert (await _get(k2, f"/{run_id}/events")).status_code == 404
 
 
+@pytest.mark.parametrize(("responses", "expected"), [
+    ((), None), (("answered",), "answered"), (("a", "b"), None),
+])
+@pytest.mark.parametrize("terminal", [ev.RunCompleted(final_text="ok"), ev.RunFailed(error_class="x", message="m")])
+async def test_direct_run_served_model_needs_unambiguous_response(responses, expected, terminal):
+    key, _ = await _project([AGENT_SCOPE])
+    other, _ = await _project([AGENT_SCOPE])
+    rid = (await _submit(key, model="requested")).json()["run_id"]
+    for kind in ("session_init", "thread_config"):
+        await append_event(rid, ev.ModelObserved(model="configured", kind=kind, source="test"))
+    for model in responses:
+        await append_event(rid, ev.ModelObserved(model=model, kind="response", source="test"))
+    assert (await _get(key, f"/{rid}")).json()["model_served"] is None
+    await append_event(rid, terminal)
+    result = (await _get(key, f"/{rid}")).json()
+    assert result["requested_model"] == "requested"
+    assert result["model_served"] == expected
+    assert (await _get(other, f"/{rid}")).status_code == 404
+    async with get_session() as s:
+        job = await s.get(DeepJobRow, rid)
+        assert job.result_meta.get("model_served") == expected
+
+
 # --- dedupe ------------------------------------------------------------------
 
 

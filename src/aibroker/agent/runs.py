@@ -430,10 +430,8 @@ async def append_event(run_id: int, event: AnyEvent, lease: Lease | None = None,
                 meta["cache_observed"] = _fold_cache(meta.get("cache_observed"), event)
             if meta:
                 job.result_meta = meta
-        if event.type == "model.observed" and job is not None and client_job:
-            # The job row is read without a row lock here: the app-server ModelObserved arrives at
-            # thread/start, before any tool call, so this unlocked read-modify-write cannot race
-            # the client_tools FOR UPDATE path today.
+        if event.type == "model.observed" and job is not None and (client_job or event.kind == "response"):
+            # Direct runs only need response evidence. Client jobs also expose weaker observations.
             meta = dict(job.result_meta or {})
             meta["model_observations"], cut = _fold_observation(
                 meta.get("model_observations"), event.model, event.kind, event.source)
@@ -519,6 +517,11 @@ async def append_event(run_id: int, event: AnyEvent, lease: Lease | None = None,
                                        "usage_observed": usage_observed}
                     job.result_meta.update(evidence_meta)
                     job.error_message = event.type
+                if not client_job and observations and not truncated:
+                    # A direct run has a single served-model field, never choose among mixed answers.
+                    responses = {o["model"] for o in observations if o["kind"] == "response"}
+                    if len(responses) == 1:
+                        job.result_meta.update(model_served=responses.pop(), model_served_kind="response")
                 if first_started_at:
                     job.result_meta["first_started_at"] = first_started_at
             if job is not None and client_job and client_job.get("fallback_request"):

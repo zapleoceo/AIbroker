@@ -32,7 +32,10 @@ models `ModelObservation` and `JobEvidence` (`routes/proxy.py`).
 
 `GET /v1/agent/runs/{id}` reports `model` and `requested_model` as the exact
 requested CLI pin and `model_served: null` when the actual served model is not
-independently attested.
+independently attested. For direct agent runs the Broker sets `model_served` at completion
+only when all observed response models agree and the observation list is complete. This
+also applies to failed and cancelled runs with earlier responses. The dashboard reads
+the same value. Configuration alone and a missing reroute event leave it unknown.
 The same distinction applies to subscription results from `GET /v1/jobs/{id}`: its top-level
 `model_served` is filled only by `response`-level evidence; `thread_config`, `session_init`
 and unknown leave it `null`, with the weaker evidence visible only inside `evidence`.
