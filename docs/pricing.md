@@ -48,7 +48,12 @@ pinned to them are refused:
 * anthropic/claude-fable-5-2, anthropic/claude-haiku-5-5, anthropic/claude-opus-5-5,
   anthropic/claude-sonnet-5-5
 * openai/gpt-6-luna, openai/gpt-6.1-terra, openai/gpt-6.2-astra, openai/gpt-6.2-sol
-* cloudflare/@cf/thinkingmachines/inkling-2-small
+
+As of the 2026-12-28 catalog correction, `cloudflare/@cf/thinkingmachines/inkling-2-small`
+uses an explicit registry price ($0.30 input, $1.00 output, $0.10 cached input per
+million tokens), matching the [official model page](https://developers.cloudflare.com/workers-ai/models/inkling-2-small/).
+Its price no longer depends on a successful remote LiteLLM map fetch. It remains
+a paid-plan pin; no default route or account is changed.
 
 ## Cached tokens
 
@@ -68,7 +73,7 @@ pinned to them are refused:
 * `gemini/gemini-3.5-transcribe` (raw `generateContent`, per minute): $0.003/min audio
   in + $0.002/min text out = $0.005/min (https://ai.google.dev/gemini-api/docs/pricing,
   checked 2026-10-03; LiteLLM's token view is $2/M in, $12/M out).
-* Chat transcription (`_transcribe_via_chat`, e.g. the gemini-2.5-flash fallback):
+* Chat transcription (including the `gemini-3.5-flash-lite` ASR fallback):
   `prompt_tokens_details.audio_tokens` (all prompt tokens if absent) are billed at
   `input_cost_per_audio_token` from LiteLLM's map, else `AUDIO_INPUT_USD_PER_M`:
   2.5-flash $1.00/M, 2.5-flash-lite $0.30/M, 3.1-flash-lite $0.50/M. The pre-call
@@ -96,7 +101,7 @@ Standard-tier list prices, Google pricing page 2026-11. Reference images are inp
 * `gemini/gemini-4-neon`: $3.00/M in, $15.00/M out, $0.15/M cache read. Paid keys only.
 * `gemini/gemini-4-carbon`: $2.00/M in, $10.00/M out, $0.10/M cache read through 2026-11-30; $4.00 / $20.00 / $0.20 from 2026-12-01. Paid keys only.
 * `gemini/gemini-4-hydrogen`: $1.50/M in, $7.50/M out, $0.075/M cache read. GA, free tier exists.
-* `gemini/gemini-4-argon`: $2.00/M in, $10.00/M out, $0.10/M cache read through 2026-11-30; $4.00 / $20.00 / $0.20 from 2026-12-01. Paid keys only.
+* `gemini/gemini-4-argon`: retired redirect to Carbon since 2026-12-15; removed from the code catalog on 2026-12-28. Historical rows and prices are not rewritten.
 * `gemini/gemini-3.8-flash`: $0.75/M in, $3.75/M out, $0.075/M cache read through 2026-12-31; $1.50 / $7.50 / $0.15 from 2027-01-01. Free tier exists.
 
 Standard-tier list prices, Google pricing page 2026-11-21, up to 200k context. Registered as override prices (`_PINNED_TEXT_MODELS` in `providers/provider_specs/gemini.py`), not from LiteLLM's map.

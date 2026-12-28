@@ -76,7 +76,7 @@ async def test_free_drops_the_paid_pass_of_a_pinned_walk(monkeypatch):
     svc, picks = _walk_env(monkeypatch, ["gemini"])
     await svc.run_chat(
         project=SimpleNamespace(id=7, name="p"), capability="chat:smart",
-        messages=_MSGS, model="gemini/gemini-2.5-flash", max_tokens=64, temperature=0.7,
+        messages=_MSGS, model="gemini/gemini-3.5-flash-lite", max_tokens=64, temperature=0.7,
         response_format=None, workflow="w", key_tier="free")
     assert picks and {tier for _, tier in picks} == {"free"}
 

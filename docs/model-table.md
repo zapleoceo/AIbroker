@@ -1,5 +1,28 @@
 # Model table (migration 042)
 
+## Gemini routing audit, 2026-12-28
+
+The code defaults for text and vision now request `gemini-3.5-flash-lite` explicitly.
+Google has redirected `gemini-2.5-flash` to that model since December 1, 2026; keeping
+the old id made the chosen model differ from execution. The ASR transport's chat
+fallback uses the same explicit replacement. Remaining rotation models keep their
+relative order, and the primary is not retried as a rotation sibling.
+`gemini-2.5-flash` is no longer seeded or offered by the code catalog. Historical
+usage is unchanged. Existing owner-managed model rows still require operator review
+and explicit disabling; a release never overwrites the owner's model edits.
+The retired `gemini-4-argon` redirect is also removed from the code catalog;
+existing Carbon pins use the current Standard prices ($4 input, $20 output,
+$0.20 cache read per million tokens). No automatic Argon-to-Carbon pin is added.
+
+`gemini-2.5-flash-lite` remains the utility default and billing probe: Google still
+supports it for eligible existing accounts. Speech, live, image, embedding and
+subscription routes are unchanged. This is a targeted correction, not completion
+of a full provider catalog review. See the [provider defaults](providers.md) and
+[Gemini model specs](../src/aibroker/providers/provider_specs/gemini.py).
+
+Official sources: [deprecations](https://aistudio.google.com/docs/deprecations),
+[replacement capabilities and pricing](https://aistudio.google.com/docs/models/gemini-3.5-flash-lite).
+
 The list of models and of OpenAI-compatible providers the broker serves is kept in the database:
 `broker_models` (one row per routing id) and `broker_providers` (one row per added provider
 address). The owner changes it in the console (`/management/models`, see below). A change needs no
