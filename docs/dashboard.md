@@ -174,6 +174,12 @@ An agent row whose run was moved by [quota failover](agent-runs.md#quota-failove
 
 ### One row per client request
 
+In the list, drawer, CSV and management API, `wait_ms` measures time from creation
+to start, or to completion if a job ended before starting. Only pending jobs without
+either timestamp use the current time. Their live wait also appears as `queue_age_ms`,
+which is null for all other requests. Missing wait history yields null (— in the UI).
+After a requeue, the age still runs from original job creation and includes prior attempts.
+
 `routes/dashboard_requests.py` builds the Requests list (`query_requests`, `RequestFilter`,
 `search_target`, `request_detail`). `usage_log` has one row per provider **attempt**; the
 attempts of one request share `request_id` (a uuid for direct calls, `job-<id>` for queued

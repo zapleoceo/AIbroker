@@ -21,7 +21,7 @@
     <h3 id="job-h">{{ t("Queued job", "Задача из очереди") }}</h3>
     <dl class="kv">
       <dt>{{ t("Queued at", "Поставлена") }}</dt><dd>{{ job.created_at|time_tag("full") }}</dd>
-      <dt>{{ t("Waited", "Ждала в очереди") }}</dt><dd>{{ r.wait_ms|ms_t }}</dd>
+      <dt>{{ t("In queue", "В очереди") if r.queue_age_ms is not none else t("Waited", "Ждала в очереди") }}</dt><dd>{{ r.wait_ms|ms_t }}</dd>
       <dt>{{ t("Retries", "Повторы") }}</dt><dd>{{ job.retry_count }}</dd>
       {% if job.completed_at %}<dt>{{ t("Finished", "Завершена") }}</dt><dd>{{ job.completed_at|time_tag("full") }}</dd>{% endif %}
       {% if job.error_message %}<dt>{{ t("Final error", "Итоговая ошибка") }}</dt><dd class="bad wrap-any">{{ job.error_message }}</dd>{% endif %}
