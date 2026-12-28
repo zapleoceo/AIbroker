@@ -120,8 +120,9 @@ async def test_requests_detail_csv_and_queue_share_live_db_values(observation):
 
 
 async def test_live_video_detail_returns_only_safe_completion_fields(observation):
-    media = {"end_reason": "upstream_error", "audio_bytes_in": 80, "audio_bytes_out": 0,
-             "video_frames_in": 1, "usage_finalized": False}
+    media = {"end_reason": "caller_error", "audio_bytes_in": 80, "audio_bytes_out": 0,
+             "video_frames_in": 1, "usage_finalized": False, "failed_command": "audio",
+             "video_frames_rejected": 1, "video_stop_timeouts": 1, "last_camera_issue": "video_stop_timeout"}
     async with get_session() as db:
         db.add(ds.project(1))
         await db.flush()

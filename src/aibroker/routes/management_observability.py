@@ -15,6 +15,7 @@ from pydantic import AfterValidator, BaseModel, Field, ValidationError
 from aibroker import __version__
 from aibroker.agent.redact import redact
 from aibroker.config import get_settings
+from aibroker.providers.live_camera import CameraIssue
 from aibroker.providers.openai_live import MODEL as OPENAI_LIVE_MODEL
 from aibroker.providers.public_errors import scrub_secrets
 from aibroker.routes import dashboard_queries, dashboard_requests
@@ -25,6 +26,7 @@ from aibroker.routes.dashboard_time import client_tz
 from aibroker.routes.management import _require
 from aibroker.routes.management_overview import _overview_data
 from aibroker.services.job_queue import _USAGE_RETENTION_DAYS
+from aibroker.services.live_service import CallerCommand
 from aibroker.services.unknown_holds import AGE_AFTER, list_holds
 from aibroker.telemetry.audit import live_video_completion
 
@@ -156,6 +158,10 @@ class _LiveMedia(BaseModel):
     audio_bytes_out: int
     video_frames_in: int
     usage_finalized: bool
+    video_frames_rejected: int | None = Field(default=None, exclude_if=lambda value: value is None)
+    video_stop_timeouts: int | None = Field(default=None, exclude_if=lambda value: value is None)
+    last_camera_issue: CameraIssue | None = Field(default=None, exclude_if=lambda value: value is None)
+    failed_command: CallerCommand | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
 class _RequestDetail(BaseModel):
