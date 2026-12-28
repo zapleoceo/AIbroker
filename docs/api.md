@@ -1384,8 +1384,10 @@ verification is pending. Source: `providers/openai_live.py`, `providers/openai_l
   after both the served model and WebRTC peer connection are confirmed within the startup deadline. Caller messages:
   `{"type": "video_frame", "jpeg": "<base64 JPEG>"}` and `{"type": "video_stop"}`. `ready` then carries
   `"video_input": "jpeg"`. Caps: a decoded JPEG of at most 256 KiB, at most 1280x720 pixels, at most one
-  frame per 0.2 s, and only the newest frame is kept. On this path a caller audio message longer than 2 s ends the call
-  with `caller_error`, and the audio buffer keeps only the newest one second.
+  frame decoded per 0.2 s, and only the newest frame is kept. The broker trims one edge pixel from
+  odd dimensions for the H.264 encoder. Invalid JPEG input and a camera stop timeout leave the voice
+  stream running. On this path a caller audio message longer than 2 s ends the call with `caller_error`,
+  and the audio buffer keeps only the newest one second.
 - **Finish.** On hang-up, `end`, or the session ceiling (`max_seconds`, capped by `LIVE_MAX_SESSION_S`), the
   broker sends `session.close` and waits up to 15 s for the final usage (`session.closed`), then closes the
   socket. If the final usage is not confirmed, `done` has `usage_finalized: false`, `end_reason`
@@ -1402,6 +1404,10 @@ verification is pending. Source: `providers/openai_live.py`, `providers/openai_l
   `video_frames_in`. These counts are at the Broker boundary: audio accepted by the upstream
   adapter or sent to the client, and JPEG messages handled by the adapter, including
   rate-limited frames. RTP delivery and Telegram playback require separate verification.
+  When applicable, `media` includes `video_frames_rejected`, `video_stop_timeouts`, and
+  `last_camera_issue` (`invalid_base64`, `jpeg_size`, `jpeg_dimensions`, `invalid_jpeg`,
+  `camera_track_stopped`, or `video_stop_timeout`). Caller errors include `failed_command`
+  (`receive`, `audio`, `text`, `tool_result`, `video_frame`, or `video_stop`).
   A best-effort `live_video_ended` audit entry retains these fields and `usage_finalized`
   against the usage ID. The matching management request detail exposes them as `live_media`.
   Media bytes, transcripts and provider error text stay out of this audit entry.

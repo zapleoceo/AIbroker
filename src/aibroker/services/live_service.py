@@ -19,7 +19,7 @@ import logging
 import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
-from typing import Any, Protocol
+from typing import Any, Literal, Protocol
 
 from aibroker.config import get_settings
 from aibroker.db.models import ProjectRow
@@ -31,6 +31,7 @@ from aibroker.providers.gemini_live import (
     estimate_live_cost,
     live_cost,
 )
+from aibroker.providers.live_camera import CameraInputError, CameraIssue
 from aibroker.providers.openai_live import MODEL as OPENAI_LIVE_MODEL
 from aibroker.providers.openai_live import RATE_HZ as OPENAI_LIVE_RATE
 from aibroker.providers.openai_live import reserve_cost as reserve_openai_live_cost
@@ -47,6 +48,7 @@ from aibroker.telemetry.audit import LIVE_VIDEO_ENDED
 log = logging.getLogger(__name__)
 
 CAPABILITY = "live"
+CallerCommand = Literal["receive", "audio", "text", "tool_result", "video_frame", "video_stop"]
 
 
 class LiveFailed(Exception):
@@ -117,14 +119,27 @@ class LiveMedia:
     audio_bytes_in: int = 0
     audio_bytes_out: int = 0
     video_frames_in: int = 0
+    video_frames_rejected: int = 0
+    video_stop_timeouts: int = 0
+    last_camera_issue: CameraIssue | None = None
+    caller_command: CallerCommand = "receive"
 
     def summary(self, end_reason: str) -> dict[str, str | int]:
-        return {
+        result: dict[str, str | int] = {
             "end_reason": end_reason,
             "audio_bytes_in": self.audio_bytes_in,
             "audio_bytes_out": self.audio_bytes_out,
             "video_frames_in": self.video_frames_in,
         }
+        if self.video_frames_rejected:
+            result["video_frames_rejected"] = self.video_frames_rejected
+        if self.video_stop_timeouts:
+            result["video_stop_timeouts"] = self.video_stop_timeouts
+        if self.last_camera_issue is not None:
+            result["last_camera_issue"] = self.last_camera_issue
+        if end_reason == "caller_error":
+            result["failed_command"] = self.caller_command
+        return result
 
 
 _ROLE_OF = {"input_text": "user", "output_text": "assistant"}
@@ -161,30 +176,52 @@ async def _forward(event: LiveEvent, client: LiveClient, transcript: Transcript)
 
 async def _pump_client(session: Any, client: LiveClient, media: LiveMedia | None) -> str:
     while True:
+        if media is not None:
+            media.caller_command = "receive"
         message = await client.receive()
         if message is None:
             return "caller_hung_up"
         if isinstance(message, bytes):
             if message:
+                if media is not None:
+                    media.caller_command = "audio"
                 await session.send_audio(message)
                 if media is not None:
                     media.audio_bytes_in += len(message)
-        elif message.get("type") == "end":
+            continue
+        command = message.get("type")
+        if command == "end":
             return "caller_ended"
-        elif message.get("type") == "text" and str(message.get("text") or "").strip():
+        if media is not None and command in ("text", "tool_result", "video_frame", "video_stop"):
+            media.caller_command = command
+        if command == "text" and str(message.get("text") or "").strip():
             await session.send_text(str(message["text"]))
-        elif message.get("type") == "tool_result" and message.get("id"):
+        elif command == "tool_result" and message.get("id"):
             await session.send_tool_result(str(message["id"]), str(message.get("result") or ""))
-        elif message.get("type") == "video_frame":
+        elif command == "video_frame":
             if not hasattr(session, "send_video"):
                 raise ValueError("video input not negotiated")
-            await session.send_video(str(message.get("jpeg") or ""))
-            if media is not None:
-                media.video_frames_in += 1
-        elif message.get("type") == "video_stop":
+            try:
+                payload = message.get("jpeg")
+                if not isinstance(payload, str):
+                    raise CameraInputError("invalid_base64")
+                await session.send_video(payload)
+            except CameraInputError as exc:
+                if media is not None:
+                    media.video_frames_rejected += 1
+                    media.last_camera_issue = exc.code
+            else:
+                if media is not None:
+                    media.video_frames_in += 1
+        elif command == "video_stop":
             if not hasattr(session, "stop_video"):
                 raise ValueError("video input not negotiated")
-            await session.stop_video()
+            try:
+                await session.stop_video()
+            except CameraInputError as exc:
+                if media is not None:
+                    media.video_stop_timeouts += 1
+                    media.last_camera_issue = exc.code
 
 
 async def relay(session: Any, client: LiveClient, *, max_seconds: float,
