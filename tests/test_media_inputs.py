@@ -102,7 +102,7 @@ def test_a_video_sent_as_image_points_at_the_video_block():
 
 
 def test_only_gemini_vision_models_read_inline_media():
-    for model in ("gemini/gemini-2.5-flash", "gemini/gemini-3.5-flash-lite",
+    for model in ("gemini/gemini-3.5-flash-lite",
                   "gemini/gemini-3.5-flash", "gemini/gemini-3.1-flash-lite"):
         assert reads_media(model, frozenset({"video", "pdf"})), model
     assert not reads_media("sambanova/gemma-4-31B-it", frozenset({"video"}))

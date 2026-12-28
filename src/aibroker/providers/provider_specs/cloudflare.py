@@ -31,7 +31,7 @@ _PINNED_TEXT_MODELS = {
         0.20, 0.30, None, "gpt-oss 20B; free-plan neurons OK", litellm=True),
     "cloudflare/@cf/thinkingmachines/inkling-2-small": _pin(
         0.30, 1.00, 0.10, "Inkling 2 Small; vision; 1M ctx; Workers Paid plan only",
-        vision=True, litellm=True),
+        vision=True),
     "cloudflare/@cf/qwen/qwen3.8-27b": _pin(
         0.45, 3.20, 0.05, "Qwen3.8 27B; vision; 262k ctx; reasoning"),
     "cloudflare/@cf/zai-org/glm-5.3": _pin(

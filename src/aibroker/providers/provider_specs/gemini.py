@@ -5,16 +5,14 @@ from aibroker.providers.adapters import _GeminiAdapter
 from aibroker.providers.media_inputs import GEMINI_MEDIA_INPUTS
 from aibroker.providers.registry import ProbeSpec, Quota, build_provider
 
-GEMINI_CHAT_ROTATION = ("gemini/gemini-3.5-flash-lite",
-                        "gemini/gemini-3.6-flash",
+GEMINI_CHAT_ROTATION = ("gemini/gemini-3.6-flash",
                         "gemini/gemini-3.1-flash-lite",
                         "gemini/gemini-3.5-flash")
-GEMINI_VISION_ROTATION = ("gemini/gemini-3.5-flash-lite",
-                          "gemini/gemini-3.5-flash",
+GEMINI_VISION_ROTATION = ("gemini/gemini-3.5-flash",
                           "gemini/gemini-3.1-flash-lite")
 # Every model the vision lane can reach on gemini (default + rotation) reads
 # inline video and PDF too (services/llm_service keeps such requests on them).
-_VISION_MODELS = ("gemini/gemini-2.5-flash", *GEMINI_VISION_ROTATION)
+_VISION_MODELS = ("gemini/gemini-3.5-flash-lite", *GEMINI_VISION_ROTATION)
 GEMINI_CHAT_LANES = ("chat:fast", "chat:smart", "chat:sales", "chat:code",
                      "chat:edit", "chat:batch", "structured", "prefilter", "translate")
 
@@ -29,7 +27,7 @@ def _pin_only(inp: float, out: float, cache: float, note: str) -> dict:
 
 # Newest text models, pin-only (SIM persona comparison, 2026-11-21). Present in
 # ListModels on every broker key; Standard-tier list prices per 1M tokens from the
-# 2026-11-21 pricing page (<=200k). Gemini 4 Neon/Carbon/Argon have NO free tier
+# 2026-11-21 pricing page (<=200k), Carbon updated 2026-12-28. Neon/Carbon have NO free tier
 # (free keys answer 429 "limit 0", the per-(key, model) cooldown then parks them
 # and the pinned walk lands on the paid key). gemini-3.7-flash is not added: Google
 # serves it as gemini-3.8-flash (modelVersion) and the pricing page no longer lists it.
@@ -37,12 +35,10 @@ _PINNED_TEXT_MODELS = {
     "gemini/gemini-4-neon": _pin_only(
         3.00, 15.00, 0.15, "Gemini 4 Neon; paid keys only; thinks even at 'low' (~200 tok)"),
     "gemini/gemini-4-carbon": _pin_only(
-        2.00, 10.00, 0.10,
-        "Gemini 4 Carbon; paid keys only; price doubles 2026-12-01; 40-110 s live"),
+        4.00, 20.00, 0.20,
+        "Gemini 4 Carbon; paid keys only; current price since 2026-12-01; 40-110 s live"),
     "gemini/gemini-4-hydrogen": _pin_only(
         1.50, 7.50, 0.075, "Gemini 4 Hydrogen (GA); free tier exists"),
-    "gemini/gemini-4-argon": _pin_only(
-        2.00, 10.00, 0.10, "Gemini 4 Argon; paid keys only; price doubles 2026-12-01"),
     "gemini/gemini-3.8-flash": _pin_only(
         0.75, 3.75, 0.075, "Gemini 3.8 Flash; free tier exists; price doubles 2027-01-01"),
 }
@@ -66,11 +62,13 @@ SPEC = build_provider(
         "gemini-2.5-flash-lite:generateContent",
         {"contents": [{"parts": [{"text": "ping"}]}],
          "generationConfig": {"maxOutputTokens": 1}}, auth="gemini"),
-    defaults={"chat:fast": "gemini/gemini-2.5-flash", "chat:smart": "gemini/gemini-2.5-flash",
-              "chat:sales": "gemini/gemini-2.5-flash", "chat:code": "gemini/gemini-2.5-flash",
-              "chat:edit": "gemini/gemini-2.5-flash", "structured": "gemini/gemini-2.5-flash",
-              "chat:batch": "gemini/gemini-2.5-flash",
-              "vision": "gemini/gemini-2.5-flash",
+    # Google redirects 2.5 Flash to 3.5 Flash-Lite since 2026-12-01.
+    # Name the served model explicitly; keep the still-supported 2.5 Lite utility bucket.
+    defaults={"chat:fast": "gemini/gemini-3.5-flash-lite", "chat:smart": "gemini/gemini-3.5-flash-lite",
+              "chat:sales": "gemini/gemini-3.5-flash-lite", "chat:code": "gemini/gemini-3.5-flash-lite",
+              "chat:edit": "gemini/gemini-3.5-flash-lite", "structured": "gemini/gemini-3.5-flash-lite",
+              "chat:batch": "gemini/gemini-3.5-flash-lite",
+              "vision": "gemini/gemini-3.5-flash-lite",
               "prefilter": "gemini/gemini-2.5-flash-lite",
               "translate": "gemini/gemini-2.5-flash-lite",
               "transcription": "gemini/gemini-3.5-transcribe",
@@ -79,6 +77,8 @@ SPEC = build_provider(
               "video": "gemini/gemini-omni-1.2-flash",
               "image": "gemini/gemini-3.1-flash-image"},
     rotation={**dict.fromkeys(GEMINI_CHAT_LANES, GEMINI_CHAT_ROTATION),
+              **dict.fromkeys(("prefilter", "translate"),
+                              ("gemini/gemini-3.5-flash-lite", *GEMINI_CHAT_ROTATION)),
               "vision": GEMINI_VISION_ROTATION},
     model_meta={   # dedicated ASR model needs raw generateContent (not litellm)
         "gemini/gemini-3.5-transcribe": {
