@@ -58,12 +58,29 @@ def current_reading(row: AgentLoginStatusRow, now: datetime) -> QuotaReading | N
     return reading
 
 
-async def store_reading(provider: str, account_id: str, windows: list[dict[str, Any]]) -> None:
-    """Keep a measurement a run brought along (OpenCode: its CLI answers only in its own container)."""
+async def store_box_reading(provider: str, account_id: str, reply: dict[str, Any]) -> bool:
+    """Store the timestamp measured by the OpenCode box, including when a busy box returns its cache."""
+    windows, stamp = reply.get("windows"), reply.get("measured_at")
+    if not isinstance(windows, list) or not windows or not isinstance(stamp, str):
+        return False
+    try:
+        measured_at = datetime.fromisoformat(stamp)
+        if measured_at.tzinfo is None:
+            return False
+        measured_at = measured_at.astimezone(UTC).replace(tzinfo=None)
+    except (ValueError, OverflowError):
+        return False
+    if measured_at > _now():
+        return False
     async with get_session() as db:
         login = await db.get(AgentLoginStatusRow, (provider, account_id), with_for_update=True)
-        if login is not None and login.logged_in:
-            login.quota_reading = {"measured_at": _now().isoformat(), "windows": windows}
+        if login is None or not login.logged_in or measured_at < login.changed_at:
+            return False
+        current = stored_reading(login)
+        if current and measured_at <= current.measured_at:
+            return False
+        login.quota_reading = {"measured_at": measured_at.isoformat(), "windows": windows}
+        return True
 
 
 async def refresh_quota(provider: str, account_id: str) -> None:
