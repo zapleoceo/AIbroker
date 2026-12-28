@@ -738,6 +738,25 @@ async def test_route_happy_path_streams_and_reports():
     assert done["type"] == "done" and done["request_id"] == 91
     assert done["transcript"] == [{"role": "user", "text": "Алло"}]
     assert done["cost_usd"] == 0.001 and done["end_reason"] == "caller_ended"
+    assert "media" not in done
+
+
+async def test_route_reports_video_media_separately_from_billing():
+    plain, _ = await _make_project(["llm:live"])
+    media = {"end_reason": "caller_error", "audio_bytes_in": 40,
+             "audio_bytes_out": 0, "video_frames_in": 0}
+    outcome = svc.LiveOutcome(
+        transcript=[], provider="openai", model="openai/gpt-live-1.2", voice="marin",
+        duration_s=3.2, tokens_in=0, tokens_out=0, cost_usd=0.03, key_label="paid1", request_id=91,
+        end_reason="upstream_finalization_unconfirmed", usage_finalized=False, media=media,
+    )
+    with patch("aibroker.routes.live.run_live", AsyncMock(return_value=outcome)), \
+            client.websocket_connect("/v1/live", headers={"X-Project-Key": plain}) as ws:
+        ws.send_json({"type": "start", "model": "openai/gpt-live-1.2", "video": True})
+        done = ws.receive_json()
+        assert _closed_with(ws) == 1000
+    assert done["end_reason"] == "upstream_finalization_unconfirmed"
+    assert done["usage_finalized"] is False and done["media"] == media
 
 
 # ─── tool calling (Gemini functionDeclarations) ─────────────────────────

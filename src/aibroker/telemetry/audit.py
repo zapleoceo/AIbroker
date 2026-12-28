@@ -4,11 +4,22 @@ from __future__ import annotations
 import logging
 from typing import Any
 
-from sqlalchemy import text
+from sqlalchemy import select, text
 
 from aibroker.db import get_session
+from aibroker.db.models import AuditLogRow
 
 log = logging.getLogger(__name__)
+
+LIVE_VIDEO_ENDED = "live_video_ended"
+
+
+async def live_video_completion(usage_id: int) -> dict[str, Any] | None:
+    query = (select(AuditLogRow.metadata_)
+             .where(AuditLogRow.action == LIVE_VIDEO_ENDED, AuditLogRow.target == f"usage:{usage_id}")
+             .order_by(AuditLogRow.id.desc()).limit(1))
+    async with get_session() as s:
+        return (await s.execute(query)).scalar_one_or_none()
 
 
 async def audit(

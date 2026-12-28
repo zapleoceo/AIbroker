@@ -205,6 +205,7 @@ async def live_endpoint(ws: WebSocket) -> None:
         "request_id": outcome.request_id, "end_reason": outcome.end_reason,
         **({"usage_finalized": outcome.usage_finalized}
            if getattr(outcome, "usage_finalized", None) is not None else {}),
+        **({"media": outcome.media} if getattr(outcome, "media", None) is not None else {}),
     }, 1000)
 
 

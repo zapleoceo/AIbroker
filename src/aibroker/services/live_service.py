@@ -41,6 +41,8 @@ from aibroker.routing import chain_for, pick_and_reserve, scope_for
 from aibroker.routing.chains import live_pin_providers
 from aibroker.services.attempt import Attempt, Flow, run_attempt
 from aibroker.services.llm_service import _failure_text, _max_keys
+from aibroker.telemetry import audit
+from aibroker.telemetry.audit import LIVE_VIDEO_ENDED
 
 log = logging.getLogger(__name__)
 
@@ -105,14 +107,35 @@ class LiveOutcome:
     request_id: int
     end_reason: str
     usage_finalized: bool | None = None
+    media: dict[str, str | int] | None = None
+
+
+@dataclass
+class LiveMedia:
+    """Counters at the Broker's client boundary, with no media retained."""
+
+    audio_bytes_in: int = 0
+    audio_bytes_out: int = 0
+    video_frames_in: int = 0
+
+    def summary(self, end_reason: str) -> dict[str, str | int]:
+        return {
+            "end_reason": end_reason,
+            "audio_bytes_in": self.audio_bytes_in,
+            "audio_bytes_out": self.audio_bytes_out,
+            "video_frames_in": self.video_frames_in,
+        }
 
 
 _ROLE_OF = {"input_text": "user", "output_text": "assistant"}
 
 
-async def _pump_upstream(session: Any, client: LiveClient, transcript: Transcript) -> str:
+async def _pump_upstream(session: Any, client: LiveClient, transcript: Transcript,
+                         media: LiveMedia | None) -> str:
     async for event in session.events():
         await _forward(event, client, transcript)
+        if media is not None and event.kind == "audio":
+            media.audio_bytes_out += len(event.audio)
         if event.kind == "go_away":
             return "upstream_go_away"
     return "upstream_closed"
@@ -136,7 +159,7 @@ async def _forward(event: LiveEvent, client: LiveClient, transcript: Transcript)
         await client.send_event({"type": "tool_cancel", "id": event.tool_id})
 
 
-async def _pump_client(session: Any, client: LiveClient) -> str:
+async def _pump_client(session: Any, client: LiveClient, media: LiveMedia | None) -> str:
     while True:
         message = await client.receive()
         if message is None:
@@ -144,6 +167,8 @@ async def _pump_client(session: Any, client: LiveClient) -> str:
         if isinstance(message, bytes):
             if message:
                 await session.send_audio(message)
+                if media is not None:
+                    media.audio_bytes_in += len(message)
         elif message.get("type") == "end":
             return "caller_ended"
         elif message.get("type") == "text" and str(message.get("text") or "").strip():
@@ -154,19 +179,22 @@ async def _pump_client(session: Any, client: LiveClient) -> str:
             if not hasattr(session, "send_video"):
                 raise ValueError("video input not negotiated")
             await session.send_video(str(message.get("jpeg") or ""))
+            if media is not None:
+                media.video_frames_in += 1
         elif message.get("type") == "video_stop":
             if not hasattr(session, "stop_video"):
                 raise ValueError("video input not negotiated")
             await session.stop_video()
 
 
-async def relay(session: Any, client: LiveClient, *, max_seconds: float) -> tuple[Transcript, str]:
+async def relay(session: Any, client: LiveClient, *, max_seconds: float,
+                media: LiveMedia | None = None) -> tuple[Transcript, str]:
     """Carry audio both ways until either side stops or the time is up. Never raises
     for an upstream / caller failure: the session already cost money and must be
     booked, so a failure is only an end reason."""
     transcript = Transcript()
-    upstream = asyncio.ensure_future(_pump_upstream(session, client, transcript))
-    caller = asyncio.ensure_future(_pump_client(session, client))
+    upstream = asyncio.ensure_future(_pump_upstream(session, client, transcript, media))
+    caller = asyncio.ensure_future(_pump_client(session, client, media))
     reason = "time_limit"
     try:
         done, _ = await asyncio.wait({upstream, caller}, timeout=max_seconds,
@@ -233,11 +261,13 @@ def _session_call(req: LiveRequest, model: str, client: LiveClient, max_seconds:
                  "max_seconds": max_seconds}
         if req.video:
             ready["video_input"] = "jpeg"
+        media = LiveMedia() if req.video else None
         t0 = time.monotonic()
         try:
             answered = await _greet(session, client, ready, req.greeting)
             if answered:
-                transcript, reason = await relay(session, client, max_seconds=max_seconds)
+                transcript, reason = await relay(session, client, max_seconds=max_seconds,
+                                                 media=media)
             else:
                 transcript, reason = Transcript(), "caller_hung_up"
         except asyncio.CancelledError as exc:
@@ -256,6 +286,7 @@ def _session_call(req: LiveRequest, model: str, client: LiveClient, max_seconds:
         duration = time.monotonic() - t0
         usage = session.billed_usage()
         finalized = session.finalized if model == OPENAI_LIVE_MODEL else None
+        media_summary = media.summary(reason) if media is not None else None
         if finalized is False:
             reason = "upstream_finalization_unconfirmed"
         return (transcript, reason), {
@@ -263,6 +294,7 @@ def _session_call(req: LiveRequest, model: str, client: LiveClient, max_seconds:
             "tokens_in": usage.tokens_in, "tokens_out": usage.tokens_out,
             "cost_usd": session.billed_cost() if model == OPENAI_LIVE_MODEL else live_cost(model, usage),
             "usage_finalized": finalized,
+            "media": media_summary,
             "latency_ms": int(duration * 1000), "duration_s": round(duration, 1),
         }
     return call
@@ -310,14 +342,25 @@ async def run_live(*, project: ProjectRow, req: LiveRequest,
         ))
         if res.flow is Flow.SUCCESS:
             (transcript, reason), meta = res.payload, res.meta
-            return LiveOutcome(
+            outcome = LiveOutcome(
                 transcript=transcript.cleaned(), provider=provider, model=model,
                 voice=req.voice, duration_s=meta["duration_s"],
                 tokens_in=meta["tokens_in"], tokens_out=meta["tokens_out"],
                 cost_usd=meta["cost_usd"], key_label=key.label,
                 request_id=res.usage_id or 0, end_reason=reason,
                 usage_finalized=meta.get("usage_finalized"),
+                media=meta.get("media"),
             )
+            if outcome.media is not None:
+                try:
+                    async with asyncio.timeout(1):
+                        await audit(actor=f"project:{project.name}", action=LIVE_VIDEO_ENDED,
+                                    target=f"usage:{outcome.request_id}", metadata={
+                                        **outcome.media, "usage_finalized": outcome.usage_finalized,
+                                    })
+                except TimeoutError:
+                    log.warning("live video audit timed out for usage row %s", outcome.request_id)
+            return outcome
         last_error = _failure_text(res)
         if res.flow is Flow.BUDGET_EXHAUSTED or model == OPENAI_LIVE_MODEL:
             raise LiveFailed(last_error)

@@ -135,7 +135,7 @@ async def test_video_stop_unblocks_pending_track_and_can_resume():
     session.video.stop()
 
 
-async def test_actual_local_peer_negotiates_h264_and_opus():
+async def test_actual_local_peer_negotiates_h264_and_opus_and_resumes_camera():
     """Real aiortc media path, loopback only; CI must not silently skip it."""
     import asyncio
     import os
@@ -151,11 +151,13 @@ async def test_actual_local_peer_negotiates_h264_and_opus():
     transceiver.setCodecPreferences([c for c in RTCRtpSender.getCapabilities("video").codecs
                                     if c.mimeType.lower() == "video/h264"])
     frames = {}
+    tracks = {}
     ready = asyncio.Event()
     tasks = []
 
     @b.on("track")
     def track(t):
+        tracks[t.kind] = t
         async def recv():
             f = await t.recv()
             frames[t.kind] = (getattr(f, "sample_rate", None), getattr(f, "width", None), getattr(f, "height", None))
@@ -185,6 +187,23 @@ async def test_actual_local_peer_negotiates_h264_and_opus():
         await asyncio.wait_for(ready.wait(), timeout=5)
         assert frames["audio"][0] == 48000  # Opus decoded RTP clock
         assert frames["video"][1:] == (320, 240)
+        session = rtc.OpenAIWebRTCSession(FakeSocket(), a, audio, video, sender, "live_test")
+        await session.stop_video()
+        img = io.BytesIO()
+        Image.new("RGB", (160, 120), "blue").save(img, "JPEG")
+        resumed = base64.b64encode(img.getvalue()).decode()
+
+        async def feed_resumed():
+            for _ in range(20):
+                await session.send_video(resumed)
+                await asyncio.sleep(0.25)
+
+        tasks.append(asyncio.create_task(feed_resumed()))
+        async with asyncio.timeout(5):
+            while True:
+                frame = await tracks["video"].recv()
+                if (frame.width, frame.height) == (160, 120):
+                    break
     finally:
         await a.close()
         await b.close()
@@ -408,6 +427,7 @@ async def test_live_video_entry_point_only_emits_ready_for_connected_peer(startu
     from tests.test_live import PROJECT, FakeCaller, _paid_key, _req, _wire
 
     startup.peer.connectionState = peer_state
+    monkeypatch.setattr(svc, "audit", AsyncMock())
     key = _paid_key()
     key.provider = "openai"
     calls = _wire(monkeypatch, picks=[key, _paid_key(2)], opener=AsyncMock())
@@ -427,3 +447,44 @@ async def test_live_video_entry_point_only_emits_ready_for_connected_peer(startu
     assert len(calls["pick"]) == 1
     startup.client.post.assert_awaited_once()
     startup.connect.assert_awaited_once()
+
+
+async def test_live_video_reports_media_cause_even_without_final_usage(monkeypatch):
+    from aibroker.services import live_service as svc
+    from tests.test_live import PROJECT, E, FakeCaller, FakeSession, _paid_key, _req, _wire
+
+    got_picture = asyncio.Event()
+
+    class Session(FakeSession):
+        finalized = False
+        model_served = "gpt-live-1.2"
+
+        async def events(self):
+            yield E("audio", audio=b"out!")
+            await got_picture.wait()
+            raise RuntimeError("private provider body")
+
+        async def send_video(self, encoded):
+            assert encoded == "synthetic_jpeg"
+            got_picture.set()
+
+        def billed_cost(self):
+            return 0.02
+
+    session = Session()
+    key = _paid_key()
+    key.provider = "openai"
+    _wire(monkeypatch, picks=[key], opener=AsyncMock())
+    monkeypatch.setattr(rtc, "connect_openai_webrtc", AsyncMock(return_value=session))
+    audit = AsyncMock()
+    monkeypatch.setattr(svc, "audit", audit)
+    caller = FakeCaller([b"pcm!", {"type": "video_frame", "jpeg": "synthetic_jpeg"}], hang=True)
+    outcome = await svc.run_live(project=PROJECT, req=_req(model=live.MODEL, voice="marin", video=True),
+                                 client=caller)
+    assert outcome and outcome.end_reason == "upstream_finalization_unconfirmed"
+    assert outcome.usage_finalized is False and outcome.cost_usd == pytest.approx(0.02)
+    assert caller.audio == [b"out!"] and session.audio == [b"pcm!"]
+    assert outcome.media == {"end_reason": "upstream_error", "audio_bytes_in": 4,
+                             "audio_bytes_out": 4, "video_frames_in": 1}
+    audit.assert_awaited_once_with(actor="project:sim", action="live_video_ended", target="usage:91",
+                                   metadata={**outcome.media, "usage_finalized": False})
