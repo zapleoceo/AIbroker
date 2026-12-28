@@ -1523,14 +1523,15 @@ worker's git, reach the key, or change the next run's files.
   directories inside each other. The other edits of that run are not published
   either, and the next run of the project discards them (Codex) or sets them aside (Claude): see "Edits of a run that was not
   published" below.
-- **Proposed as a patch** (`held_change`): `.github/workflows/`, `.github/actions/`, `.github/scripts/` (and `.github`
-  itself as a file or link). A workflow of a pushed branch runs with the repository's secrets, deploy keys included,
+- **Proposed as a patch** (`held_change`): `.github/workflows/`, `.github/actions/`, `.github/scripts/`,
+  `.github/dependabot.yml`, `CODEOWNERS` (at the root, in `.github/` or `docs/`) and `.github` itself as a file or link. A workflow of a pushed branch runs with the repository's secrets, deploy keys included,
   before any review, and these are what it executes. The branch keeps the base version, and the same commit carries the
   changes (additions, edits, deletions) as one text patch `office-proposed/run-<run_id>.patch`. The rest of `.github/`
   is published as usual. The reviewer reads the patch and, before the merge, runs
   `git apply --index office-proposed/run-<run_id>.patch`, `git rm -f office-proposed/run-<run_id>.patch`, commits and
   pushes: that is a new SHA, which needs its own CI and review. A publish is refused when such a change is a binary
-  file or a symbolic link, the patch is over 200 000 bytes or over 50 files, an added line looks like a secret, or
+  file, not UTF-8 or a symbolic link, the patch is over 200 000 bytes or over 50 files, anything in it (removed and
+  context lines too) looks like a secret (`secret_scan.py`), or
   the path of the patch is already taken in the base. This holds back only the broker's path: the deploy key itself can
   still push such a change, so the GitHub ruleset stays an owner step.
 - Refused the same way (`refused_change`), in every directory, because these files run or

@@ -47,6 +47,7 @@ from aibroker.agent.executor_repo import (
 )
 from aibroker.agent.images import OUT_DIR
 from aibroker.agent.redact import redact
+from aibroker.agent.secret_scan import secret_content
 
 log = logging.getLogger(__name__)
 
@@ -55,7 +56,7 @@ AUTHOR_EMAIL = "office-executor@users.noreply.github.com"
 MESSAGE_CHARS = 200
 # A workflow of a pushed branch runs with the repository's own secrets before any review, and these are
 # what the workflows execute: proposed in a patch, never committed in place.
-HELD_UNDER_GITHUB = frozenset({"workflows", "actions", "scripts"})
+HELD_UNDER_GITHUB = frozenset({"workflows", "actions", "scripts", "dependabot.yml", "dependabot.yaml"})
 PROPOSED_DIR = "office-proposed"  # only the broker writes here
 MAX_HELD = 50                    # paths in one patch: they are git arguments
 MAX_PATCH_BYTES = 200_000
@@ -122,6 +123,8 @@ def _parts(path: str) -> list[str]:
 def held_change(path: str) -> bool:
     """Whether a change of this path is published only inside the patch."""
     parts = _parts(path)
+    if parts[-1] == "codeowners" and parts[:-1] in ([], [".github"], ["docs"]):
+        return True              # decides who must review, so it is reviewed before it is in the branch
     return parts[0] == ".github" and (len(parts) == 1 or parts[1] in HELD_UNDER_GITHUB)
 
 
@@ -354,9 +357,12 @@ async def _propose(git: Callable[..., Awaitable[str]], store: Path, scratch: str
         await git(*diff, "--full-index", f"--output={patch}", base_sha, "--", *specs)
         if patch.stat().st_size > MAX_PATCH_BYTES:
             raise ExecutorPathRefused(f"the proposed changes are too large for a patch: {_shown(held[0])}")
-        added = "\n".join(line for line in patch.read_text("utf-8", "replace").split("\n")
-                          if line.startswith("+"))
-        if redact(added) != added:
+        data = patch.read_bytes()      # all of it: context and removed lines are published too
+        try:
+            data.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise ExecutorPathRefused(f"only plain text files may be proposed: {_shown(held[0])}") from exc
+        if secret_content(data):
             raise ExecutorPathRefused(f"the proposed changes look like they hold a secret: {_shown(held[0])}")
         blob = await git("hash-object", "-w", "--no-filters", str(patch))
     finally:

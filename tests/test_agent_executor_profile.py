@@ -434,7 +434,7 @@ def test_a_refused_path_is_refused_in_every_spelling(path):
 
 
 @pytest.mark.parametrize("path", [
-    ".github/CODEOWNERS", ".github/dependabot.yml", "sub/office-proposed/x",
+    ".github/ISSUE_TEMPLATE/x.md", "src/CODEOWNERS", "sub/office-proposed/x",
     "src/app.py", "README.md", "docs/agents.txt", "docs/about-claude.md", "notes~.txt", "a ~b/c", "src/mise.py",
     "mise/plan.md", ".gitignore", ".gitattributes", "github/x.yml", "sub/.github/x.yml", "package.json",
     "idea/x.md", "src/code-workspace.ts", "lefthook.md",
@@ -445,7 +445,8 @@ def test_an_ordinary_path_is_published(path):
 
 @pytest.mark.parametrize("path", [
     ".github", ".github/workflows/x.yml", ".GitHub/Actions/x/action.yml", ".github/scripts/check.py",
-    ".github./workflows/x.yml", ".git\u200dhub/workflows/x.yml"])
+    ".github./workflows/x.yml", ".git\u200dhub/workflows/x.yml", ".GitHub/CODEOWNERS", "CODEOWNERS",
+    "docs/CODEOWNERS", ".github/dependabot.yml"])
 def test_what_ci_executes_is_held_in_every_spelling(path):
     assert held_change(path) and refused_change(path) is None
 
@@ -531,11 +532,11 @@ async def test_a_workflow_change_is_published_only_as_a_patch(tmp_path, upstream
         (ws / flow).rename(ws / "ci.yml")
     else:
         (ws / flow).unlink()
-    (ws / ".github" / "CODEOWNERS").write_text("* @x\n")
+    (ws / ".github" / "note.md").write_text("x\n")
     assert await _publish(tmp_path, repo, ws, base) is not None
     proposed = "office-proposed/run-1.patch"
     moved = ["ci.yml"] if change == "move-out" else []
-    assert sorted(_pushed_files(work, base)) == sorted([".github/CODEOWNERS", proposed, *moved])
+    assert sorted(_pushed_files(work, base)) == sorted([".github/note.md", proposed, *moved])
 
     _git(work, "checkout", "-q", "--detach", "origin/office/vera3/run-1")
     assert (work / flow).read_text() == "on: push\njobs: {}\n"      # the workflow of the branch is the base one
@@ -549,8 +550,8 @@ async def test_a_workflow_change_is_published_only_as_a_patch(tmp_path, upstream
 @needs_git
 @pytest.mark.parametrize(("content", "why"), [
     (b"\x00\x01", "plain text"), (b"x" * 300_000, "too large"),
-    (f"key: sk-{'a1' * 20}\n".encode(), "secret"), (None, "plain text")],
-    ids=["binary", "large", "secret", "link"])
+    (f"key: sk-{'a1' * 20}\n".encode(), "secret"), (b"caf\xe9\n", "plain text"), (None, "plain text")],
+    ids=["binary", "large", "secret", "not-utf8", "link"])
 async def test_only_small_plain_text_may_be_proposed(tmp_path, upstream, content, why):
     url, work = upstream
     repo, ws, base = await _synced(tmp_path, url)
@@ -563,6 +564,19 @@ async def test_only_small_plain_text_may_be_proposed(tmp_path, upstream, content
         await _publish(tmp_path, repo, ws, base)
     _git(work, "fetch", "origin")
     assert "office/" not in _git(work, "branch", "-r")
+
+
+@needs_git
+async def test_a_secret_on_a_removed_line_is_not_published_in_the_patch(tmp_path, upstream):
+    url, work = upstream
+    flow = _with_workflow(work)
+    (work / flow).write_text(f"env: sk-{'a1' * 20}\n", newline="\n")
+    _git(work, "commit", "-am", "old")
+    _git(work, "push", "origin", "HEAD:master")
+    repo, ws, base = await _synced(tmp_path, url)
+    (ws / flow).write_text("env: none\n", newline="\n")
+    with pytest.raises(ExecutorPathRefused, match="secret"):
+        await _publish(tmp_path, repo, ws, base)
 
 
 @needs_git
