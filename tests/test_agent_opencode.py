@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import time
+from datetime import timedelta
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -29,6 +30,7 @@ from aibroker.db import get_session
 from aibroker.db.model_models import BrokerModelRow
 from aibroker.db.models import AgentLoginStatusRow, AgentRunRow, DeepJobRow, ProjectRow
 from aibroker.providers.subscriptions import subscription_model, subscription_model_verified
+from aibroker.routes.provider_opencode import opencode_go_stats
 from tests.test_opencode_login import _sign_in, make  # noqa: F401 - `make` is a fixture
 
 SOON = (time.time() + 3600) * 1000
@@ -118,6 +120,10 @@ def _calls(tmp_path) -> str:
 
 async def test_a_task_runs_and_reports_events_usage_files_and_limits(signed_in, cfg, tmp_path) -> None:
     box = await signed_in(files={"out/a.txt": "hello", "big.bin": "x" * 300_000})
+    await ol.Driver().read_quota(ol._now())
+    before_run = await opencode_go_stats(ol._now())
+    assert before_run.last_success_at and before_run.periods[0].models == []
+    assert before_run.windows[0].percent_remaining == 90
     run_id = await _submit()
     assert await oc.run_next(cfg) is True
     run, job = await _row(run_id)
@@ -135,6 +141,18 @@ async def test_a_task_runs_and_reports_events_usage_files_and_limits(signed_in, 
         login = await s.get(AgentLoginStatusRow, ol.ACCOUNT)
     assert [(w["window"], w["percent_used"]) for w in login.quota_reading["windows"]] == [
         ("5h", 10.0), ("week", 20.0), ("month", 30.0)]
+    stats = await opencode_go_stats(ol._now())
+    assert [(w.window, w.state) for w in stats.windows] == [
+        ("5h", "available"), ("week", "available"), ("month", "available")]
+    model, = stats.periods[0].models
+    assert (model.model, model.calls, model.input_tokens, model.output_tokens, model.cache_read_tokens) == (
+        "kimi", 2, 200, 50, 14)
+    assert stats.subscription_cost_usd is stats.overage_cost_usd is stats.estimated_token_cost_usd is None
+    stale = await opencode_go_stats(ol._now() + timedelta(hours=2))
+    assert stale.last_success_at == stats.last_success_at
+    assert all(window.state == "stale" for window in stale.windows)
+    missing = oc._usage({"output": 0})
+    assert missing.input_tokens is None and missing.output_tokens == 0 and missing.cache_read_tokens is None
     assert not any(box.scratch.iterdir()) and not box.lock.locked()
     assert await oc.run_next(cfg) is False
 

@@ -88,13 +88,15 @@ def server_url(line: bytes) -> str:
 class Limits:
     windows: list[dict[str, Any]]       # as agent/quota_probe.py returns them
     reset_at: str | None                # set when a window is used up: when all of them are free again
+    measured_at: datetime | None = None
 
     @property
     def problem(self) -> str | None:
         return "limit" if self.reset_at else None
 
     def view(self) -> dict[str, Any]:
-        return {"windows": self.windows, "reset_at": self.reset_at}
+        return {"windows": self.windows, "reset_at": self.reset_at,
+                "measured_at": self.measured_at.isoformat() if self.measured_at else None}
 
 
 def _number(value: Any) -> float:
@@ -103,7 +105,7 @@ def _number(value: Any) -> float:
     return float(value)
 
 
-def read_limits(answer: Any) -> Limits:
+def read_limits(answer: Any, *, measured_at: datetime | None = None) -> Limits:
     """All three windows of the Go subscription, or Refused."""
     try:
         info = answer["data"]
@@ -112,18 +114,20 @@ def read_limits(answer: Any) -> Limits:
             meter = info["go"][key]
             percent = _number(meter["percent"])
             reset = datetime.fromtimestamp(_number(meter["resetsAt"]) / 1000, UTC)
+            limited = meter["limited"] is not False or percent >= 100
             windows.append({"window": name, "percent_used": min(percent, 100.0),
-                            "resets_at": reset.isoformat()})
-            if meter["limited"] is not False or percent >= 100:
+                            "resets_at": reset.isoformat(), "limited": limited})
+            if limited:
                 resets.append(reset)
     except (KeyError, TypeError, ValueError, OverflowError, OSError) as exc:
         raise Refused("no_limits") from exc
-    return Limits(windows, max(resets).isoformat() if resets else None)
+    return Limits(windows, max(resets).isoformat() if resets else None, measured_at)
 
 
 async def ask_limits(server: Server) -> Limits:
     try:
-        return read_limits(await server.ask("GET", LIMITS_PATH))
+        started_at = datetime.now(UTC)
+        return read_limits(await server.ask("GET", LIMITS_PATH), measured_at=started_at)
     except Refused as exc:
         raise Refused("no_limits") from exc
 

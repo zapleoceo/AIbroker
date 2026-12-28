@@ -11,6 +11,7 @@ import asyncio
 import base64
 import contextlib
 import logging
+import math
 import secrets
 import tempfile
 import time
@@ -44,7 +45,7 @@ from aibroker.agent.constants import OPENCODE_CAPABILITY
 from aibroker.agent.executor import ExecConfig, exec_config_from_settings, execute_run
 from aibroker.agent.lock import session_lock
 from aibroker.agent.opencode_runner import PROVIDER
-from aibroker.agent.quota_reading import store_reading
+from aibroker.agent.quota_reading import store_box_reading
 from aibroker.agent.registry import register_adapter
 from aibroker.agent.worker import claim_agent_runs
 from aibroker.config import get_settings
@@ -87,14 +88,20 @@ def _usage(tokens: dict[str, Any]) -> ev.Usage:
     cache = tokens.get("cache")
     cache = cache if isinstance(cache, dict) else {}
 
-    def count(value: object) -> int:
-        return int(value) if isinstance(value, int | float) and not isinstance(value, bool) else 0
+    def count(value: object) -> int | None:
+        if type(value) is int:
+            return value if value >= 0 else None
+        return int(value) if type(value) is float and math.isfinite(value) and value >= 0 else None
+
+    def reported_sum(*values: int | None) -> int | None:
+        known = [value for value in values if value is not None]
+        return sum(known) if known else None
 
     fresh, visible, reasoning = (count(tokens.get(k)) for k in ("input", "output", "reasoning"))
     read, write = count(cache.get("read")), count(cache.get("write"))
-    return ev.Usage(input_tokens=fresh, output_tokens=visible + reasoning, reasoning_tokens=reasoning,
+    return ev.Usage(input_tokens=fresh, output_tokens=reported_sum(visible, reasoning), reasoning_tokens=reasoning,
                     cache_read_tokens=read, cache_write_tokens=write, cache_in_input=False,
-                    total_tokens=fresh + visible + reasoning + read + write, turns=1)
+                    total_tokens=reported_sum(fresh, visible, reasoning, read, write), turns=1)
 
 
 def _lane(number: int) -> tuple[str, str]:
@@ -147,7 +154,7 @@ class OpenCodeCLI:
         except ol.BoxError as exc:
             self.refusal = failure(exc)
             return "unknown"
-        await self._store(found.get("windows"))
+        await self._store(found)
         if "problem" not in found or found["problem"] is not None:
             self.refusal = failure(found.get("problem"), found.get("reset_at"))
             return "unknown"
@@ -165,11 +172,9 @@ class OpenCodeCLI:
         return []
 
     @staticmethod
-    async def _store(windows: object) -> None:
-        if not isinstance(windows, list) or not windows:
-            return
+    async def _store(reply: dict[str, Any]) -> None:
         try:
-            await store_reading(*ol.ACCOUNT, windows)
+            await store_box_reading(*ol.ACCOUNT, reply)
         except Exception:  # noqa: BLE001 - the run does not depend on the stored copy
             log.exception("could not store the OpenCode limits")
 

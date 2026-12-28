@@ -20,8 +20,10 @@ import httpx
 from aibroker.agent import login_sessions as ls
 from aibroker.agent import opencode_box as box
 from aibroker.agent.account_choices import OPENCODE
+from aibroker.agent.lock import session_lock
 from aibroker.agent.login_identity import LoginReport
 from aibroker.agent.login_status import record_status
+from aibroker.agent.quota_reading import QUOTA_REFRESH, current_reading, store_box_reading
 from aibroker.config import get_settings
 from aibroker.db import get_session
 from aibroker.db.models import AgentLoginSessionRow, AgentLoginStatusRow
@@ -155,12 +157,14 @@ class Driver:
     def __init__(self) -> None:
         self.not_before = 0.0           # after a failed probe
         self.models_at = 0.0            # when to read the list of models next
+        self.quota_at = 0.0
 
     async def step(self) -> None:
         now = _now()
         row = await ls.latest_session(*ACCOUNT)
         if row is not None and row.state in ls.ACTIVE:
             self.models_at = 0.0        # another subscription may offer other models
+            self.quota_at = 0.0
             await _follow(row, now)
             return
         with contextlib.suppress(BoxError):
@@ -168,6 +172,7 @@ class Driver:
                 await _stop_left_over(row)
         try:
             await self.probe(now)
+            await self.read_quota(now)
             await self.read_models()
         except BoxError as exc:         # unknown is not "signed out": the stored row grows stale
             if str(exc) == "busy" and row is not None:
@@ -183,6 +188,26 @@ class Driver:
             return
         self.not_before = time.monotonic() + RETRY_S
         await record_status(*ACCOUNT, _report(await call("GET", "/v1/status", timeout=60)))
+
+    async def read_quota(self, now: datetime) -> None:
+        """Refresh through the box's read-only check even if no model has been called."""
+        if time.monotonic() < self.quota_at:
+            return
+        self.quota_at = time.monotonic() + RETRY_S
+        async with session_lock("__opencode__", "quota") as lease:
+            if lease is None:
+                return
+            async with get_session() as s:
+                stored = await s.get(AgentLoginStatusRow, ACCOUNT)
+            if stored is None or not stored.logged_in:
+                return
+            recent = current_reading(stored, now)
+            if recent and now - recent.measured_at < QUOTA_REFRESH:
+                return
+            with contextlib.suppress(BoxError):
+                found = await call("GET", "/v1/run/check", timeout=120)
+                if not lease.lost.is_set() and await store_box_reading(*ACCOUNT, found):
+                    self.quota_at = time.monotonic() + QUOTA_REFRESH.total_seconds()
 
     async def read_models(self) -> None:
         """The subscription's own list of models goes into the model table, like a price list."""
