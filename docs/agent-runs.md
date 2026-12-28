@@ -1091,6 +1091,13 @@ start, the run fails; nothing bypasses it).
   in the argv builder): Codex is confined by the workspace-write sandbox and the workspace as cwd.
   Image attachments become `--image=<file>` flags plus a path listing in the prompt (`build_codex_prompt`; headless `$imagegen`
   is unverified).
+- <a id="tests-in-a-codex-run"></a>**Tests in a Codex run.** The worker image has `pytest`, `pytest-asyncio` and
+  `aiosqlite` (versions of `uv.lock`), so the run can check its own change inside the sandbox: only the run
+  workspace is writable and there is no network, so nothing can be installed and tests that need Postgres or
+  another service do not run. The image also holds an installed copy of the broker: name the workspace source
+  first (`PYTHONPATH=src python -m pytest -p no:cacheprovider tests/test_x.py`), or the installed copy is tested.
+  Another project's tests run only as far as its imports are in the image. The result is advice; CI decides.
+  The Claude executor has no shell; its tests are [quick checks](quick-checks.md), off by default.
 - **Environment** (`codex_env`): `PATH, HOME, CODEX_HOME, LANG, TMPDIR` only. The billing guard refuses a
   run if `OPENAI_*`, `CODEX_API_KEY` or `CODEX_ACCESS_TOKEN` exist in the worker environment
   (`CODEX_HOME` is legitimate).
