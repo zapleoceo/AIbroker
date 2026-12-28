@@ -184,7 +184,7 @@ git config core.hooksPath scripts/hooks
 `scripts/hooks/pre-push` runs `scripts/preflight.sh` on the commit being pushed (a temporary copy of it when the
 checkout differs) and stops the push on an error.
 
-- Gates, the same scripts CI runs: docs, docs name-sync, `ci_gate_ruff.sh`, `ci_gate_vulture.sh`.
+- Gates, the same scripts CI runs: `docs_gate.sh`, `ci_gate_ruff.sh`, `ci_gate_vulture.sh`.
 - Then `scripts/affected_tests.py`: the tests that import the changed modules: `test_<module name>.py` first, then the
   most related, one file at a time, until the first failure or for 50 seconds (`PREFLIGHT_TEST_LIMIT`), on SQLite.
   A test that fails the same way on the base commit does not stop the push.
@@ -203,3 +203,12 @@ under `docs/` did — and no commit message contains `docs-not-needed` — it fa
 hook runs it. The docs jobs in `docs-check.yml` and `deploy.yml` enforce the rule in CI.
 The local check is equivalent to CI for a fast-forward push to `master`; a failed fetch makes it exit 2 ("stale base: fetch failed,
 gate not evaluated") instead of passing. `--offline` skips the fetch and is non-gating.
+
+## Optional docs symbol check
+
+Run `python scripts/docs_name_sync.py BASE HEAD` for an optional audit in a checkout of `HEAD`.
+It reports added public functions or classes missing from `docs/` and removed names still
+referenced as code. Module-qualified references, such as `services.compare.poll` or
+`from services.compare import poll`, are checked against that module. Unqualified references can
+resolve to a function, class, module or field anywhere under `src/`. The tool honors a
+`docs-not-needed` commit message.
