@@ -1356,8 +1356,8 @@ Errors: `{"type": "error", "code": ..., "detail": "..."}` then close with `4000 
 
 #### OpenAI GPT-Live pin (`gpt-live-1.2`, 2026-12-27)
 
-Not verified against the real service: no live call, no account entitlement check and no video test
-have been run for this pin. Source: `providers/openai_live.py`, `providers/openai_live_webrtc.py`,
+Provider readiness has been observed in a live video session. End-to-end camera and playback
+verification is pending. Source: `providers/openai_live.py`, `providers/openai_live_webrtc.py`,
 `routes/live.py`, `services/live_service.py`.
 
 - **Selection.** Only by `start.model`: `gpt-live-1.2` or `openai/gpt-live-1.2`. It is not in the default
@@ -1397,6 +1397,14 @@ have been run for this pin. Source: `providers/openai_live.py`, `providers/opena
   400/401/429) or a connect/pool failure before a request is sent releases the hold; a write/read timeout
   or unconfirmed finalization retains it for reconciliation. A confirmed final receipt settles actual cost
   even when startup is cancelled. A failure before `session.start` (socket not opened) books nothing.
+- **Video diagnostics.** For `video: true`, `done.media` carries the relay's `end_reason` even
+  if the final billing receipt is absent, along with `audio_bytes_in`, `audio_bytes_out` and
+  `video_frames_in`. These counts are at the Broker boundary: audio accepted by the upstream
+  adapter or sent to the client, and JPEG messages handled by the adapter, including
+  rate-limited frames. RTP delivery and Telegram playback require separate verification.
+  A best-effort `live_video_ended` audit entry retains these fields and `usage_finalized`
+  against the usage ID. The matching management request detail exposes them as `live_media`.
+  Media bytes, transcripts and provider error text stay out of this audit entry.
 - **Cost and hold.** See [pricing.md](pricing.md) (rates, booked cost) and
   [budget-reservations.md](budget-reservations.md) (pre-call hold). The hold does not depend on
   `CONSERVATIVE_RESERVATIONS`.
@@ -2085,7 +2093,7 @@ The `observability:read` scope grants the following server-to-server GET routes,
 | --- | --- |
 | `/management/overview?period=24h` | Also requires `usage:read`. Rolling 24h (hourly), 7d or 30d (daily) in UTC. Each series entry reports logical requests, errors (final failed state) and succeeded, plus provider attempts, failed attempts, spend, latency and cache metrics. The two edge buckets can be partial. `activity.chains` and `activity.models` each list all active groups as `{name,calls,errors}` with integer arrays aligned to `series` (zero for empty buckets). Chains count logical requests and final failures, including jobs without attempts. Group by requested queue (including the keyed video snapshot), else system capability mapping (chat-fast/chat-smart), else capability or Без цепочки. This is request attribution, not proof of which version ran. Models count attempts and non-ok attempts by model (fallback provider), including failed retries. Legacy `models` still groups the tail as other. |
 | `/management/requests` | `items` and `next_page` for grouped requests. Rows include `ref`, outcome, project, provider, model, tokens, spend, wait and latency. Subscription agent runs use `kind: "agent"` and `billing: "subscription"`. |
-| `/management/requests/{ref}` | `summary`, `job` (if queued) and the ordered `attempts`. Use the `ref` returned by the list. |
+| `/management/requests/{ref}` | `summary`, `job` (if queued) and the ordered `attempts`, plus `live_media` when a GPT-Live video completion audit exists. Use the `ref` returned by the list. |
 | `/management/requests.csv` | Up to 20,000 matching rows with the same summary columns and spreadsheet formula protection. |
 | `/management/requests/queue` | Counts by job state, oldest pending/running timestamps, stuck flags and failures in the last 24 hours. |
 | `/management/audit` | `items` with event ID, actor, action, target and timestamp, plus `next_before`. Accepts `before`, exact `actor` and `action` prefix. |
