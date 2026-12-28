@@ -8,6 +8,10 @@ repo of its own do not matter: their files are in the workspace, and the diff is
 base in the trusted store. The default branch is never pushed and no branch is force-pushed: review
 and merge stay with the caller (Office opens the pull request).
 
+Changes of files that would run before anybody read them (workflows, settings of editors and tools, notes
+of coding agents) are not committed in place: they go into the same commit as one inert patch,
+`office-proposed/run-<run_id>.patch`, which the reviewer reads and applies (`held_change`).
+
 git never reads the live workspace, because a process of the run may have outlived the CLI and could
 add a repository (whose filters git would run with the worker's rights) after any check. The worker
 hard-links the files into a directory the agent cannot reach, refuses nested repositories while doing
@@ -49,9 +53,10 @@ log = logging.getLogger(__name__)
 AUTHOR_NAME = "Vera Office executor"
 AUTHOR_EMAIL = "office-executor@users.noreply.github.com"
 MESSAGE_CHARS = 200
-REFUSED_TOP_DIR = ".github"      # workflows run with the repository's own secrets and token
+PROPOSED_DIR = "office-proposed"
+MAX_HELD = 200                   # paths in one patch: they are git arguments
 # Read by an agent CLI, an editor, a shell or a git hook on the machine of whoever checks the branch out,
-# before anybody reviewed it: refused in every directory.
+# before anybody reviewed it: held back in every directory.
 REFUSED_DIRS = frozenset({
     ".agents", ".claude", ".clinerules", ".codex", ".continue", ".cursor", ".devcontainer", ".gemini",
     ".githooks", ".husky", ".idea", ".kiro", ".mise", ".opencode", ".roo", ".vscode", ".windsurf", ".yarn",
@@ -62,7 +67,7 @@ REFUSED_FILES = re.compile(
     r"|.*\.code-workspace|\.cursorrules|\.windsurfrules|[._]exrc|[._]vimrc|\.nvimrc|\.nvim\.lua"
     r"|opencode\.jsonc?|\.aider\.conf\.ya?ml|\.pnpmfile\.[cm]?js|bunfig\.toml", re.DOTALL)
 REFUSED_MISE = re.compile(r"(^|/)(\.config/mise(/|$)|mise/(config[^/]*\.toml$|conf\.d(/|$)))")
-# Instructions the next agent in the checkout follows. The owner may relax this (docs/agent-runs.md).
+# Instructions the next agent in the checkout follows.
 REFUSED_AGENT_NOTES = frozenset({"agents.md", "agents.override.md", "claude.md", "claude.local.md", "gemini.md"})
 _SHORT_NAME = re.compile(r"~[0-9]")      # CLAUDE~1: how Windows also names .claude
 PATH_CHARS = 160                         # of a path in a refusal
@@ -106,19 +111,25 @@ def _shown(path: str) -> str:
     return repr(redact(path)[:PATH_CHARS])
 
 
+def _parts(path: str) -> list[str]:
+    return [_plain(part) for part in re.split(r"[/\\]", path)]
+
+
 def refused_change(path: str) -> str | None:
-    """Why an executor may not publish a change of this repo path; None when it may."""
-    parts = [_plain(part) for part in re.split(r"[/\\]", path)]
-    if any(_SHORT_NAME.search(part) for part in parts):
+    """Why an executor may not publish a change of this repo path at all; None when it may."""
+    if any(_SHORT_NAME.search(part) for part in _parts(path)):
         return f"the run changed a path that Windows can take for another file (a short name): {_shown(path)}"
-    if parts[0] == REFUSED_TOP_DIR:
-        return f"the run changed files under .github/: {_shown(path)}"
-    if (REFUSED_DIRS.intersection(parts) or REFUSED_FILES.fullmatch(parts[-1])
-            or REFUSED_MISE.search("/".join(parts))):
-        return f"the run changed a file that runs on a developer's machine: {_shown(path)}"
-    if parts[-1] in REFUSED_AGENT_NOTES:
-        return f"the run changed the instructions of coding agents: {_shown(path)}"
     return None
+
+
+def held_change(path: str) -> bool:
+    """Whether a change of this path is published only as a proposal inside the patch. A workflow of a
+    pushed branch runs with the repository's secrets; the rest runs or instructs on the machine of
+    whoever checks the branch out."""
+    parts = _parts(path)
+    workflows = parts[0] == ".github" and (len(parts) == 1 or parts[1] == "workflows")
+    return bool(workflows or REFUSED_DIRS.intersection(parts) or REFUSED_FILES.fullmatch(parts[-1])
+                or REFUSED_MISE.search("/".join(parts)) or parts[-1] in REFUSED_AGENT_NOTES)
 
 
 def link_leaves_project(target: str, depth: int) -> bool:
@@ -295,6 +306,10 @@ async def _commit_changes(workspace: Path, copy: Path, store: Path, timeout_s: f
     refused = next(filter(None, map(refused_change, paths)), None) or _refused_link(outside, paths)
     if refused is not None:
         raise ExecutorPathRefused(refused)
+    held = [path for path in paths if held_change(path)]
+    if held:
+        await _propose(git, store, f"{workspace.name}.held", base_sha, run_id, held)
+        paths = await changed()
     fixed, reason = await fix_imports(copy, base_sha, paths, git) if lint else ([], None)
     if fixed:
         await git("add", "--", *(f":(top,literal){path}" for path in fixed))
@@ -305,3 +320,31 @@ async def _commit_changes(workspace: Path, copy: Path, store: Path, timeout_s: f
     head = await git("commit-tree", tree, "-p", base_sha, "-m", commit_message(message, run_id))
     await git("update-ref", f"refs/heads/{branch}", head)       # kept if the push fails
     return PublishedBranch(branch=branch, head_sha=head, files=len(paths), lint=reason)
+
+
+async def _propose(git: Callable[..., Awaitable[str]], store: Path, scratch: str, base_sha: str,
+                   run_id: int, held: list[str]) -> None:
+    """Take the `held` changes out of the index and put them back as one patch file. Nothing is written
+    into the copy: its files are hard links into the workspace, and a link there could lead outside."""
+    if len(held) > MAX_HELD:
+        raise ExecutorPathRefused(f"the run changed too many protected files: {len(held)}")
+    specs = [f":(top,literal){path}" for path in held]
+    patch = store.with_name(scratch)
+    patch.unlink(missing_ok=True)
+    try:
+        await git("diff", "--cached", "--binary", "--full-index", "--no-renames", "--no-ext-diff",
+                  "--no-textconv", f"--output={patch}", base_sha, "--", *specs)
+        blob = await git("hash-object", "-w", "--no-filters", str(patch))
+    finally:
+        patch.unlink(missing_ok=True)
+
+    async def names() -> set[str]:
+        listed = await git("diff", "--cached", "--name-only", "--no-renames", "--no-ext-diff", "-z", base_sha)
+        return set(filter(None, listed.split("\0")))
+
+    rest = await names() - set(held)
+    await git("reset", "-q", base_sha, "--", *specs)
+    if await names() != rest:        # a file became a directory across the two halves: one would be lost
+        raise ExecutorPathRefused(f"the run changed protected files in a way a patch cannot hold: {_shown(held[0])}")
+    await git("update-index", "--add", "--replace", "--cacheinfo",
+              f"100644,{blob},{PROPOSED_DIR}/run-{run_id}.patch")

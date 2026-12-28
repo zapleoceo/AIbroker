@@ -7,7 +7,8 @@ Project conventions live in `docs/conventions.md`; this file adds agent-process 
 Документация всегда актуальна. Изменил поведение, API, настройки или выкладку: в том же коммите
 обнови нужные файлы в docs/. Делай это сам; если есть дешёвый помощник, можно поручить ему.
 Не изменил ничего из этого: документацию не трогай. Проверку документации в CI не обходи.
-В серверном запуске не меняй CLAUDE.md и AGENTS.md: публикация будет отклонена.
+В серверном запуске правки CLAUDE.md, AGENTS.md и .github/workflows приходят патчем
+`office-proposed/run-<N>.patch`: проверяющий читает и применяет его до слияния (`docs/agent-runs.md`).
 
 ## Before every push
 
