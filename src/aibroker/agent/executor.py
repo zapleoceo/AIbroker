@@ -644,6 +644,7 @@ async def _drive_held_gate(run: AgentRunRow, job: DeepJobRow, adapter: AgentCLI,
             workspace=workspace, account_id=run.account_id, session_id=run.resume_session_id,
             allowed_tools=(list(req.get("allowed_tools") or []) if ws.ephemeral
                            else profile_tools(run.capability)), model=run.model,
+            effort=req.get("effort"),
             attachments=attached,
             client_tools=list(client.get("tools") or []),
             tool_choice=client.get("tool_choice"),
