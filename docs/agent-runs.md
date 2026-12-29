@@ -1435,7 +1435,8 @@ also while agent-git restarts or another run holds the project.
   with any other project than its own, and `agent:claude` with another `account_id` than `claude-2`.
 - 409 `project_workspace_busy`, `agent:claude` only: an unfinished Claude run holds the project. Several
   Codex runs of one project go at once (`parallel_runs`), up to `AGENT_EXECUTOR_SLOTS`. The slots are
-  counted in the transaction that inserts the run, one submit after another, and a full profile answers 409
+  counted in the transaction that inserts the run, one submit after another
+  (`_lock_dedup` takes the rows of all executor projects), and a full profile answers 409
   `project_workspace_busy: no free agent-executor slot` (`ExecutorSlotsFull`, for both capabilities). Which changes may
   go together is the caller's decision (Vera Office does not start two cards that name the same files).
   The database enforces the Claude rule: `ux_agent_runs_claude_executor_project` (migration 046) is a unique

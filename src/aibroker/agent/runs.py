@@ -9,7 +9,7 @@ import re
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
-from sqlalchemy import func, select, text
+from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import defer
@@ -26,6 +26,7 @@ from aibroker.agent.events import (
     Usage,
     WorkspaceReady,
 )
+from aibroker.agent.executor_profile import ExecutorProfileConfig
 from aibroker.agent.job_files import store_files
 from aibroker.agent.lock import Lease, check_fence, reap_attempt_session
 from aibroker.agent.redact import REDACTED, redact, redact_final_text, redact_obj
@@ -128,20 +129,17 @@ async def _find_inflight_by_account_hash(s: AsyncSession, project_id: int, capab
     return None
 
 
-async def _lock_dedup(s: AsyncSession, project_id: int) -> None:
+async def _lock_dedup(s: AsyncSession, project_id: int,
+                      slot_projects: frozenset[int] = frozenset()) -> None:
     """Make the project's keyless "look, then insert" atomic: FOR NO KEY UPDATE on the project
-    row until this transaction ends (safe under transaction pooling; a no-op on SQLite)."""
-    await s.execute(select(ProjectRow.id).where(ProjectRow.id == project_id)
-                    .with_for_update(key_share=True))
-
-
-_SLOT_LOCK = 4_600_391          # pg advisory lock: executor submits count the slots one after another
+    row until this transaction ends (safe under transaction pooling; a no-op on SQLite). An executor
+    submit takes the rows of every executor project, in id order: they count the slots one by one."""
+    await s.execute(select(ProjectRow.id).where(ProjectRow.id.in_({project_id, *slot_projects}))
+                    .order_by(ProjectRow.id).with_for_update(key_share=True))
 
 
 async def _take_slot(s: AsyncSession, capability: str, slots: int) -> None:
-    """Count and insert in one transaction: two submits cannot both get the last slot."""
-    if s.get_bind().dialect.name == "postgresql":
-        await s.execute(text("SELECT pg_advisory_xact_lock(:k)"), {"k": _SLOT_LOCK})
+    """Under `_lock_dedup`, in the transaction of the insert: two submits cannot both get the last slot."""
     held = (await s.execute(select(func.count()).select_from(AgentRunRow).where(
         AgentRunRow.outcome.is_(None), AgentRunRow.executor_project_key.is_not(None),
         AgentRunRow.capability == capability))).scalar_one()
@@ -189,7 +187,7 @@ async def create_run(
     priority: int = PRIORITY_BATCH, charge_request: bool = False,
     executor_project_key: str | None = None, publish_message: str | None = None,
     base_branch: str | None = None, base_sha: str | None = None,
-    executor_slots: int | None = None,
+    executor: ExecutorProfileConfig | None = None,
 ) -> tuple[int, bool]:
     """Enqueue a run -> (run_id, created). created=False: an existing run was returned
     (same idempotency_key, or identical payload still in flight).
@@ -234,13 +232,13 @@ async def create_run(
     try:
         async with get_session() as s:
             if not job_idempotency_key:   # two submits can both have missed above: look again
-                await _lock_dedup(s, project.id)
+                await _lock_dedup(s, project.id, executor.project_ids if executor else frozenset())
                 existing = await _find_duplicate(s, project.id, capability, phash, request,
                                                  bool(job_payload_hash))
                 if existing is not None:
                     return existing, False
-            if executor_slots is not None:
-                await _take_slot(s, capability, executor_slots)
+            if executor is not None:
+                await _take_slot(s, capability, executor.slots)
             # in the insert's own transaction: a refused request must leave no run behind
             if charge_request and project.total_request_cap is not None:
                 await admit_keyed_request(s, project.id)
