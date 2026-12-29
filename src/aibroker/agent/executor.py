@@ -19,6 +19,7 @@ import time
 from collections.abc import Coroutine, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from typing import Any
 
 from aibroker.agent import events as ev
@@ -39,6 +40,7 @@ from aibroker.agent.executor_profile import (
     reserved_run_problem,
 )
 from aibroker.agent.executor_publish import PublishedBranch
+from aibroker.agent.executor_test_env import test_guidance
 from aibroker.agent.images import collect_out_images
 from aibroker.agent.lock import Lease, StaleLease, check_fence, run_ownership, session_lock
 from aibroker.agent.login_status import current_model_proof
@@ -634,7 +636,10 @@ async def _drive_held_gate(run: AgentRunRow, job: DeepJobRow, adapter: AgentCLI,
             return await _finish(run_id, ev.RunFailed(error_class="attachment_invalid",
                                                       message=str(exc)[:500]), totals, mode, lease)
         spec = AgentRunSpec(
-            run_id=run_id, capability=run.capability, prompt=req["prompt"],
+            run_id=run_id, capability=run.capability,
+            prompt=(req["prompt"] + test_guidance(Path(workspace))
+                    if not ws.ephemeral and run.capability == "agent:codex"
+                    and not client.get("no_shell") else req["prompt"]),
             workspace=workspace, account_id=run.account_id, session_id=run.resume_session_id,
             allowed_tools=(list(req.get("allowed_tools") or []) if ws.ephemeral
                            else profile_tools(run.capability)), model=run.model,

@@ -1098,14 +1098,19 @@ start, the run fails; nothing bypasses it).
   in the argv builder): Codex is confined by the workspace-write sandbox and the workspace as cwd.
   Image attachments become `--image=<file>` flags plus a path listing in the prompt (`build_codex_prompt`; headless `$imagegen`
   is unverified).
-- <a id="tests-in-a-codex-run"></a>**Tests in a Codex run.** The worker image has `pytest`, `pytest-asyncio` and
-  `aiosqlite` (versions of `uv.lock`), so the run can check its own change inside the sandbox: only the run
-  workspace is writable and there is no network, so nothing can be installed and tests that need Postgres or
-  another service do not run. The image also holds an installed copy of the broker: name the workspace source
-  first (`PYTHONPATH=src python -m pytest -p no:cacheprovider tests/test_x.py`), or the installed copy is tested.
-  Another project's tests run only as far as its imports are in the image. The result is advice; CI decides.
-  The Claude executor has no shell; its tests are [quick checks](quick-checks.md), off by default.
-- **Environment** (`codex_env`): `PATH, HOME, CODEX_HOME, LANG, TMPDIR` only. The billing guard refuses a
+- <a id="tests-in-a-codex-run"></a>**Tests in a Codex run.** The base worker image has `pytest`,
+  `pytest-asyncio` and `aiosqlite`. Per-project dependencies can be prepared before the run with
+  [executor test environments](executor-test-environments.md). The worker selects the project's venv
+  only when its dependency manifests match the workspace; otherwise it retains the base environment
+  and the executor reports the missing dependencies. No installation or network is added to the sandbox.
+  Name workspace sources first (`PYTHONPATH=src:. python -m pytest -p no:cacheprovider tests/test_x.py`).
+  Postgres integration tests are checked only in CI unless a separate test service was actually used;
+  skips do not confirm them. Put the command, version and result in the Office card. Keep raw logs in
+  `/tmp`, rather than adding `pytest.txt` or `pytest-pg.txt` under `docs/evidence`. This is run guidance,
+  not a new publication filter. CI remains the final check. Claude has no shell; its tests are
+  [quick checks](quick-checks.md), off by default.
+- **Environment** (`codex_env`): `PATH, HOME, CODEX_HOME, LANG, TMPDIR` only from the worker.
+  A matching test environment adds its `bin` to `PATH`, sets `VIRTUAL_ENV` and disables bytecode writes. The billing guard refuses a
   run if `OPENAI_*`, `CODEX_API_KEY` or `CODEX_ACCESS_TOKEN` exist in the worker environment
   (`CODEX_HOME` is legitimate).
 - **Billing probe.** `CodexCLI.billing_mode` reports a subscription only if BOTH `codex login -c ... status`
