@@ -33,6 +33,7 @@ from aibroker.providers.health_probes import probe_all
 from aibroker.providers.provider_errors import is_billing_error
 from aibroker.providers.quotas import quota_for_key
 from aibroker.routing.chains import chain_for, has_paid_tail, scope_for
+from aibroker.services import nightly_catalog
 from aibroker.services.model_refresh import refresh_quietly
 from aibroker.telemetry import alert, recover
 
@@ -374,6 +375,7 @@ async def main() -> None:  # pragma: no cover — process entrypoint loop
     configure_logging()
     await init_engine()
     log.info("monitor started, interval=%ss", INTERVAL_S)
+    catalog_task = None
     try:
         sweep = 0
         while True:
@@ -382,6 +384,13 @@ async def main() -> None:  # pragma: no cover — process entrypoint loop
                 await tick(sweep)
             except Exception as e:
                 log.exception("monitor tick failed: %s", e)
+            if catalog_task is None or catalog_task.done():
+                if catalog_task is not None:
+                    try:
+                        catalog_task.result()
+                    except Exception:
+                        log.exception("nightly catalog check failed")
+                catalog_task = asyncio.create_task(nightly_catalog.run())
             for check in (check_queue_backlog, check_backup_freshness):
                 try:
                     await check()
@@ -390,6 +399,9 @@ async def main() -> None:  # pragma: no cover — process entrypoint loop
             sweep += 1
             await asyncio.sleep(INTERVAL_S)
     finally:
+        if catalog_task is not None:
+            catalog_task.cancel()
+            await asyncio.gather(catalog_task, return_exceptions=True)
         await close_engine()
 
 

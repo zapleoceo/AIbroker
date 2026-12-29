@@ -117,7 +117,7 @@ def spec_for(row: ModelRow) -> ModelSpec:
     facts: dict[str, Any] = {
         **prices, "capabilities": frozenset(row.capabilities), "tools": row.tools,
         "context_tokens": row.context_tokens, "note": row.note,
-        "owner_price": row.source == "owner" and row.pricing in ("override", "free")
+        "owner_price": row.source in ("owner", "catalog") and row.pricing in ("override", "free")
                        and (code is None or prices != {n: getattr(code, n) for n in PRICE_FACTS}),
     }
     if code is not None:

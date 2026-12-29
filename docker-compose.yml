@@ -96,6 +96,7 @@ services:
       redis:
         condition: service_started
     environment:
+      CATALOG_REFRESH_HOUR_ICT: ${CATALOG_REFRESH_HOUR_ICT:-}
       DATABASE_URL: postgresql+asyncpg://aibroker:${POSTGRES_PASSWORD}@pgbouncer:6432/aibroker
       DIRECT_DATABASE_URL: postgresql+asyncpg://aibroker:${POSTGRES_PASSWORD}@postgres:5432/aibroker
       REDIS_URL: redis://redis:6379/0
@@ -191,6 +192,7 @@ services:
       OWNER_TELEGRAM_ID: ${OWNER_TELEGRAM_ID:-0}
       LOG_LEVEL: ${LOG_LEVEL:-INFO}
       MONITOR_INTERVAL_S: "600"
+      CATALOG_REFRESH_HOUR_ICT: ${CATALOG_REFRESH_HOUR_ICT:-}
       # No MONITOR_BACKUP_DIR (owner, 2026-10-25): since 2026-10-23 the aibroker
       # DB dump goes straight to the NAS stream (vera3 SKIP_DB_PROJECTS), so the
       # local daily dir never gets a fresh aibroker.dump and the local-dump age

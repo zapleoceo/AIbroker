@@ -454,7 +454,7 @@ CREATE TABLE IF NOT EXISTS broker_models (
   note TEXT NOT NULL DEFAULT '',
   created_at TIMESTAMP NOT NULL DEFAULT now(),
   updated_at TIMESTAMP NOT NULL DEFAULT now(),
-  CONSTRAINT ck_broker_models_source CHECK (source IN ('code', 'owner')),
+  CONSTRAINT ck_broker_models_source CHECK (source IN ('code', 'owner', 'catalog')),
   CONSTRAINT ck_broker_models_probe CHECK (probe_status IN ('never', 'queued', 'running', 'ok', 'failed'))
 );
 
