@@ -153,12 +153,12 @@ async def _project(*, bind: bool = True) -> tuple[str, int]:
 
 
 async def _run(pid: int, *, key: str | None = "vera3", cap: str = "agent:codex",
-               idem: str | None = None, tools: list[str] | None = None) -> int:
+               idem: str | None = None, tools: list[str] | None = None, paths: list[str] | None = None) -> int:
     rid, _ = await create_run(
         project=SimpleNamespace(id=pid, total_request_cap=None), capability=cap, prompt="p",
         task_id=idem or "T", account_id="acc", session_id=None, idempotency_key=idem,
         wall_timeout_s=30, idle_timeout_s=30, allowed_tools=tools or [],
-        executor_project_key=key)
+        executor_project_key=key, executor_paths=paths)
     async with get_session() as s:
         (await s.get(DeepJobRow, rid)).status = "running"
     return rid
@@ -1077,7 +1077,8 @@ async def _place(rid: int, slot: int) -> str:
 
 async def test_a_run_takes_the_first_free_directory_and_gets_its_own_again(profile):
     _, pid = await _project()
-    parked, other, new = [await _run(pid, idem=f"office:{n}") for n in range(3)]
+    profile.AGENT_EXECUTOR_SLOTS = 3
+    parked, other, new = [await _run(pid, idem=f"office:{n}", paths=[f"by-{n}.txt"]) for n in range(3)]
     slot = run_workspace.free_slot
     assert await slot("agent:codex", "vera3", new) == 1
     await _place(parked, 5)                              # waits for quota: its files stay there
@@ -1095,13 +1096,14 @@ async def test_a_run_takes_the_first_free_directory_and_gets_its_own_again(profi
 @needs_git
 async def test_two_runs_of_one_project_publish_side_by_side(profile, cfg, upstream):
     _, pid = await _project()
-    rids = [await _run(pid, idem=f"office:{n}") for n in range(2)]
+    profile.AGENT_EXECUTOR_SLOTS = 2
+    rids = [await _run(pid, idem=f"office:{n}", paths=[f"by-{n}.txt"]) for n in range(2)]
     both, places = asyncio.Event(), []
 
     class Side(FakeAgentCLI):
         async def start(self, run):
             places.append(Path(run.workspace))
-            Path(run.workspace, f"by-{run.run_id}.txt").write_text("x")
+            Path(run.workspace, f"by-{rids.index(run.run_id)}.txt").write_text("x")
             if len(places) == 2:
                 both.set()
             await asyncio.wait_for(both.wait(), 60)

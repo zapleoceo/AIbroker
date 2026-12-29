@@ -371,7 +371,16 @@ read as 0. `infra/sql/init.sql` mirrors the DDL of 019 only (the backfill is dat
 
 Migration 036 (`036_agent_runs_executor_project.sql`) adds the nullable `agent_runs.executor_project_key VARCHAR(63)` and the partial unique index `ux_agent_runs_executor_project` (`WHERE executor_project_key IS NOT NULL AND outcome IS NULL`) that lets the database allow only one unfinished agent-executor run per project. The ORM selects every `agent_runs` column, so it MUST be applied BEFORE this code is deployed. Run it with `psql -v ON_ERROR_STOP=1 -f` and NOT inside a transaction (`psql -1`): the index is built `CONCURRENTLY`, which cannot run in a transaction. Post-check that the index is valid (`indisvalid = t`); if a failed build left it invalid, `DROP INDEX CONCURRENTLY IF EXISTS ux_agent_runs_executor_project;` and re-run. The column add is metadata-only, and all existing rows are NULL, so the index build is tiny. `infra/sql/init.sql` mirrors it. Once `infra/install-deploy.sh` has installed the script that brings the gate, a deploy stops with exit 16 while the column or the valid index is missing (see [schema gate](#schema-gate)). Until then the server runs the old script, which checks nothing: the first release of this code depends on the operator alone. Migration 036 is independent of migration 035 of PR #214 (`035_deep_jobs_worker_deaths.sql`, a different table) and applies on top of it.
 
-Migrations 046 (`046_agent_runs_claude_executor_project.sql`) and 047 (`047_drop_agent_runs_executor_project.sql`) let several Codex runs of one project go at once. 046 adds `ux_agent_runs_claude_executor_project`, the same rule as 036 for `agent:claude` only: apply it BEFORE the merge, the deploy stops without it. 047 drops the index of 036: apply it right AFTER the deploy, until then a second Codex run of a project is refused with 409. Both run with `psql -v ON_ERROR_STOP=1`, not in a transaction (`CONCURRENTLY`), change no row and may be repeated. Runs that go or wait for quota during the switch keep their directory. To go back, let the runs end, apply 036 again and deploy the older commit: its schema check asks for that index.
+The Codex executor transition uses 046, 048 and 047 in that order. Apply 046 to add
+the Claude-only partial unique index and 048 to add the API-owned path reservation.
+The old index remains active through the deployment. Verify the exact admission and publish
+code on all API and worker processes and confirm the Codex worker is using the restricted
+database role with no UPDATE grant on `agent_runs.executor_paths`. Confirm that the Office
+client sends the reserved paths and that no unfinished run uses an incompatible workspace
+layout. Apply 047 only after these checks. Until then the old index rejects a second run of
+the project. Use `psql -v ON_ERROR_STOP=1`; the concurrent index commands run outside a
+transaction. Before rolling back, disable parallel admission, finish the isolated runs
+including those paused on quota, reapply 036, and deploy the older version.
 
 Migration 018 (agent session leases) adds `agent_session_leases`. Apply it BEFORE deploying
 code that takes session leases (the agent worker lane); the agent worker itself connects only
@@ -938,6 +947,8 @@ Limits:
   PUBLIC and, where the role `aibroker_agent` exists, EXECUTE for it. Its body is not compared.
 - If a listed table does not exist at all, the script names the table and prints no command: migration
   036 needs `agent_runs` from 017, so the older migrations go first, in number order.
+  For the Codex executor transition, apply 046 and 048 before deploying, then follow the
+  post-deploy checks above before applying 047.
 - New server: the gate needs a running database, and `up` comes after it. Start Postgres first with
   `docker compose up -d --wait postgres` in the checkout. An empty volume gets its schema from
   `infra/sql/init.sql` of that checkout; what a newer target needs on top, the gate then names.
