@@ -398,7 +398,8 @@ def test_the_whole_suite_follows_every_merge_and_holds_a_manual_recovery():
     full, deploy = flows["full-tests"], flows["deploy"]["jobs"]
     assert full["run-name"] == "Full tests of master"  # auto-release finds the run by this title
     assert full[True]["push"] == {"branches": ["master"]}  # YAML 1.1 reads the key `on` as true
-    assert "concurrency" not in full, "a cancelled run would hide which merge broke master"
+    assert full["concurrency"] == {"group": "full-tests-${{ github.event_name == 'push' && 'master' "
+                                            "|| github.run_id }}"}, "one run goes, the newest waits"
     assert {"test", "integration"} <= set(full["jobs"])
     assert deploy["full"]["uses"] == "./.github/workflows/full-tests.yml"
     assert "needs.full.result == 'success'" in deploy["deploy"]["if"]

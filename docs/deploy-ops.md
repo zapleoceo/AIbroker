@@ -9,8 +9,9 @@ decision, 2026-12-29).
   runs `docs` and `quality`. A ready one also runs `affected`, the tests of its change, on every
   push and when it leaves the draft state. A new revision supersedes the earlier checks of the PR.
 - **After the merge**, `.github/workflows/full-tests.yml`, title `Full tests of master`: the jobs
-  `test` and `integration` on the merge commit, at the same time as the deploy. Every merge has its
-  own run and none is cancelled, so a red run names its merge. The run summary holds the revert
+  `test` and `integration` on the merge commit, at the same time as the deploy. One run
+  goes at a time and only the newest merge waits: it replaces an older one that has not started and covers
+  its change, so a red run may come from any merge since the previous run. A run that goes is never cancelled. The run summary holds the revert
   command, the owner gets a short Telegram message in Russian without commands. Production keeps the new version until that merge is reverted.
 
 1. **`docs` job** — any file under `src/`, `infra/`, `services/`, or
