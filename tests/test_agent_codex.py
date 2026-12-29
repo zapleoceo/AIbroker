@@ -87,6 +87,12 @@ def test_fresh_argv_shape_overrides_and_stdin_prompt():
         assert flag in argv
 
 
+@pytest.mark.parametrize("effort", [None, "low", "max"])
+def test_argv_carries_the_chosen_effort(effort):
+    found = [a for a in _argv(_spec(effort=effort)) if a.startswith("model_reasoning_effort")]
+    assert found == ([f'model_reasoning_effort="{effort}"'] if effort else [])
+
+
 @pytest.mark.parametrize("session", [None, UUID])
 @pytest.mark.parametrize("model", [None, "gpt-5.1-codex"])
 @pytest.mark.parametrize("attach", [[], ["inputs/a.png"]])

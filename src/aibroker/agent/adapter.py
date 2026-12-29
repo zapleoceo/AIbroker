@@ -26,6 +26,10 @@ StreamEvent = (SessionAssigned | ModelRerouted | ModelObserved | MessageDelta | 
                | FileChanged | Usage | CheckFinished | RunCompleted | RunFailed)
 
 
+# The levels both CLIs accept (`claude --effort`, Codex `model_reasoning_effort`; checked 2026-12-29).
+Effort = Literal["low", "medium", "high", "xhigh", "max"]
+
+
 @dataclass(frozen=True)
 class AgentRunSpec:
     """Everything an adapter needs to start one run."""
@@ -37,6 +41,7 @@ class AgentRunSpec:
     session_id: str | None = None          # exact CLI session to resume
     allowed_tools: list[str] = field(default_factory=list)
     model: str | None = None               # EXACT id the caller chose; never substituted
+    effort: Effort | None = None           # reasoning depth; None = the CLI's own default
     attachments: list[str] = field(default_factory=list)   # workspace-relative input files
     client_tools: list[dict[str, Any]] = field(default_factory=list)
     tool_choice: str | dict[str, Any] | None = None

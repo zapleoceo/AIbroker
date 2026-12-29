@@ -40,7 +40,8 @@ from aibroker.agent.real_cli import Probe, SubprocessCLI
 
 CODEX_ENV_KEYS = ("PATH", "HOME", "CODEX_HOME", "LANG", "TMPDIR")
 UUID_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\Z")
-# Constant overrides - never built from caller input.
+# Constant overrides - never built from caller input. The one other override, the reasoning effort,
+# is a closed list (adapter.Effort).
 CONFIG_OVERRIDES = (
     'sandbox_mode="workspace-write"', 'approval_policy="never"',
     'forced_login_method="chatgpt"', 'cli_auth_credentials_store="file"',
@@ -228,8 +229,9 @@ def build_codex_argv(run: AgentRunSpec, binary: str = "codex",
     argv.append("--json")
     if run.model:
         argv.append(f"--model={run.model}")
-    for override in (*CONFIG_OVERRIDES, *permission_overrides(codex_home, run.workspace,
-                                                              network=run.executor_project)):
+    effort = (f'model_reasoning_effort="{run.effort}"',) if run.effort else ()
+    for override in (*CONFIG_OVERRIDES, *effort,
+                     *permission_overrides(codex_home, run.workspace, network=run.executor_project)):
         argv += ["-c", override]
     if run.executor_project:
         argv += ["-c", office_read_override()]
