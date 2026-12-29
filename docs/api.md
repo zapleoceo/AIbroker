@@ -2126,8 +2126,12 @@ in the receipt.
 `job.route.skipped_steps` lists excluded candidates. Each entry gives a provider,
 model, configured timeout in milliseconds when available, and a fixed reason.
 `dispatcher_quick` and `media_capability` record dispatcher and media filters.
-A successful subscription handoff also records why it passed over earlier subscription
-candidates. The reasons are `subscription_already_tried`, `subscription_model_unverified`,
+The initial subscription dispatch can evaluate several subscription steps together.
+When that handoff succeeds, the receipt explains why it passed over earlier candidates.
+The configured timeout is included when the model ID matches a step in the plan. It may
+be null for a dynamically resolved `follow_latest` model. A later retry or an interleaved
+subscription/API walk retains its existing attempt records without accumulating earlier
+handoffs' exclusions. The reasons are `subscription_already_tried`, `subscription_model_unverified`,
 `subscription_route_blocked`, `subscription_no_account`, `subscription_policy_blocked`,
 `subscription_billing_blocked`, `subscription_logged_out`, `subscription_account_paused`,
 `subscription_account_unavailable`, and `subscription_lane_full`. These entries contain no
