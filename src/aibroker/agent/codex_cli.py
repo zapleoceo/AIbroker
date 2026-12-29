@@ -50,9 +50,13 @@ PERMISSION_PROFILE = "broker"
 # The Office (Vera room) as this ChatGPT login has it connected: app ids of `codex_apps_tools`. The
 # Office sees every call of these apps as DOT, so a run gets the reading tools only: with the rest it
 # could message people and approve outgoing mail in DOT's name. event_get reads personal mail.
-OFFICE_APPS = ("asdk_app_6b2a5e8e5c188191a2f89e10e810ee0b", "asdk_app_6ac7ded8497c819188ed593360c9b907")
-OFFICE_READ_TOOLS = ("task_get", "task_list", "room_tasks", "room_task_history", "room_task_changes",
-                     "room_task_questions", "room_history", "room_message_get")
+# The value is the prefix of the tool names: the Vera hub shows the same tools as `vera__room__...`.
+OFFICE_APPS = {"asdk_app_6b2a5e8e5c188191a2f89e10e810ee0b": "",
+               "asdk_app_6ac7ded8497c819188ed593360c9b907": "",
+               "asdk_app_6b2a5804d8188191a716da3e77a54a3c": "vera__room__"}
+# `hello` is the entry: without its `instance` the Office answers no reading call. It writes one session record.
+OFFICE_READ_TOOLS = ("hello", "task_get", "task_list", "room_tasks", "room_task_history",
+                     "room_task_changes", "room_task_questions", "room_history", "room_message_get")
 # `--disable` features for a no_shell run (codex-cli 0.162.1 `codex features list`; all eight
 # still listed in 0.167.1, re-checked 2026-11-12). Verified live
 # 2026-10-16: with these off, "Run: id" is answered "command execution is disabled" and the JSON
@@ -93,8 +97,11 @@ def executor_private_dirs() -> list[str]:
 def office_read_override() -> str:
     """`-c` value that lets the Office reading tools run without a prompt. Under `approval_policy=never`
     Codex rejects every app tool that is not marked read-only, and the Office marks none."""
-    tools = ",".join(f'"{name}"={{approval_mode="approve"}}' for name in OFFICE_READ_TOOLS)
-    return "apps={" + ",".join(f'"{app}"={{tools={{{tools}}}}}' for app in OFFICE_APPS) + "}"
+    apps = []
+    for app, prefix in OFFICE_APPS.items():
+        tools = ",".join(f'"{prefix}{name}"={{approval_mode="approve"}}' for name in OFFICE_READ_TOOLS)
+        apps.append(f'"{app}"={{tools={{{tools}}}}}')
+    return "apps={" + ",".join(apps) + "}"
 
 
 def permission_overrides(codex_home: str | None, workspace: str | None, *,
