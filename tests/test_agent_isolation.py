@@ -264,9 +264,11 @@ def test_codex_home_for_a_run_is_a_fresh_empty_dir_inside_the_workspace(tmp_path
     e1 = cli.process_env(_spec(workspace=ws1))
     e2 = cli.process_env(_spec(workspace=ws2))
     assert e1["HOME"] == str(Path(ws1) / AGENT_HOME_DIR) and e1["HOME"] != e2["HOME"]
+    assert e1["TMP"] == e1["TEMP"] == str(Path(e1["HOME"]) / "tmp") and Path(e1["TMP"]).is_dir()
+    assert "TMPDIR" not in e1             # Codex would mount it, and AppArmor refuses that mount
     assert e1["CODEX_HOME"] == "/home/app/codex-state"
     assert "claude" not in e1["HOME"] and e1["HOME"] != e1["CODEX_HOME"]
-    assert list(Path(e1["HOME"]).iterdir()) == []
+    assert [p.name for p in Path(e1["HOME"]).iterdir()] == ["tmp"] and not list(Path(e1["TMP"]).iterdir())
     if hasattr(stat, "S_IMODE"):
         assert stat.S_IMODE(Path(e1["HOME"]).stat().st_mode) & 0o077 == 0
 

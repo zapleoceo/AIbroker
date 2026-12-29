@@ -1113,7 +1113,10 @@ start, the run fails; nothing bypasses it).
   There is no Postgres: skipped tests are checked only by CI. The prompt asks for the counts in the report and the
   Office card, and for raw logs outside the repository. The result is advice; CI decides. The Claude executor has no
   shell; its tests are [quick checks](quick-checks.md), off by default.
-- **Environment** (`codex_env`): `PATH, HOME, CODEX_HOME, LANG, TMPDIR` only. The billing guard refuses a
+- **Environment** (`codex_env`): `PATH, HOME, CODEX_HOME, LANG, TMPDIR` only. A run also gets `TEMP` and `TMP`,
+  its own `.agent-home/tmp` on disk (Python and Node put temporary files there). `/tmp` is a 64 MB tmpfs shared by
+  all runs of the worker: on 2026-12-29 pytest filled it, and then no Codex sandbox could start. `TMPDIR` is
+  not used for this: Codex mounts that directory by itself and the AppArmor profile refuses the mount. The billing guard refuses a
   run if `OPENAI_*`, `CODEX_API_KEY` or `CODEX_ACCESS_TOKEN` exist in the worker environment
   (`CODEX_HOME` is legitimate).
 - **Billing probe.** `CodexCLI.billing_mode` reports a subscription only if BOTH `codex login -c ... status`
