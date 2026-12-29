@@ -1853,7 +1853,9 @@ container; nothing else on the workspace volume; `no-new-privileges` and an empt
 - A project whose policy lists only `claude-2` gets 503 for Claude models. `POST /v1/agent/runs` with
   `account_id: claude-2` and the ephemeral profile gets 503 (`claude_account_problem`).
 - Ordinary runs already queued on `claude-2` end `account_unavailable` within 30 s (`fail_reserved_runs`, `reserved_run_problem`).
-- The Claude project belongs to Claude: Codex gets 422 for it.
+- Codex may serve the Claude project too (owner decision 2026-12-29). It needs a write deploy key of that repo of its own in
+  `AGENT_EXECUTOR_CREDENTIALS_HOST_DIR`; without the key its workspace check and runs end `workspace_sync_failed`. agent-git
+  still answers Claude runs only. One unfinished run holds the project for both.
 
 *Before enabling, on the server:*
 1. Migration 036 is applied, this release is deployed, and `infra/install-deploy.sh` ran after it (exit code 17 of the deploy
@@ -1861,7 +1863,7 @@ container; nothing else on the workspace volume; `no-new-privileges` and an empt
    workers were recreated: `.env` has `AGENT_DATABASE_URL`. The default branch of `muai` is protected on GitHub: the deploy key
    cannot push to it.
 2. A write deploy key of the `muai` repo only, as file `<credential>` (0400, uid 10001) plus pinned `known_hosts` in
-   `/var/www/aibroker-secrets/agent-git` (`AGENT_GIT_CREDENTIALS_HOST_DIR`). Not in the Codex directory.
+   `/var/www/aibroker-secrets/agent-git` (`AGENT_GIT_CREDENTIALS_HOST_DIR`). Never copy it to the Codex directory: Codex gets its own.
 3. `AGENT_EXECUTOR_REPOS` has `muai` with that `credential` and Office's broker project id. That project's policy allows `claude-2`
    and the model.
 4. The owner checked extra usage of `claude-2`: `AGENT_CLAUDE2_PAID_CONTINUATION_VERIFIED_OFF=true`.

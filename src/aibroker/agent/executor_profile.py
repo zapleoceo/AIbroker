@@ -111,9 +111,12 @@ class ExecutorProfileConfig:
         return self.enabled and self.allows(capability)
 
     def serves(self, capability: str, project_key: str) -> bool:
-        """The Claude project belongs to Claude alone, and Claude gets no other project."""
-        for_claude = bool(self.claude_project) and project_key == self.claude_project
-        return for_claude == (capability == "agent:claude")
+        """Claude gets its one project and no other. Codex may serve that project too (owner decision
+        29.12): its sandbox denies the deploy keys and the other workspaces. One unfinished run holds
+        a project whatever its capability is (migration 036)."""
+        if capability == "agent:claude":
+            return bool(self.claude_project) and project_key == self.claude_project
+        return True
 
     def repo_for(self, project_id: int, project_key: str | None) -> ExecutorRepo | None:
         """The repo only if THIS project is bound to it; read again at submit and at worker

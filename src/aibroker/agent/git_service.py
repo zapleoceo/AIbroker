@@ -133,8 +133,9 @@ async def _running(run_id: int) -> _Run:
     cfg = executor_profile_config()
     key = run.executor_project_key
     repo = cfg.repo_for(run.project_id, key)
-    if (repo is None or not cfg.enabled_for(run.capability) or not cfg.serves(run.capability, repo.project_key)
-            or (run.capability == "agent:claude" and reserved_run_problem(run.account_id, key))):
+    # Codex pushes with the key of its own container: this one works for the Claude login only
+    if (run.capability != "agent:claude" or repo is None or not cfg.enabled_for(run.capability)
+            or not cfg.serves(run.capability, repo.project_key) or reserved_run_problem(run.account_id, key)):
         raise _Refused("the run may not use this project")
     request = job.request or {}
     try:

@@ -148,9 +148,10 @@ def cfg(tmp_path):
                       env={}, paid_continuation_verified_off=True)
 
 
-async def _run(*, account: str = "claude-2", key: str | None = "muai", running: bool = True) -> int:
+async def _run(*, account: str = "claude-2", key: str | None = "muai", running: bool = True,
+               capability: str = "agent:claude") -> int:
     rid, _ = await create_run(
-        project=SimpleNamespace(id=PID, total_request_cap=None), capability="agent:claude", prompt="p",
+        project=SimpleNamespace(id=PID, total_request_cap=None), capability=capability, prompt="p",
         task_id="T", account_id=account, session_id=None, idempotency_key=None, wall_timeout_s=30,
         idle_timeout_s=30, allowed_tools=[], executor_project_key=key)
     if running:
@@ -291,9 +292,10 @@ async def test_a_run_fails_clearly_without_agent_git(agent_git, cfg, monkeypatch
 # --- what a call may do ---------------------------------------------------------
 
 
-@pytest.mark.parametrize("why", ["unknown", "pending", "finished", "ordinary", "unbound"])
+@pytest.mark.parametrize("why", ["unknown", "pending", "finished", "ordinary", "unbound", "codex"])
 async def test_agent_git_serves_only_a_running_executor_run(agent_git, monkeypatch, why):
-    rid = await _run(key=None if why == "ordinary" else "muai", running=why != "pending")
+    rid = await _run(key=None if why == "ordinary" else "muai", running=why != "pending",
+                     capability="agent:codex" if why == "codex" else "agent:claude")
     if why == "unknown":
         rid += 1000
     elif why == "finished":
