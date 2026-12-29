@@ -1105,7 +1105,8 @@ start, the run fails; nothing bypasses it).
   `/opt/aibroker-test-envs/<project>/<digest>` in the volume `agent_codex_test_envs`. The first run after a change of
   the requirements takes about 40 s longer (at most 10 minutes), later runs start at once, and a deploy keeps them.
   A project takes about 0.5 GB; older sets are removed. Only wheels are accepted and nothing of them is started in
-  the worker, except `pyaes`, which is published as source only.
+  the worker, except `pyaes`, which is published as source only. Each set also holds `aibroker_loop_fix`: the sandbox
+  refuses `send()`, without which asyncio never notices a result from another thread and aiosqlite tests hang.
   The prompt names the interpreter to use (`<...>/venv/bin/python -m pytest`). A project without `pyproject.toml`,
   or a failed install, does not stop the run: the prompt then says that CI runs the tests, and the worker log has
   the reason (`test packages of <project> were not installed`).
