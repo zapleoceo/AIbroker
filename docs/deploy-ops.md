@@ -726,7 +726,8 @@ relaxation is required.
 | `agent-opencode` | 2 | 1280m | 384 | 384m (`/scratch`, all tasks) |
 
 `AGENT_CONCURRENCY_CODEX` (`.env`; code default and compose default `1`, production plan `7`)
-sets parallel Codex runs per container. The Codex limits above are sized for 7 (measured 2026-10-14 at 4 parallel: peak 174% CPU,
+sets parallel Codex runs per container. The Codex container has `cpu_shares: 256` (default 1024): on a busy host
+the API, the databases and Office get the processor first, on an idle one Codex may still take 3 cores. The Codex limits above are sized for 7 (measured 2026-10-14 at 4 parallel: peak 174% CPU,
 665 MiB, 184 pids, i.e. ~0.45 core and ~46 pids per run on average; CPU is the limit, so 3 of the
 host's 4 cores go to Codex and ~1 stays for api/postgres/neighbours. Earlier, one run peaked at about
 +140 MiB RSS over a 187 MiB idle worker, about 50 pids, about one core; the host has 4 vCPU and
