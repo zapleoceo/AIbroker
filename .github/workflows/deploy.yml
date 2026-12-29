@@ -5,14 +5,14 @@ on:
     branches:
       - master
   workflow_dispatch:
-  # Ordinary PR updates run the changed-file gates. Mark the PR ready when it is ready for merge.
+  # A draft PR runs the changed-file gates. Every push to a ready PR runs the full suite.
   pull_request:
     branches:
       - master
     types: [opened, synchronize, reopened, ready_for_review]
 
 concurrency:
-  group: ${{ github.event_name == 'pull_request' && format('aibroker-deploy-check-{0}-{1}', github.event.pull_request.number, github.event.action == 'ready_for_review' && 'full' || 'short') || 'aibroker-deploy' }}
+  group: ${{ github.event_name == 'pull_request' && format('aibroker-deploy-check-{0}-{1}', github.event.pull_request.number, !github.event.pull_request.draft && 'full' || 'short') || 'aibroker-deploy' }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
@@ -37,18 +37,12 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
-          PR_BASE: ${{ github.event.pull_request.base.sha }}
         run: |
           set -euo pipefail
           HEAD="$GITHUB_SHA"
           if [ "$GITHUB_EVENT_NAME" = "pull_request" ]; then
-            # Use the base of the exact PR merge commit under test. A deployment
-            # completing while this run waits for a runner must not move it.
-            BASE="$PR_BASE"
-            if [[ "$(git rev-parse HEAD^1)" != "$BASE" ]]; then
-              echo "::error::The PR base differs from the checked merge commit"
-              exit 1
-            fi
+            # The base of the merge commit under test. The base in the event may be older than master.
+            BASE="$(git rev-parse HEAD^1)"
           else
             # Include unshipped code if an earlier master deployment failed.
             API="https://api.github.com/repos/$GITHUB_REPOSITORY/actions"
@@ -83,7 +77,7 @@ jobs:
 
   # ─── 2. Test gate ────────────────────────────────────────────────────────
   test:
-    if: github.event_name == 'workflow_dispatch' || github.event.action == 'ready_for_review'
+    if: github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && !github.event.pull_request.draft)
     needs: docs
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -132,13 +126,13 @@ jobs:
   # The SQLite `test` job can't exercise Postgres-only code (FOR UPDATE SKIP
   # LOCKED, make_interval, asyncpg types, the job-queue dispatcher, the
   # selector reserve-lane). Those live behind skipif ON_SQLITE and used to run
-  # only in the separate ci.yml, which does NOT gate deploy. The release receipt
+  # only in the separate ci.yml, which does NOT gate deploy. The full PR run
   # and manual recovery both require the real Postgres suite.
   # Sharded 3 ways (pytest-split, by test count): each leg has its OWN Postgres service, so the
   # per-test drop_all/create_all never races. uv + its cache instead of
   # pip: the install step drops from ~25 s to a few seconds. (2026-10-14)
   integration:
-    if: github.event_name == 'workflow_dispatch' || github.event.action == 'ready_for_review'
+    if: github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && !github.event.pull_request.draft)
     needs: docs
     runs-on: ubuntu-latest
     timeout-minutes: 20
@@ -213,7 +207,7 @@ jobs:
   tested-tree:
     name: Tested tree receipt
     if: >-
-      github.event_name == 'pull_request' && github.event.action == 'ready_for_review' &&
+      github.event_name == 'pull_request' && !github.event.pull_request.draft &&
       github.event.pull_request.head.repo.full_name == github.repository
     needs: [docs, test, integration, quality]
     runs-on: ubuntu-latest
@@ -232,6 +226,7 @@ jobs:
           PR_HEAD: ${{ github.event.pull_request.head.sha }}
           PR_BASE: ${{ needs.docs.outputs.base }}
         run: |
+          # Read by Office QA and auto-release. The deploy does not compare trees.
           set -euo pipefail
           merge="$(git rev-parse HEAD)"
           base="$(git rev-parse 'HEAD^1')"
@@ -261,18 +256,17 @@ jobs:
     permissions:
       contents: read
       actions: read
-      pull-requests: read
     steps:
       - uses: actions/checkout@v4
         with:
           ref: ${{ github.sha }}
           fetch-depth: 2
           persist-credentials: false
-      - name: Verify the premerge CI receipt
+      - name: Require a green full run of the merged pull request
         env:
           GH_TOKEN: ${{ github.token }}
-          DEPLOYED_BASE: ${{ needs.docs.outputs.base }}
-        run: python3 .github/scripts/require-tested-tree.py
+          PUSH_BEFORE: ${{ github.event.before }}
+        run: python3 .github/scripts/require-green-ci.py
 
   # ─── 4. Deploy ───────────────────────────────────────────────────────────
   deploy:
@@ -284,7 +278,9 @@ jobs:
         needs.quality.result == 'success'))
     needs: [docs, test, integration, quality, premerge-proof]
     runs-on: ubuntu-latest
-    timeout-minutes: 70        # the script waits up to 30 minutes for executor runs
+    timeout-minutes: 85        # up to 30 minutes for executor runs, then maybe a return of the previous version
+    outputs:
+      state: ${{ steps.failed.outputs.state }}
     env:
       HOST: ${{ secrets.HETZNER_HOST }}
       # No literal fallback: this repo is public, and a hardcoded default would
@@ -309,6 +305,26 @@ jobs:
             echo "::error::The server did not confirm $GITHUB_SHA. An outdated entrypoint deploys origin/master instead: run infra/install-deploy.sh on the server, then re-run this job."
             exit 1
           fi
+      - name: Name the change to revert
+        id: failed
+        if: failure()
+        shell: bash
+        run: |
+          back="$(sed -n 's/^returned-sha: //p' deploy.log 2>/dev/null | tail -n 1)"
+          if [ -n "$back" ]; then
+            state="production is back on ${back:0:12}"
+          else
+            state="nothing was returned, read the log: the release may not have started, or production needs a look"
+          fi
+          echo "state=$state" >> "$GITHUB_OUTPUT"
+          echo "::error::$GITHUB_SHA was not accepted: $state"
+          {
+            echo "### Release not accepted: $state"
+            echo "Fix it with a new PR, or revert the merge with a PR. Database migrations are not rolled back."
+            echo '```'
+            echo "git revert -m 1 $GITHUB_SHA"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
       - name: Probe via Cloudflare
         run: |
           curl -sf -o /dev/null https://aib.zapleo.com/healthz \
@@ -328,9 +344,10 @@ jobs:
           BOT: ${{ secrets.TELEGRAM_BOT_TOKEN_VERA }}
           OWNER: ${{ secrets.OWNER_TELEGRAM_ID }}
           RUN: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          STATE: ${{ needs.deploy.outputs.state }}
         run: |
           [ -z "$BOT" ] && exit 0
           curl -s "https://api.telegram.org/bot$BOT/sendMessage" \
                -d "chat_id=$OWNER" \
-               -d "text=aibroker deploy failed $RUN" \
+               --data-urlencode "text=aibroker deploy failed${STATE:+: $STATE. Revert: git revert -m 1 ${GITHUB_SHA:0:12}} $RUN" \
                -o /dev/null || true

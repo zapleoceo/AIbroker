@@ -2,11 +2,10 @@
 
 ## Auto-deploy
 
-`.github/workflows/deploy.yml` is the release check. It runs `docs` and `quality` on every
-pull request targeting `master` when it is opened, synchronized, or reopened. The explicit
-`ready_for_review` transition runs `docs` and `quality` plus the full `test` and
-`integration` gates, and produces a premerge receipt on success. A new revision of an open
-PR supersedes its own earlier checks.
+`.github/workflows/deploy.yml` is the release check. A draft pull request targeting `master`
+runs `docs` and `quality`. A ready one also runs the full `test` and `integration` gates, on
+every push and when it leaves the draft state. A new revision of an open PR supersedes its own
+earlier checks. To repeat the full run on the same commit, re-run it in GitHub Actions.
 
 1. **`docs` job** — any file under `src/`, `infra/`, `services/`, or
    `monitor/` changed must be matched by a `docs/` change. Opt-out per
@@ -20,7 +19,7 @@ PR supersedes its own earlier checks.
    `pg_isready`), so the Postgres-only paths that SQLite skips — selector,
    reserved lane, `SKIP LOCKED` job queue, cost guard — run for real.
    It runs as 3 matrix legs (`pytest-split --splits 3 --group N`, by test count),
-   each with its own Postgres service, installed with uv. The premerge receipt
+   each with its own Postgres service, installed with uv. The production gate
    requires all three. `ci.yml` runs the standalone suites for PRs targeting branches other
    than `master` and can also run them on demand.
 4. **`quality` job** — strict static analysis on the diff:
@@ -31,14 +30,13 @@ PR supersedes its own earlier checks.
    - **Vulture** `--min-confidence 80` on changed files — surfaces dead
      funcs/classes ruff's F401/F841 doesn't see. It checks each changed file as a whole,
      so touching a file can surface unused names that were already in it.
-5. **Production gate** — for a normal push to `master`, require a successful premerge
-   receipt that uniquely matches the landed tree, PR number, head, base, and run attempt.
-   Missing or mismatched evidence stops deployment before SSH. A normal push to `master`
-   deploys only when the previously deployed SHA equals the first parent of the merge
-   commit. An ordinary release is a two-parent merge commit made only after the responsible
-   release operator manually verifies the required checks and independent Office QA on the
-   exact head and tree; GitHub does not enforce required contexts in this repo. A changed
-   head or base requires a fresh explicit premerge qualification. An explicit
+5. **Production gate** — for a normal push to `master`, the merged pull request must have a
+   green full run on its own head (`.github/scripts/require-green-ci.py`). The state of `master` after the
+   merge is not tested again, so several green PRs can be merged one after another without new
+   runs (owner decision, 2026-12-29). Two changes that are green apart can still break together:
+   then the deploy puts the previous version back, see "Return of the previous version". A release is a
+   two-parent merge commit; a squash or a direct push stops before SSH. When several merges wait,
+   GitHub keeps the newest run, and it ships all of them. An explicit
    `workflow_dispatch` on `master` performs full cumulative recovery from the prior verified
    deployed SHA, running the full required tests and static gates before deployment.
 
@@ -71,8 +69,9 @@ dependencies and an outbound Broker-owned WebRTC peer. No default third-party
 STUN/TURN service is configured; real ICE/UDP reachability must be verified on
 the deployment host before treating video input as production-ready.
 
-The PR checks compare the tested merge tree with its base. A normal deployment validates
-that receipt against the landed tree and the last verified deployment. Manual recovery uses
+The PR checks compare the merge of the PR into the current `master` with its base. The run still
+publishes `tested-tree-*` and `qa-checkout-*` artifacts for the Office; the deploy does not read
+them. Manual recovery uses
 the last verified deployment as its cumulative baseline, so Ruff, Vulture, and the
 applicable diff-coverage check cover merged and unshipped changes. The workflow verifies run
 evidence through the GitHub Actions API.
@@ -84,10 +83,10 @@ dependencies never override the locked project environment used by pytest.
 ### What this guarantees
 
 Production requires green tests, the applicable 75% diff-coverage threshold, static checks,
-and the documentation gate for the exact tree. The release workflow stops before deployment
+and the documentation gate on the merged pull request. The release workflow stops before deployment
 when required evidence or a gate fails.
 
-If a gate, including premerge proof, or the deploy itself fails on `master`, the `notify-failure` job sends a Telegram alert to `OWNER_TELEGRAM_ID` from the bot
+If a gate, including the green-run check, or the deploy itself fails on `master`, the `notify-failure` job sends a Telegram alert to `OWNER_TELEGRAM_ID` from the bot
 behind the `TELEGRAM_BOT_TOKEN_VERA` GitHub secret (the Vera bot, not
 `@aibzapleo_bot`). `docs-check.yml` provides a quick docs check on feature
 branch pushes and PRs targeting branches other than `master`.
@@ -885,6 +884,24 @@ forward. Moving the server backwards is a deliberate manual action on the server
 the automated deploy never does it. If someone runs `git pull` or commits by hand in
 the server checkout, deploys of older or diverged commits are refused (exit 14) until
 the deployed commit contains that HEAD. Do not leave hand-made commits in the checkout.
+
+### Return of the previous version
+
+If anything fails after the checkout moved (build, `up`, drift gate, health gate), the script puts the
+previous version back before it ends: `git reset --hard` to the commit the server had, the previous
+images (kept as `aibroker-api:previous` and `aibroker-agent-worker:previous` during the deploy), `up -d`, and
+the same health gate. Workers go back only if they were already replaced, after up to 5 minutes for executor
+runs. The exit code stays that of the failure, so the run is red.
+
+- `returned-sha: <sha>` in the log: production is healthy on the previous version.
+- `RETURN to <sha> FAILED`: check the server.
+- `no previous version to return to`: a re-run of the commit the server already has, or no local images.
+- Exit 18 (only the workers wait for a re-run) returns nothing.
+- The database is never rolled back: migrations here are an operator step and only move forward.
+
+The bad commit stays on `master`, and the next deploy would ship it again. The run's summary and the Telegram
+alert name the command: `git revert -m 1 <sha>`, through a PR. Like every change of the script, the return works
+only after `infra/install-deploy.sh` ran on the server.
 
 ### Schema gate
 
