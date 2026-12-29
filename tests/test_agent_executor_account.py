@@ -168,6 +168,16 @@ async def test_a_run_completed_after_the_limit_disproves_it(profile):
     assert (await _account()).quota_windows == []
 
 
+@pytest.mark.parametrize("login_age, shown", [(timedelta(days=30), True), (timedelta(hours=2), False)])
+async def test_an_old_measurement_of_this_login_is_shown_with_its_time(profile, login_age, shown):
+    at = NOW - timedelta(hours=5)
+    await _login("codex-sub", "owner", plan="pro", changed_at=NOW - login_age, quota_reading={
+        "measured_at": at.isoformat(),
+        "windows": [{"window": "week", "percent_used": 47.0, "resets_at": _iso(timedelta(days=3))}]})
+    assert (await _account("agent:codex")).quota_windows == (
+        [QuotaWindow("week", 47.0, _iso(timedelta(days=3)), _iso(-timedelta(hours=5)))] if shown else [])
+
+
 async def test_another_logins_limit_is_not_shown(profile):
     await _login()
     await _events(("run.failed", timedelta(hours=1), _failed(WEEKLY, timedelta(days=3))),
@@ -229,7 +239,6 @@ async def test_an_absent_window_is_not_shown_alone(profile):
 
 @pytest.mark.parametrize("reading, reason", [
     (None, "not_measured"), ({"windows": "x"}, "not_measured"),
-    (_measured(timedelta(minutes=61), ("week", 5.0, timedelta(days=3))), "not_measured"),  # old
     (_measured(timedelta(minutes=9), ("5h", 5.0, -timedelta(minutes=1))), "not_measured"),  # reset
     (_measured(timedelta(minutes=9)), "provider_no_data")])
 async def test_an_empty_answer_says_why(profile, reading, reason):

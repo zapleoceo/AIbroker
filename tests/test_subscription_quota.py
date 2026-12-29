@@ -10,6 +10,7 @@ from typing import Any
 import pytest
 
 from aibroker.agent import quota_probe, quota_reading
+from aibroker.agent.lock import session_lock
 from aibroker.agent.login_identity import LoginReport
 from aibroker.agent.login_status import record_status
 from aibroker.db import get_session
@@ -163,6 +164,18 @@ async def test_a_measurement_is_stored_and_not_repeated_at_once(monkeypatch) -> 
     now = datetime.now(UTC).replace(tzinfo=None)
     assert quota_reading.current_reading(row, now).windows == WINDOWS
     assert quota_reading.current_reading(row, now + timedelta(minutes=61)) is None
+
+
+async def test_a_busy_login_lock_is_told_apart_from_a_finished_look(monkeypatch) -> None:
+    asked = _answers(monkeypatch, WINDOWS)
+    await record_status("codex-sub", "owner", LoginReport(True, "a@b.c", "pro"))
+    async with session_lock("__codex_auth__", "refresh", 7) as run:
+        assert run is not None
+        assert await quota_reading.refresh_quota("codex-sub", "owner") is False
+    assert asked == []
+    assert await quota_reading.refresh_quota("codex-sub", "owner") is True
+    assert await quota_reading.refresh_quota("codex-sub", "owner") is True    # still recent
+    assert asked == ["codex-sub"]
 
 
 async def test_another_mailbox_drops_the_measurement(monkeypatch) -> None:

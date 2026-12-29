@@ -1719,8 +1719,9 @@ branch or commit and fails the run with `workspace_sync_failed` before the CLI s
   - `account_fingerprint`: 16 hex characters, the same for two logins of one real subscription (and for two members of one ChatGPT workspace). Absent when unknown, never null. It changes if `TOKEN_SECRET` is rotated. See [subscription-logins.md](subscription-logins.md#which-subscription-a-login-is).
   - `quota_windows` holds the account windows, `5h` and `week`, that the worker measured itself
     ([subscription-logins.md](subscription-logins.md#quota-measurement)), or that a limit message proved.
-    A measurement is left out when it is older than `QUOTA_STALE_AFTER` (1 h), was taken before the
-    current login (`current_reading`), or its window has already reset (`measured_windows`).
+    A measurement is left out when it was taken before the current login (`last_reading`) or its window
+    has already reset (`measured_windows`). Its age is no reason: `measured_at` says it, and the reader decides
+    (until 2026-12-30 one older than 1 h was left out, and Office took a late measurement for an unknown limit).
   - A window the provider says the login does not have is sent as
     `{window, not_applicable: true, measured_at}` (`AbsentWindow`
     in `agent/executor_account.py`), without `percent_used` and `resets_at`, and only
@@ -1780,7 +1781,7 @@ base in the run note). `agent/run_workspace.py`: `RunWorkspace`,
 `ExecutorCapacity`, `project_key_in_flight`, `executor_capacity`. `agent/executor_account.py`:
 `ExecutorAccount`, `QuotaWindow`, `executor_account`, `executor_account_id`, `public_plan`,
 `spent_windows`, `measured_windows`, `newest_windows`, `QuotaUnknown`. `agent/subscription_identity.py`: `read_subject`, `account_fingerprint`. `agent/quota_reading.py`:
-`QuotaReading`, `QUOTA_REFRESH`, `QUOTA_STALE_AFTER`, `stored_reading`, `current_reading`, `refresh_quota`.
+`QuotaReading`, `QUOTA_REFRESH`, `QUOTA_STALE_AFTER`, `stored_reading`, `last_reading`, `current_reading`, `refresh_quota` (retried by `QuotaClock` in `agent/login_worker.py`).
 `agent/quota_recovery.py`: `limit_window`, `one_model_limit`, `Readings`, `current_readings`, `RECOVERED_BELOW_PERCENT`, `CLOCK_SLACK`.
 `agent/quota_wait.py`: `Backoff`, `Refusal`, `PoolLimit`, `fold` (refusals -> state), `account_check`, `pool_limit`, `postpone_waiting`, `wake_if_lifted`, `note_answer`, `proves_quota`, `refuses_account`, `backup_at`, `estimate_text`, `BACKUP_DELAY`, `IN_FLIGHT_DELAY`, `CHECK_LEASE_S` (one check per refused account and lane; see [Quota exhaustion = wait](#quota-exhaustion--wait)).
 `Readings.exhausted_until` and `accounts.exhausted_until` (2026-12-24) only report the reset of a pool that is out of quota (`queue_quota`); pauses are unchanged, see [api.md](api.md).
