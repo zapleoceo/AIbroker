@@ -355,6 +355,8 @@ class AgentRunRow(Base):
     # Profile agent-executor (migration 036): unique among unfinished runs, so two concurrent
     # submits for one project cannot both be queued.
     executor_project_key: Mapped[str | None] = mapped_column(String(63))
+    executor_paths: Mapped[list[str]] = mapped_column(
+        JSONB, default=list, server_default=text("'[]'"), nullable=False)
 
 
 class AgentSessionLeaseRow(Base):

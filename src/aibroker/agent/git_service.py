@@ -28,7 +28,6 @@ from aibroker.agent.db_role import database_role_problem
 from aibroker.agent.executor_capacity import project_key_in_flight
 from aibroker.agent.executor_check import CheckReply, check_workspace, stop_checks
 from aibroker.agent.executor_disk import MIB, free_space_problem
-from aibroker.agent.executor_paths import publish_scope
 from aibroker.agent.executor_profile import (
     ContinuedBranch,
     ExecutorProfileConfig,
@@ -147,12 +146,11 @@ async def _running(run_id: int) -> _Run:
     request = job.request or {}
     try:
         base = continued_branch(request, repo)
-        paths = publish_scope(request)
     except ValueError as exc:
         raise _Refused(str(exc)) from exc
     return _Run(run_id=run_id, project_id=run.project_id, capability=run.capability,
                 message=request.get("publish_message"), repo=repo, cfg=cfg, base=base,
-                paths=tuple(paths))
+                paths=tuple(run.executor_paths))
 
 
 async def _event(run_id: int, event_type: str) -> dict[str, Any] | None:

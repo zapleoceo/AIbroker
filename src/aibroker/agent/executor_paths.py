@@ -19,23 +19,6 @@ def normalize_paths(paths: list[str]) -> list[str]:
     return sorted(normalized)
 
 
-def stored_paths(request: dict | None) -> list[str]:
-    paths = (request or {}).get("executor_paths")
-    if not isinstance(paths, list) or any(not isinstance(path, str) for path in paths):
-        return []
-    try:
-        return normalize_paths(paths)
-    except ValueError:
-        return []
-
-
-def publish_scope(request: dict) -> list[str]:
-    paths = stored_paths(request)
-    if "executor_paths" in request and not paths:
-        raise ValueError("the run's executor path reservation is invalid")
-    return paths
-
-
 def _contains(root: str, path: str) -> bool:
     return path == root or path.startswith(root + "/")
 

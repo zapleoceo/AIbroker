@@ -14,7 +14,6 @@ from sqlalchemy import select
 
 from aibroker.agent import events as ev
 from aibroker.agent.executor_disk import free_space_problem
-from aibroker.agent.executor_paths import publish_scope
 from aibroker.agent.executor_profile import (
     ContinuedBranch,
     ExecutorProfileConfig,
@@ -259,6 +258,7 @@ async def publish_run_workspace(ws: RunWorkspace, ready: ev.WorkspaceReady, run_
                                 request: Mapping[str, Any], cfg: ExecutorProfileConfig | None = None, *,
                                 project_id: int | None = None,
                                 before_push: Callable[[PublishedBranch], Awaitable[None]] | None = None,
+                                reserved_paths: list[str] | None = None,
                                 ) -> ev.WorkspacePublished | None:
     """After a completed executor run: push its edits as a new branch, or to the branch it continues
     (`base_branch` of the stored `request`). None for ephemeral runs.
@@ -272,7 +272,6 @@ async def publish_run_workspace(ws: RunWorkspace, ready: ev.WorkspaceReady, run_
                                      error_class="workspace_not_allowed")
     try:
         base = continued_branch(request, repo)
-        reserved = publish_scope(dict(request))
     except ValueError:
         return ev.WorkspacePublished(project_key=ready.project_key, base_sha=ready.head_sha,
                                      error_class="workspace_not_allowed")
@@ -294,7 +293,7 @@ async def publish_run_workspace(ws: RunWorkspace, ready: ev.WorkspaceReady, run_
                                                    base_sha=ready.head_sha,
                                                    message=request.get("publish_message"),
                                                    before_push=before_push, base=base,
-                                                   reserved_paths=reserved)
+                                                   reserved_paths=reserved_paths)
     except ExecutorPublishUnconfirmed as exc:
         log.warning("executor publish of %s has an unknown result", ws.project_key)
         return ev.WorkspacePublished(project_key=ready.project_key, base_sha=ready.head_sha,

@@ -187,7 +187,8 @@ CREATE TABLE IF NOT EXISTS agent_runs (
   usage_turns INTEGER,
   cost_usd DOUBLE PRECISION,
   quota_waits INTEGER NOT NULL DEFAULT 0,
-  executor_project_key VARCHAR(63)
+  executor_project_key VARCHAR(63),
+  executor_paths JSONB NOT NULL DEFAULT '[]'::jsonb
 );
 CREATE UNIQUE INDEX IF NOT EXISTS ux_agent_runs_idem
   ON agent_runs(project_id, idempotency_key) WHERE idempotency_key IS NOT NULL;

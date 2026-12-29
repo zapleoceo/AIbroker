@@ -1194,6 +1194,9 @@ async def test_api_submit_and_capacity(profile):
         assert first.status_code == 202
         again = await c.post("/v1/agent/runs", json=body, headers=headers)
         assert again.status_code == 202 and again.json()["run_id"] == first.json()["run_id"]
+        async with get_session() as db:
+            job = await db.get(DeepJobRow, first.json()["run_id"])
+            job.request = {key: value for key, value in job.request.items() if key != "executor_paths"}
         request = body | {"idempotency_key": "office:2", "prompt": "q"}
         for paths in (None, ["SRC/main.py"]):
             overlap = await c.post("/v1/agent/runs", json=request | {"executor_paths": paths}, headers=headers)

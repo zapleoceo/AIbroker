@@ -297,6 +297,9 @@ same project may share it only with disjoint reservations. A directory reservati
 descendants, with case-insensitive conflict detection. The submit transaction serializes Codex
 slot and path reservations before creating a job. Cross-project submissions share the Codex
 executor slot limit. A replay with the same idempotency key returns its existing run.
+The normalized reservation is stored on the API-owned `agent_runs.executor_paths` column.
+Apply migration 048 before deploying the reservation code. Apply 047 only after this code is
+deployed to all API and worker processes.
 
 Before publishing, AIbroker checks the staged paths against the run's reservation. A diff
 outside the reservation is refused and stays in the local workspace. Existing publish policy

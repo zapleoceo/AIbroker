@@ -26,7 +26,7 @@ from aibroker.agent.events import (
     Usage,
     WorkspaceReady,
 )
-from aibroker.agent.executor_paths import normalize_paths, paths_overlap, stored_paths
+from aibroker.agent.executor_paths import normalize_paths, paths_overlap
 from aibroker.agent.executor_profile import executor_profile_config, parallel_runs
 from aibroker.agent.job_files import store_files
 from aibroker.agent.lock import Lease, check_fence, reap_attempt_session
@@ -166,14 +166,13 @@ async def _reserve_executor(s: AsyncSession, project_key: str, capability: str, 
         project_keys.update(key for key, candidate in cfg.repos.items()
                             if candidate.url.casefold() == repo.url.casefold())
     runs = (await s.execute(
-        select(AgentRunRow.capability, AgentRunRow.executor_project_key, DeepJobRow.request)
-        .join(DeepJobRow, DeepJobRow.id == AgentRunRow.run_id)
+        select(AgentRunRow.capability, AgentRunRow.executor_project_key, AgentRunRow.executor_paths)
         .where(AgentRunRow.outcome.is_(None), AgentRunRow.executor_project_key.is_not(None),
                or_(AgentRunRow.executor_project_key.in_(project_keys), AgentRunRow.capability == capability))
     )).all()
     if any(key in project_keys and (not parallel_runs(capability) or not parallel_runs(other)
-                                   or paths_overlap(paths, stored_paths(request)))
-           for other, key, request in runs):
+                                   or paths_overlap(paths, held_paths))
+           for other, key, held_paths in runs):
         raise ExecutorProjectBusy(project_key)
     if parallel_runs(capability) and sum(other == capability for other, _, _ in runs) >= cfg.slots:
         raise RunConflict("executor_slots_full: no free agent-executor slots")
@@ -276,7 +275,7 @@ async def create_run(
                 run_id=job.id, project_id=project.id, capability=capability,
                 task_id=task_id, account_id=account_id, resume_session_id=session_id,
                 idempotency_key=idempotency_key, model=model,
-                executor_project_key=executor_project_key,
+                executor_project_key=executor_project_key, executor_paths=paths,
             ))
             run_id = job.id
     except IntegrityError:   # lost the idempotency_key race: the winner's run is the answer
