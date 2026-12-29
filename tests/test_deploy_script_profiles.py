@@ -494,6 +494,18 @@ def test_the_same_commit_can_be_deployed_again(tmp_path):
     assert server.head() == server.gated
 
 
+@needs_bash
+@needs_git
+def test_the_shared_cache_cleanup_runs_before_the_build_and_never_stops_the_deploy(tmp_path):
+    server = _Server(tmp_path)
+    cleanup = tmp_path / "cleanup.sh"
+    cleanup.write_bytes(b'echo "cleanup lock=$BROKER_LOCK" >> "$STUB_LOG"\nexit 1\n')
+    proc = server.deploy(server.gated, SHARED_CLEANUP=cleanup.as_posix())
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    log = server.log.read_text()
+    assert 0 <= log.index("cleanup lock=/none/none") < log.index("compose build")
+
+
 # --- a failed deploy puts the previous version back
 
 
