@@ -47,6 +47,7 @@ from aibroker.providers.transport import call_llm, embed
 from aibroker.routing.chains import CHAT_FAMILY, scope_for
 from aibroker.routing.selector import record_usage
 from aibroker.services.model_refresh import as_model_row, refresh
+from aibroker.services.nightly_catalog import WITHDRAWN
 from aibroker.telemetry.management_actor import is_hub, management_actor
 
 log = logging.getLogger(__name__)
@@ -385,6 +386,8 @@ async def probe_model(model_id: str, ip: str | None) -> dict[str, Any]:
     offers = await current_offers()
     async with get_session() as db:
         row = await _locked(db, model_id, offers)
+        if row.source == "catalog" and row.probe_error == WITHDRAWN:
+            raise HTTPException(409, WITHDRAWN)
         spec = spec_for(as_model_row(row))
         if not _probeable(spec):
             raise HTTPException(422, "Only text and embedding models can be probed")
@@ -398,6 +401,8 @@ async def probe_model(model_id: str, ip: str | None) -> dict[str, Any]:
     reason = await _probe_api(spec)
     async with get_session() as db:
         row = await _locked(db, model_id, offers)
+        if row.source == "catalog" and row.probe_error == WITHDRAWN:
+            raise HTTPException(409, WITHDRAWN)
         row.probe_status, row.probe_error = ("ok", None) if reason is None else ("failed", reason)
         row.probed_at = _now()
         if reason is None:

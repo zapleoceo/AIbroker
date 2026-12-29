@@ -365,3 +365,8 @@ See [api.md](api.md#subscription-accounts): `user_code`, `can_sign_out`, `notice
 | `for_request` | `opencode_qa.py` | Leaves the OpenCode steps out of the dispatcher's second look |
 | `verdict_format` | `opencode_qa.py` | The answer format of a PR review |
 | `QUEUE`, `WORKFLOW`, `QUICK_WORKFLOW`, `PROJECT`, `VERDICT_FORMAT` | `opencode_qa.py` | Queue `agent.office.qa`, workflow `office-qa`, the dispatcher's workflow `server-dispatcher`, project 2, answer format |
+
+Each successful model refresh records the exact list and UTC observation time for the signed-in
+account in the same transaction as the model table. The broker's nightly receipt can read this
+evidence. If the identity changes during discovery, a newer listing has already committed, or the
+worker returns an empty list, the earlier result cannot replace the confirmed catalog.

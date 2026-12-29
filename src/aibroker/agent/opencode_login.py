@@ -23,7 +23,11 @@ from aibroker.agent.account_choices import OPENCODE
 from aibroker.agent.lock import session_lock
 from aibroker.agent.login_identity import LoginReport
 from aibroker.agent.login_status import record_status
-from aibroker.agent.quota_reading import QUOTA_REFRESH, current_reading, store_box_reading
+from aibroker.agent.quota_reading import (
+    QUOTA_REFRESH,
+    current_reading,
+    store_box_reading,
+)
 from aibroker.config import get_settings
 from aibroker.db import get_session
 from aibroker.db.models import AgentLoginSessionRow, AgentLoginStatusRow
@@ -218,9 +222,11 @@ class Driver:
         if stored is None or not stored.logged_in:
             return
         self.models_at = time.monotonic() + MODELS_RETRY_S
+        observed_at = _now()
         found = (await call("GET", "/v1/models", timeout=120))["models"]
-        await sync_offered(OPENCODE.provider, {m["id"]: m["context_tokens"] for m in found})
-        self.models_at = time.monotonic() + MODELS_S
+        offered = {m["id"]: m["context_tokens"] for m in found}
+        if await sync_offered(OPENCODE.provider, offered, observed_login=(stored, observed_at)):
+            self.models_at = time.monotonic() + MODELS_S
 
 
 async def opencode_login_loop(stop: asyncio.Event) -> None:

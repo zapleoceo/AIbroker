@@ -38,7 +38,11 @@ from aibroker.routing.chains import pin_chain_for, usable_scopes_for_provider
 from aibroker.routing.queues import QueueStep, QueueVersion, problems
 from aibroker.routing.selector import has_free_key, pick_and_reserve
 from aibroker.services import model_admin, model_refresh, route_queues
-from aibroker.services.llm_service import EmbedRequestInvalid, _free_key_count, run_embed
+from aibroker.services.llm_service import (
+    EmbedRequestInvalid,
+    _free_key_count,
+    run_embed,
+)
 from aibroker.services.tool_contract import TOOL_PROVIDERS
 
 PATH = "/management/models"
@@ -460,3 +464,13 @@ async def test_a_subscription_probe_needs_a_proven_login(console, worker, monkey
         await db.execute(delete(AgentLoginStatusRow))
     assert await model_probe.probe_requested_model("claude-sub", "owner") is None
     assert (await _row("claude-sub/claude-nova-6")).probe_status == "queued"
+
+
+async def test_manual_catalog_receipt_in_console(console):
+    result = await console.post(f"{PATH}/refresh")
+    assert result.status_code == 200
+    receipt = result.json()
+    assert receipt["status"] == "ok" and len(receipt["catalog_version"]) == 64
+    status = await console.get(f"{PATH}/refresh")
+    assert status.json()["latest"] == receipt
+    assert status.json()["last_success"] == receipt["at"]

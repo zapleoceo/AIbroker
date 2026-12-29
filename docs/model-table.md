@@ -125,7 +125,7 @@ or wrong key: 401. Scope missing: 403. Management not configured: 503.
   embeddings must be ticked); `note` (max 500). Unknown fields are refused.
 - **`ModelPatch`**: `id` (required) and at least one of `enabled`, `price`, `abilities`. An edit of
   `price` or `abilities` makes the row `source = owner`.
-- **Model view**: `id`, `provider`, `source` (`code`, `owner`, or `account` for a model that a
+- **Model view**: `id`, `provider`, `source` (`code`, `owner`, `catalog`, or `account` for a model that a
   subscription account offers and the table does not have; probing it creates the row), `enabled`,
   `usable` (enabled and verified), `offered` (whether a signed-in subscription account offers it now;
   null when unknown and for API models, see
@@ -209,3 +209,51 @@ used on a paid key until the owner enters its price.
 - `providers/registry.py`: `disabled_reason` (why a model is off), `refuses_tools`, `exceeds_context`.
 - `providers/cost.py`: `owner_price_cost` (billing at the owner's price).
 - `providers/subscriptions.py`: `configured_catalog` (the settings alone, the seed of the subscription rows).
+
+## Nightly catalog receipt
+
+Migration 045 adds the catalog source to the model table. Apply it before enabling discovery.
+The monitor checks the configured local hour on its existing sweep (every ten minutes by default).
+Set `CATALOG_REFRESH_HOUR_ICT` to an integer from 0 to 23 in both API and monitor deployments.
+An empty value disables scheduled runs. Confirm the active timetable with the operator before
+selecting 3 (20:00 UTC on the preceding day). The first sweep at or after the configured hour
+runs for that ICT date. A PostgreSQL transaction lock coordinates manual and scheduled runs.
+The model changes and audit receipt commit together.
+
+Management clients with `providers:manage` can POST `/management/models/refresh` for a manual
+run and GET the same URL for the configured hour, current PostgreSQL run lock, last receipt,
+its rollback (when requested) and the last fully successful run.
+A replay returns the day's existing completed receipt. Broker audit action `catalog.nightly`
+contains the source, UTC timestamp, added and disabled IDs, per-provider catalog fingerprints,
+current queue versions and available subscription listing timestamps. The catalog fingerprint
+covers stored routing facts. The queue versions identify the database configurations in use.
+
+OpenRouter's public list supplies dated retirement, text modalities, context and pricing.
+A new free text endpoint is available for explicit selection when every active key scoped for
+that lane is free-tier and confirms the same free endpoint through OpenRouter's official
+account-filtered list. Otherwise it enters the table disabled for management review. A missing ID alone does not establish retirement. A catalog-managed model
+explicitly expired or no longer meeting free-text criteria loses verification. Owner-managed
+rows retain their settings. A malformed or unavailable source produces a warning and another
+attempt on a later sweep. Other connected API providers are recorded as unverified. Subscription
+snapshots come from existing account workers and carry their own observation dates. These cases
+produce a partial receipt. Routing chain edits still use the versioned queue management workflow.
+
+To stop scheduling, clear the hour and recreate the monitor and API with the updated environment.
+Keep the audit rows and migration during code rollback. Review affected IDs in the receipt through
+model management before enabling any previously disabled endpoint.
+
+The monitor also reads per-key model listings for OpenAI, Groq, DeepSeek, Mistral, Cerebras,
+SambaNova, NVIDIA, Z.AI, Anthropic, Gemini, Cohere and ElevenLabs at fixed provider URLs. The receipt records the intersection of active keys' listings and its observation time.
+A failed or incomplete read keeps the last confirmation and triggers a retry. Model IDs alone
+supply insufficient price and compatibility evidence for activating a new route.
+
+To withdraw new automatic activations from the latest receipt, POST
+`/management/models/refresh/{catalog_version}/rollback` with the version returned by the status
+endpoint. Repeat requests return the original rollback receipt. A stale version returns 409.
+The broker disables the affected catalog-managed pins, retains history and records
+`catalog.rollback` in the audit journal. Owner-managed and subsequently probed models are skipped.
+
+For Cloudflare the monitor reads the Workers AI catalog for the account bound to each key.
+For HeyGen, Vivix and Voyage it checks the published documentation and records its SHA-256
+fingerprint. A document change needs review before applying model facts. A custom provider
+without an official catalog binding appears in `missing_catalog_sources`.

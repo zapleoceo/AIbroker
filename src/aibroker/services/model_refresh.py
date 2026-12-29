@@ -13,13 +13,16 @@ import contextlib
 import logging
 import sys
 from collections.abc import Mapping
+from datetime import datetime
 from typing import Any
 
 from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from aibroker.agent.login_status import LISTING_KEY, stored_listing
 from aibroker.db import get_session
 from aibroker.db.model_models import BrokerModelRow, BrokerProviderRow
+from aibroker.db.models import AgentLoginStatusRow
 from aibroker.providers import model_table
 from aibroker.providers.model_table import SEED_FACTS, CompatibleProvider, ModelRow
 from aibroker.providers.subscriptions import CHAT_CAPABILITIES
@@ -67,7 +70,8 @@ async def _seed(db: AsyncSession) -> None:
             for name, value in facts.items():
                 if getattr(row, name) != value:
                     setattr(row, name, value)
-            if row.probe_status == "never" and row.verified != seed.verified:
+            if (row.probe_status == "never" and row.probe_error != NOT_OFFERED
+                    and row.verified != seed.verified):
                 row.verified = seed.verified
     for row in rows.values():
         # Left the code and the owner never touched it: it leaves the table too.
@@ -75,11 +79,28 @@ async def _seed(db: AsyncSession) -> None:
             await db.delete(row)
 
 
-async def sync_offered(provider: str, offered: Mapping[str, int | None]) -> None:
+async def sync_offered(
+    provider: str, offered: Mapping[str, int | None], *,
+    observed_login: tuple[AgentLoginStatusRow, datetime] | None = None,
+) -> bool:
     """Make the table follow the list a subscription gives of itself: {model name: context tokens}. A new
     model is on at once, without a probe. One that left the list is kept, unusable, and comes back with it.
     The owner's switch and edits stay."""
+    if not offered:
+        raise ValueError("the subscription returned no usable model listing")
     async with get_session() as db:
+        if observed_login is not None:
+            before, observed_at = observed_login
+            login = await db.get(AgentLoginStatusRow, (provider, before.account_id), with_for_update=True)
+            if (not login or not login.logged_in or login.changed_at != before.changed_at
+                    or login.email != before.email):
+                return False
+            previous = stored_listing(login)
+            if previous and previous.checked_at >= observed_at:
+                return False
+            login.model_discovery = {
+                **(login.model_discovery or {}),
+                LISTING_KEY: {"models": sorted(offered), "checked_at": observed_at.isoformat()}}
         await _seed(db)         # its lock; and a table with only these models would hide the others
         gone = {r.id: r for r in await db.scalars(select(BrokerModelRow).where(
             BrokerModelRow.provider == provider))}
@@ -95,6 +116,7 @@ async def sync_offered(provider: str, offered: Mapping[str, int | None]) -> None
         for row in gone.values():
             row.verified, row.probe_error = False, NOT_OFFERED
     await refresh()
+    return True
 
 
 async def refresh(*, seed: bool = False) -> None:
