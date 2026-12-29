@@ -240,12 +240,6 @@ def _joined(project_id: int, capability: str, job_id: int) -> SubmitOutcome:
     return SubmitOutcome(job_id, False)
 
 
-async def lock_executor_admission(s: AsyncSession) -> None:
-    """Serialize executor admission until commit, including across different API project keys."""
-    if s.get_bind().dialect.name == "postgresql":
-        await s.execute(text("SELECT pg_advisory_xact_lock(:k)"), {"k": 4_600_391})
-
-
 async def _notify_dispatcher(s: AsyncSession) -> None:
     """Queue a NOTIFY on the enqueue's own session: Postgres delivers it when the INSERT
     commits, so the dispatcher never wakes before the row is visible and no second

@@ -1454,7 +1454,8 @@ also while agent-git restarts or another run holds the project.
   overlap, or when it uses an exclusive executor layout. All executor submissions of one
   capability share its `AGENT_EXECUTOR_SLOTS` limit. A full profile returns 409
   `project_workspace_busy: executor_slots_full: no free agent-executor slot`.
-  The path and slot checks share the transaction that inserts the run.
+  The path and slot checks share the insert transaction, which locks the configured executor
+  project rows in ascending ID order before checking and inserting.
   The database enforces the Claude rule: `ux_agent_runs_claude_executor_project` (migration 046) is a unique
   index on `agent_runs.executor_project_key` WHERE `outcome IS NULL` for `agent:claude`, and a violation in
   `create_run` raises `ExecutorProjectBusy` (a `RunConflict`). The pre-check in the submit route

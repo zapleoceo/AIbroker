@@ -1184,7 +1184,9 @@ def test_path_reservations_cover_subtrees_without_matching_similar_prefixes():
             normalize_paths([invalid])
 
 
-async def test_api_submit_and_capacity(profile):
+async def test_api_submit_and_capacity(profile, monkeypatch):
+    from aibroker.agent import runs
+
     profile.AGENT_EXECUTOR_SLOTS = 2
     plain, pid = await _project()
     body = {"capability": "agent:codex", "prompt": "p", "task_id": "T", "account_id": "acc",
@@ -1208,6 +1210,17 @@ async def test_api_submit_and_capacity(profile):
             assert overlap.status_code == 409 and "project_workspace_busy" in overlap.text
         other = await c.post("/v1/agent/runs", json=request | {"executor_paths": ["docs/README.md"]}, headers=headers)
         assert other.status_code == 202 and other.json()["run_id"] != first.json()["run_id"]
+
+        async def missed_outer_lookup(project_id, key):
+            assert key == "office:1"
+            return
+
+        with monkeypatch.context() as patch:
+            patch.setattr(runs, "_find_by_idempotency", missed_outer_lookup)
+            conflict = await c.post("/v1/agent/runs", headers=headers, json=request | {
+                "idempotency_key": "office:1", "executor_paths": ["docs/README.md"],
+            })
+        assert conflict.status_code == 409 and "different payload" in conflict.text
         full = await c.post("/v1/agent/runs", json=request | {"executor_paths": ["scripts"], "idempotency_key": "3"},
                             headers=headers)
         assert full.status_code == 409 and "executor_slots_full" in full.text

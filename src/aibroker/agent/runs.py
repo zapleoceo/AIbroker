@@ -27,7 +27,11 @@ from aibroker.agent.events import (
     WorkspaceReady,
 )
 from aibroker.agent.executor_paths import normalize_paths, paths_overlap
-from aibroker.agent.executor_profile import executor_profile_config, parallel_runs
+from aibroker.agent.executor_profile import (
+    ExecutorProfileConfig,
+    executor_profile_config,
+    parallel_runs,
+)
 from aibroker.agent.job_files import store_files
 from aibroker.agent.lock import Lease, check_fence, reap_attempt_session
 from aibroker.agent.redact import REDACTED, redact, redact_final_text, redact_obj
@@ -39,7 +43,6 @@ from aibroker.services.deep_jobs import (
     _DEDUP_WINDOW_S,
     PRIORITY_BATCH,
     _notify_dispatcher,
-    lock_executor_admission,
     payload_hash,
     replayed_job_id,
 )
@@ -130,11 +133,13 @@ async def _find_inflight_by_account_hash(s: AsyncSession, project_id: int, capab
     return None
 
 
-async def _lock_dedup(s: AsyncSession, project_id: int) -> None:
+async def _lock_dedup(s: AsyncSession, project_id: int,
+                      slot_projects: frozenset[int] = frozenset()) -> None:
     """Make the project's keyless "look, then insert" atomic: FOR NO KEY UPDATE on the project
-    row until this transaction ends (safe under transaction pooling; a no-op on SQLite)."""
-    await s.execute(select(ProjectRow.id).where(ProjectRow.id == project_id)
-                    .with_for_update(key_share=True))
+    row until this transaction ends (safe under transaction pooling; a no-op on SQLite). An executor
+    submit takes the rows of every executor project, in id order: they count the slots one by one."""
+    await s.execute(select(ProjectRow.id).where(ProjectRow.id.in_({project_id, *slot_projects}))
+                    .order_by(ProjectRow.id).with_for_update(key_share=True))
 
 
 async def _find_duplicate(s: AsyncSession, project_id: int, capability: str, phash: str,
@@ -146,17 +151,16 @@ async def _find_duplicate(s: AsyncSession, project_id: int, capability: str, pha
     return existing
 
 
-async def _check_resume(project_id: int, capability: str, account_id: str, session_id: str) -> None:
+async def _check_resume(s: AsyncSession, project_id: int, capability: str, account_id: str, session_id: str) -> None:
     """Resume only an EXACT session a previous run of this project produced for
     the SAME account; never one that is still in use. No "last"/"continue"."""
-    async with get_session() as s:
-        owners = (await s.execute(
-            select(AgentRunRow.account_id, DeepJobRow.status)
-            .join(DeepJobRow, DeepJobRow.id == AgentRunRow.run_id)
-            .where(AgentRunRow.project_id == project_id,
-                   AgentRunRow.capability == capability,
-                   AgentRunRow.session_id == session_id)
-        )).all()
+    owners = (await s.execute(
+        select(AgentRunRow.account_id, DeepJobRow.status)
+        .join(DeepJobRow, DeepJobRow.id == AgentRunRow.run_id)
+        .where(AgentRunRow.project_id == project_id,
+               AgentRunRow.capability == capability,
+               AgentRunRow.session_id == session_id)
+    )).all()
     if not owners:
         raise RunRejected("session_id was not produced by a previous run of this project")
     if any(o[0] != account_id for o in owners):
@@ -166,9 +170,8 @@ async def _check_resume(project_id: int, capability: str, account_id: str, sessi
 
 
 async def _reserve_executor(s: AsyncSession, project_key: str, capability: str, paths: list[str],
-                            slots: int | None) -> None:
+                            cfg: ExecutorProfileConfig, slots: int | None) -> None:
     """The caller serializes the admission and insert in the same transaction."""
-    cfg = executor_profile_config()
     project_keys = {project_key}
     if repo := cfg.repos.get(project_key):
         project_keys.update(key for key, candidate in cfg.repos.items()
@@ -199,7 +202,7 @@ async def create_run(
     executor_project_key: str | None = None, publish_message: str | None = None,
     base_branch: str | None = None, base_sha: str | None = None,
     executor_paths: list[str] | None = None,
-    executor_slots: int | None = None,
+    executor: ExecutorProfileConfig | None = None,
 ) -> tuple[int, bool]:
     """Enqueue a run -> (run_id, created). created=False: an existing run was returned
     (same idempotency_key, or identical payload still in flight).
@@ -237,38 +240,42 @@ async def create_run(
             if hit[1].payload_hash != phash:
                 raise RunConflict("idempotency_key already used with a different payload")
             return hit[0].run_id, False
+    keyed_executor = executor_project_key is not None and bool(idempotency_key)
     if job_idempotency_key:
         existing = await replayed_job_id(project.id, job_idempotency_key, phash)
         if existing is not None:
             return existing, False
-    else:
+    elif not keyed_executor:
         async with get_session() as s:
             existing = await _find_duplicate(s, project.id, capability, phash, request,
                                              bool(job_payload_hash))
         if existing is not None:
             return existing, False
-    if session_id:
-        await _check_resume(project.id, capability, account_id, session_id)
+    admission = (executor or executor_profile_config()) if executor_project_key is not None else None
     try:
         async with get_session() as s:
+            if not job_idempotency_key or admission is not None:
+                await _lock_dedup(s, project.id, admission.project_ids if admission else frozenset())
+            if keyed_executor:
+                hit = (await s.execute(select(AgentRunRow.run_id, DeepJobRow.payload_hash)
+                    .join(DeepJobRow, DeepJobRow.id == AgentRunRow.run_id)
+                    .where(AgentRunRow.project_id == project.id, AgentRunRow.idempotency_key == idempotency_key)
+                )).first()
+                if hit:
+                    if hit.payload_hash != phash:
+                        raise RunConflict("idempotency_key already used with a different payload")
+                    return hit.run_id, False
             if not job_idempotency_key:   # two submits can both have missed above: look again
-                await _lock_dedup(s, project.id)
                 existing = await _find_duplicate(s, project.id, capability, phash, request,
                                                  bool(job_payload_hash))
                 if existing is not None:
                     return existing, False
+            if session_id:
+                await _check_resume(s, project.id, capability, account_id, session_id)
             if executor_project_key is not None:
-                await lock_executor_admission(s)
-                if idempotency_key:
-                    hit = (await s.execute(select(AgentRunRow.run_id, DeepJobRow.payload_hash)
-                        .join(DeepJobRow, DeepJobRow.id == AgentRunRow.run_id)
-                        .where(AgentRunRow.project_id == project.id, AgentRunRow.idempotency_key == idempotency_key)
-                    )).first()
-                    if hit:
-                        if hit.payload_hash != phash:
-                            raise RunConflict("idempotency_key already used with a different payload")
-                        return hit.run_id, False
-                await _reserve_executor(s, executor_project_key, capability, paths, executor_slots)
+                assert admission is not None
+                await _reserve_executor(s, executor_project_key, capability, paths, admission,
+                                        executor.slots if executor is not None else None)
             # in the insert's own transaction: a refused request must leave no run behind
             if charge_request and project.total_request_cap is not None:
                 await admit_keyed_request(s, project.id)
