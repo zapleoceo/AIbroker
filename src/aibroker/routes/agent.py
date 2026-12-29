@@ -86,6 +86,8 @@ class AgentRunRequest(BaseModel):
                                        "its repo synced; needs project_key")
     project_key: str | None = Field(None, pattern=PROJECT_KEY_PATTERN,
                                     description="agent-executor only: a configured project")
+    executor_paths: list[str] | None = Field(
+        None, max_length=64, description="agent-executor only: reserved repo-relative files or directories")
     publish_message: str | None = Field(
         None, min_length=1, max_length=200,
         description="agent-executor only: commit message of the pushed run branch")
@@ -259,7 +261,7 @@ async def agent_run_submit(
             attachments=[a.model_dump() for a in body.attachments], charge_request=True,
             executor_project_key=body.project_key if allowed_tools is not None else None,
             publish_message=body.publish_message if allowed_tools is not None else None,
-            base_branch=body.base_branch, base_sha=body.base_sha,
+            base_branch=body.base_branch, base_sha=body.base_sha, executor_paths=body.executor_paths,
         )
     except RunRejected as e:
         raise HTTPException(400, str(e)) from e

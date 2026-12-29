@@ -290,6 +290,18 @@ row to `done` / `error`), `cancel_run`. Errors: `RunRejected` (400), `RunConflic
 | `GET` | `/v1/agent/executor/capacity?capability=` | - | `ExecutorCapacity` plus `account` (see [Profile agent-executor](#profile-agent-executor)) |
 
 Handlers: `agent_run_submit`, `agent_run_get`, `agent_run_events`, `agent_run_cancel`, `agent_executor_capacity`.
+
+Executor submissions can provide `executor_paths`, up to 64 repository-relative files or
+directories. Omitted or empty reservations hold the whole repository. Two active runs of the
+same project may share it only with disjoint reservations. A directory reservation includes
+descendants, with case-insensitive conflict detection. The submit transaction serializes Codex
+slot and path reservations before creating a job. Cross-project submissions share the Codex
+executor slot limit. A replay with the same idempotency key returns its existing run.
+
+Before publishing, AIbroker checks the staged paths against the run's reservation. A diff
+outside the reservation is refused and stays in the local workspace. Existing publish policy
+for protected paths still applies.
+
 `AgentRunRequest`: `capability`, `prompt`, `task_id`, `account_id` (required), optional
 `session_id` (resume), `idempotency_key`, `wall_timeout_s` (10-7200, default 1800),
 `idle_timeout_s` (5-1800, default 300), `allowed_tools` (<=32 printable entries).

@@ -9,7 +9,7 @@ import re
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
-from sqlalchemy import select
+from sqlalchemy import or_, select, text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import defer
@@ -26,6 +26,8 @@ from aibroker.agent.events import (
     Usage,
     WorkspaceReady,
 )
+from aibroker.agent.executor_paths import normalize_paths, paths_overlap, stored_paths
+from aibroker.agent.executor_profile import executor_profile_config, parallel_runs
 from aibroker.agent.job_files import store_files
 from aibroker.agent.lock import Lease, check_fence, reap_attempt_session
 from aibroker.agent.redact import REDACTED, redact, redact_final_text, redact_obj
@@ -49,6 +51,7 @@ from aibroker.services.subscription_primary import (
 )
 
 IN_FLIGHT = ("pending", "running")
+_EXECUTOR_ADMISSION_LOCK = 0x5B5E
 
 
 class RunConflict(Exception):
@@ -155,6 +158,27 @@ async def _check_resume(project_id: int, capability: str, account_id: str, sessi
         raise RunConflict("session_id is in use by a run that has not finished")
 
 
+async def _reserve_executor(s: AsyncSession, project_key: str, capability: str, paths: list[str]) -> None:
+    """The caller serializes the admission and insert in the same transaction."""
+    cfg = executor_profile_config()
+    project_keys = {project_key}
+    if repo := cfg.repos.get(project_key):
+        project_keys.update(key for key, candidate in cfg.repos.items()
+                            if candidate.url.casefold() == repo.url.casefold())
+    runs = (await s.execute(
+        select(AgentRunRow.capability, AgentRunRow.executor_project_key, DeepJobRow.request)
+        .join(DeepJobRow, DeepJobRow.id == AgentRunRow.run_id)
+        .where(AgentRunRow.outcome.is_(None), AgentRunRow.executor_project_key.is_not(None),
+               or_(AgentRunRow.executor_project_key.in_(project_keys), AgentRunRow.capability == capability))
+    )).all()
+    if any(key in project_keys and (not parallel_runs(capability) or not parallel_runs(other)
+                                   or paths_overlap(paths, stored_paths(request)))
+           for other, key, request in runs):
+        raise ExecutorProjectBusy(project_key)
+    if parallel_runs(capability) and sum(other == capability for other, _, _ in runs) >= cfg.slots:
+        raise RunConflict("executor_slots_full: no free agent-executor slots")
+
+
 async def create_run(
     *, project: ProjectRow, capability: str, prompt: str, task_id: str, account_id: str,
     session_id: str | None, idempotency_key: str | None, wall_timeout_s: int,
@@ -167,6 +191,7 @@ async def create_run(
     priority: int = PRIORITY_BATCH, charge_request: bool = False,
     executor_project_key: str | None = None, publish_message: str | None = None,
     base_branch: str | None = None, base_sha: str | None = None,
+    executor_paths: list[str] | None = None,
 ) -> tuple[int, bool]:
     """Enqueue a run -> (run_id, created). created=False: an existing run was returned
     (same idempotency_key, or identical payload still in flight).
@@ -183,8 +208,16 @@ async def create_run(
         "run_mode": run_mode, "accept_paid_continuation_risk": accept_paid_continuation_risk,
         "client_job": client_job,
     }
+    try:
+        paths = normalize_paths(executor_paths or [])
+    except ValueError as exc:
+        raise RunRejected(str(exc)) from exc
+    if paths and executor_project_key is None:
+        raise RunRejected("executor_paths requires profile agent-executor")
     if executor_project_key is not None:   # absent on the ephemeral path: its payload hash is unchanged
         request |= {"profile": "agent-executor", "project_key": executor_project_key}
+        if paths:
+            request["executor_paths"] = paths
         if publish_message:
             request["publish_message"] = publish_message
         if base_branch is not None:
@@ -216,6 +249,20 @@ async def create_run(
                                                  bool(job_payload_hash))
                 if existing is not None:
                     return existing, False
+            if executor_project_key is not None:
+                if s.get_bind().dialect.name == "postgresql":
+                    await s.execute(text("SELECT pg_advisory_xact_lock(:namespace, 0)"),
+                                    {"namespace": _EXECUTOR_ADMISSION_LOCK})
+                if idempotency_key:
+                    hit = (await s.execute(select(AgentRunRow.run_id, DeepJobRow.payload_hash)
+                        .join(DeepJobRow, DeepJobRow.id == AgentRunRow.run_id)
+                        .where(AgentRunRow.project_id == project.id, AgentRunRow.idempotency_key == idempotency_key)
+                    )).first()
+                    if hit:
+                        if hit.payload_hash != phash:
+                            raise RunConflict("idempotency_key already used with a different payload")
+                        return hit.run_id, False
+                await _reserve_executor(s, executor_project_key, capability, paths)
             # in the insert's own transaction: a refused request must leave no run behind
             if charge_request and project.total_request_cap is not None:
                 await admit_keyed_request(s, project.id)

@@ -29,6 +29,7 @@ from aibroker.agent.attachments import kept_attachments
 from aibroker.agent.constants import AGENT_SCOPE
 from aibroker.agent.executor import ExecConfig, execute_run
 from aibroker.agent.executor_capacity import executor_capacity, project_key_in_flight
+from aibroker.agent.executor_paths import normalize_paths, outside_reservation, paths_overlap
 from aibroker.agent.executor_profile import (
     ExecutorProfileRefused,
     ExecutorRepo,
@@ -1166,22 +1167,44 @@ async def test_an_unfinished_claude_run_holds_its_project_for_claude_only(profil
     assert cap.projects == []
 
 
+def test_path_reservations_cover_subtrees_without_matching_similar_prefixes():
+    assert normalize_paths(["src/", "src", "README.md"]) == ["README.md", "src"]
+    assert paths_overlap(["src"], ["SRC/module.py"])
+    assert paths_overlap([], ["src"])
+    assert not paths_overlap(["src"], ["src-old/module.py"])
+    assert outside_reservation(["src-old/module.py"], ["src"])
+    assert not outside_reservation(["src/module.py"], ["src"])
+    for invalid in ("../file", "src/../file", "/file", "C:/file", "src\\file", "src//file"):
+        with pytest.raises(ValueError, match="repository-relative"):
+            normalize_paths([invalid])
+
+
 async def test_api_submit_and_capacity(profile):
+    profile.AGENT_EXECUTOR_SLOTS = 2
     plain, pid = await _project()
     body = {"capability": "agent:codex", "prompt": "p", "task_id": "T", "account_id": "acc",
-            "profile": "agent-executor", "project_key": "vera3", "idempotency_key": "office:1"}
+            "profile": "agent-executor", "project_key": "vera3", "idempotency_key": "office:1",
+            "executor_paths": ["src", "src/"]}
     headers = {"X-Project-Key": plain}
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://t") as c:
         r = await c.get("/v1/agent/executor/capacity", params={"capability": "agent:codex"},
                         headers=headers)
-        assert r.status_code == 200 and r.json()["free"] == 1
+        assert r.status_code == 200 and r.json()["free"] == 2
         first = await c.post("/v1/agent/runs", json=body, headers=headers)
         assert first.status_code == 202
         again = await c.post("/v1/agent/runs", json=body, headers=headers)
         assert again.status_code == 202 and again.json()["run_id"] == first.json()["run_id"]
-        other = await c.post("/v1/agent/runs", json=body | {"idempotency_key": "office:2", "prompt": "q"},
-                             headers=headers)
+        request = body | {"idempotency_key": "office:2", "prompt": "q"}
+        for paths in (None, ["SRC/main.py"]):
+            overlap = await c.post("/v1/agent/runs", json=request | {"executor_paths": paths}, headers=headers)
+            assert overlap.status_code == 409 and "project_workspace_busy" in overlap.text
+        other = await c.post("/v1/agent/runs", json=request | {"executor_paths": ["docs/README.md"]}, headers=headers)
         assert other.status_code == 202 and other.json()["run_id"] != first.json()["run_id"]
+        full = await c.post("/v1/agent/runs", json=request | {"executor_paths": ["scripts"], "idempotency_key": "3"},
+                            headers=headers)
+        assert full.status_code == 409 and "executor_slots_full" in full.text
+        again = await c.post("/v1/agent/runs", json=body, headers=headers)
+        assert again.status_code == 202 and again.json()["run_id"] == first.json()["run_id"]
         tools = await c.post("/v1/agent/runs", json=body | {"allowed_tools": ["Read(a)"]},
                              headers=headers)
         assert tools.status_code == 422
@@ -1198,7 +1221,8 @@ async def test_database_refuses_a_second_unfinished_claude_run_per_project(profi
     with pytest.raises(ExecutorProjectBusy, match="project_workspace_busy"):
         await _run(pid, idem="office:2", cap="agent:claude")     # no pre-check here: the index refuses it
     assert await _run(pid, idem="office:1", cap="agent:claude") == first     # the same key still dedupes
-    assert await _run(pid, idem="office:3") != await _run(pid, idem="office:4")      # Codex runs share it
+    with pytest.raises(ExecutorProjectBusy, match="project_workspace_busy"):
+        await _run(pid, idem="office:3")  # Claude holds the project exclusively
     await append_event(first, ev.RunCancelled())
     assert await _run(pid, idem="office:2", cap="agent:claude") != first
 

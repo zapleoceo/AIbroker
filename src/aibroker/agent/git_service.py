@@ -28,6 +28,7 @@ from aibroker.agent.db_role import database_role_problem
 from aibroker.agent.executor_capacity import project_key_in_flight
 from aibroker.agent.executor_check import CheckReply, check_workspace, stop_checks
 from aibroker.agent.executor_disk import MIB, free_space_problem
+from aibroker.agent.executor_paths import publish_scope
 from aibroker.agent.executor_profile import (
     ContinuedBranch,
     ExecutorProfileConfig,
@@ -97,6 +98,7 @@ class _Run:
     repo: ExecutorRepo
     cfg: ExecutorProfileConfig
     base: ContinuedBranch | None = None
+    paths: tuple[str, ...] = ()
 
     @property
     def target(self) -> str:
@@ -145,10 +147,12 @@ async def _running(run_id: int) -> _Run:
     request = job.request or {}
     try:
         base = continued_branch(request, repo)
+        paths = publish_scope(request)
     except ValueError as exc:
         raise _Refused(str(exc)) from exc
     return _Run(run_id=run_id, project_id=run.project_id, capability=run.capability,
-                message=request.get("publish_message"), repo=repo, cfg=cfg, base=base)
+                message=request.get("publish_message"), repo=repo, cfg=cfg, base=base,
+                paths=tuple(paths))
 
 
 async def _event(run_id: int, event_type: str) -> dict[str, Any] | None:
@@ -256,7 +260,7 @@ async def _commit(run: _Run) -> dict[str, Any]:
         made = await commit_run_changes(
             run.staging, run.repo, run.cfg.git_timeout_s, run_id=run.run_id, base_sha=base,
             message=run.message, leave_out=(CLAUDE_SETTINGS_SPEC,) if run.for_claude else (), base=run.base,
-            lint=True)
+            lint=True, reserved_paths=list(run.paths))
     finally:
         await _drop_staging(run)
     if made is None:

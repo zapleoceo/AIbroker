@@ -31,6 +31,7 @@ from pathlib import Path
 from aibroker.agent.attachments import INPUT_DIR
 from aibroker.agent.codex_cli import AGENT_HOME_DIR
 from aibroker.agent.executor_lint import fix_imports
+from aibroker.agent.executor_paths import outside_reservation
 from aibroker.agent.executor_profile import ContinuedBranch, ExecutorRepo
 from aibroker.agent.executor_repo import (
     ExecutorBaseMoved,
@@ -216,7 +217,7 @@ async def commit_run_changes(workspace: Path, repo: ExecutorRepo, timeout_s: flo
                              base_sha: str, message: object = None,
                              leave_out: tuple[str, ...] = (),
                              base: ContinuedBranch | None = None,
-                             lint: bool = False) -> PublishedBranch | None:
+                             lint: bool = False, reserved_paths: list[str] | None = None) -> PublishedBranch | None:
     """The workspace as one commit on `base_sha`, on the run's branch in the store only. None when
     nothing changed. `leave_out`: exclude pathspecs whose paths stay as they are in the base. With
     `base` the result names that branch as the one to push to; the store still uses the run's own.
@@ -230,7 +231,7 @@ async def commit_run_changes(workspace: Path, repo: ExecutorRepo, timeout_s: flo
     copy = store.with_name(f"{workspace.name}.publish")
     try:
         made = await _commit_changes(workspace, copy, store, timeout_s, branch, run_id, base_sha, message,
-                                     leave_out, lint)
+                                     leave_out, lint, reserved_paths or [])
         return replace(made, branch=base.branch) if made and base else made
     finally:
         await _in_thread(_discard, copy, store)
@@ -270,12 +271,13 @@ async def publish_project_changes(workspace: Path, repo: ExecutorRepo, credentia
                                   timeout_s: float, *, run_id: int, base_sha: str,
                                   message: object = None,
                                   before_push: Callable[[PublishedBranch], Awaitable[None]] | None = None,
-                                  base: ContinuedBranch | None = None) -> PublishedBranch | None:
+                                  base: ContinuedBranch | None = None,
+                                  reserved_paths: list[str] | None = None) -> PublishedBranch | None:
     """None when the run left the tree as it was at `base_sha`; raises ExecutorRepoError (exit code
     only), ExecutorPathRefused or ExecutorPublishUnconfirmed. `before_push` is awaited with the exact
     branch and commit right before the push; what it raises stops the push."""
     made = await commit_run_changes(workspace, repo, timeout_s, run_id=run_id, base_sha=base_sha,
-                                    message=message, base=base)
+                                    message=message, base=base, reserved_paths=reserved_paths)
     if made is None:
         return None
     if before_push is not None:
@@ -287,7 +289,8 @@ async def publish_project_changes(workspace: Path, repo: ExecutorRepo, credentia
 
 async def _commit_changes(workspace: Path, copy: Path, store: Path, timeout_s: float, branch: str,
                           run_id: int, base_sha: str, message: object,
-                          leave_out: tuple[str, ...], lint: bool) -> PublishedBranch | None:
+                          leave_out: tuple[str, ...], lint: bool,
+                          reserved_paths: list[str]) -> PublishedBranch | None:
     env = _git_env({"GIT_AUTHOR_NAME": AUTHOR_NAME, "GIT_AUTHOR_EMAIL": AUTHOR_EMAIL,
                     "GIT_COMMITTER_NAME": AUTHOR_NAME, "GIT_COMMITTER_EMAIL": AUTHOR_EMAIL})
 
@@ -314,6 +317,8 @@ async def _commit_changes(workspace: Path, copy: Path, store: Path, timeout_s: f
     paths = await changed()
     if not paths:
         return None
+    if outside_reservation(paths, reserved_paths):
+        raise ExecutorPathRefused("the run edited files outside its reserved executor paths")
     refused = next(filter(None, map(refused_change, paths)), None) or _refused_link(outside, paths)
     if refused is not None:
         raise ExecutorPathRefused(refused)
