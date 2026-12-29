@@ -736,22 +736,47 @@ def test_worker_identity_and_login_step(monkeypatch) -> None:
         calls.append(f"login:{sid}:{email}")
         return LoginReport(True)
 
-    async def fake_quota(provider: str, account: str) -> None:
-        calls.append(f"quota:{provider}/{account}")
-
     async def fake_listing(provider: str, account: str) -> None:
         calls.append(f"models:{provider}/{account}")
 
     monkeypatch.setattr(login_worker, "probe", fake_probe)
     monkeypatch.setattr(login_worker, "run_login", fake_run)
-    monkeypatch.setattr(login_worker, "refresh_quota", fake_quota)
     monkeypatch.setattr(login_worker, "refresh_listing", fake_listing)
     assert ds.run(login_worker.login_step("codex-sub", "owner", False)) is False
     assert ds.run(login_worker.login_step("codex-sub", "owner", True)) is True
     sid = ds.run(ls.start_session("codex-sub", "owner"))
     assert ds.run(login_worker.login_step("codex-sub", "owner", False)) is True
-    assert calls == ["probe", "quota:codex-sub/owner", "models:codex-sub/owner",
-                     f"login:{sid}:g@p.t"]
+    assert calls == ["probe", "models:codex-sub/owner", f"login:{sid}:g@p.t"]
+
+
+def test_a_busy_login_lock_delays_the_quota_measurement_by_seconds(monkeypatch, caplog) -> None:
+    answers: list[Any] = [False, False, True, RuntimeError("db"), True]
+    asked: list[float] = []
+    now = 0.0
+
+    async def fake_quota(provider: str, account: str) -> bool:
+        asked.append(now)
+        answer = answers.pop(0)
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+    monkeypatch.setattr(login_worker, "refresh_quota", fake_quota)
+    clock = login_worker.QuotaClock("codex-sub", "owner")
+
+    async def go() -> None:
+        nonlocal now
+        for now in range(0, 40, 2):
+            if now in (2, 20, 30):               # the login checks
+                clock.login_checked()
+            await clock.tick(now)
+
+    with caplog.at_level("INFO", logger=login_worker.log.name):
+        ds.run(go())
+    assert asked == [2, 8, 14, 20, 30]           # a failure waits for the next login check
+    said = [r.getMessage() for r in caplog.records]
+    assert [("skipped" in s, "after 12 s" in s, "failed" in s) for s in said] == [
+        (True, False, False), (False, True, False), (False, False, True)]
 
 
 def test_login_loop_probes_then_stops(monkeypatch) -> None:
@@ -764,6 +789,12 @@ def test_login_loop_probes_then_stops(monkeypatch) -> None:
             raise RuntimeError("boom")      # one bad pass must not end the loop
         return due
 
+    async def fake_quota(provider: str, account: str) -> bool:
+        measured.append(account)
+        return True
+
+    measured: list[str] = []
+    monkeypatch.setattr(login_worker, "refresh_quota", fake_quota)
     monkeypatch.setattr(login_worker, "login_step", fake_step)
     monkeypatch.setattr(login_worker, "SESSION_POLL_S", 0.01)
 
@@ -778,7 +809,7 @@ def test_login_loop_probes_then_stops(monkeypatch) -> None:
         await asyncio.wait_for(task, 5)
 
     ds.run(go())
-    assert seen[0] is True and len(seen) >= 3
+    assert seen[0] is True and len(seen) >= 3 and measured == ["claude-2"]
     ds.run(login_worker.login_loop(asyncio.Event(), ("agent:claude", "agent:codex")))
 
 

@@ -275,12 +275,14 @@ A Claude slot's first dashboard re-login after the deploy goes through the new s
 
 ## Quota measurement
 
-After a login check that finds the login signed in, the worker calls `refresh_quota`
-(`agent/quota_reading.py`) right after `refresh_worker_models`. It measures at most once per
+After every login check the login loop calls `refresh_quota` (`agent/quota_reading.py`) through
+`QuotaClock` (`agent/login_worker.py`). It measures only a signed-in login and at most once per
 `QUOTA_REFRESH` (9 min), so at the default `AGENT_LOGIN_PROBE_S` (300 s) every second check takes a
 measurement. It does nothing while a sign-in is pending (`login_pending`). It takes the same lease keys
 as model discovery: `__codex_auth__` / `refresh` for Codex, `__model_discovery__` / `<provider>:<account>`
-for Claude.
+for Claude. While a starting run holds that lease, `refresh_quota` returns `False` and is called again
+every `QUOTA_RETRY_S` (5 s), not at the next login check. The log has one `quota measurement of ... skipped`
+at the first busy try and one `got the login lock after N s` at the end.
 
 `probe_quota` (`agent/quota_probe.py`) asks the worker's own CLI for its usage. No model turn runs:
 
@@ -302,8 +304,9 @@ the old reading ages out by itself.
 The result is stored in `agent_login_status.quota_reading` as `QuotaReading`: `measured_at` (naive UTC)
 and `windows` as `{window, percent_used, resets_at}`, and `subject` when it is known (a digest of the account id; see [Which subscription a login is](#which-subscription-a-login-is)). `stored_reading` reads it. `current_reading` returns
 it only while it is at most `QUOTA_STALE_AFTER` (1 h) old and not from before the current sign-in. A
-changed login clears it (`record_status`). The capacity answer uses it; see Capacity in
-[agent-runs.md](agent-runs.md). It also ends a pause early (`agent/quota_recovery.py`): providers
+changed login clears it (`record_status`). The capacity answer uses `last_reading`, the same without the age
+limit: it carries `measured_at`, and its reader decides what an old one is worth; see Capacity in
+[agent-runs.md](agent-runs.md). `current_reading` also ends a pause early (`agent/quota_recovery.py`): providers
 sometimes give the quota back before the reset the CLI named. `current_readings` loads the
 measurements, and `Readings.disprove` drops a limit message when a later measurement shows the same
 account window (`limit_window`) below `RECOVERED_BELOW_PERCENT` (95). A limit of one model (the message names Opus,
