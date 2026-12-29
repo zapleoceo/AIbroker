@@ -171,6 +171,12 @@ def test_claude_argv_shape_and_explicit_tools():
     assert "--permission-mode" not in " ".join(b)
 
 
+@pytest.mark.parametrize("effort", [None, "low", "max"])
+def test_claude_argv_carries_the_chosen_effort(effort):
+    argv = real_cli.build_claude_argv(_spec(capability="agent:claude", effort=effort))
+    assert [a for a in argv if a.startswith("--effort")] == ([f"--effort={effort}"] if effort else [])
+
+
 # --- parsers (docs-derived samples) -------------------------------------------------
 
 

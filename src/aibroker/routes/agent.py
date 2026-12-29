@@ -7,6 +7,7 @@ from typing import Any, Literal
 from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
 from pydantic import BaseModel, Field
 
+from aibroker.agent.adapter import Effort
 from aibroker.agent.attachments import MAX_FILES, NAME_PATTERN, validate_attachments
 from aibroker.agent.codex_cli import UUID_RE
 from aibroker.agent.constants import (
@@ -81,6 +82,7 @@ class AgentRunRequest(BaseModel):
     model: str | None = Field(None, min_length=1, max_length=128,
                               pattern=r"^[A-Za-z0-9][A-Za-z0-9_.:/@-]*$",
                               description="exact model id; passed through, never substituted")
+    effort: Effort | None = Field(None, description="reasoning depth; omitted = the default of the CLI and model")
     profile: Literal["ephemeral", "agent-executor"] = Field(
         PROFILE_EPHEMERAL, description="agent-executor: the project's persistent workspace with "
                                        "its repo synced; needs project_key")
@@ -235,9 +237,10 @@ async def agent_run_submit(
     if body.capability == OPENCODE_CAPABILITY:
         if not get_settings().AGENT_OPENCODE_RUNS_ENABLED:
             raise HTTPException(503, "OpenCode runs are not enabled")
-        if body.allowed_tools or body.attachments or body.session_id or body.profile != PROFILE_EPHEMERAL:
+        if body.allowed_tools or body.attachments or body.session_id or body.effort \
+                or body.profile != PROFILE_EPHEMERAL:
             raise HTTPException(422, "agent:opencode takes only a prompt: no allowed_tools, attachments, "
-                                     "session_id or profile")
+                                     "session_id, effort or profile")
     allowed_tools = await _executor_tools(body, ctx.project.id)
     for tool in body.allowed_tools if body.capability == "agent:claude" else ():
         problem = tool_problem(tool)
@@ -259,7 +262,7 @@ async def agent_run_submit(
             attachments=[a.model_dump() for a in body.attachments], charge_request=True,
             executor_project_key=body.project_key if allowed_tools is not None else None,
             publish_message=body.publish_message if allowed_tools is not None else None,
-            base_branch=body.base_branch, base_sha=body.base_sha,
+            base_branch=body.base_branch, base_sha=body.base_sha, effort=body.effort,
             executor=executor_profile_config() if allowed_tools is not None else None,
         )
     except RunRejected as e:

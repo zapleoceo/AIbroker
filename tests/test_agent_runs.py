@@ -247,6 +247,17 @@ async def test_different_task_is_not_deduped():
     assert (await _submit(key, task_id="T-2")).json()["run_id"] != a
 
 
+async def test_effort_is_stored_only_when_chosen_and_is_part_of_the_payload():
+    key, _ = await _project([AGENT_SCOPE])
+    plain = (await _submit(key)).json()["run_id"]
+    deep = (await _submit(key, effort="high")).json()["run_id"]
+    assert deep != plain
+    async with get_session() as s:
+        assert "effort" not in (await s.get(DeepJobRow, plain)).request
+        assert (await s.get(DeepJobRow, deep)).request["effort"] == "high"
+    assert (await _submit(key, effort='high" -c x="')).status_code == 422
+
+
 # --- events, ordering, terminal handling ------------------------------------
 
 

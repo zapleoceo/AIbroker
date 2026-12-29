@@ -14,6 +14,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import defer
 
+from aibroker.agent.adapter import Effort
 from aibroker.agent.attachments import strip_attachment_data
 from aibroker.agent.events import (
     MAX_TEXT_CHARS,
@@ -187,6 +188,7 @@ async def create_run(
     priority: int = PRIORITY_BATCH, charge_request: bool = False,
     executor_project_key: str | None = None, publish_message: str | None = None,
     base_branch: str | None = None, base_sha: str | None = None,
+    effort: Effort | None = None,
     executor: ExecutorProfileConfig | None = None,
 ) -> tuple[int, bool]:
     """Enqueue a run -> (run_id, created). created=False: an existing run was returned
@@ -204,6 +206,8 @@ async def create_run(
         "run_mode": run_mode, "accept_paid_continuation_risk": accept_paid_continuation_risk,
         "client_job": client_job,
     }
+    if effort is not None:                 # absent = the payload hash of older requests is unchanged
+        request["effort"] = effort
     if executor_project_key is not None:   # absent on the ephemeral path: its payload hash is unchanged
         request |= {"profile": "agent-executor", "project_key": executor_project_key}
         if publish_message:

@@ -292,7 +292,9 @@ row to `done` / `error`), `cancel_run`. Errors: `RunRejected` (400), `RunConflic
 Handlers: `agent_run_submit`, `agent_run_get`, `agent_run_events`, `agent_run_cancel`, `agent_executor_capacity`.
 `AgentRunRequest`: `capability`, `prompt`, `task_id`, `account_id` (required), optional
 `session_id` (resume), `idempotency_key`, `wall_timeout_s` (10-7200, default 1800),
-`idle_timeout_s` (5-1800, default 300), `allowed_tools` (<=32 printable entries).
+`idle_timeout_s` (5-1800, default 300), `effort` (`low|medium|high|xhigh|max`, reasoning depth:
+`claude --effort` or the Codex override `model_reasoning_effort`; omitted = the default of the CLI and
+model, 422 for `agent:opencode`), `allowed_tools` (<=32 printable entries).
 Status: `pending|running|completed|failed|cancelled|timed_out`. Events items are
 `AgentEventOut` (`seq`, `ts`, `type`, `payload`).
 
