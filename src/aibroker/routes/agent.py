@@ -260,6 +260,7 @@ async def agent_run_submit(
             executor_project_key=body.project_key if allowed_tools is not None else None,
             publish_message=body.publish_message if allowed_tools is not None else None,
             base_branch=body.base_branch, base_sha=body.base_sha,
+            executor_slots=executor_profile_config().slots if allowed_tools is not None else None,
         )
     except RunRejected as e:
         raise HTTPException(400, str(e)) from e

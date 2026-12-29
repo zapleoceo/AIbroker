@@ -1184,6 +1184,10 @@ async def test_api_submit_and_capacity(profile):
         assert again.status_code == 202 and again.json()["run_id"] == first.json()["run_id"]
         other = await c.post("/v1/agent/runs", json=body | {"idempotency_key": "office:2", "prompt": "q"},
                              headers=headers)
+        assert other.status_code == 409 and "no free agent-executor slot" in other.text
+        profile.AGENT_EXECUTOR_SLOTS = 2
+        other = await c.post("/v1/agent/runs", json=body | {"idempotency_key": "office:2", "prompt": "q"},
+                             headers=headers)
         assert other.status_code == 202 and other.json()["run_id"] != first.json()["run_id"]
         tools = await c.post("/v1/agent/runs", json=body | {"allowed_tools": ["Read(a)"]},
                              headers=headers)
