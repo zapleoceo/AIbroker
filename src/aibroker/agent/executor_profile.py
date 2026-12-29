@@ -250,12 +250,12 @@ def profile_tools(capability: str, cfg: ExecutorProfileConfig | None = None) -> 
     return list((cfg or executor_profile_config()).allowed_tools)
 
 
-RUN_WORKSPACE_DIR = ".executor-runs"
+RUN_WORKSPACE_NAME = re.compile(r"\.executor-run-[1-9][0-9]*\.([a-z0-9][a-z0-9_-]{0,62})")
 
 
 def run_workspace_path(root: str, project_key: str, run_id: int) -> Path:
     project = project_workspace_path(root, project_key)
-    return project.parent / RUN_WORKSPACE_DIR / project.name / f"run-{run_id}"
+    return project.with_name(f".executor-run-{run_id}.{project.name}")
 
 
 def project_workspace_path(root: str, project_key: str) -> Path:

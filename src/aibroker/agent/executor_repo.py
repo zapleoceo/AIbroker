@@ -26,7 +26,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from aibroker.agent.executor_profile import RUN_WORKSPACE_DIR, ContinuedBranch, ExecutorRepo
+from aibroker.agent.executor_profile import RUN_WORKSPACE_NAME, ContinuedBranch, ExecutorRepo
 
 log = logging.getLogger(__name__)
 
@@ -98,14 +98,14 @@ def ssh_env(credentials_dir: str, repo: ExecutorRepo) -> dict[str, str]:
 
 def project_git_dir(workspace: Path) -> Path:
     """The trusted git directory of a project workspace: a sibling the agent cannot reach."""
-    if workspace.parent.parent.name == RUN_WORKSPACE_DIR:
-        return workspace.parent.parent.parent / GIT_STORE_DIR / f"{workspace.parent.name}.git"
-    return workspace.parent / GIT_STORE_DIR / f"{workspace.name}.git"
+    run = RUN_WORKSPACE_NAME.fullmatch(workspace.name)
+    project = run[1] if run else workspace.name
+    return workspace.parent / GIT_STORE_DIR / f"{project}.git"
 
 
 def workspace_index_env(workspace: Path, store: Path) -> dict[str, str]:
     """Use a fresh private index in the trusted volume for a run workspace."""
-    if workspace.parent.parent.name != RUN_WORKSPACE_DIR:
+    if not RUN_WORKSPACE_NAME.fullmatch(workspace.name):
         return {}
     index = store.with_name(f"{workspace.name}.index")
     index.unlink(missing_ok=True)
@@ -229,7 +229,6 @@ def _new_dir(path: Path, store: Path) -> None:
 
 def _replace_workspace(tree: Path, workspace: Path, store: Path) -> None:
     _discard(workspace, store)
-    workspace.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     tree.rename(workspace)
 
 

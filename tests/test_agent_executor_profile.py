@@ -295,6 +295,7 @@ def test_existing_codex_runs_keep_their_workspace_across_setting_changes(tmp_pat
     cfg = SimpleNamespace(workspace_root=str(tmp_path), codex_run_workspaces=True)
     legacy = project_workspace_path(str(tmp_path), "vera3")
     isolated = run_workspace_path(str(tmp_path), "vera3", 1)
+    assert isolated.parent == legacy.parent  # covered by the existing per-workspace AppArmor rule
     for previous, enabled, expected in ((str(legacy), True, legacy), (None, True, isolated),
                                         (str(isolated), False, isolated)):
         cfg.codex_run_workspaces = enabled
@@ -319,14 +320,33 @@ async def _separate_codex_trees(tmp_path, upstream):
     assert project_git_dir(left) == project_git_dir(right)
     assert (left / "left.txt").read_text() == "left"
     assert not (right / "left.txt").exists() and not (left / "right.txt").exists()
-    assert (project_git_dir(left).parent / "run-31.index").is_file()
-    assert (project_git_dir(right).parent / "run-32.index").is_file()
+    assert (project_git_dir(left).parent / f"{left.name}.index").is_file()
+    assert (project_git_dir(right).parent / f"{right.name}.index").is_file()
     return repo, left, right, first.head_sha
 
 
 @pytest.mark.skipif(shutil.which("git") is None, reason="requires Git")
 async def test_codex_workspaces_share_objects_without_sharing_checkout(tmp_path, upstream):
     await _separate_codex_trees(tmp_path, upstream)
+
+
+async def test_confirmed_workspace_cleanup_is_scoped_to_one_run(tmp_path):
+    left, right = (run_workspace_path(str(tmp_path), "vera3", run) for run in (31, 32))
+    for workspace in (left, right):
+        workspace.mkdir()
+        (workspace / "README").write_text("edits")
+    store = project_git_dir(left)
+    store.mkdir(parents=True)
+    indexes = [store.with_name(f"{workspace.name}.index") for workspace in (left, right)]
+    for index in indexes:
+        index.touch()
+    ws = run_workspace.RunWorkspace(str(left), project_key="vera3", held=True, run_id=31, isolated=True)
+
+    await run_workspace.clear_completed_workspace(ws)
+
+    assert not left.exists() and not indexes[0].exists()
+    assert (right / "README").read_text() == "edits" and indexes[1].is_file()
+    assert store.is_dir()
 
 
 @needs_git

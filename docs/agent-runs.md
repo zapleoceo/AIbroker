@@ -1450,11 +1450,14 @@ stored request says. Only the ephemeral path still uses the request's `allowed_t
 
 Local-Git Codex can opt into an independent directory per run with
 `AGENT_EXECUTOR_CODEX_RUN_WORKSPACES=true`. New runs get
-`.executor-runs/<project_key>/run-<id>` below the workspace root. Git objects and remote refs stay
+`.executor-run-<id>.<project_key>` directly below the workspace root. Git objects and remote refs stay
 in the project's trusted store, with a separate index and scratch paths for each run.
 The recorded workspace keeps existing and quota-paused runs on their original layout.
-The project admission lock still limits a project to one run. Leave this setting off for agent-git;
-an isolated local run must finish before changing its Git backend.
+The project admission lock still limits a project to one run. The worker removes the checkout
+and index after confirmed completion and publication. It retains parked runs and failed or
+unconfirmed publications for recovery. Leave this setting off for agent-git.
+Before rolling back to a version without this layout or changing Git backends, finish existing
+isolated runs, including those paused on quota.
 
 **Workspace.** `AGENT_EXECUTOR_WORKSPACE_ROOT/<project_key>` (default
 `/var/lib/aibroker/executor-workspaces/<project_key>`): one directory per project, kept after the

@@ -45,6 +45,7 @@ from aibroker.agent.executor_repo import (
     run_files_kept,
     set_unsaved_aside,
     sync_project_repo,
+    workspace_index_env,
     workspace_kept,
 )
 from aibroker.agent.git_client import WorkspaceInTheWay, base_kept, publish_run, sync_run
@@ -312,6 +313,18 @@ async def confirm_lost_publish(publishing: Mapping[str, Any], project_id: int) -
                                      error_class="workspace_publish_failed")
     return ev.WorkspacePublished(project_key=key, base_sha=base, branch=branch, head_sha=head,
                                  files=int(publishing["files"]))
+
+
+async def clear_completed_workspace(ws: RunWorkspace) -> None:
+    """Remove only a confirmed isolated run whose output is already stored."""
+    if not ws.isolated or not ws.held or ws.project_key is None:
+        return
+    path = Path(ws.path)
+    store = project_git_dir(path)
+    async with store_lock(ws.project_key):
+        await _in_thread(_discard, path, store)
+        drop_run_note(path)
+        workspace_index_env(path, store)  # remove this run's index and stale lock
 
 
 def close_run_workspace(ws: RunWorkspace) -> None:
