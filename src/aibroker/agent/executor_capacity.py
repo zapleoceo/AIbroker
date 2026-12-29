@@ -27,6 +27,7 @@ class ExecutorCapacity:
     waiting_quota: int
     free: int
     projects: list[str]
+    path_reservations: bool = False
 
     def as_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -79,4 +80,5 @@ async def executor_capacity(cfg: ExecutorProfileConfig, capability: str,
         in_flight=in_flight, waiting_quota=waiting,
         free=max(0, cfg.slots - in_flight) if enabled else 0,
         projects=[k for k in cfg.keys_of(project_id)
-                  if k not in busy_projects and (not enabled or cfg.serves(capability, k))])
+                  if k not in busy_projects and (not enabled or cfg.serves(capability, k))],
+        path_reservations=enabled and parallel_runs(capability))

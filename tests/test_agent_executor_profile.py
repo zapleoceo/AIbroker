@@ -1191,7 +1191,7 @@ async def test_api_submit_and_capacity(profile):
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://t") as c:
         r = await c.get("/v1/agent/executor/capacity", params={"capability": "agent:codex"},
                         headers=headers)
-        assert r.status_code == 200 and r.json()["free"] == 2
+        assert r.status_code == 200 and r.json()["free"] == 2 and r.json()["path_reservations"] is True
         first = await c.post("/v1/agent/runs", json=body, headers=headers)
         assert first.status_code == 202
         again = await c.post("/v1/agent/runs", json=body, headers=headers)

@@ -291,7 +291,9 @@ row to `done` / `error`), `cancel_run`. Errors: `RunRejected` (400), `RunConflic
 
 Handlers: `agent_run_submit`, `agent_run_get`, `agent_run_events`, `agent_run_cancel`, `agent_executor_capacity`.
 
-Executor submissions can provide `executor_paths`, up to 64 repository-relative files or
+The capacity response advertises `path_reservations=true` when the enabled capability
+supports parallel path reservations. Clients send `executor_paths` only when advertised.
+Executor submissions can provide up to 64 repository-relative files or
 directories. Omitted or empty reservations hold the whole repository. Two active runs of the
 same project may share it only with disjoint reservations. A directory reservation includes
 descendants, with case-insensitive conflict detection. The submit transaction serializes Codex
