@@ -250,7 +250,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 85        # up to 30 minutes for executor runs, then maybe a return of the previous version
     outputs:
-      state: ${{ steps.failed.outputs.state }}
+      returned: ${{ steps.failed.outputs.returned }}
     env:
       HOST: ${{ secrets.HETZNER_HOST }}
       # No literal fallback: this repo is public, and a hardcoded default would
@@ -286,7 +286,7 @@ jobs:
           else
             state="nothing was returned, read the log: the release may not have started, or production needs a look"
           fi
-          echo "state=$state" >> "$GITHUB_OUTPUT"
+          echo "returned=$back" >> "$GITHUB_OUTPUT"
           echo "::error::$GITHUB_SHA was not accepted: $state"
           {
             echo "### Release not accepted: $state"
@@ -309,15 +309,26 @@ jobs:
     timeout-minutes: 3
     permissions: {}
     steps:
-      - name: Notify on failure
+      - name: Tell the owner
+        shell: bash
         env:
           BOT: ${{ secrets.TELEGRAM_BOT_TOKEN_VERA }}
           OWNER: ${{ secrets.OWNER_TELEGRAM_ID }}
           RUN: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
-          STATE: ${{ needs.deploy.outputs.state }}
+          DEPLOY: ${{ needs.deploy.result }}
+          RETURNED: ${{ needs.deploy.outputs.returned }}
         run: |
           [ -z "$BOT" ] && exit 0
+          if [ "$DEPLOY" != failure ]; then
+            now="Она не прошла проверки перед выпуском. Работает прежняя версия."
+          elif [ -n "$RETURNED" ]; then
+            now="При установке нашлась ошибка. Прежняя версия вернулась сама и работает."
+          else
+            now="Установка прервалась. Какая версия сейчас работает, нужно проверить."
+          fi
+          text="AI Broker: новая версия не вышла.
+          $now
+          Чинят агенты, задачу в Офисе они получают сами.
+          Подробности: $RUN"
           curl -s "https://api.telegram.org/bot$BOT/sendMessage" \
-               -d "chat_id=$OWNER" \
-               --data-urlencode "text=aibroker deploy failed${STATE:+: $STATE. Revert: git revert -m 1 ${GITHUB_SHA:0:12}} $RUN" \
-               -o /dev/null || true
+               -d "chat_id=$OWNER" --data-urlencode "text=$text" -o /dev/null || true

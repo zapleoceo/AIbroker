@@ -369,7 +369,27 @@ def test_a_failed_gate_still_raises_the_deploy_alert():
     assert all("github.event_name == 'pull_request'" in jobs[name] for name in pull_request_only)
     assert set(needs.replace(" ", "").split(",")) == set(jobs) - pull_request_only
     assert "always()" in notify and "contains(needs.*.result, 'failure')" in notify
-    assert "Notify on failure" not in jobs["deploy"]
+    assert "Tell the owner" not in jobs["deploy"]
+
+
+@needs_bash
+@pytest.mark.parametrize(("flow", "deploy", "returned", "says"), [
+    ("deploy", "skipped", "", "не прошла проверки перед выпуском. Работает прежняя версия"),
+    ("deploy", "failure", "a" * 40, "Прежняя версия вернулась сама"),
+    ("deploy", "failure", "", "нужно проверить"),
+    ("full-tests", "", "", "Новая версия остаётся в работе"),
+])
+def test_the_owner_gets_a_plain_message(tmp_path, flow, deploy, returned, says):
+    jobs = yaml.safe_load((ROOT / f".github/workflows/{flow}.yml").read_text(encoding="utf-8"))["jobs"]
+    [step] = [step for step in jobs["notify-failure"]["steps"] if step["name"] == "Tell the owner"]
+    script = tmp_path / "say.sh"
+    script.write_bytes(b'curl() { printf "%s\\n" "$@"; }\n' + step["run"].replace("-o /dev/null", "").encode())
+    done = subprocess.run(["bash", script.as_posix()], capture_output=True, encoding="utf-8", timeout=30, check=True,
+                          env={**os.environ, "BOT": "b", "OWNER": "1", "RUN": "https://run", "DEPLOY": deploy,
+                               "RETURNED": returned})
+    text = done.stdout.split("text=", 1)[1]
+    assert says in text and "https://run" in text
+    assert "git" not in text and "aaaa" not in text
 
 
 def test_the_whole_suite_follows_every_merge_and_holds_a_manual_recovery():

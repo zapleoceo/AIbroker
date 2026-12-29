@@ -10,8 +10,8 @@ decision, 2026-12-29).
   push and when it leaves the draft state. A new revision supersedes the earlier checks of the PR.
 - **After the merge**, `.github/workflows/full-tests.yml`, title `Full tests of master`: the jobs
   `test` and `integration` on the merge commit, at the same time as the deploy. Every merge has its
-  own run and none is cancelled, so a red run names its merge. It sends the owner a Telegram alert
-  with the revert command. Production keeps the new version until that merge is reverted.
+  own run and none is cancelled, so a red run names its merge. The run summary holds the revert
+  command, the owner gets a short Telegram message in Russian without commands. Production keeps the new version until that merge is reverted.
 
 1. **`docs` job** — any file under `src/`, `infra/`, `services/`, or
    `monitor/` changed must be matched by a `docs/` change. Opt-out per
@@ -97,7 +97,7 @@ pull request. The rest of the suite, the 85% coverage floor and the applicable 7
 threshold are checked right after the merge. The release workflow stops before deployment
 when required evidence or a gate fails.
 
-If a gate, including the check of the merged PR, or the deploy itself fails on `master`, the `notify-failure` job sends a Telegram alert to `OWNER_TELEGRAM_ID` from the bot
+If a gate, including the check of the merged PR, or the deploy itself fails on `master`, the `notify-failure` job tells `OWNER_TELEGRAM_ID` in plain Russian what production runs now, from the bot
 behind the `TELEGRAM_BOT_TOKEN_VERA` GitHub secret (the Vera bot, not
 `@aibzapleo_bot`). `docs-check.yml` provides a quick docs check on feature
 branch pushes and PRs targeting branches other than `master`.
