@@ -398,7 +398,8 @@ def test_the_whole_suite_follows_every_merge_and_holds_a_manual_recovery():
     full, deploy = flows["full-tests"], flows["deploy"]["jobs"]
     assert full["run-name"] == "Full tests of master"  # auto-release finds the run by this title
     assert full[True]["push"] == {"branches": ["master"]}  # YAML 1.1 reads the key `on` as true
-    assert "concurrency" not in full, "a cancelled run would hide which merge broke master"
+    assert full["concurrency"] == {"group": "full-tests-${{ github.event_name == 'push' && 'master' "
+                                            "|| github.run_id }}"}, "one run goes, the newest waits"
     assert {"test", "integration"} <= set(full["jobs"])
     assert deploy["full"]["uses"] == "./.github/workflows/full-tests.yml"
     assert "needs.full.result == 'success'" in deploy["deploy"]["if"]
@@ -579,7 +580,7 @@ def test_anything_but_a_full_commit_id_is_refused_before_any_work(tmp_path, comm
 
 SCHEMA_FILE = "infra/sql/required-schema.txt"
 COLUMN = "worker_deaths executor_project_key model_discovery_at model_discovery quota_reading"  # all of them
-INDEX = "ux_agent_runs_executor_project"
+INDEX = "ux_agent_runs_claude_executor_project"
 FUNCTION = "public.agent_run_may_start(bigint,text)"
 TABLES = "public.deep_jobs public.agent_runs public.agent_login_status"
 
@@ -609,7 +610,9 @@ def test_a_missing_migration_stops_the_deploy_before_any_change(tmp_path, env):
     assert log and all(ln.startswith("docker exec aibroker-postgres psql ") for ln in log), log
     assert "deployed-sha:" not in proc.stdout
     if "STUB_DB_FAIL" not in env:                         # the operator gets the exact command
-        assert f"{target}:infra/sql/migrations/036_agent_runs_executor_project.sql" in proc.stdout
+        wanted = ("046_agent_runs_claude_executor_project.sql" if COLUMN in env["STUB_DB_HAS"]
+                  else "036_agent_runs_executor_project.sql")
+        assert f"{target}:infra/sql/migrations/{wanted}" in proc.stdout
     else:                                                 # e.g. a new server: how to start it
         assert "docker compose up -d --wait postgres" in proc.stdout
 
@@ -627,7 +630,7 @@ def test_an_invalid_index_is_dropped_before_the_migration_is_applied(tmp_path, i
     drop = f"DROP INDEX CONCURRENTLY IF EXISTS {INDEX};"
     assert (drop in proc.stdout) is invalid
     if invalid:
-        assert proc.stdout.index(drop) < proc.stdout.index("036_agent_runs_executor_project.sql |")
+        assert proc.stdout.index(drop) < proc.stdout.index("046_agent_runs_claude_executor_project.sql |")
     assert "DROP" not in server.log.read_text()          # printed for the operator, never run
 
 

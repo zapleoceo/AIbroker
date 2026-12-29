@@ -271,6 +271,7 @@ files the API already reports as expired, so poll responses do not change; it is
 Migration `infra/sql/migrations/017_agent_runs.sql`, mirrored in `infra/sql/init.sql`.
 Migration `infra/sql/migrations/018_agent_session_leases.sql` adds `agent_session_leases`.
 Migration `infra/sql/migrations/036_agent_runs_executor_project.sql` adds `agent_runs.executor_project_key` and the partial unique index `ux_agent_runs_executor_project` (see [Profile agent-executor](#profile-agent-executor)).
+Migrations `046_agent_runs_claude_executor_project.sql` and `047_drop_agent_runs_executor_project.sql` replace that index by `ux_agent_runs_claude_executor_project`, for `agent:claude` only.
 The LLM dispatcher (`services/job_queue.py`) never claims or stale-requeues `agent:%` rows;
 they belong to the dedicated worker lane (C2).
 
@@ -1106,7 +1107,7 @@ start, the run fails; nothing bypasses it).
   that `uv.lock` and the `*constraints*.txt` files pin, plus `pytest`, `pytest-asyncio` and `aiosqlite`. They go to
   `/opt/aibroker-test-envs/<project>/<digest>` in the volume `agent_codex_test_envs`. The first run after a change of
   the requirements takes about 40 s longer (at most 10 minutes), later runs start at once, and a deploy keeps them.
-  A project takes about 0.5 GB; older sets are removed. Only wheels are accepted and nothing of them is started in
+  A project takes about 0.5 GB; older sets are removed once no other run of the project may use them. Only wheels are accepted and nothing of them is started in
   the worker, except `pyaes`, which is published as source only. Each set also holds `aibroker_loop_fix`: the sandbox
   refuses `send()`, without which asyncio never notices a result from another thread and aiosqlite tests hang.
   The prompt names the interpreter to use (`<...>/venv/bin/python -m pytest`). A project without `pyproject.toml`,
@@ -1434,9 +1435,13 @@ also while agent-git restarts or another run holds the project.
   `base_sha` alone, or one that fails `continued_branch` (not `office/<project_key>/run-<run_id>` of this
   project, the default branch, or a `base_sha` that is not a full commit id); with the Claude executor on also `agent:claude`
   with any other project than its own, and `agent:claude` with another `account_id` than `claude-2`.
-- 409 `project_workspace_busy`: an unfinished agent-executor run of any capability holds the
-  project. The database enforces this: `ux_agent_runs_executor_project` (migration 036) is a unique
-  index on `agent_runs.executor_project_key` WHERE `outcome IS NULL`, and a violation in
+- 409 `project_workspace_busy`, `agent:claude` only: an unfinished Claude run holds the project. Several
+  Codex runs of one project go at once (`parallel_runs`), up to `AGENT_EXECUTOR_SLOTS`. The slots are
+  counted in the transaction that inserts the run, one submit after another, and a full profile answers 409
+  `project_workspace_busy: no free agent-executor slot` (`ExecutorSlotsFull`, for both capabilities). Which changes may
+  go together is the caller's decision (Vera Office does not start two cards that name the same files).
+  The database enforces the Claude rule: `ux_agent_runs_claude_executor_project` (migration 046) is a unique
+  index on `agent_runs.executor_project_key` WHERE `outcome IS NULL` for `agent:claude`, and a violation in
   `create_run` raises `ExecutorProjectBusy` (a `RunConflict`). The pre-check in the submit route
   (`project_key_in_flight`) is only a fast path; the index is what closes the race of two concurrent
   submits. A retry with the same `idempotency_key` from the same project still dedupes to the
@@ -1454,6 +1459,14 @@ stored request says. Only the ephemeral path still uses the request's `allowed_t
 `/var/lib/aibroker/executor-workspaces/<project_key>`): one directory per project, kept after the
 run, mode 0700. Each run starts from `origin/<branch>`: the directory is emptied and filled again, so
 leftovers of earlier runs are discarded.
+
+*Runs side by side (Codex).* The first run of a project has `<project_key>`, the ones beside it
+`<project_key>.2`, `<project_key>.3` and so on, each with a git store, lock, run note and trash of its own
+(`.git-store/<project_key>.2.git`). `free_slot` gives a run the lowest directory that no run of the worker
+holds and no unfinished run left its files in; a run that waited for quota gets its own directory again. The
+sandbox denies a run the directories of the others. A store per directory was chosen over one shared store: a
+fetch, a rebuild or a prune of one run then cannot touch the branches or the index of another. It costs the
+size of a store and a checkout per extra run (for muai about 70 MB and 100 MB). Directories stay for later runs.
 
 The git directory is NOT in the workspace. It is the bare store
 `AGENT_EXECUTOR_WORKSPACE_ROOT/.git-store/<project_key>.git` (`project_git_dir`), kept between runs so
@@ -1638,8 +1651,8 @@ stored. It is not terminal and carries no URL, credential or git output. `messag
 
 Failures before the CLI starts end the run with `run.failed` and
 `error_class`:
-- `workspace_busy`: the in-process guard (`_BUSY`) already holds the project. It stays in the
-  worker as defense in depth behind the database index and the submit pre-check.
+- `workspace_busy`: the in-process guard (`_BUSY`) already holds the directory: a second Claude run of the
+  project. It stays in the worker as defense in depth behind the database index and the submit pre-check.
 - `workspace_not_allowed`: the broker project was removed from the key's repo `project_ids` after submit. The
   worker checks the pair again (`ExecutorProfileConfig.repo_for`), so the run fails before the CLI starts. It is
   also `workspace_not_allowed` when the stored `base_branch` or `base_sha` do not pass `continued_branch`.
@@ -1667,7 +1680,7 @@ branch or commit and fails the run with `workspace_sync_failed` before the CLI s
 - `in_flight`: unfinished executor runs of this capability. A run waiting on quota still holds
   its slot and is counted in `waiting_quota` as well. `free` = `slots - in_flight` (0 when off).
 - `agent:claude` reads `enabled: false`, `free: 0` while the Claude executor is off or not ready (`claude_executor_ready`).
-- `projects`: the caller project's keys (`keys_of`) that no unfinished executor run of any capability holds.
+- `projects`: the caller project's keys (`keys_of`). For `agent:claude` without those an unfinished Claude run holds.
 - Needs `llm:agent`, and the caller's project in some repo's `project_ids` (else 403).
 - `account`: the subscription login behind this capability (`executor_account`), or null when the executor
   is off for the capability, serves no repo of the caller's project, or has no single login
@@ -1723,7 +1736,7 @@ the CLI login works. The route is `agent_executor_workspace_check`.
   logged, stored or passed to the worker.
 - *Refusals before the worker is asked*, in the order of submit: 401, 403 (scope or project gate), 503
   (Codex route or profile off, Claude executor off), 403 / 422 (binding / unknown key), 409
-  `project_workspace_busy` while the project has an unfinished run. Submit's policy on model and account
+  `project_workspace_busy` while the project has an unfinished Claude run (`agent:claude` only). Submit's policy on model and account
   does not apply: the request names neither.
 - *From the worker:* 403 (not bound in its config), 409 (a run took the project meanwhile), 429 with
   `Retry-After` (one check per project key at a time and per 10 s, `CHECK_EVERY_S`), 502
@@ -1733,9 +1746,9 @@ the CLI login works. The route is `agent_executor_workspace_check`.
   timeout of 50 s. After a 504 the fetch goes on in the worker, each git call bounded by
   `AGENT_EXECUTOR_GIT_TIMEOUT_S`, so the first check of a large repo can end in 504 and a later one
   succeeds. `stop_checks` ends it when the worker shuts down.
-- *With runs.* Check and sync take turns on one lock per project (`store_lock`). A run submitted during
-  a check waits for it and does not fail. A check never starts while a run holds the project
-  (`workspace_in_use`).
+- *With runs.* Check and sync take turns on one lock per directory (`store_lock`). A run submitted during
+  a check waits for it and does not fail. A check uses the store of the directory the next run would get
+  (`free_slot`), never one that a run holds (`workspace_in_use`), also when that run has just opened.
 
 **Code map.** `agent/executor_profile.py`: `ExecutorProfileRefused`, `ExecutorRepo`,
 `ExecutorProfileConfig` (`repo_for`, `keys_of`), `executor_profile_config`, `parse_repos`, `parse_tools`,
@@ -1753,7 +1766,7 @@ base in the run note). `agent/run_workspace.py`: `RunWorkspace`,
 `agent/quota_probe.py`: `QUOTA_TIMEOUT_S`, `probe_quota`, `parse_codex_limits`, `parse_claude_usage`.
 `agent/accounts.py`: `ConfirmedLimit`, `confirmed_limits` (read by `reported_pause` too),
 `ADOPTED_CLI`. `agent/runs.py`:
-`ExecutorProjectBusy` (raised by `create_run` on the migration 036 index violation). `agent/events.py`:
+`ExecutorProjectBusy` (raised by `create_run` on the migration 046 index violation). `agent/events.py`:
 `WorkspaceReady`, `WorkspacePublished`. `agent/executor_publish.py`: `publish_project_changes`,
 `run_branch`, `commit_message`, `refused_change`, `link_leaves_project`, `PublishedBranch`, `AUTHOR_NAME`, `AUTHOR_EMAIL`. `agent/run_workspace.py`:
 `publish_run_workspace` (the worker's publish step). `agent/rpc.py`: `listen_private`, `close_private`, `json_reply` (the private
@@ -1780,7 +1793,7 @@ With the file in use, the profile is still off while `AGENT_EXECUTOR_REPOS` is e
 - (d) A volume for `AGENT_EXECUTOR_WORKSPACE_ROOT` per worker container (compose has it for Codex). A
   new volume takes its owner from the image directory (uid 10001). One created before that directory
   existed in the image belongs to root: check it, every run fails with `workspace_sync_failed` there.
-- (e) Apply migration 036 (`infra/sql/migrations/036_agent_runs_executor_project.sql`) before
+- (e) Apply migrations 036 and 046 (`infra/sql/migrations/`) before
   deploying this code. See [deploy-ops.md](deploy-ops.md#schema-migrations).
 - (f) Whether Bash or an agent-side `git push` should ever be in the profile. Not today: the worker
   pushes the run branch itself, and the CLI keeps the fixed tool list.
@@ -1968,8 +1981,8 @@ worker, `uses_agent_git`), compose does not wire it yet: agent-git would need th
 `/var/lib/aibroker/run-workspaces/codex` and the Codex project's key, the Codex worker the agent-git worker socket and an empty key directory.
 Publish or save unpublished branches of the old store first.
 
-*Both CLIs on one project.* Only the Claude project, each with its own container, store and key. `ux_agent_runs_executor_project` allows
-one unfinished run per project, whichever CLI it is.
+*Both CLIs on one project.* Only the Claude project, each with its own container, store and key. A Claude
+run and Codex runs of that project may go at the same time.
 **Readiness.** Not verified against a real CLI or GitHub. Only tested on a local bare repo
 (`tests/test_agent_executor_profile.py`, `tests/test_agent_git_service.py`), including the publish step; a real push to GitHub is not verified.
 

@@ -921,7 +921,7 @@ async def test_the_sweep_records_the_push_of_a_lost_worker(profile, tmp_path, up
     monkeypatch.setattr(profile, "AGENT_WORKER_CAPABILITIES", "agent:claude")
     assert await worker._fail_unowned(*lost) == 0            # left to the worker that has the key
     monkeypatch.setattr(profile, "AGENT_WORKER_CAPABILITIES", "agent:codex")
-    run_workspace._BUSY.add("vera3")
+    run_workspace._BUSY["vera3"] = rid
     assert await worker._fail_unowned(*lost) == 0 and not worker._CONFIRMING    # its own push still runs
     run_workspace._BUSY.clear()
     assert await worker._fail_unowned(*lost) == 0            # asked in the background, one question
@@ -1067,15 +1067,65 @@ async def test_ephemeral_run_is_unchanged(profile, cfg):
     assert "profile" not in job.request
 
 
-async def test_busy_project_fails_the_run_before_the_cli(profile, cfg):
+async def _place(rid: int, slot: int) -> str:
+    path = str(project_workspace_path(executor_profile_config().workspace_root, "vera3", slot))
+    async with get_session() as s:
+        (await s.get(AgentRunRow, rid)).workspace = path
+    return path
+
+
+async def test_a_run_takes_the_first_free_directory_and_gets_its_own_again(profile):
     _, pid = await _project()
-    rid = await _run(pid)
-    run_workspace._BUSY.add("vera3")
-    fake = FakeAgentCLI([ev.RunCompleted(final_text="x")])
-    register_adapter("agent:codex", lambda: fake)
-    assert await execute_run(rid, cfg) == "failed"
-    assert (await list_events(rid))[-1].payload["error_class"] == "workspace_busy"
-    assert fake.started is None and {"vera3"} == run_workspace._BUSY
+    parked, other, new = [await _run(pid, idem=f"office:{n}") for n in range(3)]
+    slot = run_workspace.free_slot
+    assert await slot("agent:codex", "vera3", new) == 1
+    run_workspace._BUSY["vera3"] = 98                     # opened, no row names the directory yet
+    assert await slot("agent:codex", "vera3") == await slot("agent:codex", "vera3", new) == 2
+    del run_workspace._BUSY["vera3"]
+    await _place(parked, 5)                              # waits for quota: its files stay there
+    assert await slot("agent:codex", "vera3", parked) == 5
+    await _place(other, 1)
+    run_workspace._BUSY["vera3.2"] = 99                   # opened, its row is not written yet
+    assert await slot("agent:codex", "vera3", new) == 3
+    assert await slot("agent:codex", "vera3") == 3
+    await append_event(other, ev.RunCancelled())
+    assert await slot("agent:codex", "vera3", new) == 1
+    assert await slot("agent:claude", "vera3", new) == 1   # one directory, one run
+    assert run_workspace.runs_of("vera3") == 1 and run_workspace.holds_workspace(99)
+
+
+@needs_git
+async def test_two_runs_of_one_project_publish_side_by_side(profile, cfg, upstream):
+    _, pid = await _project()
+    rids = [await _run(pid, idem=f"office:{n}") for n in range(2)]
+    both, places = asyncio.Event(), []
+
+    class Side(FakeAgentCLI):
+        async def start(self, run):
+            places.append(Path(run.workspace))
+            Path(run.workspace, f"by-{run.run_id}.txt").write_text("x")
+            if len(places) == 2:
+                both.set()
+            await asyncio.wait_for(both.wait(), 60)
+            async for event in super().start(run):
+                yield event
+
+    register_adapter("agent:codex", lambda: Side([ev.RunCompleted(final_text="x")]))
+    assert await asyncio.gather(*(execute_run(rid, cfg) for rid in rids)) == ["completed"] * 2
+    assert sorted(p.name for p in places) == ["vera3", "vera3.2"] and not run_workspace._BUSY
+    for rid in rids:
+        done = next(e.payload for e in await list_events(rid) if e.type == "workspace.published")
+        assert (done["branch"], done["files"]) == (f"office/vera3/run-{rid}", 1)      # its own edit only
+
+
+async def test_a_busy_directory_fails_a_claude_run_before_the_cli(profile, cfg):
+    ws = run_workspace.open_run_workspace("", 1, "vera3")
+    second = run_workspace.open_run_workspace("", 2, "vera3")
+    assert ws.held and not second.held
+    failed = await run_workspace.prepare_run_workspace(second, project_id=1, capability="agent:codex")
+    assert failed.error_class == "workspace_busy"
+    run_workspace.close_run_workspace(second)
+    assert run_workspace._BUSY == {"vera3": 1}
 
 
 @needs_git
@@ -1104,12 +1154,22 @@ async def test_capacity_counts_executor_runs_only(profile):
     async with get_session() as s:
         (await s.get(AgentRunRow, rid)).quota_waits = 1
     cap = await executor_capacity(executor_profile_config(), "agent:codex", pid)
-    assert (cap.free, cap.in_flight, cap.waiting_quota, cap.projects) == (0, 1, 1, [])
-    assert await project_key_in_flight("vera3")
-    assert not await project_key_in_flight("vera3", project_id=pid, idempotency_key="k1")
+    assert (cap.free, cap.in_flight, cap.waiting_quota, cap.projects) == (0, 1, 1, ["vera3"])
+    assert not await project_key_in_flight("vera3", "agent:codex")
+    assert not await project_key_in_flight("vera3", "agent:claude")      # its own directory and store
 
 
-async def test_api_submit_capacity_and_busy(profile):
+async def test_an_unfinished_claude_run_holds_its_project_for_claude_only(profile):
+    _, pid = await _project()
+    await _run(pid, idem="k1", cap="agent:claude")
+    assert await project_key_in_flight("vera3", "agent:claude")
+    assert not await project_key_in_flight("vera3", "agent:claude", project_id=pid, idempotency_key="k1")
+    assert not await project_key_in_flight("vera3", "agent:codex")
+    cap = await executor_capacity(executor_profile_config(), "agent:claude", pid)
+    assert cap.projects == []
+
+
+async def test_api_submit_and_capacity(profile):
     plain, pid = await _project()
     body = {"capability": "agent:codex", "prompt": "p", "task_id": "T", "account_id": "acc",
             "profile": "agent-executor", "project_key": "vera3", "idempotency_key": "office:1"}
@@ -1122,9 +1182,13 @@ async def test_api_submit_capacity_and_busy(profile):
         assert first.status_code == 202
         again = await c.post("/v1/agent/runs", json=body, headers=headers)
         assert again.status_code == 202 and again.json()["run_id"] == first.json()["run_id"]
-        other = await c.post("/v1/agent/runs", json=body | {"idempotency_key": "office:2"},
+        other = await c.post("/v1/agent/runs", json=body | {"idempotency_key": "office:2", "prompt": "q"},
                              headers=headers)
-        assert other.status_code == 409 and "project_workspace_busy" in other.text
+        assert other.status_code == 409 and "no free agent-executor slot" in other.text
+        profile.AGENT_EXECUTOR_SLOTS = 2
+        other = await c.post("/v1/agent/runs", json=body | {"idempotency_key": "office:2", "prompt": "q"},
+                             headers=headers)
+        assert other.status_code == 202 and other.json()["run_id"] != first.json()["run_id"]
         tools = await c.post("/v1/agent/runs", json=body | {"allowed_tools": ["Read(a)"]},
                              headers=headers)
         assert tools.status_code == 422
@@ -1135,15 +1199,15 @@ async def test_api_submit_capacity_and_busy(profile):
         assert (got.json()["profile"], got.json()["project_key"]) == ("agent-executor", "vera3")
 
 
-async def test_database_refuses_a_second_unfinished_run_per_project(profile):
+async def test_database_refuses_a_second_unfinished_claude_run_per_project(profile):
     _, pid = await _project()
-    first = await _run(pid, idem="office:1")
+    first = await _run(pid, idem="office:1", cap="agent:claude")
     with pytest.raises(ExecutorProjectBusy, match="project_workspace_busy"):
-        await _run(pid, idem="office:2")                # no pre-check here: the index refuses it
-    assert await _run(pid, idem="office:1") == first     # the same key still dedupes
+        await _run(pid, idem="office:2", cap="agent:claude")     # no pre-check here: the index refuses it
+    assert await _run(pid, idem="office:1", cap="agent:claude") == first     # the same key still dedupes
+    assert await _run(pid, idem="office:3") != await _run(pid, idem="office:4")      # Codex runs share it
     await append_event(first, ev.RunCancelled())
-    assert await _run(pid, idem="office:2") != first
-
+    assert await _run(pid, idem="office:2", cap="agent:claude") != first
 
 
 @needs_git

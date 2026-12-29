@@ -15,12 +15,11 @@ import pytest
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy import insert
 
-from aibroker.agent import events as ev
 from aibroker.agent import executor_check, rpc, run_workspace
 from aibroker.agent.constants import AGENT_SCOPE
 from aibroker.agent.executor_profile import ExecutorRepo
 from aibroker.agent.executor_repo import ExecutorRepoError, project_git_dir
-from aibroker.agent.runs import append_event, create_run
+from aibroker.agent.runs import create_run
 from aibroker.auth import generate_project_key, hash_project_key
 from aibroker.config import get_settings
 from aibroker.db import get_session
@@ -119,9 +118,19 @@ async def test_the_worker_checks_the_binding_itself(monkeypatch, capability, pid
     assert (await executor_check.check_workspace(capability, pid, key))[0] == code
 
 
-async def test_a_project_held_by_a_run_is_busy():
-    run_workspace._BUSY.add("vera3")
-    assert (await executor_check.check_workspace("agent:codex", 7, "vera3"))[0] == 409
+async def test_a_project_held_by_a_run_is_busy_only_without_parallel_runs(monkeypatch):
+    asked = []
+
+    async def heads(path, *_a):
+        asked.append(path.name)
+        return HEAD, HEAD
+
+    monkeypatch.setattr(executor_check, "read_project_heads", heads)
+    run_workspace._BUSY["vera3"] = 1
+    monkeypatch.setattr(executor_check, "parallel_runs", lambda _c: False)
+    assert (await executor_check.check_workspace("agent:codex", 7, "vera3"))[0] == 409 and asked == []
+    monkeypatch.undo()
+    monkeypatch.setattr(executor_check, "read_project_heads", heads)
 
 
 async def test_checks_are_rate_limited_per_project(monkeypatch):
@@ -178,10 +187,15 @@ async def test_a_run_waits_for_a_check_and_a_check_never_overtakes_a_run(monkeyp
     go.set()
     assert (await check)[0] == 200
     assert (await run).error_class == "workspace_sync_failed" and order == ["check", "sync"]
-    # the run still holds the project: a check that had passed the first test stops at the store
+    # the run still holds the directory: a check that had chosen it before stops at the store
     cfg = executor_check.executor_profile_config()
+
+    async def chosen(*_a, **_k):
+        return 1
+
+    monkeypatch.setattr(executor_check, "free_slot", chosen)
     with pytest.raises(executor_check._InUse):
-        await executor_check._heads(cfg, cfg.repos["vera3"])
+        await executor_check._heads(cfg, cfg.repos["vera3"], "agent:codex")
 
 
 @pytest.mark.parametrize("error, text", [
@@ -302,17 +316,14 @@ async def test_refusals_match_submit_and_never_reach_the_worker(monkeypatch):
     assert calls == []
 
 
-async def test_an_unfinished_run_refuses_the_check_until_it_ends(monkeypatch):
+async def test_an_unfinished_codex_run_does_not_refuse_the_check(monkeypatch):
     calls = _worker(monkeypatch)
     headers, pid = await _project(monkeypatch)
-    rid, _ = await create_run(
+    await create_run(
         project=SimpleNamespace(id=pid, total_request_cap=None), capability="agent:codex", prompt="p",
         task_id="T", account_id="acc", session_id=None, idempotency_key=None, wall_timeout_s=30,
         idle_timeout_s=30, allowed_tools=[], executor_project_key="vera3")
-    busy = await _post(headers)
-    assert busy.status_code == 409 and "project_workspace_busy" in busy.text and calls == []
-    await append_event(rid, ev.RunCancelled())
-    assert (await _post(headers)).status_code == 200
+    assert (await _post(headers)).status_code == 200 and len(calls) == 1
 
 
 @pytest.mark.parametrize("code", [403, 409, 429, 502, 503, 504])

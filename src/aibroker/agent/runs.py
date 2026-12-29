@@ -9,7 +9,7 @@ import re
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
-from sqlalchemy import select
+from sqlalchemy import func, select, text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import defer
@@ -62,6 +62,14 @@ class ExecutorProjectBusy(RunConflict):
     def __init__(self, project_key: str) -> None:
         super().__init__(f"project_workspace_busy: an unfinished agent-executor run holds "
                          f"project {project_key!r}")
+
+
+class ExecutorSlotsFull(RunConflict):
+    """Every agent-executor slot of the capability is taken (HTTP 409). It starts like ExecutorProjectBusy:
+    Office reads that word as "nothing was created"."""
+
+    def __init__(self) -> None:
+        super().__init__("project_workspace_busy: no free agent-executor slot")
 
 
 class RunRejected(Exception):
@@ -128,6 +136,20 @@ async def _lock_dedup(s: AsyncSession, project_id: int) -> None:
                     .with_for_update(key_share=True))
 
 
+_SLOT_LOCK = 4_600_391          # pg advisory lock: executor submits count the slots one after another
+
+
+async def _take_slot(s: AsyncSession, capability: str, slots: int) -> None:
+    """Count and insert in one transaction: two submits cannot both get the last slot."""
+    if s.get_bind().dialect.name == "postgresql":
+        await s.execute(text("SELECT pg_advisory_xact_lock(:k)"), {"k": _SLOT_LOCK})
+    held = (await s.execute(select(func.count()).select_from(AgentRunRow).where(
+        AgentRunRow.outcome.is_(None), AgentRunRow.executor_project_key.is_not(None),
+        AgentRunRow.capability == capability))).scalar_one()
+    if held >= slots:
+        raise ExecutorSlotsFull
+
+
 async def _find_duplicate(s: AsyncSession, project_id: int, capability: str, phash: str,
                           request: dict[str, Any], broker_picked: bool) -> int | None:
     """The in-flight run an identical submit joins; `broker_picked` = a /v1/jobs account."""
@@ -169,6 +191,7 @@ async def create_run(
     executor_project_key: str | None = None, publish_message: str | None = None,
     base_branch: str | None = None, base_sha: str | None = None,
     effort: Effort | None = None,
+    executor_slots: int | None = None,
 ) -> tuple[int, bool]:
     """Enqueue a run -> (run_id, created). created=False: an existing run was returned
     (same idempotency_key, or identical payload still in flight).
@@ -220,6 +243,8 @@ async def create_run(
                                                  bool(job_payload_hash))
                 if existing is not None:
                     return existing, False
+            if executor_slots is not None:
+                await _take_slot(s, capability, executor_slots)
             # in the insert's own transaction: a refused request must leave no run behind
             if charge_request and project.total_request_cap is not None:
                 await admit_keyed_request(s, project.id)
@@ -247,7 +272,7 @@ async def create_run(
             if hit[1].payload_hash != phash:
                 raise RunConflict("idempotency_key already used with a different payload") from None
             return hit[0].run_id, False
-        if executor_project_key is not None:   # ux_agent_runs_executor_project (migration 036)
+        if executor_project_key is not None:   # ux_agent_runs_claude_executor_project (migration 046)
             raise ExecutorProjectBusy(executor_project_key) from None
         raise
     return run_id, True

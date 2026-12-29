@@ -34,7 +34,7 @@ from aibroker.agent.lock import expired_owner_leases, owner_key
 from aibroker.agent.login_gate import login_pending
 from aibroker.agent.quota_wait import estimate_text
 from aibroker.agent.real_cli import register_real_adapters
-from aibroker.agent.run_workspace import confirm_lost_publish, workspace_in_use
+from aibroker.agent.run_workspace import confirm_lost_publish, holds_workspace
 from aibroker.agent.runs import RunConflict, append_event
 from aibroker.config import get_settings
 from aibroker.db import get_session
@@ -258,7 +258,7 @@ async def _settle_lost_publish(account_id: str, key: str, run_id: int) -> bool:
         return _now() - last.ts > timedelta(seconds=LOST_PUBLISH_WAIT_S)
     # This process lost the lease but may still be ending its own push: an answer now could say "not
     # there" and the branch would appear a moment later.
-    if not workspace_in_use(str(last.payload.get("project_key"))) and run_id not in _CONFIRMING:
+    if not holds_workspace(run_id) and run_id not in _CONFIRMING:
         task = asyncio.create_task(_record_lost_publish(last.payload, run, account_id, key))
         _CONFIRMING[run_id] = task
         task.add_done_callback(partial(_confirmed, run_id))

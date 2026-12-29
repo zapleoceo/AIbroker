@@ -63,10 +63,12 @@ from aibroker.agent.registry import make_adapter
 from aibroker.agent.run_scopes import run_has_queue_scopes
 from aibroker.agent.run_workspace import (
     close_run_workspace,
+    free_slot,
     note_finished_run,
     open_run_workspace,
     prepare_run_workspace,
     publish_run_workspace,
+    runs_of,
 )
 from aibroker.agent.runs import (
     RunConflict,
@@ -569,7 +571,9 @@ async def _drive_held_gate(run: AgentRunRow, job: DeepJobRow, adapter: AgentCLI,
                            lease: Lease | None, req: dict[str, Any], totals: dict[str, int | None],
                            gate: _AuthGate | None) -> str:
     run_id = run.run_id
-    ws = open_run_workspace(cfg.workspace_root, run_id, run.executor_project_key)
+    slot = 1 if run.executor_project_key is None else await free_slot(
+        run.capability, run.executor_project_key, run_id)
+    ws = open_run_workspace(cfg.workspace_root, run_id, run.executor_project_key, slot=slot)
     workspace = ws.path
     try:
         async with get_session() as s:
@@ -637,7 +641,8 @@ async def _drive_held_gate(run: AgentRunRow, job: DeepJobRow, adapter: AgentCLI,
                                                       message=str(exc)[:500]), totals, mode, lease)
         prompt = req["prompt"]
         if not ws.ephemeral and run.capability == "agent:codex" and not client.get("no_shell"):
-            prompt += executor_test_env.guidance(await executor_test_env.prepare(Path(workspace)))
+            prompt += executor_test_env.guidance(await executor_test_env.prepare(
+                Path(workspace), str(ws.project_key), alone=lambda: runs_of(str(ws.project_key)) == 1))
         spec = AgentRunSpec(
             run_id=run_id, capability=run.capability,
             prompt=prompt,
