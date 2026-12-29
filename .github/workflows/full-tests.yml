@@ -72,7 +72,7 @@ jobs:
   # pip: the install step drops from ~25 s to a few seconds. (2026-10-14)
   integration:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 35        # the slowest leg takes 11 to 17 minutes; nothing waits for it
     strategy:
       fail-fast: true
       matrix:
