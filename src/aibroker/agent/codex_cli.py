@@ -309,10 +309,14 @@ class CodexCLI(SubprocessCLI):
 
     def process_env(self, run: AgentRunSpec) -> dict[str, str]:
         """HOME is a fresh EMPTY directory inside the run workspace - never the Claude state dir and
-        never CODEX_HOME (auth stays reachable only through CODEX_HOME itself)."""
+        never CODEX_HOME (auth stays reachable only through CODEX_HOME itself).
+        Temporary files go there too: /tmp is one small tmpfs for all runs, and when it is full no sandbox
+        starts. Not TMPDIR: Codex mounts that directory by itself, which the AppArmor profile refuses."""
         home = Path(run.workspace) / AGENT_HOME_DIR
-        home.mkdir(mode=0o700, exist_ok=True)
-        return {**self._env, "HOME": str(home)}
+        tmp = home / "tmp"
+        for directory in (home, tmp):
+            directory.mkdir(mode=0o700, exist_ok=True)
+        return {**self._env, "HOME": str(home), "TEMP": str(tmp), "TMP": str(tmp)}
 
     async def preflight_async(self, run: AgentRunSpec) -> tuple[str, str] | None:
         """Sandbox self-test before EVERY run (`codex sandbox -P broker -c ... true` executes `true`
