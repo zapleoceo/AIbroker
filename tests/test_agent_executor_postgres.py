@@ -11,6 +11,7 @@ from sqlalchemy import func, insert, select
 
 from aibroker.agent import events as ev
 from aibroker.agent.constants import AGENT_SCOPE
+from aibroker.agent.executor_profile import ExecutorProfileConfig, ExecutorRepo
 from aibroker.agent.runs import ExecutorProjectBusy, ExecutorSlotsFull, append_event, create_run
 from aibroker.auth import generate_project_key, hash_project_key
 from aibroker.db import get_session
@@ -36,7 +37,9 @@ async def _submit(project: SimpleNamespace, idem: str, key: str = "vera3",
     rid, _ = await create_run(
         project=project, capability=capability, prompt="p", task_id=idem, account_id="acc",
         session_id=None, idempotency_key=idem, wall_timeout_s=60, idle_timeout_s=60,
-        allowed_tools=[], executor_project_key=key, executor_slots=slots)
+        allowed_tools=[], executor_project_key=key, executor=slots and ExecutorProfileConfig(
+            workspace_root="", repos={"vera3": ExecutorRepo("vera3", "", project_ids=frozenset({19106, 19107}))},
+            credentials_dir="", allowed_tools=(), slots=slots, git_timeout_s=60))
     return rid
 
 

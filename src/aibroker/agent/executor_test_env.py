@@ -159,4 +159,5 @@ def guidance(python: Path | None) -> str:
            "The packages of this project are not installed here: name the tests that only CI can run.")
     return (f"\n\nTests on this server. {how} There is no Postgres here: a skipped test is checked only by CI, say so. "
             "Put the command and the passed, failed and skipped counts in your report and the Office card. "
-            "Keep raw test logs in $TMPDIR or /tmp, not in the repository (no docs/evidence/.../pytest.txt).")
+            "Keep raw test logs and other temporary files in $TMP, not in the repository (no docs/evidence/.../pytest.txt) "
+            "and not in /tmp: it is 64 MB for all runs together.")

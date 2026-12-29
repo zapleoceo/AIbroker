@@ -1116,7 +1116,10 @@ start, the run fails; nothing bypasses it).
   There is no Postgres: skipped tests are checked only by CI. The prompt asks for the counts in the report and the
   Office card, and for raw logs outside the repository. The result is advice; CI decides. The Claude executor has no
   shell; its tests are [quick checks](quick-checks.md), off by default.
-- **Environment** (`codex_env`): `PATH, HOME, CODEX_HOME, LANG, TMPDIR` only. The billing guard refuses a
+- **Environment** (`codex_env`): `PATH, HOME, CODEX_HOME, LANG, TMPDIR` only. A run also gets `TEMP` and `TMP`,
+  its own `.agent-home/tmp` on disk (Python and Node put temporary files there). `/tmp` is a 64 MB tmpfs shared by
+  all runs of the worker: on 2026-12-29 pytest filled it, and then no Codex sandbox could start. `TMPDIR` is
+  not used for this: Codex mounts that directory by itself and the AppArmor profile refuses the mount. The billing guard refuses a
   run if `OPENAI_*`, `CODEX_API_KEY` or `CODEX_ACCESS_TOKEN` exist in the worker environment
   (`CODEX_HOME` is legitimate).
 - **Billing probe.** `CodexCLI.billing_mode` reports a subscription only if BOTH `codex login -c ... status`
@@ -1437,7 +1440,8 @@ also while agent-git restarts or another run holds the project.
   with any other project than its own, and `agent:claude` with another `account_id` than `claude-2`.
 - 409 `project_workspace_busy`, `agent:claude` only: an unfinished Claude run holds the project. Several
   Codex runs of one project go at once (`parallel_runs`), up to `AGENT_EXECUTOR_SLOTS`. The slots are
-  counted in the transaction that inserts the run, one submit after another, and a full profile answers 409
+  counted in the transaction that inserts the run, one submit after another
+  (`_lock_dedup` takes the rows of all executor projects), and a full profile answers 409
   `project_workspace_busy: no free agent-executor slot` (`ExecutorSlotsFull`, for both capabilities). Which changes may
   go together is the caller's decision (Vera Office does not start two cards that name the same files).
   The database enforces the Claude rule: `ux_agent_runs_claude_executor_project` (migration 046) is a unique
