@@ -297,7 +297,18 @@ async def hand_off(row: DeepJobRow, project: ProjectRow, req: dict[str, Any],
         prompt = prompt_for_messages(messages, answer)
     return await _move(row, project, req, choice.candidate, prompt, attachments, notes, budget_s,
                        queue_deadline_s=queue_deadline_s, full_step=full_step,
-                       native_tools=native_tools, route=route, response_format=answer)
+                       native_tools=native_tools, route=_choice_route(route, choice), response_format=answer)
+
+
+def _choice_route(route: dict[str, Any] | None, choice: subscription_chain.Choice) -> dict[str, Any] | None:
+    if not route or not choice.skipped_steps:
+        return route
+    timeouts = {step["model"]: step["timeout_ms"]
+                for step in (route.get("plan") or {}).get("steps", [])}
+    skipped = [{"provider": model.partition("/")[0], "model": model,
+                "timeout_ms": timeouts.get(model), "reason": reason.value}
+               for model, reason in choice.skipped_steps]
+    return {**route, "skipped_steps": [*route.get("skipped_steps", []), *skipped]}
 
 
 def _skip(row: DeepJobRow, notes: list[str] | None, reason: str) -> bool:

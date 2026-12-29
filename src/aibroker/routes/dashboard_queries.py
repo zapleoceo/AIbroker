@@ -22,6 +22,7 @@ from sqlalchemy import select, text
 from aibroker.db import get_session
 from aibroker.db.models import AuditLogRow
 from aibroker.routes.dashboard_data import _LAT_EDGES_MS, _LAT_LABELS
+from aibroker.routing.queues import RouteSkipReason
 
 AUDIT_PAGE_SIZE = 50
 STUCK_PENDING_MIN = 30   # same threshold monitor.check_queue_backlog alerts on
@@ -486,7 +487,7 @@ def _request_route(value: Any) -> dict[str, Any] | None:
         "skipped_steps": [
             timed_step(step, "reason")
             for step in (skipped if isinstance(skipped, list) else [])
-            if isinstance(step, dict) and step.get("reason") in ("dispatcher_quick", "media_capability")
+            if isinstance(step, dict) and step.get("reason") in tuple(RouteSkipReason)
         ],
     }
 

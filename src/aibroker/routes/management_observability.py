@@ -25,6 +25,7 @@ from aibroker.routes.dashboard_scopes import _KNOWN_SCOPES
 from aibroker.routes.dashboard_time import client_tz
 from aibroker.routes.management import _require
 from aibroker.routes.management_overview import _overview_data
+from aibroker.routing.queues import RouteSkipReason
 from aibroker.services.job_queue import _USAGE_RETENTION_DAYS
 from aibroker.services.live_service import CallerCommand
 from aibroker.services.unknown_holds import AGE_AFTER, list_holds
@@ -122,7 +123,7 @@ class _PlannedRouteStep(_TimedRouteStep):
 
 
 class _SkippedRouteStep(_TimedRouteStep):
-    reason: Literal["dispatcher_quick", "media_capability"]
+    reason: RouteSkipReason
 
 
 class _RoutePlan(BaseModel):
