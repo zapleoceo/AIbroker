@@ -1,4 +1,4 @@
-"""Test packages of an executor project, installed by the worker before the run (the sandbox has no network).
+"""Test packages of an executor project, installed by the worker before the run (the sandbox writes only in the run workspace).
 
 Ready wheels are only unpacked, nothing of them is started here (SOURCE_ONLY is the exception): their code first runs inside the sandbox
 (docs/agent-runs.md, "Tests in a Codex run"). One directory per set of requirements, so a run installs only
