@@ -92,6 +92,7 @@ class ExecutorProfileConfig:
     min_free_mb: int = 0
     max_workspace_mb: int = 2048
     claude_project: str = ""
+    codex_run_workspaces: bool = False
 
     @property
     def project_ids(self) -> frozenset[int]:
@@ -214,7 +215,8 @@ def executor_profile_config() -> ExecutorProfileConfig:
         credentials_dir=s.AGENT_EXECUTOR_CREDENTIALS_DIR,
         allowed_tools=parse_tools(s.AGENT_EXECUTOR_ALLOWED_TOOLS), slots=s.AGENT_EXECUTOR_SLOTS,
         git_timeout_s=s.AGENT_EXECUTOR_GIT_TIMEOUT_S, min_free_mb=s.AGENT_EXECUTOR_MIN_FREE_MB,
-        max_workspace_mb=s.AGENT_EXECUTOR_MAX_WORKSPACE_MB, claude_project=claude_executor_project())
+        max_workspace_mb=s.AGENT_EXECUTOR_MAX_WORKSPACE_MB, claude_project=claude_executor_project(),
+        codex_run_workspaces=s.AGENT_EXECUTOR_CODEX_RUN_WORKSPACES)
 
 
 def check_executor_submit(cfg: ExecutorProfileConfig, project_id: int, capability: str,
@@ -246,6 +248,14 @@ def profile_tools(capability: str, cfg: ExecutorProfileConfig | None = None) -> 
     if capability == "agent:codex":
         return []
     return list((cfg or executor_profile_config()).allowed_tools)
+
+
+RUN_WORKSPACE_NAME = re.compile(r"\.executor-run-[1-9][0-9]*\.([a-z0-9][a-z0-9_-]{0,62})")
+
+
+def run_workspace_path(root: str, project_key: str, run_id: int) -> Path:
+    project = project_workspace_path(root, project_key)
+    return project.with_name(f".executor-run-{run_id}.{project.name}")
 
 
 def project_workspace_path(root: str, project_key: str) -> Path:

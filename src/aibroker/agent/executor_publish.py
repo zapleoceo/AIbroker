@@ -44,6 +44,7 @@ from aibroker.agent.executor_repo import (
     refuse_submodules,
     remote_head,
     ssh_env,
+    workspace_index_env,
 )
 from aibroker.agent.images import OUT_DIR
 from aibroker.agent.redact import redact
@@ -289,7 +290,8 @@ async def _commit_changes(workspace: Path, copy: Path, store: Path, timeout_s: f
                           run_id: int, base_sha: str, message: object,
                           leave_out: tuple[str, ...], lint: bool) -> PublishedBranch | None:
     env = _git_env({"GIT_AUTHOR_NAME": AUTHOR_NAME, "GIT_AUTHOR_EMAIL": AUTHOR_EMAIL,
-                    "GIT_COMMITTER_NAME": AUTHOR_NAME, "GIT_COMMITTER_EMAIL": AUTHOR_EMAIL})
+                    "GIT_COMMITTER_NAME": AUTHOR_NAME, "GIT_COMMITTER_EMAIL": AUTHOR_EMAIL,
+                    **workspace_index_env(workspace, store)})
 
     # The broker's own files. out/ and inputs/ may be real project directories: then they count.
     tracked = (await _git(["ls-tree", "--name-only", "-z", base_sha, "--", OUT_DIR, INPUT_DIR], store,

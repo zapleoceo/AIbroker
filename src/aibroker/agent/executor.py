@@ -62,6 +62,7 @@ from aibroker.agent.quota_wait import (
 from aibroker.agent.registry import make_adapter
 from aibroker.agent.run_scopes import run_has_queue_scopes
 from aibroker.agent.run_workspace import (
+    clear_completed_workspace,
     close_run_workspace,
     note_finished_run,
     open_run_workspace,
@@ -569,8 +570,10 @@ async def _drive_held_gate(run: AgentRunRow, job: DeepJobRow, adapter: AgentCLI,
                            lease: Lease | None, req: dict[str, Any], totals: dict[str, int | None],
                            gate: _AuthGate | None) -> str:
     run_id = run.run_id
-    ws = open_run_workspace(cfg.workspace_root, run_id, run.executor_project_key)
+    ws = open_run_workspace(cfg.workspace_root, run_id, run.executor_project_key,
+                            capability=run.capability, previous_workspace=run.workspace)
     workspace = ws.path
+    clean_workspace = False
     try:
         async with get_session() as s:
             await check_fence(s, lease)          # a stale holder writes nothing, not even this
@@ -709,9 +712,20 @@ async def _drive_held_gate(run: AgentRunRow, job: DeepJobRow, adapter: AgentCLI,
                     return await _finish(run_id, ev.RunCancelled(), totals, mode, lease)
                 if published is not None:
                     await append_event(run_id, published, lease)
+                    clean_workspace = ws.isolated and published.error_class is None
                 if await _cancel_flag(run_id):     # came during the push: the branch stays on record
                     terminal = ev.RunCancelled()
-        return await _finish(run_id, terminal, totals, mode, lease)
+        outcome = await _finish(run_id, terminal, totals, mode, lease)
+        if clean_workspace and outcome == "completed":
+            try:
+                async with get_session() as s:
+                    saved = await s.get(AgentRunRow, run_id)
+                    confirmed = saved is not None and saved.outcome == outcome and saved.workspace == workspace
+                if confirmed:
+                    await clear_completed_workspace(ws)
+            except Exception as exc:
+                log.warning("cannot clear completed Codex workspace %d: %s", run_id, type(exc).__name__)
+        return outcome
     finally:
         close_run_workspace(ws)
 

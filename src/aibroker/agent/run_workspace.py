@@ -18,6 +18,7 @@ from aibroker.agent.executor_profile import (
     continued_branch,
     executor_profile_config,
     project_workspace_path,
+    run_workspace_path,
     uses_agent_git,
 )
 from aibroker.agent.executor_prune import prune_project_store
@@ -44,6 +45,7 @@ from aibroker.agent.executor_repo import (
     run_files_kept,
     set_unsaved_aside,
     sync_project_repo,
+    workspace_index_env,
     workspace_kept,
 )
 from aibroker.agent.git_client import WorkspaceInTheWay, base_kept, publish_run, sync_run
@@ -75,6 +77,7 @@ class RunWorkspace:
     held: bool = False
     run_id: int = 0
     via_agent_git: bool = False
+    isolated: bool = False
 
     @property
     def ephemeral(self) -> bool:
@@ -82,7 +85,8 @@ class RunWorkspace:
 
 
 def open_run_workspace(root: str, run_id: int, project_key: str | None,
-                       cfg: ExecutorProfileConfig | None = None) -> RunWorkspace:
+                       cfg: ExecutorProfileConfig | None = None, *, capability: str | None = None,
+                       previous_workspace: str | None = None) -> RunWorkspace:
     """Never raises for a busy project: `prepare_run_workspace` turns that into run.failed.
     `project_key` is agent_runs.executor_project_key (None = an ephemeral run). The stored request also
     names it, but the workers' database role may rewrite requests and cannot write that column."""
@@ -90,11 +94,16 @@ def open_run_workspace(root: str, run_id: int, project_key: str | None,
         return RunWorkspace(path=create_workspace(root, run_id))
     cfg = cfg or executor_profile_config()
     key = project_key
-    path = str(project_workspace_path(cfg.workspace_root, key))
-    if key in _BUSY:
-        return RunWorkspace(path=path, project_key=key, run_id=run_id)
-    _BUSY.add(key)
-    return RunWorkspace(path=path, project_key=key, held=True, run_id=run_id)
+    isolated_path = run_workspace_path(cfg.workspace_root, key, run_id)
+    isolated = capability == "agent:codex" and (
+        Path(previous_workspace) == isolated_path if previous_workspace else
+        cfg.codex_run_workspaces and not uses_agent_git(capability)
+    )
+    path = str(isolated_path if isolated else project_workspace_path(cfg.workspace_root, key))
+    held = key not in _BUSY
+    if held:
+        _BUSY.add(key)
+    return RunWorkspace(path=path, project_key=key, held=held, run_id=run_id, isolated=isolated)
 
 
 async def _sync_for_run(ws: RunWorkspace, repo: ExecutorRepo,
@@ -178,6 +187,9 @@ async def prepare_run_workspace(ws: RunWorkspace, cfg: ExecutorProfileConfig | N
     except ValueError as exc:
         return ev.RunFailed(error_class="workspace_not_allowed", message=str(exc))
     ws.via_agent_git = uses_agent_git(capability)
+    if ws.isolated and ws.via_agent_git:
+        return ev.RunFailed(error_class="workspace_not_allowed",
+                            message="this run's workspace requires local git")
     try:
         async with store_lock(repo.project_key):       # a running workspace check ends first
             if kept is not None:
@@ -246,11 +258,12 @@ async def publish_run_workspace(ws: RunWorkspace, ready: ev.WorkspaceReady, run_
             if pushed is None:
                 drop_unsaved_mark(Path(ws.path))
         else:
-            pushed = await publish_project_changes(Path(ws.path), repo, cfg.credentials_dir,
-                                                   cfg.git_timeout_s, run_id=run_id,
-                                                   base_sha=ready.head_sha,
-                                                   message=request.get("publish_message"),
-                                                   before_push=before_push, base=base)
+            async with store_lock(repo.project_key):
+                pushed = await publish_project_changes(Path(ws.path), repo, cfg.credentials_dir,
+                                                       cfg.git_timeout_s, run_id=run_id,
+                                                       base_sha=ready.head_sha,
+                                                       message=request.get("publish_message"),
+                                                       before_push=before_push, base=base)
     except ExecutorPublishUnconfirmed as exc:
         log.warning("executor publish of %s has an unknown result", ws.project_key)
         return ev.WorkspacePublished(project_key=ready.project_key, base_sha=ready.head_sha,
@@ -300,6 +313,18 @@ async def confirm_lost_publish(publishing: Mapping[str, Any], project_id: int) -
                                      error_class="workspace_publish_failed")
     return ev.WorkspacePublished(project_key=key, base_sha=base, branch=branch, head_sha=head,
                                  files=int(publishing["files"]))
+
+
+async def clear_completed_workspace(ws: RunWorkspace) -> None:
+    """Remove only a confirmed isolated run whose output is already stored."""
+    if not ws.isolated or not ws.held or ws.project_key is None:
+        return
+    path = Path(ws.path)
+    store = project_git_dir(path)
+    async with store_lock(ws.project_key):
+        await _in_thread(_discard, path, store)
+        drop_run_note(path)
+        workspace_index_env(path, store)  # remove this run's index and stale lock
 
 
 def close_run_workspace(ws: RunWorkspace) -> None:

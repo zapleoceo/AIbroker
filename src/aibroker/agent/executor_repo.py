@@ -26,7 +26,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from aibroker.agent.executor_profile import ContinuedBranch, ExecutorRepo
+from aibroker.agent.executor_profile import RUN_WORKSPACE_NAME, ContinuedBranch, ExecutorRepo
 
 log = logging.getLogger(__name__)
 
@@ -98,7 +98,19 @@ def ssh_env(credentials_dir: str, repo: ExecutorRepo) -> dict[str, str]:
 
 def project_git_dir(workspace: Path) -> Path:
     """The trusted git directory of a project workspace: a sibling the agent cannot reach."""
-    return workspace.parent / GIT_STORE_DIR / f"{workspace.name}.git"
+    run = RUN_WORKSPACE_NAME.fullmatch(workspace.name)
+    project = run[1] if run else workspace.name
+    return workspace.parent / GIT_STORE_DIR / f"{project}.git"
+
+
+def workspace_index_env(workspace: Path, store: Path) -> dict[str, str]:
+    """Use a fresh private index in the trusted volume for a run workspace."""
+    if not RUN_WORKSPACE_NAME.fullmatch(workspace.name):
+        return {}
+    index = store.with_name(f"{workspace.name}.index")
+    index.unlink(missing_ok=True)
+    index.with_name(f"{index.name}.lock").unlink(missing_ok=True)
+    return {"GIT_INDEX_FILE": str(index)}
 
 
 def _git_env(extra: dict[str, str]) -> dict[str, str]:
@@ -255,7 +267,7 @@ async def _checkout(store: Path, workspace: Path, repo: ExecutorRepo, timeout_s:
                     commit: str | None = None) -> str:
     """Make the files of origin/<branch> (or of `commit`) beside the store and put them in the workspace's place
     -> the base commit id. A process of an earlier run keeps only the directory that was moved away."""
-    env, ref = _git_env({}), commit or f"refs/remotes/origin/{repo.branch}"
+    env, ref = _git_env(workspace_index_env(workspace, store)), commit or f"refs/remotes/origin/{repo.branch}"
     await refuse_submodules(store, ref, timeout_s)
     tree = store.with_name(f"{workspace.name}.tree")
     await _in_thread(_new_dir, tree, store)
