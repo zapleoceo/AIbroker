@@ -448,6 +448,7 @@ services:
     # The Codex sandbox needs unprivileged user namespaces: if the host/seccomp profile forbids them,
     # every run fails closed as sandbox_unavailable (see docs/agent-runs.md).
     cpus: 3
+    cpu_shares: 256   # a quarter of the default: Office, the databases and the API go first when the host is busy
     mem_limit: 3g
     pids_limit: 768
     # SIGTERM -> the worker stops claiming and drains its runs (AGENT_DRAIN_S) before the kill
