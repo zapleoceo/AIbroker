@@ -118,14 +118,27 @@ jobs:
     timeout-minutes: 3
     permissions: {}
     steps:
-      - name: Notify on failure
+      - name: Name the change to revert
+        run: |
+          {
+            echo "### The full tests failed after the merge"
+            echo "The deploy did not wait for them. Fix it with a new PR, or revert the merge with a PR."
+            echo "Database migrations are not rolled back."
+            echo '```'
+            echo "git revert -m 1 $GITHUB_SHA"
+            echo '```'
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Tell the owner
+        shell: bash
         env:
           BOT: ${{ secrets.TELEGRAM_BOT_TOKEN_VERA }}
           OWNER: ${{ secrets.OWNER_TELEGRAM_ID }}
           RUN: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           [ -z "$BOT" ] && exit 0
+          text="AI Broker: проверки после выпуска нашли ошибку.
+          Новая версия остаётся в работе, но что-то в ней может работать неправильно.
+          Чинят агенты, задачу в Офисе они получают сами.
+          Подробности: $RUN"
           curl -s "https://api.telegram.org/bot$BOT/sendMessage" \
-               -d "chat_id=$OWNER" \
-               --data-urlencode "text=aibroker: full tests of master failed after the merge ${GITHUB_SHA:0:12}. The deploy did not wait for them. Revert: git revert -m 1 ${GITHUB_SHA:0:12} $RUN" \
-               -o /dev/null || true
+               -d "chat_id=$OWNER" --data-urlencode "text=$text" -o /dev/null || true
