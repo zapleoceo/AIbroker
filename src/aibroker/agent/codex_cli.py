@@ -34,7 +34,6 @@ from aibroker.agent.adapter import AgentRunSpec, AuthAttestation, BillingMode, S
 from aibroker.agent.constants import GIT_WORKER_SOCKET, RPC_SOCKETS
 from aibroker.agent.events import FileRef, SessionAssigned
 from aibroker.agent.executor_profile import executor_profile_config
-from aibroker.agent.executor_test_env import environment_for
 from aibroker.agent.images import export_generated_pngs, snapshot_generated_paths
 from aibroker.agent.parsers import CodexParser, parse_codex_login_status, sandbox_failure
 from aibroker.agent.real_cli import Probe, SubprocessCLI
@@ -313,7 +312,7 @@ class CodexCLI(SubprocessCLI):
         never CODEX_HOME (auth stays reachable only through CODEX_HOME itself)."""
         home = Path(run.workspace) / AGENT_HOME_DIR
         home.mkdir(mode=0o700, exist_ok=True)
-        return {**self._env, **environment_for(Path(run.workspace), self._env), "HOME": str(home)}
+        return {**self._env, "HOME": str(home)}
 
     async def preflight_async(self, run: AgentRunSpec) -> tuple[str, str] | None:
         """Sandbox self-test before EVERY run (`codex sandbox -P broker -c ... true` executes `true`

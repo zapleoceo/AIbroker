@@ -1098,19 +1098,21 @@ start, the run fails; nothing bypasses it).
   in the argv builder): Codex is confined by the workspace-write sandbox and the workspace as cwd.
   Image attachments become `--image=<file>` flags plus a path listing in the prompt (`build_codex_prompt`; headless `$imagegen`
   is unverified).
-- <a id="tests-in-a-codex-run"></a>**Tests in a Codex run.** The base worker image has `pytest`,
-  `pytest-asyncio` and `aiosqlite`. Per-project dependencies can be prepared before the run with
-  [executor test environments](executor-test-environments.md). The worker selects the project's venv
-  only when its dependency manifests match the workspace; otherwise it retains the base environment
-  and the executor reports the missing dependencies. No installation or network is added to the sandbox.
-  Name workspace sources first (`PYTHONPATH=src:. python -m pytest -p no:cacheprovider tests/test_x.py`).
-  Postgres integration tests are checked only in CI unless a separate test service was actually used;
-  skips do not confirm them. Put the command, version and result in the Office card. Keep raw logs in
-  `/tmp`, rather than adding `pytest.txt` or `pytest-pg.txt` under `docs/evidence`. This is run guidance,
-  not a new publication filter. CI remains the final check. Claude has no shell; its tests are
-  [quick checks](quick-checks.md), off by default.
-- **Environment** (`codex_env`): `PATH, HOME, CODEX_HOME, LANG, TMPDIR` only from the worker.
-  A matching test environment adds its `bin` to `PATH`, sets `VIRTUAL_ENV` and disables bytecode writes. The billing guard refuses a
+- <a id="tests-in-a-codex-run"></a>**Tests in a Codex run.** Only the run workspace is writable in the sandbox and there
+  is no network. So the worker installs the project's packages before it starts Codex
+  (`agent/executor_test_env.py`): everything the `pyproject.toml` files of the workspace ask for, in the versions
+  that `uv.lock` and the `*constraints*.txt` files pin, plus `pytest`, `pytest-asyncio` and `aiosqlite`. They go to
+  `/opt/aibroker-test-envs/<project>/<digest>` in the volume `agent_codex_test_envs`. The first run after a change of
+  the requirements takes about 40 s longer (at most 10 minutes), later runs start at once, and a deploy keeps them.
+  A project takes about 0.5 GB; older sets are removed. Only wheels are accepted and nothing of them is started in
+  the worker, except `pyaes`, which is published as source only.
+  The prompt names the interpreter to use (`<...>/venv/bin/python -m pytest`). A project without `pyproject.toml`,
+  or a failed install, does not stop the run: the prompt then says that CI runs the tests, and the worker log has
+  the reason (`test packages of <project> were not installed`).
+  There is no Postgres: skipped tests are checked only by CI. The prompt asks for the counts in the report and the
+  Office card, and for raw logs outside the repository. The result is advice; CI decides. The Claude executor has no
+  shell; its tests are [quick checks](quick-checks.md), off by default.
+- **Environment** (`codex_env`): `PATH, HOME, CODEX_HOME, LANG, TMPDIR` only. The billing guard refuses a
   run if `OPENAI_*`, `CODEX_API_KEY` or `CODEX_ACCESS_TOKEN` exist in the worker environment
   (`CODEX_HOME` is legitimate).
 - **Billing probe.** `CodexCLI.billing_mode` reports a subscription only if BOTH `codex login -c ... status`
