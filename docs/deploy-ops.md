@@ -905,6 +905,12 @@ the automated deploy never does it. If someone runs `git pull` or commits by han
 the server checkout, deploys of older or diverged commits are refused (exit 14) until
 the deployed commit contains that HEAD. Do not leave hand-made commits in the checkout.
 
+### Build cache cleanup
+
+Before the build the script runs `/var/www/vera3/infra/deploy_cleanup.sh`, the shared cleanup of this machine. With less
+than 15 GB free it deletes unused build cache older than 2 hours, with less than 9 GB also older than 20 minutes, and
+keeps 4 GB. While Vera is being deployed it deletes nothing. A failed cleanup does not stop the deploy.
+
 ### Return of the previous version
 
 If anything fails after the checkout moved (build, `up`, drift gate, health gate), the script puts the
