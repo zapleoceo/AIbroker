@@ -45,6 +45,9 @@ UUID_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]
 CONFIG_OVERRIDES = (
     'sandbox_mode="workspace-write"', 'approval_policy="never"',
     'forced_login_method="chatgpt"', 'cli_auth_credentials_store="file"',
+    # Codex starts every `sh -lc` command with `. $CODEX_HOME/shell_snapshots/<id>.sh`. The run may not read
+    # CODEX_HOME, and in dash a failed `.` ends the shell: exit code 2, no output, the command never runs.
+    "features.shell_snapshot=false",
 )
 PERMISSION_PROFILE = "broker"
 # The Office (Vera room) as this ChatGPT login has it connected: app ids of `codex_apps_tools`. The

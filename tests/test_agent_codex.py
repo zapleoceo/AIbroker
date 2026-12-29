@@ -151,6 +151,11 @@ async def test_the_self_test_checks_the_same_profile_as_the_run(tmp_path):
     assert _config(seen[0])["permissions"] == _config(cli.build_argv(spec))["permissions"]
 
 
+@pytest.mark.parametrize("extra", [{}, {"no_shell": True}, {"executor_project": True}, {"session_id": UUID}])
+def test_no_run_reads_a_shell_snapshot_from_the_closed_codex_home(extra):
+    assert "features.shell_snapshot=false" in _argv(_spec(**extra))
+
+
 def test_resume_uses_the_exact_thread_id_only():
     argv = _argv(_spec(session_id=UUID))
     assert argv[:4] == ["codex", "exec", "resume", UUID]

@@ -1112,6 +1112,9 @@ start, the run fails; nothing bypasses it).
   `hello` is in the list because the Office answers a reading call only with the `instance` it hands out;
   each such run leaves a session record of `dot` in the Office. After the Office is connected again in ChatGPT its id may change: look it up as
   `connector_id` in `$CODEX_HOME/cache/codex_apps_tools/*.json`.
+- **No shell snapshot.** Every run gets `-c features.shell_snapshot=false`. With it on, Codex puts
+  `. $CODEX_HOME/shell_snapshots/<id>.sh` before each `sh -lc` command; the run may not read `CODEX_HOME`, and
+  `dash` then ends with exit code 2 and no output before the command itself (run 703783).
 - **No per-tool allow-list.** `allowed_tools` must be empty for `agent:codex` (422 at submit, `ValueError`
   in the argv builder): Codex is confined by the workspace-write sandbox and the workspace as cwd.
   Image attachments become `--image=<file>` flags plus a path listing in the prompt (`build_codex_prompt`; headless `$imagegen`
