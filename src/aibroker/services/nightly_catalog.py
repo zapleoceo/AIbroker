@@ -197,17 +197,17 @@ def free_pins(payload: dict[str, Any], today: date) -> dict[str, int]:
     return pins
 
 
-async def latest(db: AsyncSession, status: str | None = None) -> AuditLogRow | None:
+async def latest(db: AsyncSession, *statuses: str) -> AuditLogRow | None:
     query = select(AuditLogRow).where(AuditLogRow.action == ACTION)
-    if status:
-        query = query.where(AuditLogRow.metadata_["status"].as_string() == status)
+    if statuses:
+        query = query.where(AuditLogRow.metadata_["status"].as_string().in_(statuses))
     return await db.scalar(query.order_by(AuditLogRow.id.desc()).limit(1))
 
 
 async def status() -> dict[str, Any]:
     async with get_session() as db:
         last = await latest(db)
-        success = await latest(db, "ok")
+        success = await latest(db, "ok", "partial")
         rollback = await db.scalar(select(AuditLogRow).where(
             AuditLogRow.action == "catalog.rollback", AuditLogRow.target == str(last.id)
         ).order_by(AuditLogRow.id.desc()).limit(1)) if last else None
@@ -236,7 +236,8 @@ async def refresh_openrouter(db: AsyncSession, now: datetime, receipt: dict[str,
                 ApiKeyRow.provider == "openrouter", ApiKeyRow.is_active.is_(True)
             ).order_by(ApiKeyRow.id)))
             keys = [k for k in keys if scope_for("chat:code") in (k.scopes or [])]
-            if not keys or any(k.tier == "paid" for k in keys):
+            check_entitlements = bool(keys) and all(k.tier != "paid" for k in keys)
+            if not check_entitlements:
                 eligible.clear()
             else:
                 for key in keys:
@@ -245,12 +246,11 @@ async def refresh_openrouter(db: AsyncSession, now: datetime, receipt: dict[str,
                     answer.raise_for_status()
                     account_list = answer.json()
                     if account_list.get("data") == []:
-                        eligible.clear()
-                    else:
-                        eligible.intersection_update(free_pins(account_list, now.date()))
+                        receipt.update(status="warning", error="EmptyEntitlementList")
+                        return
+                    eligible.intersection_update(free_pins(account_list, now.date()))
             receipt["entitlement_source"] = SOURCE + "/user"
             receipt["eligible_free_pins"] = len(eligible)
-            receipt["openrouter_last_success"] = now.isoformat()
     except (TimeoutError, httpx.HTTPError, InvalidToken, AttributeError, KeyError, TypeError, ValueError, InvalidOperation) as exc:
         receipt.update(status="warning", error=type(exc).__name__)
     else:
@@ -259,6 +259,13 @@ async def refresh_openrouter(db: AsyncSession, now: datetime, receipt: dict[str,
         rows = {r.id: r for r in await db.scalars(select(BrokerModelRow).where(
             BrokerModelRow.provider == "openrouter").with_for_update())}
         present = {"openrouter/" + m["id"] for m in payload["data"]}
+        unconfirmed = {"openrouter/" + name for name in pins.keys() - eligible}
+        if check_entitlements and any(
+            row.source == "catalog" and row.verified and row.id in unconfirmed for row in rows.values()
+        ):
+            receipt.update(status="warning", error="IncompleteEntitlementList")
+            return
+        receipt["openrouter_last_success"] = now.isoformat()
         for name, context in sorted(pins.items()):
             mid = "openrouter/" + name
             if mid not in rows:
@@ -272,13 +279,14 @@ async def refresh_openrouter(db: AsyncSession, now: datetime, receipt: dict[str,
                                       verified=name in eligible))
                 receipt["added"].append(mid)
             elif rows[mid].source == "catalog":
-                if name not in eligible and rows[mid].verified:
-                    rows[mid].verified = False
-                    rows[mid].probe_error = WITHDRAWN
-                    receipt["disabled"].append(mid)
-                elif name in eligible and rows[mid].probe_error == WITHDRAWN:
-                    rows[mid].probe_error = None
-                rows[mid].context_tokens = context
+                row = rows[mid]
+                if name in eligible and (row.probe_error == WITHDRAWN or (
+                    row.enabled and not row.verified and row.probe_status == "never" and row.probe_error is None
+                )):
+                    row.verified = True
+                    row.probe_error = None
+                    receipt.setdefault("restored", []).append(mid)
+                row.context_tokens = context
         for mid, row in rows.items():
             if (row.source == "catalog" and row.probe_error != WITHDRAWN and mid in present
                     and mid.removeprefix("openrouter/") not in pins):
@@ -327,17 +335,19 @@ async def run(*, manual: bool = False) -> dict[str, Any]:
         ):
             return {"status": "busy"}
         previous = await latest(db)
+        attempt = 1
         if previous and previous.target == slot:
             receipt = previous.metadata_
+            attempt = receipt.get("attempt", 1) + 1
             if receipt["status"] in {"ok", "partial"} or (
-                not manual and now - datetime.fromisoformat(receipt["at"]) < timedelta(minutes=10)
+                not manual and (attempt > 3 or now - datetime.fromisoformat(receipt["at"]) < timedelta(minutes=10))
             ):
                 return receipt
         active_keys = await db.scalars(select(ApiKeyRow.provider).where(
             ApiKeyRow.is_active.is_(True)).distinct())
         custom = await db.scalars(select(BrokerProviderRow.name))
         connected = sorted(set(active_keys) | set(custom))
-        receipt = {"slot": slot, "at": now.isoformat(), "status": "ok", "source": SOURCE,
+        receipt = {"slot": slot, "attempt": attempt, "at": now.isoformat(), "status": "ok", "source": SOURCE,
                    "broker_version": __version__, "connected_api_providers": connected,
                    "added": [], "disabled": [], "activated": []}
         if previous and previous.target == slot:

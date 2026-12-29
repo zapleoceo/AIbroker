@@ -149,6 +149,8 @@ async def test_account_source_failure_keeps_last_confirmation(writable_audit_log
     receipt = await catalog.run(manual=True)
     confirmed = receipt["account_catalogs"]["groq"]["confirmed"]
     assert confirmed["ids"] == ["test/model"]
+    assert receipt["status"] == "partial"
+    assert (await catalog.status())["last_success"] == receipt["at"]
     async with get_session() as db:
         row = await db.scalar(select(AuditLogRow))
         row.target = "previous-day"
@@ -160,6 +162,7 @@ async def test_account_source_failure_keeps_last_confirmation(writable_audit_log
     retry = await catalog.run(manual=True)
     assert retry["status"] == "warning"
     assert retry["account_catalogs"]["groq"]["confirmed"] == confirmed
+    assert (await catalog.status())["last_success"] == receipt["at"]
 
 
 def test_kimi_id_from_opencode_go_only():
@@ -307,3 +310,142 @@ async def test_opencode_driver_publishes_kimi_readback(writable_audit_log, monke
         assert not (await db.get(BrokerModelRow, f"{provider}/kimi-k3.2-flash")).verified
     receipt = await catalog.run(manual=True)
     assert receipt["subscriptions"][0]["models"] == ["other"]
+
+
+@pytest.mark.parametrize("short_list", [[], ["a"]])
+async def test_one_incomplete_key_preserves_all_verified_rows(writable_audit_log, monkeypatch, short_list):
+    from aibroker.crypto import encrypt
+    from aibroker.routing.chains import scope_for
+
+    names = ["a", "b", "c", "d", "e"]
+    async with get_session() as db:
+        for name in names:
+            db.add(BrokerModelRow(id=f"openrouter/test/{name}:free", provider="openrouter",
+                                  source="catalog", enabled=True, verified=True, pricing="free",
+                                  context_tokens=900, capabilities=["chat:code"]))
+        for key in ("first", "second"):
+            db.add(ApiKeyRow(provider="openrouter", label=key, scopes=[scope_for("chat:code")],
+                             token_encrypted=encrypt(key), tier="free"))
+
+    async def get(client, url, headers=None):
+        listed = short_list if headers and headers["Authorization"] == "Bearer second" else names
+        data = [{"id": f"test/{name}:free", "context_length": 1000,
+                 "pricing": {"prompt": "0", "completion": "0"},
+                 "architecture": {"input_modalities": ["text"], "output_modalities": ["text"]}}
+                for name in listed]
+        return httpx.Response(200, json={"data": data}, request=httpx.Request("GET", url))
+
+    monkeypatch.setattr(httpx.AsyncClient, "get", get)
+    receipt = await catalog.run(manual=True)
+    assert receipt["status"] == "warning" and receipt["disabled"] == []
+    async with get_session() as db:
+        rows = list(await db.scalars(select(BrokerModelRow)))
+        assert len(rows) == 5 and all(r.verified and r.enabled and r.context_tokens == 900 for r in rows)
+    short_list = names
+    good = await catalog.run(manual=True)
+    assert good["attempt"] == 2 and good["status"] == "ok"
+
+
+async def test_reconfirmation_restores_verification_and_keeps_owner_switch(writable_audit_log, monkeypatch):
+    from aibroker.crypto import encrypt
+    from aibroker.routing.chains import scope_for
+
+    async with get_session() as db:
+        db.add(ApiKeyRow(provider="openrouter", label="free", tier="free",
+                         scopes=[scope_for("chat:code")], token_encrypted=encrypt("free")))
+        for key, enabled, error in (("live", True, catalog.WITHDRAWN), ("off", False, catalog.WITHDRAWN),
+                                    ("legacy", True, None)):
+            db.add(BrokerModelRow(id=f"openrouter/test/{key}:free", provider="openrouter", source="catalog",
+                                  enabled=enabled, verified=False, probe_error=error, pricing="free"))
+    async def get(client, url, headers=None):
+        data = [{"id": f"test/{name}:free", "context_length": 1000, "pricing": {"prompt": "0", "completion": "0"},
+                 "architecture": {"input_modalities": ["text"], "output_modalities": ["text"]}}
+                for name in ("live", "off", "legacy")]
+        return httpx.Response(200, json={"data": data}, request=httpx.Request("GET", url))
+
+    monkeypatch.setattr(httpx.AsyncClient, "get", get)
+    receipt = await catalog.run(manual=True)
+    assert len(receipt["restored"]) == 3
+    async with get_session() as db:
+        for row in await db.scalars(select(BrokerModelRow)):
+            assert row.verified and row.probe_error is None
+            assert row.enabled == (row.id != "openrouter/test/off:free")
+        db.add(ApiKeyRow(provider="openrouter", label="paid", tier="paid",
+                         scopes=[scope_for("chat:code")], token_encrypted="unused"))
+        (await db.scalar(select(AuditLogRow))).target = "previous-day"
+    assert (await catalog.run(manual=True))["disabled"] == []
+    async with get_session() as db:
+        assert all(r.verified for r in await db.scalars(select(BrokerModelRow)))
+
+
+async def test_warning_retry_budget_resets_next_night(writable_audit_log, monkeypatch):
+    from datetime import timedelta
+
+    class Clock(datetime):
+        instant = datetime(2026, 12, 28, 20, tzinfo=UTC)
+
+        @classmethod
+        def now(cls, tz=None):
+            return cls.instant
+
+    calls = []
+
+    async def down(client, url):
+        calls.append(url)
+        raise httpx.ReadTimeout("unavailable")
+
+    monkeypatch.setattr(catalog, "datetime", Clock)
+    monkeypatch.setenv("CATALOG_REFRESH_HOUR_ICT", "3")
+    monkeypatch.setattr(httpx.AsyncClient, "get", down)
+    async with get_session() as db:
+        db.add(ApiKeyRow(provider="openrouter", label="test", token_encrypted="unused"))
+    for expected in [1, 2, 3, 3, 3]:
+        assert (await catalog.run())["attempt"] == expected
+        Clock.instant += timedelta(minutes=20)
+    assert len(calls) == 3
+    async with get_session() as db:
+        assert len(list(await db.scalars(select(AuditLogRow)))) == 3
+    Clock.instant += timedelta(days=1)
+    assert (await catalog.run())["attempt"] == 1
+
+
+async def test_public_retirement_then_return_of_same_pin(writable_audit_log, monkeypatch):
+    from datetime import timedelta
+
+    from aibroker.crypto import encrypt
+    from aibroker.routing.chains import scope_for
+
+    class Clock(datetime):
+        instant = datetime(2026, 12, 28, 20, tzinfo=UTC)
+
+        @classmethod
+        def now(cls, tz=None):
+            return cls.instant
+
+    monkeypatch.setattr(catalog, "datetime", Clock)
+    model = {"id": "test/model:free", "context_length": 1000,
+             "pricing": {"prompt": "0", "completion": "0"},
+             "architecture": {"input_modalities": ["text"], "output_modalities": ["text"]}}
+
+    async def get(client, url, headers=None):
+        return httpx.Response(200, json={"data": [model]}, request=httpx.Request("GET", url))
+
+    monkeypatch.setattr(httpx.AsyncClient, "get", get)
+    async with get_session() as db:
+        db.add(ApiKeyRow(provider="openrouter", label="test", scopes=[scope_for("chat:code")],
+                         token_encrypted=encrypt("test")))
+    mid = "openrouter/test/model:free"
+    assert (await catalog.run(manual=True))["added"] == [mid]
+    model["expiration_date"] = "2026-12-29"
+    Clock.instant += timedelta(days=1)
+    assert (await catalog.run(manual=True))["disabled"] == [mid]
+    async with get_session() as db:
+        assert not (await db.get(BrokerModelRow, mid)).verified
+    del model["expiration_date"]
+    Clock.instant += timedelta(days=1)
+    receipt = await catalog.run(manual=True)
+    assert receipt["restored"] == [mid] and receipt["added"] == []
+    assert await catalog.run(manual=True) == receipt
+    async with get_session() as db:
+        row = await db.get(BrokerModelRow, mid)
+        assert row.enabled and row.verified and row.probe_error is None

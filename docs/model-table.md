@@ -222,7 +222,7 @@ The model changes and audit receipt commit together.
 
 Management clients with `providers:manage` can POST `/management/models/refresh` for a manual
 run and GET the same URL for the configured hour, current PostgreSQL run lock, last receipt,
-its rollback (when requested) and the last fully successful run.
+its rollback (when requested) and the last completed run without a source warning (either `ok` or `partial`).
 A replay returns the day's existing completed receipt. Broker audit action `catalog.nightly`
 contains the source, UTC timestamp, added and disabled IDs, per-provider catalog fingerprints,
 current queue versions and available subscription listing timestamps. The catalog fingerprint
@@ -257,3 +257,11 @@ For Cloudflare the monitor reads the Workers AI catalog for the account bound to
 For HeyGen, Vivix and Voyage it checks the published documentation and records its SHA-256
 fingerprint. A document change needs review before applying model facts. A custom provider
 without an official catalog binding appears in `missing_catalog_sources`.
+
+An empty OpenRouter account listing or a listing missing a previously verified catalog pin
+that is still publicly compatible produces a warning. The OpenRouter update is atomic across
+scoped keys. A paid key prevents new automatic activations and preserves existing confirmations.
+Explicit public withdrawal removes verification. Confirmation by the public catalog and every
+eligible free key restores it, while preserving the owner's enable switch. The receipt lists
+restored IDs separately. A scheduled slot allows three attempts in total, at least ten minutes
+apart. Further sweeps reuse the receipt until the next night. Manual retry remains available.
