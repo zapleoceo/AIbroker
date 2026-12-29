@@ -1422,8 +1422,8 @@ also while agent-git restarts or another run holds the project.
 - 422: unknown `project_key`; non-empty `allowed_tools` (the profile's list is used instead);
   `project_key`, `publish_message`, `base_branch` or `base_sha` with the ephemeral profile; `base_branch` or
   `base_sha` alone, or one that fails `continued_branch` (not `office/<project_key>/run-<run_id>` of this
-  project, the default branch, or a `base_sha` that is not a full commit id); with the Claude executor on also a key the other CLI
-  serves, and `agent:claude` with another `account_id` than `claude-2`.
+  project, the default branch, or a `base_sha` that is not a full commit id); with the Claude executor on also `agent:claude`
+  with any other project than its own, and `agent:claude` with another `account_id` than `claude-2`.
 - 409 `project_workspace_busy`: an unfinished agent-executor run of any capability holds the
   project. The database enforces this: `ux_agent_runs_executor_project` (migration 036) is a unique
   index on `agent_runs.executor_project_key` WHERE `outcome IS NULL`, and a violation in
@@ -1640,7 +1640,7 @@ Failures before the CLI starts end the run with `run.failed` and
   `base_sha`. The message names the branch and both commits. The model is not started and no usage limit is
   spent; the caller reads the new head and submits a new run. The same class also appears in `workspace.published` when the push refuses it.
 - `workspace_not_allowed` also ends an `agent:claude` executor run that reached the queue while the Claude executor is
-  off, and a run whose key the other CLI serves.
+  off, and a Claude run for a project that is not its own.
 - `workspace_disk_full`: too little free disk space (also possible while the CLI works). `workspace_lost`: the files of a
   run parked for quota are gone.
 
@@ -1854,8 +1854,9 @@ container; nothing else on the workspace volume; `no-new-privileges` and an empt
   `account_id: claude-2` and the ephemeral profile gets 503 (`claude_account_problem`).
 - Ordinary runs already queued on `claude-2` end `account_unavailable` within 30 s (`fail_reserved_runs`, `reserved_run_problem`).
 - Codex may serve the Claude project too (owner decision 2026-12-29). It needs a write deploy key of that repo of its own in
-  `AGENT_EXECUTOR_CREDENTIALS_HOST_DIR`; without the key its workspace check and runs end `workspace_sync_failed`. agent-git
-  still answers Claude runs only. One unfinished run holds the project for both.
+  `AGENT_EXECUTOR_CREDENTIALS_HOST_DIR`: put it there before deploying this. Without it Codex capacity still lists the project, its
+  workspace check answers 502 and its runs end `workspace_sync_failed`. agent-git gives this project to Claude only. One unfinished
+  run holds the project for both.
 
 *Before enabling, on the server:*
 1. Migration 036 is applied, this release is deployed, and `infra/install-deploy.sh` ran after it (exit code 17 of the deploy
@@ -1957,8 +1958,8 @@ worker, `uses_agent_git`), compose does not wire it yet: agent-git would need th
 `/var/lib/aibroker/run-workspaces/codex` and the Codex project's key, the Codex worker the agent-git worker socket and an empty key directory.
 Publish or save unpublished branches of the old store first.
 
-*Both CLIs on one project.* Not supported: the project belongs to one CLI, and `ux_agent_runs_executor_project` allows one unfinished
-run per project anyway.
+*Both CLIs on one project.* Only the Claude project, each with its own container, store and key. `ux_agent_runs_executor_project` allows
+one unfinished run per project, whichever CLI it is.
 **Readiness.** Not verified against a real CLI or GitHub. Only tested on a local bare repo
 (`tests/test_agent_executor_profile.py`, `tests/test_agent_git_service.py`), including the publish step; a real push to GitHub is not verified.
 
