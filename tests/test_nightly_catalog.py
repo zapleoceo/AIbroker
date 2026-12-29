@@ -208,6 +208,21 @@ async def test_paginated_gemini_catalog_keeps_key_on_fixed_host(monkeypatch):
         assert await catalog.account_ids(client, "gemini", encrypt("test-key")) == {"one", "two"}
 
 
+async def test_cloudflare_catalog_reads_until_an_empty_page(monkeypatch):
+    from aibroker.crypto import encrypt
+
+    async def get(client, url, headers, params=None):
+        page = int((params or {}).get("page", 1))
+        return httpx.Response(200, request=httpx.Request("GET", url), json={
+            "success": True, "result": [{"name": f"@cf/test/{page}"}] if page < 3 else [],
+            "result_info": {"page": page, "per_page": 100, "total_count": 351}})
+
+    monkeypatch.setattr(httpx.AsyncClient, "get", get)
+    async with httpx.AsyncClient() as client:
+        names = await catalog.account_ids(client, "cloudflare", encrypt("test-key"), "a" * 32)
+    assert names == {"@cf/test/1", "@cf/test/2"}
+
+
 async def test_two_postgres_workers_share_the_manual_lock(writable_audit_log, monkeypatch):
     async with get_session() as db:
         if db.get_bind().dialect.name != "postgresql":

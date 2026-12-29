@@ -84,7 +84,8 @@ async def account_ids(client: httpx.AsyncClient, provider: str, encrypted: str,
                 raise ValueError("unconfirmed Workers AI catalog")
             data, field = payload["result"], "name"
             page = payload["result_info"]
-            if page["page"] < page["total_pages"]:
+            # No page count here, and total_count exceeds what is listed: read to an empty page.
+            if data:
                 token = str(page["page"] + 1)
         elif provider == "elevenlabs":
             data, field = payload, "model_id"

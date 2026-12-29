@@ -254,6 +254,7 @@ The broker disables the affected catalog-managed pins, retains history and recor
 `catalog.rollback` in the audit journal. Owner-managed and subsequently probed models are skipped.
 
 For Cloudflare the monitor reads the Workers AI catalog for the account bound to each key.
+That listing has no page count, so pages are read until an empty one.
 For HeyGen, Vivix and Voyage it checks the published documentation and records its SHA-256
 fingerprint. A document change needs review before applying model facts. A custom provider
 without an official catalog binding appears in `missing_catalog_sources`.
