@@ -1108,7 +1108,9 @@ start, the run fails; nothing bypasses it).
   with "MCP tool call requires approval, but approval policy is never". The Office sees calls of these
   apps as DOT, so writing tools and `event_get` stay rejected. The list is `OFFICE_READ_TOOLS`; the app ids
   are `OFFICE_APPS`: two "Vera room" apps and the Vera hub, which shows the same tools as `vera__room__<name>`.
-  The other tools of the hub stay rejected. After the Office is connected again in ChatGPT its id may change: look it up as
+  The other tools of the hub stay rejected.
+  `hello` is in the list because the Office answers a reading call only with the `instance` it hands out;
+  each such run leaves a session record of `dot` in the Office. After the Office is connected again in ChatGPT its id may change: look it up as
   `connector_id` in `$CODEX_HOME/cache/codex_apps_tools/*.json`.
 - **No per-tool allow-list.** `allowed_tools` must be empty for `agent:codex` (422 at submit, `ValueError`
   in the argv builder): Codex is confined by the workspace-write sandbox and the workspace as cwd.

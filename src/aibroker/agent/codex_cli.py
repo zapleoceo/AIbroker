@@ -54,8 +54,9 @@ PERMISSION_PROFILE = "broker"
 OFFICE_APPS = {"asdk_app_6b2a5e8e5c188191a2f89e10e810ee0b": "",
                "asdk_app_6ac7ded8497c819188ed593360c9b907": "",
                "asdk_app_6b2a5804d8188191a716da3e77a54a3c": "vera__room__"}
-OFFICE_READ_TOOLS = ("task_get", "task_list", "room_tasks", "room_task_history", "room_task_changes",
-                     "room_task_questions", "room_history", "room_message_get")
+# `hello` is the entry: without its `instance` the Office answers no reading call. It writes one session record.
+OFFICE_READ_TOOLS = ("hello", "task_get", "task_list", "room_tasks", "room_task_history",
+                     "room_task_changes", "room_task_questions", "room_history", "room_message_get")
 # `--disable` features for a no_shell run (codex-cli 0.162.1 `codex features list`; all eight
 # still listed in 0.167.1, re-checked 2026-11-12). Verified live
 # 2026-10-16: with these off, "Run: id" is answered "command execution is disabled" and the JSON
