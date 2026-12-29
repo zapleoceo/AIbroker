@@ -11,7 +11,7 @@ import pytest
 SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "affected_tests.py"
 sys.path.insert(0, str(SCRIPT.parent))
 
-from affected_tests import ranked  # noqa: E402
+from affected_tests import EVERY_TEST, ONE_JOB_FILES, ranked, selection  # noqa: E402
 
 UNIT = "tests/"
 
@@ -36,6 +36,19 @@ def test_own_tests_go_first_then_the_most_related() -> None:
 def test_a_test_helper_leads_to_its_tests() -> None:
     tests = {f"{UNIT}test_a.py": "from room_kit import world\n", f"{UNIT}test_b.py": "import json\n"}
     assert ranked([f"{UNIT}room_kit.py"], tests) == [f"{UNIT}test_a.py"]
+
+
+def test_ci_gets_the_related_files_in_one_job() -> None:
+    tests = {f"{UNIT}test_a.py": "import app.a\n", f"{UNIT}test_b.py": "import app.b\n"}
+    assert selection(["src/app/a.py"], tests) == {"files": [f"{UNIT}test_a.py"], "groups": [1]}
+    assert selection(["docs/a.md"], tests) == {"files": [], "groups": [1]}
+
+
+@pytest.mark.parametrize("path", sorted(EVERY_TEST))
+def test_a_file_every_test_depends_on_selects_the_whole_suite(path: str) -> None:
+    assert (SCRIPT.parents[1] / path).is_file()
+    tests = {f"{UNIT}test_{n:02}.py": "" for n in range(ONE_JOB_FILES + 1)}
+    assert selection([path], tests) == {"files": sorted(tests), "groups": [1, 2, 3]}
 
 
 def _git(cwd: Path, *args: str) -> str:

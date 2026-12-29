@@ -287,7 +287,7 @@ rebuild and recreate it by hand. The protocol number (2) is shared by the two fi
 
 ## Tests
 
-- Every pytest run (the `unit` and `integration` jobs of `ci.yml`, and the test steps of `deploy.yml`) runs
+- Every pytest run (the `unit` and `integration` jobs of `ci.yml`, and those of `full-tests.yml`) runs
   `tests/test_quick_checks.py`. It runs the real runner code, with real pytest and ruff, as ordinary processes.
   It covers the path and profile rules, the command lines, the allowlist of the copy (commit files, new source
   and fixtures, untracked files left out and counted), secret-looking names, content and output, links, the

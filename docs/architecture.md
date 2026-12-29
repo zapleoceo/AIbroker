@@ -437,8 +437,9 @@ The owner changes it from the console (`/management/models`). See [model-table.m
 ## Tests & CI
 
 `.github/workflows/deploy.yml` runs on PRs targeting `master` and on pushes to
-`master`. The SQLite suite checks repo-wide and changed-line coverage in one
-run. Three integration shards use real `postgres:16` services to cover
+`master`: a pull request runs the tests of its change on Postgres. After the merge
+`.github/workflows/full-tests.yml` runs the whole suite without holding the deploy.
+Its SQLite job checks repo-wide and changed-line coverage in one run. Three integration shards use real `postgres:16` services to cover
 Postgres-only paths including selector, reserved lane, monitor, and bootstrap.
 `conftest` binds the engine to `DATABASE_URL` (NullPool on Postgres so the sync
 TestClient's event-loop portal doesn't collide with pooled asyncpg connections).

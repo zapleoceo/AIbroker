@@ -1,6 +1,7 @@
 """Тесты под изменённые файлы: самые связанные первыми, по одному файлу, в пределах времени.
 
     python affected_tests.py BASE HEAD [--limit СЕКУНД]      # из корня репозитория
+    python affected_tests.py --list BASE HEAD                # только выбор для CI: файлы и номера частей
 
 Код возврата: 0 — всё связанное прошло, 1 — есть новое падение, 3 — падений нет, но часть
 не проверена (список напечатан). Тест, который так же падает на BASE, отправку не держит.
@@ -21,6 +22,9 @@ from pathlib import Path
 
 SOURCE = re.compile(r"^(?:src|tests)/(.+)\.py$")
 TEST = re.compile(r"^tests/(?:.*/)?test_[^/]+\.py$")
+# От этих файлов зависит любой тест.
+EVERY_TEST = {"pyproject.toml", "uv.lock", "tests/conftest.py", "tests/_isolation.py"}
+ONE_JOB_FILES = 30   # на Postgres файл идёт в среднем 7 секунд
 BASE_LIMIT_S = 25.0
 _FROM = re.compile(r"^[ \t]*from ([\w.]+) import (\([^)]*\)|[^\n#]*)", re.M)
 _IMPORT = re.compile(r"^[ \t]*import (\w+)", re.M)
@@ -63,6 +67,12 @@ def ranked(changed: list[str], tests: dict[str, str]) -> list[str]:
             score[path] += 1000
     return sorted((p for p in tests if score[p]),
                   key=lambda p: (-score[p], p))
+
+
+def selection(changed: list[str], tests: dict[str, str]) -> dict[str, list]:
+    """Что запускает CI на готовом PR: файлы и части, на которые они делятся."""
+    files = sorted(tests) if EVERY_TEST & set(changed) else ranked(changed, tests)
+    return {"files": files, "groups": [1] if len(files) <= ONE_JOB_FILES else [1, 2, 3]}
 
 
 class Watch:
@@ -152,6 +162,7 @@ def main() -> int:
     parser.add_argument("--limit", type=float, default=50.0)
     parser.add_argument("--files", nargs="+", default=[])
     parser.add_argument("--report", type=Path)
+    parser.add_argument("--list", action="store_true")
     args = parser.parse_args()
     if args.files:
         args.report.write_text(json.dumps(run(args.files, args.limit)[0]), encoding="utf-8")
@@ -161,6 +172,9 @@ def main() -> int:
     changed = _git("diff", "--name-only", "--no-renames", base, head).splitlines()
     tests = {p: Path(p).read_text(encoding="utf-8", errors="replace")
              for p in _git("ls-files", "--", "tests").splitlines() if TEST.match(p) and Path(p).exists()}
+    if args.list:
+        print(json.dumps(selection(changed, tests)))
+        return 0
     order = ranked(changed, tests)
     if not order:
         print("связанных тестов нет")

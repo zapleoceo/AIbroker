@@ -1,0 +1,131 @@
+name: Full tests
+# Auto-release finds the background run by this title.
+run-name: Full tests of master
+
+# The whole suite on every merge into master. The deploy does not wait for it: a pull request
+# ships on its affected tests. Manual recovery in deploy.yml calls the same jobs and does wait.
+on:
+  push:
+    branches: [master]
+  workflow_call:
+    inputs:
+      base:
+        description: Baseline of the changed-line coverage check
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+# No concurrency group: every merge keeps its own run, so a red one names its merge.
+jobs:
+  # ─── 1. SQLite suite with coverage ───────────────────────────────────────
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: astral-sh/setup-uv@v6
+        with:
+          python-version: "3.12"
+          enable-cache: true
+      - name: Install locked project dependencies
+        run: uv sync --locked --extra dev
+      - name: Pytest
+        env:
+          ADMIN_KEY: admin_test_key_for_ci_only
+          INTERNAL_SECRET: internal_test_secret
+          TEST_DATABASE_URL: "sqlite+aiosqlite:///:memory:"
+          OWNER_TELEGRAM_ID: "169510539"
+          SESSION_SECRET: test-session-secret-not-for-prod
+        run: |
+          export TOKEN_SECRET=$(uv run --no-sync python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())")
+          # Coverage gate stair-step. Raise as we add tests; never drop.
+          # 2026-06-24: 18 → 20 → 23 → 27 → 30 → 50 → 55 → 58 → 62 → 61
+          # (136 passed; dashboard edit added uncov'd HTML render — adjust
+          # gate to current floor, raise after adding render integration test)
+          # 2026-06-26: 61 → 70 after dashboard render unit tests (198 passed, 70.88%)
+          PYTHONPATH=src uv run --no-sync pytest -x -p no:cacheprovider \
+            --cov=aibroker --cov-fail-under=85 --cov-report=term \
+            --cov-report="xml:$RUNNER_TEMP/aibroker-coverage.xml"
+      - name: Diff-cover (≥75% on new lines)
+        shell: bash
+        env:
+          BASE: ${{ inputs.base || github.event.before }}
+          HEAD: ${{ github.sha }}
+        run: |
+          CHANGED="$(git diff --name-only "$BASE" "$HEAD")"
+          if ! grep -E '^src/.*\.py$' <<< "$CHANGED" >/dev/null; then
+            echo "No src/ .py changes — skip diff-cover"
+            exit 0
+          fi
+          uvx --python 3.12 diff-cover@9.2.0 "$RUNNER_TEMP/aibroker-coverage.xml" \
+            --compare-branch="$BASE" --fail-under=75
+
+  # ─── 2. The same suite on Postgres ───────────────────────────────────────
+  # SQLite can't exercise Postgres-only code (FOR UPDATE SKIP LOCKED, make_interval,
+  # asyncpg types, the job-queue dispatcher, the selector reserve-lane).
+  # Sharded 3 ways (pytest-split, by test count): each leg has its OWN Postgres service, so the
+  # per-test drop_all/create_all never races. uv + its cache instead of
+  # pip: the install step drops from ~25 s to a few seconds. (2026-10-14)
+  integration:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: true
+      matrix:
+        group: [1, 2, 3]
+    services:
+      postgres:
+        image: mirror.gcr.io/library/postgres:16
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: aibroker_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+        with:
+          python-version: "3.12"
+          enable-cache: true
+      - name: Install
+        run: uv sync --locked --extra dev
+      - name: Pytest (Postgres — runs the skipif-ON_SQLITE suite for real), shard ${{ matrix.group }}/3
+        env:
+          ADMIN_KEY: admin_test_key_for_ci_only
+          INTERNAL_SECRET: internal_test_secret
+          TEST_DATABASE_URL: "postgresql+asyncpg://postgres:postgres@localhost:5432/aibroker_test"
+          OWNER_TELEGRAM_ID: "169510539"
+          SESSION_SECRET: test-session-secret-not-for-prod
+        run: |
+          export TOKEN_SECRET=$(uv run --no-sync python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())")
+          PYTHONPATH=src uv run --no-sync pytest -q -p no:cacheprovider --splits 3 --group ${{ matrix.group }}
+
+  # In a recovery run the notify-failure job of deploy.yml sends the alert.
+  notify-failure:
+    if: failure() && github.event_name == 'push'
+    needs: [test, integration]
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    permissions: {}
+    steps:
+      - name: Notify on failure
+        env:
+          BOT: ${{ secrets.TELEGRAM_BOT_TOKEN_VERA }}
+          OWNER: ${{ secrets.OWNER_TELEGRAM_ID }}
+          RUN: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          [ -z "$BOT" ] && exit 0
+          curl -s "https://api.telegram.org/bot$BOT/sendMessage" \
+               -d "chat_id=$OWNER" \
+               --data-urlencode "text=aibroker: full tests of master failed after the merge ${GITHUB_SHA:0:12}. The deploy did not wait for them. Revert: git revert -m 1 ${GITHUB_SHA:0:12} $RUN" \
+               -o /dev/null || true

@@ -2,27 +2,37 @@
 
 ## Auto-deploy
 
-`.github/workflows/deploy.yml` is the release check. A draft pull request targeting `master`
-runs `docs` and `quality`. A ready one also runs the full `test` and `integration` gates, on
-every push and when it leaves the draft state. A new revision of an open PR supersedes its own
-earlier checks. To repeat the full run on the same commit, re-run it in GitHub Actions.
+A change ships on a short check; the whole suite runs after the merge and holds nobody (owner
+decision, 2026-12-29).
+
+- **Before the merge**, `.github/workflows/deploy.yml`. A draft pull request targeting `master`
+  runs `docs` and `quality`. A ready one also runs `affected`, the tests of its change, on every
+  push and when it leaves the draft state. A new revision supersedes the earlier checks of the PR.
+- **After the merge**, `.github/workflows/full-tests.yml`, title `Full tests of master`: the jobs
+  `test` and `integration` on the merge commit, at the same time as the deploy. Every merge has its
+  own run and none is cancelled, so a red run names its merge. It sends the owner a Telegram alert
+  with the revert command. Production keeps the new version until that merge is reverted.
 
 1. **`docs` job** — any file under `src/`, `infra/`, `services/`, or
    `monitor/` changed must be matched by a `docs/` change. Opt-out per
    commit: literal `docs-not-needed`.
-2. **`test` job** — `pytest` on in-memory SQLite, must pass. Repo-wide
+2. **`affected` job** — the test files that import or name the changed modules and files
+   (`scripts/affected_tests.py --list`), on a real `postgres:16`, where both the common and the
+   Postgres-only tests run. More than 30 files are split into three jobs. A change of `uv.lock`,
+   `pyproject.toml`, `tests/conftest.py` or `tests/_isolation.py` selects every file. A test that
+   depends on the change only through other modules is not selected: the full run finds it.
+3. **`test` job** (full run) — `pytest` on in-memory SQLite, must pass. Repo-wide
    coverage gate **85%** on the `aibroker` package. The same test run writes the
    coverage report for **diff-cover**, which requires at least **75%** coverage on
    changed lines when the baseline diff includes Python under `src/`.
-3. **`integration` job** — the full suite again against a real `postgres:16`
+4. **`integration` job** (full run) — the full suite again against a real `postgres:16`
    service container (`aibroker_test` database, health-checked with
    `pg_isready`), so the Postgres-only paths that SQLite skips — selector,
    reserved lane, `SKIP LOCKED` job queue, cost guard — run for real.
    It runs as 3 matrix legs (`pytest-split --splits 3 --group N`, by test count),
-   each with its own Postgres service, installed with uv. The production gate
-   requires all three. `ci.yml` runs the standalone suites for PRs targeting branches other
+   each with its own Postgres service, installed with uv. `ci.yml` runs the standalone suites for PRs targeting branches other
    than `master` and can also run them on demand.
-4. **`quality` job** — strict static analysis on the diff:
+5. **`quality` job** — strict static analysis on the diff:
    - **Ruff** with `E,F,W,I,B,UP,SIM,C4,RET` (simplify, comprehensions,
      unreachable-after-return). E501/E402/B008 ignored (no formatter; tests
      set env before import; a `Depends()` default is FastAPI's idiom). Diff-only: legacy code is grandfathered,
@@ -30,15 +40,16 @@ earlier checks. To repeat the full run on the same commit, re-run it in GitHub A
    - **Vulture** `--min-confidence 80` on changed files — surfaces dead
      funcs/classes ruff's F401/F841 doesn't see. It checks each changed file as a whole,
      so touching a file can surface unused names that were already in it.
-5. **Production gate** — for a normal push to `master`, the merged pull request must have a
-   green full run on its own head (`.github/scripts/require-green-ci.py`). The state of `master` after the
-   merge is not tested again, so several green PRs can be merged one after another without new
+6. **Production gate** — for a normal push to `master`, the merged pull request must have green
+   `docs`, `quality` and `affected` jobs on its own head (`.github/scripts/require-green-ci.py`). The deploy does not wait for
+   the full run of `master`, so several green PRs can be merged one after another without new
    runs (owner decision, 2026-12-29). Two changes that are green apart can still break together:
-   then the deploy puts the previous version back, see "Return of the previous version". A release is a
+   a failed deploy puts the previous version back, see "Return of the previous version", and the
+   full run reports the rest. A release is a
    two-parent merge commit; a squash or a direct push stops before SSH. When several merges wait,
    GitHub keeps the newest run, and it ships all of them. An explicit
    `workflow_dispatch` on `master` performs full cumulative recovery from the prior verified
-   deployed SHA, running the full required tests and static gates before deployment.
+   deployed SHA, running the full suite (`full` job, the same `full-tests.yml`) and the static gates before deployment.
 
    SSH to
    `aib.zapleo.com`; key on the server is wired to
@@ -61,8 +72,7 @@ earlier checks. To repeat the full run on the same commit, re-run it in GitHub A
 The release test and integration jobs run on Python 3.12 and use the checked-in
 `uv.lock` with lock validation enabled. The Docker
 runtime installs the production-only `requirements.lock` exported from that same
-lock. Do not install floating project dependencies in a release gate; the
-85% repo-wide coverage floor is checked before deployment.
+lock. Do not install floating project dependencies in a release gate.
 
 The native OpenAI GPT-Live video-input path uses locked `aiortc`/PyAV runtime
 dependencies and an outbound Broker-owned WebRTC peer. No default third-party
@@ -82,11 +92,12 @@ dependencies never override the locked project environment used by pytest.
 
 ### What this guarantees
 
-Production requires green tests, the applicable 75% diff-coverage threshold, static checks,
-and the documentation gate on the merged pull request. The release workflow stops before deployment
+Production requires green affected tests, static checks and the documentation gate on the merged
+pull request. The rest of the suite, the 85% coverage floor and the applicable 75% diff-coverage
+threshold are checked right after the merge. The release workflow stops before deployment
 when required evidence or a gate fails.
 
-If a gate, including the green-run check, or the deploy itself fails on `master`, the `notify-failure` job sends a Telegram alert to `OWNER_TELEGRAM_ID` from the bot
+If a gate, including the check of the merged PR, or the deploy itself fails on `master`, the `notify-failure` job sends a Telegram alert to `OWNER_TELEGRAM_ID` from the bot
 behind the `TELEGRAM_BOT_TOKEN_VERA` GitHub secret (the Vera bot, not
 `@aibzapleo_bot`). `docs-check.yml` provides a quick docs check on feature
 branch pushes and PRs targeting branches other than `master`.
