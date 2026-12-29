@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass, field, replace
+from enum import StrEnum
 from typing import Any
 
 from aibroker.providers.catalog import UnknownModel, resolve_pin
@@ -88,6 +89,21 @@ class QueueStep:
     tier: str | None = None          # None = any key; "free" / "paid" = that tier only
     timeout_ms: int = LEGACY_STEP_TIMEOUT_MS
     follow_latest: bool = False      # subscription steps only; model is the fallback pin
+
+
+class RouteSkipReason(StrEnum):
+    DISPATCHER_QUICK = "dispatcher_quick"
+    MEDIA_CAPABILITY = "media_capability"
+    ALREADY_TRIED = "subscription_already_tried"
+    MODEL_UNVERIFIED = "subscription_model_unverified"
+    ROUTE_BLOCKED = "subscription_route_blocked"
+    NO_ACCOUNT = "subscription_no_account"
+    POLICY_BLOCKED = "subscription_policy_blocked"
+    BILLING_BLOCKED = "subscription_billing_blocked"
+    LOGGED_OUT = "subscription_logged_out"
+    ACCOUNT_PAUSED = "subscription_account_paused"
+    ACCOUNT_UNAVAILABLE = "subscription_account_unavailable"
+    LANE_FULL = "subscription_lane_full"
 
 
 @dataclass(frozen=True)

@@ -2123,14 +2123,23 @@ Each candidate's `timeout_ms` is its configured step budget. An attempted step's
 configured subscription before the built-in API walk, that attempt is included
 in the receipt.
 
-`job.route.skipped_steps` lists steps excluded by the dispatcher's quick review or
-the media capability filter. Each entry gives a provider, model, timeout in
-milliseconds, and a reason of `dispatcher_quick` or `media_capability`. If a newly
+`job.route.skipped_steps` lists excluded candidates. Each entry gives a provider,
+model, configured timeout in milliseconds when available, and a fixed reason.
+`dispatcher_quick` and `media_capability` record dispatcher and media filters.
+The initial subscription dispatch can evaluate several subscription steps together.
+When that handoff succeeds, the receipt explains why it passed over earlier candidates.
+The configured timeout is included when the model ID matches a step in the plan. It may
+be null for a dynamically resolved `follow_latest` model. A later retry or an interleaved
+subscription/API walk retains its existing attempt records without accumulating earlier
+handoffs' exclusions. The reasons are `subscription_already_tried`, `subscription_model_unverified`,
+`subscription_route_blocked`, `subscription_no_account`, `subscription_policy_blocked`,
+`subscription_billing_blocked`, `subscription_logged_out`, `subscription_account_paused`,
+`subscription_account_unavailable`, and `subscription_lane_full`. These entries contain no
+account identity, request contents, or attempt timing and do not count as new attempts. If a newly
 active version has no compatible media step, an already queued job keeps that
 version and records the excluded candidates in its error receipt. When a version
 change interrupts an interleaved route, the error keeps the receipt from the
 original version. Older jobs without a route receipt return `job.route: null`.
-The broker keeps each exclusion in a `SkippedStep` before writing the receipt.
 The candidate plan and excluded-step details are available through management
 observability. The client-facing job response keeps its existing route fields.
 
