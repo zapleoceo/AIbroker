@@ -24,6 +24,8 @@ set -euo pipefail
 # have `profiles:` (tests/test_deploy_script_profiles.py enforces it). agent-git exists only with
 # docker-compose.executor-claude.yml; without it the name matches nothing.
 AGENT_SERVICES="agent-worker agent-worker-claude2 agent-worker-codex agent-git"
+# The images this script builds. A failed deploy puts the previous ones back under these names.
+BUILT_IMAGES="aibroker-api:latest aibroker-agent-worker:latest"
 
 # AIBROKER_DEPLOY_DIR exists only so tests can run this script; the forced-command
 # ssh cannot pass env, so prod always uses the default.
@@ -154,9 +156,23 @@ only_on_server() {   # an untracked file: `git reset --hard` leaves it where it 
 CHECK_DIR=""
 PAUSED=""
 DEFERRED=""                       # why the workers were not recreated
+ACTIVE_AGENT=""
+PREVIOUS=""                       # the commit to return to, set once the checkout moves
+WORKERS_UP=""                     # set once the workers may run the new image
 # Runs on every end of this script. If even this is cut off, the pause expires by itself.
 cleanup() {
+    local code=$?
     if [ -n "$CHECK_DIR" ]; then rm -rf "$CHECK_DIR"; fi
+    # 18 is not a broken release: only the workers wait for a re-run.
+    if [ -n "$PREVIOUS" ] && [ "$code" != 0 ] && [ "$code" != 18 ]; then
+        DEFERRED=""
+        if return_previous; then
+            echo "::error::$TARGET was not accepted (exit $code), production is back on $PREVIOUS"
+            echo "returned-sha: $PREVIOUS"
+        else
+            echo "::error::$TARGET was not accepted (exit $code) and the RETURN to $PREVIOUS FAILED: check the server"
+        fi
+    fi
     if [ -n "$PAUSED" ]; then lift_pause; fi
     if [ -n "$DEFERRED" ]; then
         echo "::error::NOT updated, still on their previous version: $ACTIVE_AGENT. Reason: $DEFERRED"
@@ -219,6 +235,73 @@ if in_target docker-compose.yml; then
         exit 17
     }
 fi
+
+# ── Health gate, every service (not just api) ───────────────────────────────
+# Services without a healthcheck (the agent workers) report an empty Health; for
+# those "running" is all we can assert. `ps -a` so an exited container shows up
+# instead of vanishing from the list. Anything still "starting" keeps us waiting;
+# "unhealthy" or a non-running state fails the deploy. `ps -a` also lists leftover
+# `docker compose run` one-offs (e.g. an exited aibroker-api-run-<hash>); those are
+# skipped by name. PS is captured first so a failing `ps` fails the gate instead of looking empty.
+services_healthy() {   # sets BAD. Up to 180s
+    echo "--- waiting for services (up to 180s) ---"
+    local i PS svc health state name
+    for i in $(seq 1 60); do
+        BAD=""
+        PS="$(docker compose --profile agent ps -a --format '{{.Service}}|{{.Health}}|{{.State}}|{{.Name}}')" || return 1
+        while IFS='|' read -r svc health state name; do
+            [ -z "$svc" ] && continue
+            case "$name" in *-run-*) continue ;; esac
+            # A stopped, owner-parked worker is not part of this deploy.
+            case " $AGENT_SERVICES " in
+                *" $svc "*) case " $ACTIVE_AGENT " in *" $svc "*) ;; *) continue ;; esac ;;
+            esac
+            case "$health" in
+                healthy|"") [ "$state" = "running" ] || BAD="$BAD $svc(state=$state)" ;;
+                starting)   BAD="$BAD $svc(starting)" ;;
+                *)          BAD="$BAD $svc(health=$health)" ;;
+            esac
+        done <<< "$PS"
+
+        if [ -z "$BAD" ]; then
+            echo "all services healthy after $((i * 3))s"
+            return 0
+        fi
+        sleep 3
+    done
+    return 1
+}
+
+# ── Return of the previous version ──────────────────────────────────────────
+# Runs from cleanup, where `set -e` is off, so every step says itself what a failure means. The database is
+# not touched: migrations only move forward.
+return_previous() {
+    local image changes
+    echo "--- return to $PREVIOUS ---"
+    git reset --hard --quiet "$PREVIOUS" || return 1
+    for image in $BUILT_IMAGES; do
+        docker tag "${image%:*}:previous" "$image" || return 1
+    done
+    docker compose up -d --remove-orphans || return 1
+    if [ -n "$WORKERS_UP" ]; then
+        changes="$(planned_changes --profile agent up -d --dry-run --no-deps $ACTIVE_AGENT)" || return 1
+        if [ -n "$changes" ]; then
+            RUNS_POLLS=20         # 5 minutes: new runs were paused before the workers were replaced
+            executor_runs_ended || { DEFERRED=""; return 1; }
+            docker compose --profile agent up -d --no-deps $ACTIVE_AGENT || return 1
+        fi
+    fi
+    services_healthy
+}
+
+SERVER_HEAD="$(git rev-parse HEAD)"
+if [ "$SERVER_HEAD" != "$TARGET" ]; then
+    for image in $BUILT_IMAGES; do
+        docker tag "$image" "${image%:*}:previous" || { SERVER_HEAD=""; break; }
+    done
+    PREVIOUS="$SERVER_HEAD"
+fi
+if [ -z "$PREVIOUS" ]; then echo "no previous version to return to if this deploy fails"; fi
 
 git reset --hard --quiet "$TARGET"
 git log --oneline -1
@@ -304,6 +387,7 @@ if [ -n "$ACTIVE_AGENT" ]; then
         find_active_agents        # the owner may have stopped a worker meanwhile
     fi
 fi
+if [ -z "$DEFERRED" ]; then WORKERS_UP="$ACTIVE_AGENT"; fi
 if [ -n "$DEFERRED" ]; then
     lift_pause                    # the old workers go on, with new runs too
 elif [ -n "$ACTIVE_AGENT" ]; then
@@ -335,42 +419,17 @@ if [ -n "$ACTIVE_AGENT" ] && [ -z "$DEFERRED" ]; then
 fi
 if [ -z "$DEFERRED" ]; then echo "all services match the compose file"; fi
 
-# ── Health gate, every service (not just api) ───────────────────────────────
-# Services without a healthcheck (the agent workers) report an empty Health; for
-# those "running" is all we can assert. `ps -a` so an exited container shows up
-# instead of vanishing from the list. Anything still "starting" keeps us waiting;
-# "unhealthy" or a non-running state fails the deploy. `ps -a` also lists leftover
-# `docker compose run` one-offs (e.g. an exited aibroker-api-run-<hash>); those are
-# skipped by name. PS is captured first so a failing `ps` aborts instead of looking empty.
-echo "--- waiting for services (up to 180s) ---"
-for i in $(seq 1 60); do
-    BAD=""
-    PS="$(docker compose --profile agent ps -a --format '{{.Service}}|{{.Health}}|{{.State}}|{{.Name}}')"
-    while IFS='|' read -r svc health state name; do
-        [ -z "$svc" ] && continue
-        case "$name" in *-run-*) continue ;; esac
-        # A stopped, owner-parked worker is not part of this deploy.
-        case " $AGENT_SERVICES " in
-            *" $svc "*) case " $ACTIVE_AGENT " in *" $svc "*) ;; *) continue ;; esac ;;
-        esac
-        case "$health" in
-            healthy|"") [ "$state" = "running" ] || BAD="$BAD $svc(state=$state)" ;;
-            starting)   BAD="$BAD $svc(starting)" ;;
-            *)          BAD="$BAD $svc(health=$health)" ;;
-        esac
-    done <<< "$PS"
+if services_healthy; then
+    if [ -n "$DEFERRED" ]; then exit 18; fi      # cleanup says what is not updated
+    for image in $BUILT_IMAGES; do
+        docker image rm "${image%:*}:previous" >/dev/null 2>&1 || true
+    done
+    # CI fails the deploy unless this line names the commit it sent.
+    echo "deployed-sha: $(git rev-parse HEAD)"
+    exit 0
+fi
 
-    if [ -z "$BAD" ]; then
-        echo "all services healthy after $((i * 3))s"
-        if [ -n "$DEFERRED" ]; then exit 18; fi      # cleanup says what is not updated
-        # CI fails the deploy unless this line names the commit it sent.
-        echo "deployed-sha: $(git rev-parse HEAD)"
-        exit 0
-    fi
-    sleep 3
-done
-
-echo "::error:: services not ready:$BAD"
+echo "::error:: services not ready:${BAD:- docker compose gave no list}"
 docker compose --profile agent ps -a
 for svc in $BAD; do
     name="${svc%%(*}"

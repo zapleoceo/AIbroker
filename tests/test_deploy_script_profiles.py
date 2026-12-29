@@ -68,65 +68,55 @@ def test_health_gate_sees_exited_containers():
 
 def test_worker_up_and_dry_run_use_active_agent_only():
     lines = [ln for ln in SCRIPT.splitlines() if "--profile agent up" in ln]
-    assert len(lines) == 3, lines  # the real up, its plan before and the drift check after
+    assert len(lines) == 5, lines  # the real up, its plan before, the drift check after; the return: plan and up
     for ln in lines:
         assert "$ACTIVE_AGENT" in ln
         assert "$AGENT_SERVICES" not in ln
 
 
-def test_premerge_receipt_requires_deployed_parent_and_complete_current_attempt(monkeypatch):
-    verify = runpy.run_path(str(ROOT / ".github" / "scripts" / "require-tested-tree.py"))["main"]
-    repo = "zapleoceo/AIbroker"
-    api = f"/repos/{repo}"
-    deployed, topic, merge, tree = (letter * 40 for letter in "abcd")
-    commit = {"rev-list": f"{merge} {deployed} {topic}", "rev-parse": tree}
-    run = {
-        "id": 42, "run_attempt": 1, "event": "pull_request", "status": "completed",
-        "conclusion": "success", "path": ".github/workflows/deploy.yml", "head_sha": topic,
-        "repository": {"full_name": repo}, "head_repository": {"full_name": repo},
-    }
-    jobs = [
-        {"name": name, "conclusion": "success", "completed_at": "2026-12-26T22:00:00Z"}
-        for name in ("docs", "quality", "test", "integration (1)", "integration (2)",
-                     "integration (3)", "Tested tree receipt")
-    ]
-    job_list = {"total_count": len(jobs), "jobs": jobs}
+def _merge_gate(monkeypatch, landed: str, before: str, topic: str, runs: list[dict], jobs: list[str]) -> int:
+    gate = runpy.run_path(str(ROOT / ".github" / "scripts" / "require-green-ci.py"))["main"]
+    api = "/repos/zapleoceo/AIbroker/actions"
     responses = {
-        f"{api}/commits/{merge}/pulls?per_page=100": [{
-            "number": 13, "merge_commit_sha": merge, "merged_at": "2026-12-26T22:01:00Z",
-            "state": "closed", "base": {"ref": "master", "repo": {"full_name": repo}},
-            "head": {"sha": topic, "repo": {"full_name": repo}},
-        }],
-        f"{api}/actions/workflows/deploy.yml/runs?head_sha={topic}&event=pull_request&per_page=50":
-            {"total_count": 1, "workflow_runs": [run]},
-        f"{api}/actions/runs/42": dict(run),
-        f"{api}/actions/runs/42/artifacts?per_page=100": {
-            "total_count": 1,
-            "artifacts": [{"name": f"tested-tree-{tree}-attempt-1-pr-13-base-{deployed}", "expired": False}],
-        },
-        f"{api}/actions/runs/42/attempts/1/jobs?per_page=100": job_list,
+        f"{api}/workflows/deploy.yml/runs?head_sha={topic}&event=pull_request&per_page=100": {"workflow_runs": runs},
+        f"{api}/runs/42/jobs?per_page=100": {"jobs": [{"name": name, "conclusion": "success"} for name in jobs]},
     }
-    monkeypatch.setitem(verify.__globals__, "git", lambda command, *args: commit[command])
-    monkeypatch.setitem(verify.__globals__, "fetch", responses.__getitem__)
-    monkeypatch.setenv("GITHUB_REPOSITORY", repo)
-    monkeypatch.setenv("GITHUB_SHA", merge)
-    monkeypatch.setenv("DEPLOYED_BASE", deployed)
-    assert verify() == 0
+    monkeypatch.setitem(gate.__globals__, "git", lambda *_: landed)
+    monkeypatch.setitem(gate.__globals__, "fetch", responses.__getitem__)
+    monkeypatch.setenv("GITHUB_REPOSITORY", "zapleoceo/AIbroker")
+    monkeypatch.setenv("PUSH_BEFORE", before)
+    return gate()
 
-    monkeypatch.setenv("DEPLOYED_BASE", "e" * 40)
-    assert verify() == 1
-    monkeypatch.setenv("DEPLOYED_BASE", deployed)
 
-    run["run_attempt"] = 2
-    assert verify() == 1
-    run["run_attempt"] = 1
+FULL = ["docs", "quality", "test", "integration (1)", "integration (2)", "integration (3)"]
 
-    jobs[3]["completed_at"] = "2026-12-26T22:01:01Z"
-    assert verify() == 1
-    jobs[3]["completed_at"] = "2026-12-26T22:00:00Z"
 
-    responses[f"{api}/actions/runs/42"]["run_attempt"] = 2
-    assert verify() == 1
+def _run(topic: str, **changed: object) -> dict:
+    return {"id": 42, "event": "pull_request", "conclusion": "success", "path": ".github/workflows/deploy.yml",
+            "head_sha": topic, "head_repository": {"full_name": "zapleoceo/AIbroker"}, **changed}
+
+
+def test_two_pull_requests_with_their_own_green_runs_land_one_after_another(monkeypatch):
+    base, one, merge_one, two, merge_two = (letter * 40 for letter in "abcde")
+    assert _merge_gate(monkeypatch, f"{merge_one} {base} {one}", base, one, [_run(one)], FULL) == 0
+    # the second run was made on `base`, before the first merge
+    assert _merge_gate(monkeypatch, f"{merge_two} {merge_one} {two}", merge_one, two, [_run(two)], FULL) == 0
+
+
+@pytest.mark.parametrize(("changed", "jobs"), [
+    ({"conclusion": "failure"}, FULL),
+    ({"event": "push"}, FULL),
+    ({"head_repository": {"full_name": "fork/AIbroker"}}, FULL),
+    ({}, ["docs", "quality"]),
+], ids=["red", "not-a-pr", "fork", "draft-run"])
+def test_a_merge_without_a_green_full_run_is_not_deployed(monkeypatch, changed, jobs):
+    base, topic, merge = (letter * 40 for letter in "abc")
+    assert _merge_gate(monkeypatch, f"{merge} {base} {topic}", base, topic, [_run(topic, **changed)], jobs) == 1
+
+
+def test_a_direct_push_is_not_deployed(monkeypatch):
+    base, landed = "a" * 40, "b" * 40
+    assert _merge_gate(monkeypatch, f"{landed} {base}", base, landed, [_run(landed)], FULL) == 1
 
 
 # --- behaviour, with a fake docker on PATH -----------------------------------
@@ -144,7 +134,11 @@ case "$args" in
     [ -n "${STUB_PS_FAIL:-}" ] && exit 1
     for s in $STUB_RUNNING; do echo "$s"; done ;;
   *" ps -a --format "*)
-    echo "api|healthy|running|aibroker-api"
+    health=healthy
+    if [ -n "${STUB_BROKEN:-}" ] && ! grep -qx "docker tag aibroker-api:previous aibroker-api:latest" "$STUB_LOG"; then
+      health=unhealthy
+    fi
+    echo "api|$health|running|aibroker-api"
     echo "redis||running|aibroker-redis"
     echo "api||exited|aibroker-api-run-abc123"
     for s in agent-worker agent-worker-claude2 agent-worker-codex agent-git; do
@@ -168,6 +162,8 @@ case "$args" in
     if [ -n "$rest" ]; then echo "$rest" > "$STUB_LOG.runs"; fi
     [ "$left" = down ] && exit 1
     echo "$left" ;;
+  *" compose build "*) [ -n "${STUB_BUILD_FAIL:-}" ] && exit 1 ;;
+  *" tag aibroker-api:previous "*) [ -n "${STUB_RETURN_FAIL:-}" ] && exit 1 ;;
   *" config --quiet "*) [ -n "${STUB_CONFIG_FAIL:-}" ] && exit 1 ;;
   *" exec aibroker-postgres psql "*)
     [ -n "${STUB_DB_FAIL:-}" ] && exit 1
@@ -462,6 +458,56 @@ def test_the_same_commit_can_be_deployed_again(tmp_path):
     proc = server.deploy(server.gated)
     assert proc.returncode == 0, proc.stdout + proc.stderr
     assert server.head() == server.gated
+
+
+# --- a failed deploy puts the previous version back
+
+
+def test_the_previous_images_cover_every_image_the_compose_file_builds():
+    built = {svc["image"] for svc in COMPOSE_SERVICES.values() if "build" in svc}
+    kept = re.search(r'^BUILT_IMAGES="([^"]+)"$', SCRIPT, re.M).group(1).split()
+    assert {name if ":" in name else f"{name}:latest" for name in built} == set(kept)
+
+
+@needs_bash
+@needs_git
+@pytest.mark.parametrize("fault", ["STUB_BROKEN", "STUB_BUILD_FAIL"])
+def test_a_failed_deploy_returns_the_previous_version(tmp_path, fault):
+    server = _Server(tmp_path)
+    proc = server.deploy(server.gated, STUB_RUNNING="agent-worker", STUB_CHANGES="1", **{fault: "1"})
+    assert proc.returncode == (11 if fault == "STUB_BROKEN" else 1), proc.stdout + proc.stderr
+    assert server.head() == server.old
+    said = proc.stdout.splitlines()
+    assert f"returned-sha: {server.old}" in said
+    assert not [line for line in said if line.startswith("deployed-sha:")]
+    log = server.log.read_text().splitlines()
+    back = log.index("docker tag aibroker-api:previous aibroker-api:latest")
+    assert "docker tag aibroker-agent-worker:previous aibroker-agent-worker:latest" in log[back:]
+    assert "docker compose up -d --remove-orphans" in log[back:]
+    if fault == "STUB_BUILD_FAIL":      # the workers never left the previous version
+        assert not [line for line in log if line.startswith(AGENT_UP)]
+    # the next release goes forward from the returned version
+    assert server.deploy(server.later).returncode == 0
+    assert server.head() == server.later
+
+
+@needs_bash
+@needs_git
+def test_a_failed_return_is_said_aloud(tmp_path):
+    server = _Server(tmp_path)
+    proc = server.deploy(server.gated, STUB_BROKEN="1", STUB_RETURN_FAIL="1")
+    assert proc.returncode == 11, proc.stdout + proc.stderr
+    assert f"RETURN to {server.old} FAILED" in proc.stdout
+    assert "returned-sha:" not in proc.stdout
+
+
+@needs_bash
+@needs_git
+def test_workers_left_for_a_rerun_do_not_undo_the_release(tmp_path):
+    server = _Server(tmp_path)
+    proc = server.deploy(server.gated, STUB_RUNNING="agent-worker", STUB_PLAN_FAIL="1")
+    assert proc.returncode == 18, proc.stdout + proc.stderr
+    assert server.head() == server.gated and "returned-sha:" not in proc.stdout
 
 
 @needs_bash
