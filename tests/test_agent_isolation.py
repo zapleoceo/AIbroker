@@ -30,6 +30,7 @@ from aibroker.agent.codex_cli import (
 )
 from aibroker.agent.constants import AGENT_SCOPE, RPC_SOCKETS
 from aibroker.agent.executor import ExecConfig, execute_run
+from aibroker.agent.executor_test_env import ENV_ROOT
 from aibroker.agent.fake import FakeAgentCLI
 from aibroker.agent.parsers import CodexParser, sandbox_failure
 from aibroker.agent.real_cli import register_real_adapters
@@ -173,17 +174,18 @@ def test_the_executor_profile_reaches_a_container_only_through_its_own_compose_f
     assert set(EXECUTOR_COMPOSE["services"]["api"]) == {"environment"}        # no key, no volume
     codex = EXECUTOR_COMPOSE["services"]["agent-worker-codex"]
     assert set(codex) == {"environment", "volumes"}                           # hardening stays the base's
-    volume, keys = codex["volumes"]
+    volume, test_envs, keys = codex["volumes"]
+    assert test_envs == f"agent_codex_test_envs:{ENV_ROOT.as_posix()}"
     assert volume == "agent_codex_executor:/var/lib/aibroker/executor-workspaces"
     assert re.fullmatch(r"\$\{AGENT_EXECUTOR_CREDENTIALS_HOST_DIR:-[^}]+\}:/run/secrets/aibroker-executor:ro", keys)
-    assert "agent_codex_executor" in EXECUTOR_COMPOSE["volumes"]
+    assert {"agent_codex_executor", "agent_codex_test_envs"} == set(EXECUTOR_COMPOSE["volumes"])
 
 
 def test_the_image_owns_the_executor_workspace_mount_point():
     """A new named volume copies owner and mode of the image directory; without one it is root's."""
     dockerfile = (ROOT / "infra" / "agent-worker" / "Dockerfile").read_text(encoding="utf-8")
     made = dockerfile.index("/var/lib/aibroker/executor-workspaces")
-    assert made < dockerfile.index("chown -R app:app /home/app /var/lib/aibroker")
+    assert made < dockerfile.index(f"chown -R app:app /home/app /var/lib/aibroker {ENV_ROOT.as_posix()}")
     default = type(get_settings()).model_fields["AGENT_EXECUTOR_WORKSPACE_ROOT"].default
     assert default == "/var/lib/aibroker/executor-workspaces"
 

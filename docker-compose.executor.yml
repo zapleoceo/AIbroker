@@ -24,10 +24,15 @@ services:
     volumes:
       # persistent per-project workspaces and git stores (own volume, never shared with Claude)
       - agent_codex_executor:/var/lib/aibroker/executor-workspaces
+      # test packages of the projects (agent/executor_test_env.py); a run can read them, not write them
+      - agent_codex_test_envs:/opt/aibroker-test-envs
       # deploy keys <credential> (0400, uid 10001) + pinned known_hosts; read-only, never an env value
       - ${AGENT_EXECUTOR_CREDENTIALS_HOST_DIR:-/var/www/aibroker-secrets/agent-executor}:/run/secrets/aibroker-executor:ro
 
 volumes:
+  # can be emptied at any time: the next run of a project installs its packages again
+  agent_codex_test_envs:
+    driver: local
   # agent-executor workspaces of the Codex worker (one directory per project key, kept between runs).
   agent_codex_executor:
     driver: local

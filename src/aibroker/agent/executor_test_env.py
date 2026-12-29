@@ -1,99 +1,139 @@
-"""Build project test dependencies into worker layers and select a matching environment."""
+"""Test packages of an executor project, installed by the worker before the run (the sandbox has no network).
+
+Ready wheels are only unpacked, nothing of them is started here (SOURCE_ONLY is the exception): their code first runs inside the sandbox
+(docs/agent-runs.md, "Tests in a Codex run"). One directory per set of requirements, so a run installs only
+what changed. A failed install never stops the run: the prompt then says that the tests go to CI."""
 from __future__ import annotations
 
-import argparse
+import asyncio
+import contextlib
 import hashlib
-import json
-import os
+import logging
 import re
-import subprocess
-from collections.abc import Mapping
+import shutil
+import sys
+import tomllib
+from collections.abc import Iterator
 from pathlib import Path
+from typing import Any
 
-ENV_ROOT = Path('/opt/aibroker-test-envs')
+log = logging.getLogger(__name__)
 
-
-def manifest_files(root: Path) -> list[Path]:
-    return sorted(p for p in root.rglob('*') if p.is_file())
-
-
-def build_environment(project: str, manifests: Path, destination: Path) -> None:
-    if not re.fullmatch(r'[a-zA-Z0-9_-]+', project):
-        raise ValueError('invalid project key')
-    files = manifest_files(manifests)
-    hashes = {str(p.relative_to(manifests)): hashlib.sha256(p.read_bytes()).hexdigest()
-              for p in files}
-    target = destination / project
-    (target / 'manifests.json').unlink(missing_ok=True)
-    env = {**os.environ, 'UV_PROJECT_ENVIRONMENT': str(target)}
-    if (manifests / 'uv.lock').is_file():
-        command = ['uv', 'sync', '--frozen', '--all-extras', '--all-groups',
-                   '--no-install-project', '--no-install-workspace', '--no-editable', '--no-python-downloads',
-                   '--project', str(manifests)]
-        subprocess.run(command, env=env, check=True)
-    else:
-        requirements = next((manifests / name for name in ('requirements.lock', 'requirements.txt')
-                             if (manifests / name).is_file()), None)
-        if requirements is None:
-            raise ValueError('supply uv.lock + pyproject.toml or requirements.lock/requirements.txt')
-        subprocess.run(['uv', 'venv', '--clear', '--no-python-downloads', str(target)], check=True)
-        operation = (['sync', str(requirements)] if requirements.name == 'requirements.lock'
-                     else ['install', '--requirement', str(requirements)])
-        subprocess.run(['uv', 'pip', *operation, '--python', str(target / 'bin/python')],
-                       cwd=manifests, check=True)
-    subprocess.run([str(target / 'bin/python'), '-c', 'import pytest'], check=True)
-    (target / 'manifests.json').write_text(json.dumps(hashes), encoding='utf-8')
+ENV_ROOT = Path("/opt/aibroker-test-envs")
+INSTALL_S = 600
+MAX_DEPTH = 4
+# What the worker image itself offers a run (infra/agent-worker/Dockerfile).
+BASE = ("pytest", "pytest-asyncio", "aiosqlite")
+# Published as source only (telethon needs it). Its setup.py is the one package code that runs in the worker.
+SOURCE_ONLY = "pyaes"
+SKIP_DIRS = {"node_modules", "tests", "docs"}
+# A plain name with versions, extras and a marker: no option, path or URL gets through to pip.
+_REQUIREMENT = re.compile(r"[A-Za-z0-9][\w.-]*\s*(\[[\w.,\s-]*\])?\s*([<>=!~][^@/\\]*)?(;[^@/\\]*)?\Z")
 
 
-def environment_for(workspace: Path, source: Mapping[str, str],
-                    root: Path = ENV_ROOT) -> dict[str, str]:
-    target = root / workspace.name
+def _files(root: Path, depth: int = 0) -> Iterator[Path]:
+    for path in sorted(root.iterdir()):
+        if path.is_symlink() or path.name.startswith("."):
+            continue
+        if path.is_dir():
+            if depth < MAX_DEPTH and path.name not in SKIP_DIRS:
+                yield from _files(path, depth + 1)
+        elif (path.name in ("pyproject.toml", "uv.lock")
+              or path.suffix == ".txt" and ("constraints" in path.name or path.parent.name == "constraints")):
+            yield path
+
+
+def _name(requirement: str) -> str:
+    return re.sub(r"[-_.]+", "-", re.split(r"[^\w.-]", requirement.strip(), maxsplit=1)[0]).lower()
+
+
+def _declared(data: dict[str, Any]) -> Iterator[str]:
+    project = data.get("project", {})
+    groups = (project.get("dependencies", []), *project.get("optional-dependencies", {}).values(),
+              *data.get("dependency-groups", {}).values())
+    for group in groups:
+        yield from (item.strip() for item in group if isinstance(item, str))
+
+
+def read_requirements(workspace: Path) -> tuple[list[str], list[str]]:
+    """(what the project's pyproject files ask for, the versions its locks and constraint files pin)."""
+    wanted: set[str] = set()
+    pins: dict[str, set[str]] = {}
+    own: set[str] = set()
+    for path in _files(workspace):
+        text = path.read_text(encoding="utf-8")
+        if path.name == "pyproject.toml":
+            data = tomllib.loads(text)
+            own.add(_name(data.get("project", {}).get("name", "")))
+            wanted.update(_declared(data))
+            continue
+        lines = ([f"{p['name']}=={p['version']}" for p in tomllib.loads(text).get("package", []) if "version" in p]
+                 if path.name == "uv.lock" else [line.split("#")[0].strip() for line in text.splitlines()])
+        for line in lines:
+            if _REQUIREMENT.match(line):
+                pins.setdefault(_name(line), set()).add(line)
+    if not wanted:
+        return [], []
+    wanted = {item for item in wanted if _REQUIREMENT.match(item) and _name(item) not in own} | set(BASE)
+    # Two locks of one repository may disagree: then pip chooses.
+    return sorted(wanted), sorted(line for lines in pins.values() if len(lines) == 1 for line in lines)
+
+
+async def _run(*argv: str, cwd: Path) -> None:
+    proc = await asyncio.create_subprocess_exec(
+        *argv, cwd=cwd, env={"PATH": "/usr/local/bin:/usr/bin:/bin", "HOME": str(cwd), "TMPDIR": str(cwd)},
+        stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT)
     try:
-        hashes = json.loads((target / 'manifests.json').read_text(encoding='utf-8'))
-        if not isinstance(hashes, dict) or not hashes:
-            return {}
-        primary = next((name for name in ('uv.lock', 'requirements.lock', 'requirements.txt')
-                        if (workspace / name).is_file()), None)
-        if primary not in hashes or (primary == 'uv.lock' and 'pyproject.toml' not in hashes):
-            return {}
-        for name, digest in hashes.items():
-            relative = Path(name)
-            if relative.is_absolute() or '..' in relative.parts:
-                return {}
-            candidate = workspace / relative
-            if not candidate.resolve().is_relative_to(workspace.resolve()):
-                return {}
-            if hashlib.sha256(candidate.read_bytes()).hexdigest() != digest:
-                return {}
-        if not (target / 'bin/python').is_file():
-            return {}
-    except (OSError, ValueError, TypeError, RuntimeError):
-        return {}
-    return {'PATH': f"{target / 'bin'}:{source.get('PATH', '/usr/local/bin:/usr/bin:/bin')}",
-            'VIRTUAL_ENV': str(target), 'PYTHONDONTWRITEBYTECODE': '1'}
+        out, _ = await asyncio.wait_for(proc.communicate(), INSTALL_S)
+    finally:
+        if proc.returncode is None:
+            with contextlib.suppress(ProcessLookupError):
+                proc.kill()
+            await proc.wait()
+    if proc.returncode:
+        raise RuntimeError(out.decode(errors="replace")[-1500:])
 
 
-def test_guidance(workspace: Path) -> str:
-    selected = environment_for(workspace, {})
-    state = ('Project test dependencies match the image manifests.' if selected else
-             'No matching project test environment in the worker image; report missing dependencies to PM.')
-    return (f'\n\nServer test environment: {state} Run tests with workspace sources first in PYTHONPATH '
-            '(for example PYTHONPATH=src:. python -m pytest -p no:cacheprovider <test>). '
-            'Report command, exit code, passed/failed/skipped counts and version in this Office card. '
-            'Keep raw run logs outside the project (for example /tmp); use the card for the result, '
-            'rather than adding pytest.txt or pytest-pg.txt to docs/evidence. '
-            'Postgres integration tests are checked only in CI unless a separate test service was '
-            'actually exercised; skipped tests do not confirm them.')
+async def _install(target: Path, wanted: list[str], pins: list[str]) -> None:
+    await asyncio.to_thread(shutil.rmtree, target, ignore_errors=True)
+    scratch = target / "tmp"
+    scratch.mkdir(parents=True)
+    (scratch / "wanted.txt").write_text("\n".join(wanted), encoding="utf-8")
+    (scratch / "pins.txt").write_text("\n".join(pins), encoding="utf-8")
+    await _run(sys.executable, "-I", "-m", "venv", "--without-pip", str(target / "venv"), cwd=scratch)
+    [site] = (target / "venv").glob("lib/python*/site-packages")
+    await _run(sys.executable, "-I", "-m", "pip", "install", "--disable-pip-version-check",
+               "--only-binary=:all:", f"--no-binary={SOURCE_ONLY}", "--no-compile", "--no-cache-dir", f"--target={site}",
+               "-r", "wanted.txt", "-c", "pins.txt", cwd=scratch)
+    await asyncio.to_thread(shutil.rmtree, scratch)
+    (target / "ready").touch()
 
 
-def main() -> None:
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('project')
-    parser.add_argument('manifests', type=Path)
-    parser.add_argument('--destination', type=Path, default=ENV_ROOT)
-    args = parser.parse_args()
-    build_environment(args.project, args.manifests.resolve(), args.destination.resolve())
+async def prepare(workspace: Path, root: Path = ENV_ROOT) -> Path | None:
+    """The interpreter that has the project's packages. None: no Python project, or they could not be installed.
+    A project has one run at a time, so its older sets of packages can go."""
+    try:
+        wanted, pins = await asyncio.to_thread(read_requirements, workspace)
+        if not wanted or not root.is_dir():
+            return None
+        digest = hashlib.sha256("\n".join([sys.version, *wanted, "", *pins]).encode()).hexdigest()[:16]
+        project = root / workspace.name
+        target = project / digest
+        if not (target / "ready").is_file():
+            await _install(target, wanted, pins)
+            for old in project.iterdir():
+                if old != target:
+                    await asyncio.to_thread(shutil.rmtree, old, ignore_errors=True)
+        return target / "venv/bin/python"
+    except (OSError, ValueError, TypeError, AttributeError, RuntimeError) as exc:
+        log.warning("test packages of %s were not installed: %s", workspace.name, exc)
+        return None
 
 
-if __name__ == '__main__':
-    main()
+def guidance(python: Path | None) -> str:
+    how = (f"The packages of this project are installed for {python}: run its tests with "
+           f"`{python} -m pytest -p no:cacheprovider <test files>`." if python else
+           "The packages of this project are not installed here: name the tests that only CI can run.")
+    return (f"\n\nTests on this server. {how} There is no Postgres here: a skipped test is checked only by CI, say so. "
+            "Put the command and the passed, failed and skipped counts in your report and the Office card. "
+            "Keep raw test logs in $TMPDIR or /tmp, not in the repository (no docs/evidence/.../pytest.txt).")
