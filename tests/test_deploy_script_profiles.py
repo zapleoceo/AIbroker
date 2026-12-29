@@ -793,9 +793,9 @@ def test_the_schema_file_names_real_migrations_and_objects():
         assert item and table in body and item in body
 
 
-def _trigger_step_script() -> str:
+def _step_script(name: str) -> str:
     text = (ROOT / ".github" / "workflows" / "deploy.yml").read_text(encoding="utf-8")
-    step = text.split("      - name: Trigger restricted deploy\n", 1)[1]
+    step = text.split(f"      - name: {name}\n", 1)[1]
     step = step.split("\n      - name:", 1)[0]
     assert "shell: bash" in step
     block = step.split("        run: |\n", 1)[1]
@@ -819,8 +819,21 @@ def test_workflow_sends_the_gated_commit_and_requires_confirmation(
     _stub(bindir, "ssh",
           f'#!/bin/bash\necho "${{@: -1}}" > sent.txt\necho "{said}"\nexit {ssh_exit}\n')
     env = {**os.environ, "PATH": str(bindir) + os.pathsep + os.environ["PATH"],
-           "GITHUB_SHA": sha, "HOST": "host.test", "PORT": "1"}
-    proc = subprocess.run([shutil.which("bash"), "-c", _trigger_step_script()], cwd=tmp_path,
+           "GITHUB_SHA": sha, "HOST": "host.test", "PORT": "1", "GITHUB_OUTPUT": "output.txt"}
+    proc = subprocess.run([shutil.which("bash"), "-c", _step_script("Trigger restricted deploy")], cwd=tmp_path,
                           env=env, capture_output=True, text=True, timeout=60, check=False)
     assert (proc.returncode == 0) is passes, proc.stdout + proc.stderr
     assert (tmp_path / "sent.txt").read_text().strip() == sha
+    assert (tmp_path / "output.txt").read_text() == f"code={ssh_exit}\n"
+
+
+@needs_bash
+@pytest.mark.parametrize(("code", "outside"), [
+    ("15", True), ("16", True), ("18", True), ("255", True), ("", True), ("0", False), ("11", False), ("17", False)])
+def test_workflow_asks_to_revert_only_a_broken_change(tmp_path, code, outside):
+    env = {**os.environ, "GITHUB_SHA": "a" * 40, "CODE": code,
+           "GITHUB_OUTPUT": "output.txt", "GITHUB_STEP_SUMMARY": "summary.txt"}
+    subprocess.run([shutil.which("bash"), "-c", _step_script("Name the change to revert")], cwd=tmp_path,
+                   env=env, capture_output=True, timeout=60, check=True)
+    assert ("git revert" not in (tmp_path / "summary.txt").read_text(encoding="utf-8")) is outside
+    assert (tmp_path / "output.txt").read_text(encoding="utf-8").startswith("outside=" if outside else "returned=")

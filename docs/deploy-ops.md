@@ -873,6 +873,11 @@ Exit codes (existing 11 and 12 are unchanged):
 | 17 | compose gate: the target's compose files do not work with the server's `.env` (a required variable or a file is missing), or `COMPOSE_FILE` names a file the gate cannot read; the message says which and why |
 | 18 | the agent workers were not updated: no confirmed zero of executor runs. The other services are new. Re-run the job |
 
+Codes 15, 16, 18, a lost connection (255) and a job that never reached the server are not the fault of the
+change. For them the job runs a step titled `Правка ни при чём: <reason>`, and auto-release repeats the deploy every
+15 minutes and returns the card after 2 hours instead of reverting the merge. Every other code counts as a broken
+change. The Telegram alert about such a stop goes out once.
+
 Out-of-order deploys, and manual re-runs of an old workflow run, cannot roll the
 server back: they fail red and the `notify-failure` alert fires. Re-deploying the
 same commit is allowed. A re-run of a run created before this change sends no commit
