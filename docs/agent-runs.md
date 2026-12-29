@@ -1448,6 +1448,14 @@ The executor applies this list again at run start (`profile_tools` in `agent/exe
 a non-ephemeral run gets it for `agent:claude` (off today) and none for `agent:codex`, whatever the
 stored request says. Only the ephemeral path still uses the request's `allowed_tools`. With `AGENT_QUICK_CHECKS_ENABLED` on, a Claude run also gets the `run_checks` tool, described in [quick-checks.md](quick-checks.md). With that setting on, the run's idle timeout is at least 180 s (`CALL_LIMIT_S`), because the CLI is silent while a check runs.
 
+Local-Git Codex can opt into an independent directory per run with
+`AGENT_EXECUTOR_CODEX_RUN_WORKSPACES=true`. New runs get
+`.executor-runs/<project_key>/run-<id>` below the workspace root. Git objects and remote refs stay
+in the project's trusted store, with a separate index and scratch paths for each run.
+The recorded workspace keeps existing and quota-paused runs on their original layout.
+The project admission lock still limits a project to one run. Leave this setting off for agent-git;
+an isolated local run must finish before changing its Git backend.
+
 **Workspace.** `AGENT_EXECUTOR_WORKSPACE_ROOT/<project_key>` (default
 `/var/lib/aibroker/executor-workspaces/<project_key>`): one directory per project, kept after the
 run, mode 0700. Each run starts from `origin/<branch>`: the directory is emptied and filled again, so

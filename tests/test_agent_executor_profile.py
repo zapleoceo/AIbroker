@@ -39,6 +39,7 @@ from aibroker.agent.executor_profile import (
     parse_tools,
     profile_tools,
     project_workspace_path,
+    run_workspace_path,
 )
 from aibroker.agent.executor_prune import prune_project_store, run_refs_in_files
 from aibroker.agent.executor_publish import (
@@ -287,6 +288,62 @@ async def test_sync_clones_then_resets_to_the_remote(tmp_path, upstream):
     assert (ws / "README").read_text() == "v2" and not (ws / "leftover.txt").exists()
     assert not (ws / ".git").exists()                  # the agent gets files, never git metadata
     assert "ssh" not in (project_git_dir(ws) / "config").read_text().lower()
+
+
+def test_existing_codex_runs_keep_their_workspace_across_setting_changes(tmp_path, monkeypatch):
+    monkeypatch.setattr(run_workspace, "uses_agent_git", lambda _: False)
+    cfg = SimpleNamespace(workspace_root=str(tmp_path), codex_run_workspaces=True)
+    legacy = project_workspace_path(str(tmp_path), "vera3")
+    isolated = run_workspace_path(str(tmp_path), "vera3", 1)
+    for previous, enabled, expected in ((str(legacy), True, legacy), (None, True, isolated),
+                                        (str(isolated), False, isolated)):
+        cfg.codex_run_workspaces = enabled
+        ws = run_workspace.open_run_workspace(str(tmp_path), 1, "vera3", cfg,
+                                              capability="agent:codex", previous_workspace=previous)
+        try:
+            assert Path(ws.path) == expected
+        finally:
+            run_workspace.close_run_workspace(ws)
+
+
+async def _separate_codex_trees(tmp_path, upstream):
+    url, _ = upstream
+    repo = ExecutorRepo("vera3", url)
+    root = str(tmp_path / "exec")
+    left, right = (run_workspace_path(root, "vera3", run) for run in (31, 32))
+    first = await sync_project_repo(left, repo, str(tmp_path), 60)
+    (left / "left.txt").write_text("left")
+    second = await sync_project_repo(right, repo, str(tmp_path), 60)
+    (right / "right.txt").write_text("right")
+    assert first.fresh_clone and not second.fresh_clone
+    assert project_git_dir(left) == project_git_dir(right)
+    assert (left / "left.txt").read_text() == "left"
+    assert not (right / "left.txt").exists() and not (left / "right.txt").exists()
+    assert (project_git_dir(left).parent / "run-31.index").is_file()
+    assert (project_git_dir(right).parent / "run-32.index").is_file()
+    return repo, left, right, first.head_sha
+
+
+@pytest.mark.skipif(shutil.which("git") is None, reason="requires Git")
+async def test_codex_workspaces_share_objects_without_sharing_checkout(tmp_path, upstream):
+    await _separate_codex_trees(tmp_path, upstream)
+
+
+@needs_git
+async def test_codex_workspaces_publish_separate_trees(tmp_path, upstream):
+    repo, left, right, base = await _separate_codex_trees(tmp_path, upstream)
+    for workspace, run_id, own, foreign in ((left, 31, "left.txt", "right.txt"),
+                                             (right, 32, "right.txt", "left.txt")):
+        result = await publish_project_changes(workspace, repo, str(tmp_path), 60,
+                                               run_id=run_id, base_sha=base)
+        assert result is not None
+        paths = _git(upstream[1], "ls-remote", "origin", f"refs/heads/{result.branch}")
+        assert paths.split()[0] == result.head_sha
+        tracked = subprocess.check_output(
+            ["git", "--git-dir", str(project_git_dir(workspace)), "ls-tree", "--name-only", result.head_sha],
+            text=True,
+        ).splitlines()
+        assert own in tracked and foreign not in tracked
 
 
 @needs_git

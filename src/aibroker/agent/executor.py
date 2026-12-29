@@ -569,7 +569,8 @@ async def _drive_held_gate(run: AgentRunRow, job: DeepJobRow, adapter: AgentCLI,
                            lease: Lease | None, req: dict[str, Any], totals: dict[str, int | None],
                            gate: _AuthGate | None) -> str:
     run_id = run.run_id
-    ws = open_run_workspace(cfg.workspace_root, run_id, run.executor_project_key)
+    ws = open_run_workspace(cfg.workspace_root, run_id, run.executor_project_key,
+                            capability=run.capability, previous_workspace=run.workspace)
     workspace = ws.path
     try:
         async with get_session() as s:
