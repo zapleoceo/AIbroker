@@ -9,7 +9,7 @@ import re
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
-from sqlalchemy import or_, select, text
+from sqlalchemy import or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import defer
@@ -39,6 +39,7 @@ from aibroker.services.deep_jobs import (
     _DEDUP_WINDOW_S,
     PRIORITY_BATCH,
     _notify_dispatcher,
+    lock_executor_admission,
     payload_hash,
     replayed_job_id,
 )
@@ -51,7 +52,6 @@ from aibroker.services.subscription_primary import (
 )
 
 IN_FLIGHT = ("pending", "running")
-_EXECUTOR_ADMISSION_LOCK = 0x5B5E
 
 
 class RunConflict(Exception):
@@ -64,6 +64,13 @@ class ExecutorProjectBusy(RunConflict):
     def __init__(self, project_key: str) -> None:
         super().__init__(f"project_workspace_busy: an unfinished agent-executor run holds "
                          f"project {project_key!r}")
+
+
+class ExecutorSlotsFull(RunConflict):
+    """Confirmed refusal before any run was created (HTTP 409)."""
+
+    def __init__(self) -> None:
+        super().__init__("project_workspace_busy: executor_slots_full: no free agent-executor slot")
 
 
 class RunRejected(Exception):
@@ -158,7 +165,8 @@ async def _check_resume(project_id: int, capability: str, account_id: str, sessi
         raise RunConflict("session_id is in use by a run that has not finished")
 
 
-async def _reserve_executor(s: AsyncSession, project_key: str, capability: str, paths: list[str]) -> None:
+async def _reserve_executor(s: AsyncSession, project_key: str, capability: str, paths: list[str],
+                            slots: int | None) -> None:
     """The caller serializes the admission and insert in the same transaction."""
     cfg = executor_profile_config()
     project_keys = {project_key}
@@ -174,8 +182,8 @@ async def _reserve_executor(s: AsyncSession, project_key: str, capability: str, 
                                    or paths_overlap(paths, held_paths))
            for other, key, held_paths in runs):
         raise ExecutorProjectBusy(project_key)
-    if parallel_runs(capability) and sum(other == capability for other, _, _ in runs) >= cfg.slots:
-        raise RunConflict("executor_slots_full: no free agent-executor slots")
+    if slots is not None and sum(other == capability for other, _, _ in runs) >= slots:
+        raise ExecutorSlotsFull
 
 
 async def create_run(
@@ -191,6 +199,7 @@ async def create_run(
     executor_project_key: str | None = None, publish_message: str | None = None,
     base_branch: str | None = None, base_sha: str | None = None,
     executor_paths: list[str] | None = None,
+    executor_slots: int | None = None,
 ) -> tuple[int, bool]:
     """Enqueue a run -> (run_id, created). created=False: an existing run was returned
     (same idempotency_key, or identical payload still in flight).
@@ -249,9 +258,7 @@ async def create_run(
                 if existing is not None:
                     return existing, False
             if executor_project_key is not None:
-                if s.get_bind().dialect.name == "postgresql":
-                    await s.execute(text("SELECT pg_advisory_xact_lock(:namespace, 0)"),
-                                    {"namespace": _EXECUTOR_ADMISSION_LOCK})
+                await lock_executor_admission(s)
                 if idempotency_key:
                     hit = (await s.execute(select(AgentRunRow.run_id, DeepJobRow.payload_hash)
                         .join(DeepJobRow, DeepJobRow.id == AgentRunRow.run_id)
@@ -261,7 +268,7 @@ async def create_run(
                         if hit.payload_hash != phash:
                             raise RunConflict("idempotency_key already used with a different payload")
                         return hit.run_id, False
-                await _reserve_executor(s, executor_project_key, capability, paths)
+                await _reserve_executor(s, executor_project_key, capability, paths, executor_slots)
             # in the insert's own transaction: a refused request must leave no run behind
             if charge_request and project.total_request_cap is not None:
                 await admit_keyed_request(s, project.id)

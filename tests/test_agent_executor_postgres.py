@@ -11,9 +11,8 @@ from sqlalchemy import func, insert, select
 
 from aibroker.agent import events as ev
 from aibroker.agent.constants import AGENT_SCOPE
-from aibroker.agent.runs import ExecutorProjectBusy, RunConflict, append_event, create_run
+from aibroker.agent.runs import ExecutorProjectBusy, ExecutorSlotsFull, append_event, create_run
 from aibroker.auth import generate_project_key, hash_project_key
-from aibroker.config import get_settings
 from aibroker.db import get_session
 from aibroker.db.models import AgentRunRow, DeepJobRow, ProjectRow
 
@@ -33,11 +32,12 @@ async def _project(pid: int) -> SimpleNamespace:
 
 
 async def _submit(project: SimpleNamespace, idem: str, key: str = "vera3",
-                  capability: str = "agent:claude", paths: list[str] | None = None) -> int:
+                  capability: str = "agent:claude", paths: list[str] | None = None,
+                  slots: int | None = None) -> int:
     rid, _ = await create_run(
         project=project, capability=capability, prompt="p", task_id=idem, account_id="acc",
         session_id=None, idempotency_key=idem, wall_timeout_s=60, idle_timeout_s=60,
-        allowed_tools=[], executor_project_key=key, executor_paths=paths)
+        allowed_tools=[], executor_project_key=key, executor_paths=paths, executor_slots=slots)
     return rid
 
 
@@ -78,21 +78,7 @@ async def test_a_finished_run_frees_the_project_key():
     assert await _unfinished("vera3") == 1
 
 
-async def test_codex_runs_share_a_project_key_with_disjoint_paths_and_atomic_limit(monkeypatch):
-    monkeypatch.setattr(get_settings(), "AGENT_EXECUTOR_SLOTS", 5)
-    projects = (await _project(19105), await _project(19106))
-    results = await asyncio.gather(*(
-        _submit(projects[i % 2], f"office:{i}", capability="agent:codex", paths=[f"src/{i}.py"])
-        for i in range(6)
-    ), return_exceptions=True)
-    assert len({r for r in results if isinstance(r, int)}) == 5
-    assert await _unfinished("vera3") == 5
-    failed, = (r for r in results if not isinstance(r, int))
-    assert isinstance(failed, RunConflict) and "executor_slots_full" in str(failed)
-
-
-async def test_codex_concurrent_paths_reserve_parent_and_children_across_api_projects(monkeypatch):
-    monkeypatch.setattr(get_settings(), "AGENT_EXECUTOR_SLOTS", 5)
+async def test_codex_concurrent_paths_reserve_parent_and_children_across_api_projects():
     projects = (await _project(19107), await _project(19108))
     results = await asyncio.gather(
         _submit(projects[0], "office:parent", capability="agent:codex", paths=["src"]),
@@ -101,6 +87,18 @@ async def test_codex_concurrent_paths_reserve_parent_and_children_across_api_pro
     )
     assert await _unfinished("vera3") == 1
     assert sum(isinstance(r, ExecutorProjectBusy) for r in results) == 1
+
+
+async def test_concurrent_submits_never_take_more_than_the_slots():
+    projects = [await _project(19106), await _project(19107)]
+    results = await asyncio.gather(
+        *(_submit(projects[i % 2], f"office:{i}", capability="agent:codex", paths=[f"src/{i}.py"], slots=5)
+          for i in range(12)),
+        return_exceptions=True)
+    assert sum(isinstance(r, int) for r in results) == 5 == await _unfinished("vera3")
+    assert all(isinstance(r, ExecutorSlotsFull) for r in results if not isinstance(r, int))
+    async with get_session() as s:     # a refused submit leaves no queue row behind
+        assert (await s.execute(select(func.count()).select_from(DeepJobRow))).scalar_one() == 5
 
 
 async def test_migration_036_applies_after_the_other_035_and_twice():

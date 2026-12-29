@@ -1081,6 +1081,9 @@ async def test_a_run_takes_the_first_free_directory_and_gets_its_own_again(profi
     parked, other, new = [await _run(pid, idem=f"office:{n}", paths=[f"by-{n}.txt"]) for n in range(3)]
     slot = run_workspace.free_slot
     assert await slot("agent:codex", "vera3", new) == 1
+    run_workspace._BUSY["vera3"] = 98                     # opened, no row names the directory yet
+    assert await slot("agent:codex", "vera3") == await slot("agent:codex", "vera3", new) == 2
+    del run_workspace._BUSY["vera3"]
     await _place(parked, 5)                              # waits for quota: its files stay there
     assert await slot("agent:codex", "vera3", parked) == 5
     await _place(other, 1)

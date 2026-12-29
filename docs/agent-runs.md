@@ -1450,9 +1450,11 @@ also while agent-git restarts or another run holds the project.
   `base_sha` alone, or one that fails `continued_branch` (not `office/<project_key>/run-<run_id>` of this
   project, the default branch, or a `base_sha` that is not a full commit id); with the Claude executor on also `agent:claude`
   with any other project than its own, and `agent:claude` with another `account_id` than `claude-2`.
-- 409 `project_workspace_busy`, `agent:claude` only: an unfinished Claude run holds the project. Several
-  Codex runs of one project go at once (`parallel_runs`), up to `AGENT_EXECUTOR_SLOTS`; which changes may
-  go together is the caller's decision (Vera Office does not start two cards that name the same files).
+- 409 `project_workspace_busy` when a project is reserved by an unfinished run whose paths
+  overlap, or when it uses an exclusive executor layout. All executor submissions of one
+  capability share its `AGENT_EXECUTOR_SLOTS` limit. A full profile returns 409
+  `project_workspace_busy: executor_slots_full: no free agent-executor slot`.
+  The path and slot checks share the transaction that inserts the run.
   The database enforces the Claude rule: `ux_agent_runs_claude_executor_project` (migration 046) is a unique
   index on `agent_runs.executor_project_key` WHERE `outcome IS NULL` for `agent:claude`, and a violation in
   `create_run` raises `ExecutorProjectBusy` (a `RunConflict`). The pre-check in the submit route
@@ -1761,7 +1763,7 @@ the CLI login works. The route is `agent_executor_workspace_check`.
   succeeds. `stop_checks` ends it when the worker shuts down.
 - *With runs.* Check and sync take turns on one lock per directory (`store_lock`). A run submitted during
   a check waits for it and does not fail. A check uses the store of the directory the next run would get
-  (`free_slot`), never one that a run holds (`workspace_in_use`).
+  (`free_slot`), never one that a run holds (`workspace_in_use`), also when that run has just opened.
 
 **Code map.** `agent/executor_profile.py`: `ExecutorProfileRefused`, `ExecutorRepo`,
 `ExecutorProfileConfig` (`repo_for`, `keys_of`), `executor_profile_config`, `parse_repos`, `parse_tools`,

@@ -277,7 +277,7 @@ async def test_the_api_adds_the_account_without_the_mailbox(profile, monkeypatch
         both = await get(BOTH)
         assert both.json() == {
             "profile": "agent-executor", "capability": "agent:claude", "enabled": False, "slots": 1,
-            "in_flight": 0, "waiting_quota": 0, "free": 0, "projects": ["muai"],
+            "in_flight": 0, "waiting_quota": 0, "free": 0, "projects": ["muai"], "path_reservations": False,
             "account": {"account_id": "claude-2", "plan": "max", "quota_windows": [],
                         "quota_unknown": "not_measured"}}
         assert "@" not in both.text
