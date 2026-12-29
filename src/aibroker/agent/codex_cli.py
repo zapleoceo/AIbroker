@@ -7,7 +7,7 @@ worker lane starts (register_real_adapters).
 
 Safety, by construction (mirrors ClaudeCLI):
 - Codex has no per-tool allow-list: it is confined by `sandbox_mode="workspace-write"` (writes only
-  in the run workspace, network off - no network_access override) and `approval_policy="never"`;
+  in the run workspace, network only for executor runs) and `approval_policy="never"`;
   `allowed_tools` must be empty. There is NO `-a` flag on `codex exec` in 0.162.1, so the policy is
   a `-c` override. Never `--dangerously-bypass-approvals-and-sandbox`, never a wider sandbox;
 - `--ignore-user-config` (nothing in CODEX_HOME/config.toml is read - auth still uses CODEX_HOME)
@@ -46,6 +46,12 @@ CONFIG_OVERRIDES = (
     'forced_login_method="chatgpt"', 'cli_auth_credentials_store="file"',
 )
 PERMISSION_PROFILE = "broker"
+# The Office (Vera room) as this ChatGPT login has it connected: app ids of `codex_apps_tools`. The
+# Office sees every call of these apps as DOT, so a run gets the reading tools only: with the rest it
+# could message people and approve outgoing mail in DOT's name. event_get reads personal mail.
+OFFICE_APPS = ("asdk_app_6b2a5e8e5c188191a2f89e10e810ee0b", "asdk_app_6ac7ded8497c819188ed593360c9b907")
+OFFICE_READ_TOOLS = ("task_get", "task_list", "room_tasks", "room_task_history", "room_task_changes",
+                     "room_task_questions", "room_history", "room_message_get")
 # `--disable` features for a no_shell run (codex-cli 0.162.1 `codex features list`; all eight
 # still listed in 0.167.1, re-checked 2026-11-12). Verified live
 # 2026-10-16: with these off, "Run: id" is answered "command execution is disabled" and the JSON
@@ -83,7 +89,15 @@ def executor_private_dirs() -> list[str]:
     return [d.rstrip("/") for d in (*own, *keys_and_repos)]
 
 
-def permission_overrides(codex_home: str | None, workspace: str | None) -> list[str]:
+def office_read_override() -> str:
+    """`-c` value that lets the Office reading tools run without a prompt. Under `approval_policy=never`
+    Codex rejects every app tool that is not marked read-only, and the Office marks none."""
+    tools = ",".join(f'"{name}"={{approval_mode="approve"}}' for name in OFFICE_READ_TOOLS)
+    return "apps={" + ",".join(f'"{app}"={{tools={{{tools}}}}}' for app in OFFICE_APPS) + "}"
+
+
+def permission_overrides(codex_home: str | None, workspace: str | None, *,
+                         network: bool = False) -> list[str]:
     """`-c` values for the READ-isolation profile (Codex permission profiles, 0.162.1): the profile
     extends `:workspace` (writes only in the workspace) and DENIES reads+writes of CODEX_HOME (the
     ChatGPT auth.json) and /proc (other processes' environ) to every command the model runs. The CLI
@@ -95,6 +109,7 @@ def permission_overrides(codex_home: str | None, workspace: str | None) -> list[
     is denied too and only the run's own `workspace` is opened again (the most specific path wins).
     `executor_private_dirs` are denied to EVERY run: neither a write deploy key nor the worker's
     socket may reach a prompt.
+    `network` opens outbound access for the commands (executor runs); without it even DNS fails.
     ValueError for an unusable CODEX_HOME or workspace."""
     if not codex_home or not _ABS_PATH.match(codex_home) or ".." in codex_home.split("/"):
         raise ValueError("CODEX_HOME must be an absolute plain path to build the read-deny profile")
@@ -106,8 +121,9 @@ def permission_overrides(codex_home: str | None, workspace: str | None) -> list[
     rules = dict.fromkeys([codex_home.rstrip("/"), "/proc", *executor_private_dirs(), root], "deny")
     rules[own] = "write"
     deny = "{" + ",".join(f'"{path}"="{access}"' for path, access in rules.items()) + "}"
+    net = ",network={enabled=true}" if network else ""
     return [f'default_permissions="{PERMISSION_PROFILE}"',
-            f'permissions={{{PERMISSION_PROFILE}={{extends=":workspace",filesystem={deny}}}}}']
+            f'permissions={{{PERMISSION_PROFILE}={{extends=":workspace",filesystem={deny}{net}}}}}']
 _LOGIN_OVERRIDES = ('forced_login_method="chatgpt"', 'cli_auth_credentials_store="file"')
 SUBSCRIPTION_PROVIDER = "openai-chatgpt-subscription"
 
@@ -212,8 +228,11 @@ def build_codex_argv(run: AgentRunSpec, binary: str = "codex",
     argv.append("--json")
     if run.model:
         argv.append(f"--model={run.model}")
-    for override in (*CONFIG_OVERRIDES, *permission_overrides(codex_home, run.workspace)):
+    for override in (*CONFIG_OVERRIDES, *permission_overrides(codex_home, run.workspace,
+                                                              network=run.executor_project)):
         argv += ["-c", override]
+    if run.executor_project:
+        argv += ["-c", office_read_override()]
     if run.no_shell:
         argv += [f"--disable={feature}" for feature in NO_SHELL_FEATURES]
     argv += ["--skip-git-repo-check", "--ignore-user-config", "--ignore-rules", "-"]
@@ -325,7 +344,8 @@ class CodexCLI(SubprocessCLI):
         seccomp, ...) the run fails closed as `sandbox_unavailable` - there is no retry without it."""
         try:
             argv = [self.binary, "sandbox", "-P", PERMISSION_PROFILE,
-                    *(a for o in permission_overrides(self._env.get("CODEX_HOME"), run.workspace)
+                    *(a for o in permission_overrides(self._env.get("CODEX_HOME"), run.workspace,
+                                                      network=run.executor_project)
                       for a in ("-c", o)),
                     "true"]
             rc, text = await self._sandbox_probe(argv, self.process_env(run), run.workspace)

@@ -7,6 +7,7 @@ import json
 import os
 import re
 import sys
+import tomllib
 from pathlib import Path
 
 import pytest
@@ -18,6 +19,8 @@ from aibroker.agent.adapter import AgentRunSpec, AuthAttestation
 from aibroker.agent.billing import forbidden_env_present
 from aibroker.agent.codex_cli import (
     CONFIG_OVERRIDES,
+    OFFICE_APPS,
+    OFFICE_READ_TOOLS,
     CodexCLI,
     build_codex_argv,
     build_codex_prompt,
@@ -96,6 +99,48 @@ def test_argv_never_bypasses_the_sandbox_or_approvals(session, model, attach):
     assert "-a" not in argv and "--ask-for-approval" not in argv       # no such flag on `exec`
     assert (f"--model={model}" in argv) == bool(model)                 # exact id, never substituted
     assert argv[-1] == "-" and argv[-2] == "--ignore-rules"            # prompt = stdin
+
+
+# --- executor runs: the Office and the network --------------------------------------------------------
+
+
+def _config(argv: list[str]) -> dict:
+    return tomllib.loads("\n".join(argv[i + 1] for i, a in enumerate(argv) if a == "-c"))
+
+
+@pytest.mark.parametrize("session", [None, UUID])
+def test_an_executor_run_reads_the_office_and_has_network(session):
+    config = _config(_argv(_spec(session_id=session, executor_project=True)))
+    assert config["permissions"]["broker"]["network"] == {"enabled": True}
+    assert config["approval_policy"] == "never" and config["sandbox_mode"] == "workspace-write"
+    assert set(config["apps"]) == set(OFFICE_APPS)
+    for office in config["apps"].values():
+        assert set(office) == {"tools"}                            # no approval for the whole app
+        assert office["tools"] == {name: {"approval_mode": "approve"} for name in OFFICE_READ_TOOLS}
+
+
+def test_the_office_opens_no_tool_that_writes_in_the_name_of_dot():
+    for name in ("post", "task_update", "task_finish", "room_whatsapp", "room_task_outgoing",
+                 "room_task_state", "room_task_qa_verdict", "ask_owner", "event_get"):
+        assert name not in OFFICE_READ_TOOLS
+
+
+def test_an_ordinary_run_has_neither():
+    config = _config(_argv(_spec()))
+    assert "apps" not in config and "network" not in config["permissions"]["broker"]
+
+
+async def test_the_self_test_checks_the_same_profile_as_the_run(tmp_path):
+    seen: list[list[str]] = []
+
+    async def probe(argv, env, cwd):
+        seen.append(argv)
+        return 0, ""
+
+    cli = CodexCLI(env={"PATH": "/bin", "CODEX_HOME": "/home/app/codex-state"}, sandbox_probe=probe)
+    spec = _spec(workspace=tmp_path.as_posix(), executor_project=True)
+    assert await cli.preflight_async(spec) is None
+    assert _config(seen[0])["permissions"] == _config(cli.build_argv(spec))["permissions"]
 
 
 def test_resume_uses_the_exact_thread_id_only():

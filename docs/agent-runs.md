@@ -1088,19 +1088,30 @@ only affects log labels):
 there is **no `-a` flag on `codex exec`** (so the approval policy is a constant `-c` override) and
 `resume` has no `--sandbox`/`-C` (so the sandbox is a `-c` override for fresh and resumed runs alike).
 Never `--dangerously-bypass-approvals-and-sandbox`, `--yolo`, `--full-auto`, a wider sandbox or a
-`network_access` override (network stays off); `--ignore-user-config` means `CODEX_HOME/config.toml` is
+`network_access` override; `--ignore-user-config` means `CODEX_HOME/config.toml` is
 not read at all (auth still uses `CODEX_HOME`), so the forced login method travels as `-c`.
 Resume uses ONLY the exact thread id from `thread.started` and it must be a UUID (the CLI would also
 resolve a thread *name*); never `--last`. The sandbox, resume-with-overrides and sandbox-inside-a-
 locked-down-container behaviour are unverified until the first supervised run (if the sandbox cannot
 start, the run fails; nothing bypasses it).
 
+- <a id="codex-executor-access"></a>**Executor runs: Office and network.** A run on an executor project
+  (`AgentRunSpec.executor_project`) gets two more `-c` values; every other Codex run stays without them.
+  `permissions.broker.network={enabled=true}` opens outbound network for its commands (the owner's decision
+  of 2026-12-29: the server developer works without restrictions). The files denied to a run stay denied:
+  the ChatGPT login, `/proc`, deploy keys, the worker socket. The commands can also reach `pgbouncer:6432`
+  (a password is still needed; the run does not get it) and the host's metadata address.
+  `apps={"<app id>"={tools={"task_get"={approval_mode="approve"},…}}}` lets the reading tools of the Office
+  (Vera room) run: under `approval_policy="never"` Codex rejects an app tool that is not marked read-only
+  with "MCP tool call requires approval, but approval policy is never". The Office sees calls of these
+  apps as DOT, so writing tools and `event_get` stay rejected. The list is `OFFICE_READ_TOOLS`; the app ids
+  are `OFFICE_APPS`. After the Office is connected again in ChatGPT its id may change: look it up as
+  `connector_id` in `$CODEX_HOME/cache/codex_apps_tools/*.json`.
 - **No per-tool allow-list.** `allowed_tools` must be empty for `agent:codex` (422 at submit, `ValueError`
   in the argv builder): Codex is confined by the workspace-write sandbox and the workspace as cwd.
   Image attachments become `--image=<file>` flags plus a path listing in the prompt (`build_codex_prompt`; headless `$imagegen`
   is unverified).
-- <a id="tests-in-a-codex-run"></a>**Tests in a Codex run.** Only the run workspace is writable in the sandbox and there
-  is no network. So the worker installs the project's packages before it starts Codex
+- <a id="tests-in-a-codex-run"></a>**Tests in a Codex run.** Only the run workspace is writable in the sandbox. The worker installs the project's packages before it starts Codex
   (`agent/executor_test_env.py`): everything the `pyproject.toml` files of the workspace ask for, in the versions
   that `uv.lock` and the `*constraints*.txt` files pin, plus `pytest`, `pytest-asyncio` and `aiosqlite`. They go to
   `/opt/aibroker-test-envs/<project>/<digest>` in the volume `agent_codex_test_envs`. The first run after a change of

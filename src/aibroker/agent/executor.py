@@ -656,6 +656,7 @@ async def _drive_held_gate(run: AgentRunRow, job: DeepJobRow, adapter: AgentCLI,
             no_shell=bool(client.get("no_shell")),
             confirm_video_model=client.get("confirm_video_model") is True,
             sniffer_direct_tools=client.get("sniffer_direct_tools") is True,
+            executor_project=not ws.ephemeral,
             checks_base_sha=(prepared.head_sha if isinstance(prepared, ev.WorkspaceReady)
                              and run.capability == "agent:claude"
                              and get_settings().AGENT_QUICK_CHECKS_ENABLED else None))

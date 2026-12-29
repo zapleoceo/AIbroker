@@ -45,6 +45,8 @@ class AgentRunSpec:
     no_shell: bool = False
     sniffer_direct_tools: bool = False
     confirm_video_model: bool = False
+    # A run on an executor project: Codex may read the Office and its commands have network.
+    executor_project: bool = False
     # Set = the run gets the run_checks tool (docs/quick-checks.md); the commit its workspace started from.
     checks_base_sha: str | None = None
 
