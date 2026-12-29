@@ -1,6 +1,9 @@
 """Test packages of an executor project: what is asked for, one install per set, and a run that goes on without them."""
 from __future__ import annotations
 
+import asyncio
+from asyncio import selector_events
+
 import pytest
 
 from aibroker.agent import executor_test_env as envs
@@ -64,7 +67,24 @@ async def test_installs_once_and_again_only_for_other_requirements(workspace, tm
     (workspace / "app/web/pyproject.toml").write_text('[project]\nname = "vera-web"\ndependencies = ["croniter>=9"]\n')
     second = await envs.prepare(workspace, root)
     assert second != first and len(pip) == 4
+    assert list((second.parents[1]).glob("lib/python*/site-packages/aibroker_loop_fix.pth"))
     assert [p.name for p in (root / "muai").iterdir()] == [second.parents[2].name]
+
+
+def test_the_loop_wakes_up_where_send_is_refused(monkeypatch):
+    """The Codex sandbox: send() on the loop's own socket pair fails, write() works."""
+    monkeypatch.setattr(selector_events.BaseSelectorEventLoop, "_write_to_self", lambda self: None)
+
+    async def from_a_thread():
+        await asyncio.wait_for(asyncio.to_thread(int), 2)
+
+    loop = asyncio.SelectorEventLoop()
+    try:
+        exec(envs.LOOP_FIX, {})     # noqa: S102 - our own constant; monkeypatch puts the method back
+        if hasattr(selector_events.socket, "AF_UNIX"):      # os.write takes no socket on Windows
+            loop.run_until_complete(from_a_thread())
+    finally:
+        loop.close()
 
 
 async def test_a_failed_install_leaves_the_run_without_packages_and_is_tried_again(

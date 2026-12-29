@@ -26,6 +26,22 @@ MAX_DEPTH = 4
 BASE = ("pytest", "pytest-asyncio", "aiosqlite")
 # Published as source only (telethon needs it). Its setup.py is the one package code that runs in the worker.
 SOURCE_ONLY = "pyaes"
+# The Codex sandbox refuses send(), even inside one process. asyncio wakes its loop from another thread with it and
+# ignores the error, so every test with aiosqlite or asyncio.to_thread waited for ever. write() is allowed.
+LOOP_FIX = '''import os
+from asyncio import selector_events
+
+
+def _write_to_self(self):
+    if self._csock is not None:
+        try:
+            os.write(self._csock.fileno(), b"\\0")
+        except OSError:
+            pass
+
+
+selector_events.BaseSelectorEventLoop._write_to_self = _write_to_self
+'''
 SKIP_DIRS = {"node_modules", "tests", "docs"}
 # A plain name with versions, extras and a marker: no option, path or URL gets through to pip.
 _REQUIREMENT = re.compile(r"[A-Za-z0-9][\w.-]*\s*(\[[\w.,\s-]*\])?\s*([<>=!~][^@/\\]*)?(;[^@/\\]*)?\Z")
@@ -105,6 +121,8 @@ async def _install(target: Path, wanted: list[str], pins: list[str]) -> None:
     await _run(sys.executable, "-I", "-m", "pip", "install", "--disable-pip-version-check",
                "--only-binary=:all:", f"--no-binary={SOURCE_ONLY}", "--no-compile", "--no-cache-dir", f"--target={site}",
                "-r", "wanted.txt", "-c", "pins.txt", cwd=scratch)
+    (site / "aibroker_loop_fix.py").write_text(LOOP_FIX, encoding="utf-8")
+    (site / "aibroker_loop_fix.pth").write_text("import aibroker_loop_fix\n", encoding="utf-8")
     await asyncio.to_thread(shutil.rmtree, scratch)
     (target / "ready").touch()
 
@@ -116,7 +134,7 @@ async def prepare(workspace: Path, root: Path = ENV_ROOT) -> Path | None:
         wanted, pins = await asyncio.to_thread(read_requirements, workspace)
         if not wanted or not root.is_dir():
             return None
-        digest = hashlib.sha256("\n".join([sys.version, *wanted, "", *pins]).encode()).hexdigest()[:16]
+        digest = hashlib.sha256("\n".join([sys.version, LOOP_FIX, *wanted, "", *pins]).encode()).hexdigest()[:16]
         project = root / workspace.name
         target = project / digest
         if not (target / "ready").is_file():
