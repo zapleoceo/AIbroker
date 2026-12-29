@@ -100,6 +100,16 @@ def classify_failure(message: str) -> str:
     return "model_unavailable" if _MODEL_UNAVAILABLE.search(head) else "cli_error"
 
 
+_KILLED = (-9, -15)     # SIGKILL (also the kernel out of memory), SIGTERM
+
+
+def exit_failure(message: str, returncode: int) -> str:
+    """classify_failure of a process that ended without its own result. Killed from outside with nothing
+    better known: worker_lost, the caller may start the task again. A crash of the CLI stays cli_error."""
+    found = classify_failure(message)
+    return "worker_lost" if found == "cli_error" and returncode in _KILLED else found
+
+
 # The longest subscription limit is weekly: a reset further ahead than this is a stale or
 # misread date (e.g. a past "Dec 31" pushed a year forward), never a confirmed pause.
 _MAX_CONFIRMED_AHEAD = timedelta(days=8)
@@ -350,7 +360,7 @@ class ClaudeParser:
 
     def finish(self, returncode: int, stderr_tail: str = "") -> StreamEvent:
         msg = stderr_tail.strip() or f"claude exited {returncode} without a result"
-        return ev.RunFailed(error_class=classify_failure(msg), message=msg[:2000],
+        return ev.RunFailed(error_class=exit_failure(msg, returncode), message=msg[:2000],
                             reset_at=parse_reset_at(msg),
                             reset_estimate=parse_reset_estimate(msg))
 
@@ -496,7 +506,8 @@ class CodexParser:
         msg = self.error or stderr_tail.strip() or f"codex exited {returncode} without a finished turn"
         if sandbox_failure(msg) or sandbox_failure(stderr_tail):
             return ev.RunFailed(error_class="sandbox_unavailable", message=msg[:2000])
-        return ev.RunFailed(error_class=classify_failure(msg), message=msg[:2000],
+        found = classify_failure(msg) if self.error else exit_failure(msg, returncode)
+        return ev.RunFailed(error_class=found, message=msg[:2000],
                             reset_at=parse_reset_at(msg),
                             reset_estimate=parse_reset_estimate(msg))
 

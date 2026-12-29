@@ -30,7 +30,7 @@ from aibroker.agent.codex_cli import (
 from aibroker.agent.constants import AGENT_SCOPE
 from aibroker.agent.executor import ExecConfig, execute_run
 from aibroker.agent.fake import FakeAgentCLI
-from aibroker.agent.parsers import CodexParser, parse_codex_login_status
+from aibroker.agent.parsers import ClaudeParser, CodexParser, parse_codex_login_status
 from aibroker.agent.registry import clear_adapters, register_adapter
 from aibroker.agent.runs import list_events
 from aibroker.auth import generate_project_key, hash_project_key
@@ -154,6 +154,20 @@ async def test_the_self_test_checks_the_same_profile_as_the_run(tmp_path):
 @pytest.mark.parametrize("extra", [{}, {"no_shell": True}, {"executor_project": True}, {"session_id": UUID}])
 def test_no_run_reads_a_shell_snapshot_from_the_closed_codex_home(extra):
     assert "features.shell_snapshot=false" in _argv(_spec(**extra))
+
+
+@pytest.mark.parametrize("parser", [CodexParser, ClaudeParser])
+@pytest.mark.parametrize(("code", "stderr", "error_class"), [
+    (-9, "", "worker_lost"), (-15, "some warning", "worker_lost"), (-9, "You've hit your usage limit", "quota_exhausted"),
+    (-11, "", "cli_error"), (1, "", "cli_error")])
+def test_a_cli_killed_from_outside_is_a_lost_worker(parser, code, stderr, error_class):
+    assert parser().finish(code, stderr).error_class == error_class
+
+
+def test_an_error_of_codex_itself_is_not_a_lost_worker():
+    parser = CodexParser()
+    parser.error = "stream error"
+    assert parser.finish(-9).error_class == "cli_error"
 
 
 def test_resume_uses_the_exact_thread_id_only():

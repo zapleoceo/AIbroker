@@ -604,7 +604,7 @@ lacks `llm:agent`. No new scope or key is needed — the ordinary `X-Project-Key
 | `project_disabled` | the project is inactive or missing; a pending subscription-first run ends here instead of going back to the API walk |
 | `tool_call_expired` | no tool result arrived within `AGENT_TOOL_WAIT_S` |
 | `tool_not_called` | `tool_choice` required a tool, the model answered without one (after the reminders) |
-| `worker_restarted` | the worker died mid-run (found stale after wall timeout + grace) |
+| `worker_restarted` | the worker died mid-run (found stale after wall timeout + grace), or the CLI process was killed from outside |
 | `capacity_busy` | the run could not start (session / auth-gate lease) after its requeue cap |
 | `project_disabled` | the project was deactivated or deleted after the submit, before any provider call was sent (see below) |
 | `sent_call_not_retried` | the project was disabled after a provider call went out and that call failed (or the worker died mid-run): it may be billed; not retried, request unit kept (`SENT_CALL_NOT_RETRIED`) |
