@@ -45,6 +45,9 @@ UUID_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]
 CONFIG_OVERRIDES = (
     'sandbox_mode="workspace-write"', 'approval_policy="never"',
     'forced_login_method="chatgpt"', 'cli_auth_credentials_store="file"',
+    # Codex starts every `sh -lc` command with `. $CODEX_HOME/shell_snapshots/<id>.sh`. The run may not read
+    # CODEX_HOME, and in dash a failed `.` ends the shell: exit code 2, no output, the command never runs.
+    "features.shell_snapshot=false",
 )
 PERMISSION_PROFILE = "broker"
 # The Office (Vera room) as this ChatGPT login has it connected: app ids of `codex_apps_tools`. The
@@ -64,9 +67,6 @@ OFFICE_READ_TOOLS = ("hello", "task_get", "task_list", "room_tasks", "room_task_
 # tool runs through code mode, so a no_shell run makes NO image (docs/api.md, no_shell limitation).
 NO_SHELL_FEATURES = ("shell_tool", "unified_exec", "code_mode_host", "browser_use",
                      "browser_use_external", "computer_use", "in_app_browser", "apps")
-# Codex starts every `sh -lc` command with `. $CODEX_HOME/shell_snapshots/<id>.sh`. The run may not read
-# CODEX_HOME, and in dash a failed `.` ends the shell: exit code 2, no output, the command never runs.
-SNAPSHOT_OFF = "--disable=shell_snapshot"
 _ABS_PATH = re.compile(r"^/[A-Za-z0-9_./-]+\Z")
 _WORKSPACE_PATH = re.compile(r"^(?:[A-Za-z]:)?/[A-Za-z0-9_./-]+\Z")   # a drive only on a dev box
 
@@ -245,7 +245,6 @@ def build_codex_argv(run: AgentRunSpec, binary: str = "codex",
         argv += ["-c", override]
     if run.executor_project:
         argv += ["-c", office_read_override()]
-    argv.append(SNAPSHOT_OFF)
     if run.no_shell:
         argv += [f"--disable={feature}" for feature in NO_SHELL_FEATURES]
     argv += ["--skip-git-repo-check", "--ignore-user-config", "--ignore-rules", "-"]
