@@ -60,12 +60,15 @@ def test_uv_lock_pins_and_two_locks_that_disagree(workspace):
 async def test_installs_once_and_again_only_for_other_requirements(workspace, tmp_path, pip):
     root = tmp_path / "envs"
     root.mkdir()
-    first = await envs.prepare(workspace, root)
-    assert await envs.prepare(workspace, root) == first and len(pip) == 2
+    first = await envs.prepare(workspace, "muai", root)
+    assert await envs.prepare(workspace, "muai", root) == first and len(pip) == 2
     argv, files = pip[1]
     assert "--only-binary=:all:" in argv and "croniter==8.0.1" in files["wanted.txt"].splitlines()
     (workspace / "app/web/pyproject.toml").write_text('[project]\nname = "vera-web"\ndependencies = ["croniter>=9"]\n')
-    second = await envs.prepare(workspace, root)
+    kept = await envs.prepare(workspace, "muai", root, alone=lambda: False)
+    assert len(list((root / "muai").iterdir())) == 2 and kept != first     # another run may use the first
+    second, again = await asyncio.gather(*(envs.prepare(workspace, "muai", root) for _ in range(2)))
+    assert second == again == kept
     assert second != first and len(pip) == 4
     assert list((second.parents[1]).glob("lib/python*/site-packages/aibroker_loop_fix.pth"))
     assert [p.name for p in (root / "muai").iterdir()] == [second.parents[2].name]
@@ -97,8 +100,8 @@ async def test_a_failed_install_leaves_the_run_without_packages_and_is_tried_aga
 
     monkeypatch.setattr(envs, "_run", fail)
     (tmp_path / "envs").mkdir()
-    assert await envs.prepare(workspace, tmp_path / "envs") is None
-    assert await envs.prepare(workspace, tmp_path / "envs") is None
+    assert await envs.prepare(workspace, "muai", tmp_path / "envs") is None
+    assert await envs.prepare(workspace, "muai", tmp_path / "envs") is None
     assert len(tried) == 2 and "no such version" in caplog.text
 
 
@@ -111,8 +114,8 @@ async def test_a_real_child_reports_its_error(tmp_path):
 async def test_no_python_project_or_no_volume(workspace, tmp_path, pip):
     (tmp_path / "envs").mkdir()
     (tmp_path / "php").mkdir()
-    assert await envs.prepare(tmp_path / "php", tmp_path / "envs") is None
-    assert await envs.prepare(workspace, tmp_path / "missing") is None
+    assert await envs.prepare(tmp_path / "php", "php", tmp_path / "envs") is None
+    assert await envs.prepare(workspace, "muai", tmp_path / "missing") is None
     assert pip == []
 
 

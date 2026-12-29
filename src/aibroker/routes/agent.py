@@ -260,6 +260,7 @@ async def agent_run_submit(
             executor_project_key=body.project_key if allowed_tools is not None else None,
             publish_message=body.publish_message if allowed_tools is not None else None,
             base_branch=body.base_branch, base_sha=body.base_sha,
+            executor=executor_profile_config() if allowed_tools is not None else None,
         )
     except RunRejected as e:
         raise HTTPException(400, str(e)) from e
@@ -308,8 +309,8 @@ async def _executor_admission(project_id: int, capability: str, project_key: str
                                       project_key, allowed_tools)
     except ExecutorProfileRefused as e:
         raise HTTPException(e.status, str(e)) from e
-    if not repeat and await project_key_in_flight(project_key or "", project_id=project_id,
-                                                  idempotency_key=idempotency_key):
+    if not repeat and await project_key_in_flight(project_key or "", capability,
+                                                  project_id=project_id, idempotency_key=idempotency_key):
         raise HTTPException(409, "project_workspace_busy: an unfinished agent-executor run "
                                  "holds this project")
     return tools

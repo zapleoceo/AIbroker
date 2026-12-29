@@ -112,8 +112,7 @@ class ExecutorProfileConfig:
 
     def serves(self, capability: str, project_key: str) -> bool:
         """Claude gets its one project and no other. Codex may serve that project too (owner decision
-        29.12): its sandbox denies the deploy keys and the other workspaces. One unfinished run holds
-        a project whatever its capability is (migration 036)."""
+        29.12): its sandbox denies the deploy keys and the other workspaces."""
         if capability == "agent:claude":
             return bool(self.claude_project) and project_key == self.claude_project
         return True
@@ -205,6 +204,12 @@ def uses_agent_git(capability: str) -> bool:
     return capability == "agent:claude" or get_settings().AGENT_EXECUTOR_GIT == "agent-git"
 
 
+def parallel_runs(capability: str) -> bool:
+    """Several runs of one project at once, each in a directory and git store of its own (run_workspace.py).
+    Not Claude: its container may hold one project directory. Not through agent-git: one staging tree there."""
+    return capability in EXECUTOR_CAPABILITIES and not uses_agent_git(capability)
+
+
 def executor_profile_config() -> ExecutorProfileConfig:
     s = get_settings()
     return ExecutorProfileConfig(
@@ -248,8 +253,9 @@ def profile_tools(capability: str, cfg: ExecutorProfileConfig | None = None) -> 
     return list((cfg or executor_profile_config()).allowed_tools)
 
 
-def project_workspace_path(root: str, project_key: str) -> Path:
-    """root/<project_key>: one directory per project, never shared between projects."""
+def project_workspace_path(root: str, project_key: str, slot: int = 1) -> Path:
+    """root/<project_key>, and root/<project_key>.<slot> for the runs beside the first one. Never shared
+    between projects: a key has no dot."""
     if not _KEY.match(project_key):
         raise ValueError(f"bad project key {project_key!r}")
-    return Path(root) / project_key
+    return Path(root) / (project_key if slot == 1 else f"{project_key}.{slot}")
