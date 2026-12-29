@@ -243,7 +243,7 @@ async def create_run(
             if hit[1].payload_hash != phash:
                 raise RunConflict("idempotency_key already used with a different payload") from None
             return hit[0].run_id, False
-        if executor_project_key is not None:   # ux_agent_runs_executor_project (migration 036)
+        if executor_project_key is not None:   # ux_agent_runs_claude_executor_project (migration 046)
             raise ExecutorProjectBusy(executor_project_key) from None
         raise
     return run_id, True

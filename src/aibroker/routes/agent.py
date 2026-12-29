@@ -308,8 +308,8 @@ async def _executor_admission(project_id: int, capability: str, project_key: str
                                       project_key, allowed_tools)
     except ExecutorProfileRefused as e:
         raise HTTPException(e.status, str(e)) from e
-    if not repeat and await project_key_in_flight(project_key or "", project_id=project_id,
-                                                  idempotency_key=idempotency_key):
+    if not repeat and await project_key_in_flight(project_key or "", capability,
+                                                  project_id=project_id, idempotency_key=idempotency_key):
         raise HTTPException(409, "project_workspace_busy: an unfinished agent-executor run "
                                  "holds this project")
     return tools

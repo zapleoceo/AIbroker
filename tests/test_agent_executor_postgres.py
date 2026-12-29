@@ -1,5 +1,5 @@
-"""Profile agent-executor on real PostgreSQL: concurrent submits for one project key. The unique
-partial index of migration 036 (not the submit pre-check) must leave exactly one unfinished run."""
+"""Profile agent-executor on real PostgreSQL: concurrent Claude submits for one project key. The unique
+partial index of migration 046 (not the submit pre-check) must leave exactly one unfinished run."""
 from __future__ import annotations
 
 import asyncio
@@ -31,9 +31,10 @@ async def _project(pid: int) -> SimpleNamespace:
     return SimpleNamespace(id=pid, total_request_cap=None)
 
 
-async def _submit(project: SimpleNamespace, idem: str, key: str = "vera3") -> int:
+async def _submit(project: SimpleNamespace, idem: str, key: str = "vera3",
+                  capability: str = "agent:claude") -> int:
     rid, _ = await create_run(
-        project=project, capability="agent:claude", prompt="p", task_id=idem, account_id="acc",
+        project=project, capability=capability, prompt="p", task_id=idem, account_id="acc",
         session_id=None, idempotency_key=idem, wall_timeout_s=60, idle_timeout_s=60,
         allowed_tools=[], executor_project_key=key)
     return rid
@@ -76,6 +77,12 @@ async def test_a_finished_run_frees_the_project_key():
     assert await _unfinished("vera3") == 1
 
 
+async def test_codex_runs_share_a_project_key():
+    project = await _project(19105)
+    rids = await asyncio.gather(*(_submit(project, f"office:{i}", capability="agent:codex") for i in range(5)))
+    assert len(set(rids)) == 5 and await _unfinished("vera3") == 5
+
+
 async def test_migration_036_applies_after_the_other_035_and_twice():
     """035 is taken by AIbroker #214 (deep_jobs.worker_deaths); 036 must apply on top of it,
     twice, in its own schema, and leave a VALID partial index (CONCURRENTLY needs autocommit)."""
@@ -87,9 +94,13 @@ async def test_migration_036_applies_after_the_other_035_and_twice():
     from aibroker.db import engine as db_engine
 
     root = Path(__file__).resolve().parents[1] / "infra/sql/migrations"
-    body = "\n".join(line for line in (root / "036_agent_runs_executor_project.sql")
-                     .read_text().splitlines() if not line.lstrip().startswith("--"))
-    statements = [s.strip() for s in body.split(";") if s.strip()]
+
+    def read(name: str) -> list[str]:
+        body = "\n".join(line for line in (root / name).read_text().splitlines()
+                         if not line.lstrip().startswith("--"))
+        return [s.strip() for s in body.split(";") if s.strip()]
+
+    statements = read("036_agent_runs_executor_project.sql")
     schema = "exec036_" + uuid4().hex
     async with db_engine._engine.connect() as raw:
         conn = await raw.execution_options(isolation_level="AUTOCOMMIT")
@@ -99,7 +110,7 @@ async def test_migration_036_applies_after_the_other_035_and_twice():
             await conn.execute(text(f'SET search_path TO "{schema}"'))
             await conn.execute(text("CREATE TABLE deep_jobs (id BIGINT PRIMARY KEY)"))
             await conn.execute(text("CREATE TABLE agent_runs (run_id BIGINT PRIMARY KEY, "
-                                    "outcome TEXT)"))
+                                    "outcome TEXT, capability TEXT)"))
             # AIbroker #214's 035, already applied
             await conn.execute(text("ALTER TABLE deep_jobs ADD COLUMN IF NOT EXISTS "
                                     "worker_deaths INTEGER NOT NULL DEFAULT 0"))
@@ -111,6 +122,14 @@ async def test_migration_036_applies_after_the_other_035_and_twice():
                 f"'\"{schema}\".ux_agent_runs_executor_project'::regclass"))
             assert valid is True
             await conn.execute(text("INSERT INTO agent_runs VALUES (1, NULL)"))
+            for _ in range(2):          # 046 before the deploy, 047 after it
+                for name in ("046_agent_runs_claude_executor_project.sql",
+                             "047_drop_agent_runs_executor_project.sql"):
+                    for statement in read(name):
+                        await conn.execute(text(statement))
+            assert list((await conn.execute(text(
+                "SELECT indexname FROM pg_indexes WHERE indexname LIKE 'ux_agent_runs_%project' "
+                f"AND schemaname = '{schema}'"))).scalars()) == ["ux_agent_runs_claude_executor_project"]
             cols = set((await conn.execute(text(
                 "SELECT column_name FROM information_schema.columns "
                 f"WHERE table_schema = '{schema}'"))).scalars())
