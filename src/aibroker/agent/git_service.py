@@ -123,6 +123,11 @@ class _Run:
         return self.capability == "agent:claude"
 
 
+def _keeps_key_from(capability: str, project_key: str | None) -> bool:
+    """The Claude project's key here works for Claude only: Codex has a key of its own in its container."""
+    return capability != "agent:claude" and project_key == (executor_profile_config().claude_project or None)
+
+
 async def _running(run_id: int) -> _Run:
     """The run as the database has it now, or _Refused. A lost run stays `running` until it is swept."""
     async with get_session() as s:
@@ -134,6 +139,7 @@ async def _running(run_id: int) -> _Run:
     key = run.executor_project_key
     repo = cfg.repo_for(run.project_id, key)
     if (repo is None or not cfg.enabled_for(run.capability) or not cfg.serves(run.capability, repo.project_key)
+            or _keeps_key_from(run.capability, key)
             or (run.capability == "agent:claude" and reserved_run_problem(run.account_id, key))):
         raise _Refused("the run may not use this project")
     request = job.request or {}
@@ -346,6 +352,8 @@ async def _check(value: dict[str, Any]) -> CheckReply:
     capability, project_id, key = (value.get(k) for k in ("capability", "project_id", "project_key"))
     if capability not in AGENT_CAPABILITIES or type(project_id) is not int or not isinstance(key, str):
         raise ValueError("invalid workspace check")
+    if _keeps_key_from(capability, key):
+        return 403, {"error": f"agent-git serves {key} to Claude only"}
     if await project_key_in_flight(key):
         return 409, {"error": f"project_workspace_busy: a run holds {key}"}
     return await check_workspace(capability, project_id, key)

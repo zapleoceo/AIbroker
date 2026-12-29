@@ -138,11 +138,11 @@ def test_the_login_and_the_project_belong_together(switched_on):
         assert "reserved" in reserved_run_problem(account, key)
     cfg = executor_profile_config()
     assert check_executor_submit(cfg, 7, "agent:claude", "muai", []) == list(cfg.allowed_tools)
-    assert check_executor_submit(cfg, 7, "agent:codex", "aibroker", []) == []
-    for capability, key in (("agent:codex", "muai"), ("agent:claude", "aibroker")):
-        with pytest.raises(ExecutorProfileRefused, match="not served") as refused:
-            check_executor_submit(cfg, 7, capability, key, [])
-        assert refused.value.status == 422
+    for key in ("aibroker", "muai"):      # Codex may serve the Claude project too
+        assert check_executor_submit(cfg, 7, "agent:codex", key, []) == []
+    with pytest.raises(ExecutorProfileRefused, match="not served") as refused:
+        check_executor_submit(cfg, 7, "agent:claude", "aibroker", [])
+    assert refused.value.status == 422
 
 
 def test_a_claude_project_without_a_repo_enables_nothing_but_keeps_the_login_reserved(switched_on, monkeypatch):
@@ -170,7 +170,7 @@ async def test_capacity_and_submit_follow_the_containers_checks(switched_on, mon
 
         claude, codex = await capacity("agent:claude"), await capacity("agent:codex")
         assert (claude["enabled"], claude["free"], claude["projects"]) == (ready, int(ready), ["muai"])
-        assert codex["enabled"] and codex["projects"] == ["aibroker"]
+        assert codex["enabled"] and codex["projects"] == ["aibroker", "muai"]
         for change, code in (({"account_id": "owner"}, 422), ({"project_key": "aibroker"}, 422),
                              ({"profile": "ephemeral", "project_key": None}, 503)):
             assert (await c.post("/v1/agent/runs", json=body | change, headers=headers)).status_code == code
