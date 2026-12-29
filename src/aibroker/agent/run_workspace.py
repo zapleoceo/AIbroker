@@ -98,10 +98,11 @@ async def free_slot(capability: str, project_key: str, run_id: int | None = None
     def path(slot: int) -> Path:
         return project_workspace_path(cfg.workspace_root, project_key, slot)
 
-    own = next((Path(p).name for p, owner in used.items() if owner == run_id), project_key)
-    slot = int(own.rpartition(".")[2]) if own != project_key else 1
-    if used.get(str(path(slot))) == run_id:
-        return slot
+    own = next((p for p, owner in used.items() if owner == run_id), None)
+    if own is not None:
+        slot = int(own.rpartition(".")[2]) if Path(own).name != project_key else 1
+        if str(path(slot)) == own:       # not so after a change of the workspace root
+            return slot
     return next(n for n in count(1) if path(n).name not in _BUSY and str(path(n)) not in used)
 
 
