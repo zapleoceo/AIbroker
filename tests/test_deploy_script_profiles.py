@@ -88,7 +88,7 @@ def _merge_gate(monkeypatch, landed: str, before: str, topic: str, runs: list[di
     return gate()
 
 
-FULL = ["docs", "quality", "test", "integration (1)", "integration (2)", "integration (3)"]
+CHECKED = ["docs", "quality", "affected (1)"]
 
 
 def _run(topic: str, **changed: object) -> dict:
@@ -98,25 +98,25 @@ def _run(topic: str, **changed: object) -> dict:
 
 def test_two_pull_requests_with_their_own_green_runs_land_one_after_another(monkeypatch):
     base, one, merge_one, two, merge_two = (letter * 40 for letter in "abcde")
-    assert _merge_gate(monkeypatch, f"{merge_one} {base} {one}", base, one, [_run(one)], FULL) == 0
+    assert _merge_gate(monkeypatch, f"{merge_one} {base} {one}", base, one, [_run(one)], CHECKED) == 0
     # the second run was made on `base`, before the first merge
-    assert _merge_gate(monkeypatch, f"{merge_two} {merge_one} {two}", merge_one, two, [_run(two)], FULL) == 0
+    assert _merge_gate(monkeypatch, f"{merge_two} {merge_one} {two}", merge_one, two, [_run(two)], CHECKED) == 0
 
 
 @pytest.mark.parametrize(("changed", "jobs"), [
-    ({"conclusion": "failure"}, FULL),
-    ({"event": "push"}, FULL),
-    ({"head_repository": {"full_name": "fork/AIbroker"}}, FULL),
+    ({"conclusion": "failure"}, CHECKED),
+    ({"event": "push"}, CHECKED),
+    ({"head_repository": {"full_name": "fork/AIbroker"}}, CHECKED),
     ({}, ["docs", "quality"]),
 ], ids=["red", "not-a-pr", "fork", "draft-run"])
-def test_a_merge_without_a_green_full_run_is_not_deployed(monkeypatch, changed, jobs):
+def test_a_merge_without_green_checks_is_not_deployed(monkeypatch, changed, jobs):
     base, topic, merge = (letter * 40 for letter in "abc")
     assert _merge_gate(monkeypatch, f"{merge} {base} {topic}", base, topic, [_run(topic, **changed)], jobs) == 1
 
 
 def test_a_direct_push_is_not_deployed(monkeypatch):
     base, landed = "a" * 40, "b" * 40
-    assert _merge_gate(monkeypatch, f"{landed} {base}", base, landed, [_run(landed)], FULL) == 1
+    assert _merge_gate(monkeypatch, f"{landed} {base}", base, landed, [_run(landed)], CHECKED) == 1
 
 
 # --- behaviour, with a fake docker on PATH -----------------------------------
@@ -365,10 +365,23 @@ def test_a_failed_gate_still_raises_the_deploy_alert():
     jobs = dict(zip(parts[1::2], parts[2::2], strict=True))
     notify = jobs.pop("notify-failure")
     needs = re.search(r"needs: \[([^\]]*)\]", notify).group(1)
-    assert "github.event_name == 'pull_request'" in jobs["tested-tree"]
-    assert set(needs.replace(" ", "").split(",")) == set(jobs) - {"tested-tree"}
+    pull_request_only = {"tested-tree", "affected"}
+    assert all("github.event_name == 'pull_request'" in jobs[name] for name in pull_request_only)
+    assert set(needs.replace(" ", "").split(",")) == set(jobs) - pull_request_only
     assert "always()" in notify and "contains(needs.*.result, 'failure')" in notify
     assert "Notify on failure" not in jobs["deploy"]
+
+
+def test_the_whole_suite_follows_every_merge_and_holds_a_manual_recovery():
+    flows = {name: yaml.safe_load((ROOT / ".github/workflows" / f"{name}.yml").read_text(encoding="utf-8"))
+             for name in ("deploy", "full-tests")}
+    full, deploy = flows["full-tests"], flows["deploy"]["jobs"]
+    assert full["run-name"] == "Full tests of master"  # auto-release finds the run by this title
+    assert full[True]["push"] == {"branches": ["master"]}  # YAML 1.1 reads the key `on` as true
+    assert "concurrency" not in full, "a cancelled run would hide which merge broke master"
+    assert {"test", "integration"} <= set(full["jobs"])
+    assert deploy["full"]["uses"] == "./.github/workflows/full-tests.yml"
+    assert "needs.full.result == 'success'" in deploy["deploy"]["if"]
 
 
 # --- the deployed commit is the gated one ---------------------------------------

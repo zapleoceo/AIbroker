@@ -5,14 +5,14 @@ on:
     branches:
       - master
   workflow_dispatch:
-  # A draft PR runs the changed-file gates. Every push to a ready PR runs the full suite.
+  # A draft PR runs the static gates. Every push to a ready PR also runs the tests of its change.
   pull_request:
     branches:
       - master
     types: [opened, synchronize, reopened, ready_for_review]
 
 concurrency:
-  group: ${{ github.event_name == 'pull_request' && format('aibroker-deploy-check-{0}-{1}', github.event.pull_request.number, !github.event.pull_request.draft && 'full' || 'short') || 'aibroker-deploy' }}
+  group: ${{ github.event_name == 'pull_request' && format('aibroker-deploy-check-{0}-{1}', github.event.pull_request.number, !github.event.pull_request.draft && 'ready' || 'draft') || 'aibroker-deploy' }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
@@ -28,6 +28,7 @@ jobs:
     outputs:
       base: ${{ steps.base.outputs.base }}
       head: ${{ steps.base.outputs.head }}
+      tests: ${{ steps.tests.outputs.tests }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -75,71 +76,28 @@ jobs:
         shell: bash
         run: bash scripts/docs_gate.sh "${{ steps.base.outputs.base }}" "${{ steps.base.outputs.head }}"
 
-  # ─── 2. Test gate ────────────────────────────────────────────────────────
-  test:
-    if: github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && !github.event.pull_request.draft)
-    needs: docs
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-      - uses: astral-sh/setup-uv@v6
-        with:
-          python-version: "3.12"
-          enable-cache: true
-      - name: Install locked project dependencies
-        run: uv sync --locked --extra dev
-      - name: Pytest
-        env:
-          ADMIN_KEY: admin_test_key_for_ci_only
-          INTERNAL_SECRET: internal_test_secret
-          TEST_DATABASE_URL: "sqlite+aiosqlite:///:memory:"
-          OWNER_TELEGRAM_ID: "169510539"
-          SESSION_SECRET: test-session-secret-not-for-prod
-        run: |
-          export TOKEN_SECRET=$(uv run --no-sync python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())")
-          # Coverage gate stair-step. Raise as we add tests; never drop.
-          # 2026-06-24: 18 → 20 → 23 → 27 → 30 → 50 → 55 → 58 → 62 → 61
-          # (136 passed; dashboard edit added uncov'd HTML render — adjust
-          # gate to current floor, raise after adding render integration test)
-          # 2026-06-26: 61 → 70 after dashboard render unit tests (198 passed, 70.88%)
-          PYTHONPATH=src uv run --no-sync pytest -x -p no:cacheprovider \
-            --cov=aibroker --cov-fail-under=85 --cov-report=term \
-            --cov-report="xml:$RUNNER_TEMP/aibroker-coverage.xml"
-      - name: Diff-cover (≥75% on new lines)
+      - name: Select the tests of the change
+        id: tests
+        if: github.event_name == 'pull_request'
         shell: bash
-        env:
-          BASE: ${{ needs.docs.outputs.base }}
-          HEAD: ${{ needs.docs.outputs.head }}
         run: |
-          CHANGED="$(git diff --name-only "$BASE" "$HEAD")"
-          if ! grep -E '^src/.*\.py$' <<< "$CHANGED" >/dev/null; then
-            echo "No src/ .py changes — skip diff-cover"
-            exit 0
-          fi
-          uvx --python 3.12 diff-cover@9.2.0 "$RUNNER_TEMP/aibroker-coverage.xml" \
-            --compare-branch="$BASE" --fail-under=75
+          set -euo pipefail
+          tests="$(python3 scripts/affected_tests.py --list "${{ steps.base.outputs.base }}" "${{ steps.base.outputs.head }}")"
+          echo "tests=$tests" >> "$GITHUB_OUTPUT"
+          jq -r '"\(.files | length) test files, \(.groups | length) jobs", .files[]' <<< "$tests"
 
-  # ─── 2b. Postgres integration gate ───────────────────────────────────────
-  # The SQLite `test` job can't exercise Postgres-only code (FOR UPDATE SKIP
-  # LOCKED, make_interval, asyncpg types, the job-queue dispatcher, the
-  # selector reserve-lane). Those live behind skipif ON_SQLITE and used to run
-  # only in the separate ci.yml, which does NOT gate deploy. The full PR run
-  # and manual recovery both require the real Postgres suite.
-  # Sharded 3 ways (pytest-split, by test count): each leg has its OWN Postgres service, so the
-  # per-test drop_all/create_all never races. uv + its cache instead of
-  # pip: the install step drops from ~25 s to a few seconds. (2026-10-14)
-  integration:
-    if: github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && !github.event.pull_request.draft)
+  # ─── 2. Tests of the change ──────────────────────────────────────────────
+  # A ready pull request runs the test files related to its diff, on Postgres: there both the
+  # common and the Postgres-only tests run. The whole suite follows the merge (full-tests.yml).
+  affected:
+    if: github.event_name == 'pull_request' && !github.event.pull_request.draft
     needs: docs
     runs-on: ubuntu-latest
     timeout-minutes: 20
     strategy:
       fail-fast: true
       matrix:
-        group: [1, 2, 3]
+        group: ${{ fromJSON(needs.docs.outputs.tests).groups }}
     services:
       postgres:
         image: mirror.gcr.io/library/postgres:16
@@ -162,16 +120,29 @@ jobs:
           enable-cache: true
       - name: Install
         run: uv sync --locked --extra dev
-      - name: Pytest (Postgres — runs the skipif-ON_SQLITE suite for real), shard ${{ matrix.group }}/3
+      - name: Pytest on the affected files
         env:
+          TESTS: ${{ needs.docs.outputs.tests }}
+          GROUP: ${{ matrix.group }}
           ADMIN_KEY: admin_test_key_for_ci_only
           INTERNAL_SECRET: internal_test_secret
           TEST_DATABASE_URL: "postgresql+asyncpg://postgres:postgres@localhost:5432/aibroker_test"
           OWNER_TELEGRAM_ID: "169510539"
           SESSION_SECRET: test-session-secret-not-for-prod
         run: |
+          mapfile -t files < <(jq -r '.files[]' <<< "$TESTS")
+          if [ "${#files[@]}" -eq 0 ]; then echo "No related tests"; exit 0; fi
           export TOKEN_SECRET=$(uv run --no-sync python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())")
-          PYTHONPATH=src uv run --no-sync pytest -q -p no:cacheprovider --splits 3 --group ${{ matrix.group }}
+          PYTHONPATH=src uv run --no-sync pytest -q -p no:cacheprovider \
+            --splits "$(jq '.groups | length' <<< "$TESTS")" --group "$GROUP" "${files[@]}"
+
+  # Manual recovery tests everything that is not on production yet, before the deploy.
+  full:
+    if: github.event_name == 'workflow_dispatch'
+    needs: docs
+    uses: ./.github/workflows/full-tests.yml
+    with:
+      base: ${{ needs.docs.outputs.base }}
 
   # ─── 3. Quality gate ─────────────────────────────────────────────────────
   # Strict static analysis on the diff:
@@ -209,7 +180,7 @@ jobs:
     if: >-
       github.event_name == 'pull_request' && !github.event.pull_request.draft &&
       github.event.pull_request.head.repo.full_name == github.repository
-    needs: [docs, test, integration, quality]
+    needs: [docs, affected, quality]
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -262,7 +233,7 @@ jobs:
           ref: ${{ github.sha }}
           fetch-depth: 2
           persist-credentials: false
-      - name: Require a green full run of the merged pull request
+      - name: Require green checks of the merged pull request
         env:
           GH_TOKEN: ${{ github.token }}
           PUSH_BEFORE: ${{ github.event.before }}
@@ -274,9 +245,8 @@ jobs:
       !cancelled() && needs.docs.result == 'success' &&
       ((github.event_name == 'push' && needs.premerge-proof.result == 'success') ||
        (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/master' &&
-        needs.test.result == 'success' && needs.integration.result == 'success' &&
-        needs.quality.result == 'success'))
-    needs: [docs, test, integration, quality, premerge-proof]
+        needs.full.result == 'success' && needs.quality.result == 'success'))
+    needs: [docs, full, quality, premerge-proof]
     runs-on: ubuntu-latest
     timeout-minutes: 85        # up to 30 minutes for executor runs, then maybe a return of the previous version
     outputs:
@@ -334,7 +304,7 @@ jobs:
   # saw a failure of the deploy itself, and a red gate after a merge went unnoticed.
   notify-failure:
     if: always() && github.event_name != 'pull_request' && contains(needs.*.result, 'failure')
-    needs: [docs, test, integration, quality, premerge-proof, deploy]
+    needs: [docs, full, quality, premerge-proof, deploy]
     runs-on: ubuntu-latest
     timeout-minutes: 3
     permissions: {}

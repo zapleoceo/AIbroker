@@ -136,6 +136,7 @@ AIbroker/
 └── .github/workflows/
     ├── ci.yml
     ├── deploy.yml
+    ├── full-tests.yml
     └── docs-check.yml
 ```
 
