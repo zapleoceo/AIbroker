@@ -158,13 +158,13 @@ def test_no_run_reads_a_shell_snapshot_from_the_closed_codex_home(extra):
 
 @pytest.mark.parametrize("parser", [CodexParser, ClaudeParser])
 @pytest.mark.parametrize(("code", "stderr", "error_class"), [
-    (-9, "", "worker_lost"), (-15, "some warning", "worker_lost"), (-9, "You've hit your usage limit", "quota_exhausted"),
+    (-9, "", "cli_killed"), (-15, "some warning", "cli_killed"), (-9, "You've hit your usage limit", "quota_exhausted"),
     (-11, "", "cli_error"), (1, "", "cli_error")])
-def test_a_cli_killed_from_outside_is_a_lost_worker(parser, code, stderr, error_class):
+def test_a_cli_killed_from_outside_has_its_own_class(parser, code, stderr, error_class):
     assert parser().finish(code, stderr).error_class == error_class
 
 
-def test_an_error_of_codex_itself_is_not_a_lost_worker():
+def test_an_error_of_codex_itself_stays_when_it_is_killed():
     parser = CodexParser()
     parser.error = "stream error"
     assert parser.finish(-9).error_class == "cli_error"

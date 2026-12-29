@@ -105,9 +105,10 @@ _KILLED = (-9, -15)     # SIGKILL (also the kernel out of memory), SIGTERM
 
 def exit_failure(message: str, returncode: int) -> str:
     """classify_failure of a process that ended without its own result. Killed from outside with nothing
-    better known: worker_lost, the caller may start the task again. A crash of the CLI stays cli_error."""
+    better known: cli_killed. Not worker_lost: a caller resumes that one at once, and a task that has used up
+    the memory would do it again. A crash of the CLI stays cli_error."""
     found = classify_failure(message)
-    return "worker_lost" if found == "cli_error" and returncode in _KILLED else found
+    return "cli_killed" if found == "cli_error" and returncode in _KILLED else found
 
 
 # The longest subscription limit is weekly: a reset further ahead than this is a stale or
