@@ -17,7 +17,11 @@ on:
 permissions:
   contents: read
 
-# No concurrency group: every merge keeps its own run, so a red one names its merge.
+# After a merge one run goes and only the newest one waits: it covers the merges between them. A manual
+# recovery (called from deploy.yml) waits for nobody.
+concurrency:
+  group: full-tests-${{ github.event_name == 'push' && 'master' || github.run_id }}
+
 jobs:
   # ─── 1. SQLite suite with coverage ───────────────────────────────────────
   test:
@@ -123,6 +127,7 @@ jobs:
           {
             echo "### The full tests failed after the merge"
             echo "The deploy did not wait for them. Fix it with a new PR, or revert the merge with a PR."
+            echo "The run also covers the merges since the previous one: the cause may be one of them."
             echo "Database migrations are not rolled back."
             echo '```'
             echo "git revert -m 1 $GITHUB_SHA"
