@@ -120,9 +120,11 @@ def test_an_executor_run_reads_the_office_and_has_network(session):
     assert config["permissions"]["broker"]["network"] == {"enabled": True}
     assert config["approval_policy"] == "never" and config["sandbox_mode"] == "workspace-write"
     assert set(config["apps"]) == set(OFFICE_APPS)
-    for office in config["apps"].values():
+    for app_id, office in config["apps"].items():
+        prefix = OFFICE_APPS[app_id]
         assert set(office) == {"tools"}                            # no approval for the whole app
-        assert office["tools"] == {name: {"approval_mode": "approve"} for name in OFFICE_READ_TOOLS}
+        assert office["tools"] == {
+            prefix + name: {"approval_mode": "approve"} for name in OFFICE_READ_TOOLS}
 
 
 def test_the_office_opens_no_tool_that_writes_in_the_name_of_dot():
