@@ -49,7 +49,7 @@ from aibroker.providers.subscriptions import (
     verified_subscription_ids,
 )
 from aibroker.routing.key_tier import SUBSCRIPTION_ONLY
-from aibroker.routing.queues import QueueStep
+from aibroker.routing.queues import QueueStep, RouteSkipReason
 
 log = logging.getLogger(__name__)
 
@@ -80,6 +80,11 @@ class Choice:
     candidate: Candidate | None = None
     skipped: list[str] = field(default_factory=list)
     lane_full: bool = False
+    skipped_steps: list[tuple[str, RouteSkipReason]] = field(default_factory=list)
+
+    def skip(self, model: str, reason: RouteSkipReason, detail: str) -> None:
+        self.skipped.append(f"{model}: {detail}")
+        self.skipped_steps.append((model, reason))
 
 
 @functools.lru_cache(maxsize=4)
@@ -345,6 +350,16 @@ async def account_block(provider: str, account: str, *, video: bool = False) -> 
     return f"subscription account paused until {until.isoformat()}Z" if until else None
 
 
+def _account_skip(problem: str) -> RouteSkipReason:
+    if problem.startswith("billing gate:"):
+        return RouteSkipReason.BILLING_BLOCKED
+    if problem == "subscription account is logged out":
+        return RouteSkipReason.LOGGED_OUT
+    if problem.startswith("subscription account paused until "):
+        return RouteSkipReason.ACCOUNT_PAUSED
+    return RouteSkipReason.ACCOUNT_UNAVAILABLE
+
+
 async def choose(project: ProjectRow, models: tuple[str, ...], tried: frozenset[str],
                  has_room: Any, *, proofs: AccountProofs | None = None) -> Choice:
     """The first model of `models` that can take the job now. `has_room(capability)` is an async
@@ -352,28 +367,29 @@ async def choose(project: ProjectRow, models: tuple[str, ...], tried: frozenset[
     choice = Choice()
     for model_id in models:
         if model_id in tried:
-            choice.skipped.append(f"{model_id}: already tried")
+            choice.skip(model_id, RouteSkipReason.ALREADY_TRIED, "already tried")
             continue
         accounts_proven = (proofs or {}).get(model_id, frozenset())
         worker_verified = bool(accounts_proven)
         if problem := _route_problem(project, model_id, worker_verified=worker_verified):
-            choice.skipped.append(f"{model_id}: {problem}")
+            reason = RouteSkipReason.MODEL_UNVERIFIED if problem == "not verified" else RouteSkipReason.ROUTE_BLOCKED
+            choice.skip(model_id, reason, problem)
             continue
         provider = model_id.partition("/")[0]
         account = await (_account(project.id, provider, accounts_proven) if worker_verified
                          else _account(project.id, provider))
         if account is None:
-            choice.skipped.append(f"{model_id}: no account in the project policy")
+            choice.skip(model_id, RouteSkipReason.NO_ACCOUNT, "no account in the project policy")
             continue
         candidate = Candidate(model_id, provider, PROVIDERS[provider], account, worker_verified)
         if not _policy_allows(project.id, model_id, account, worker_verified):
-            choice.skipped.append(f"{model_id}: agent policy forbids the model")
+            choice.skip(model_id, RouteSkipReason.POLICY_BLOCKED, "agent policy forbids the model")
             continue
         if problem := await account_block(provider, account):
-            choice.skipped.append(f"{model_id}: {problem}")
+            choice.skip(model_id, _account_skip(problem), problem)
             continue
         if not await has_room(candidate.capability):
-            choice.skipped.append(f"{model_id}: lane share full")
+            choice.skip(model_id, RouteSkipReason.LANE_FULL, "lane share full")
             choice.lane_full = True
             continue
         choice.candidate = candidate

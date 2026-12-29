@@ -19,6 +19,7 @@ from aibroker.agent.runs import append_event
 from aibroker.config import Settings, get_settings
 from aibroker.db import get_session
 from aibroker.db.models import ApiKeyRow, DeepJobRow, ProjectRow, UsageLogRow
+from aibroker.routes import management_observability
 from aibroker.routing.queues import QueueStep, QueueVersion
 from aibroker.services import job_queue, llm_service, subscription_chain, subscription_primary
 from aibroker.services.subscription_chain import account_block as subscription_account_block
@@ -302,6 +303,30 @@ async def test_queue_timeout_then_subscription_success_keeps_both_legs(subscript
         assert route["chosen"] == {"provider": "claude-sub", "model": CLAUDE}
         assert [(s["model"], s["outcome"]) for s in route["steps"]] == [(CODEX, "timeout"), (CLAUDE, "ok")]
         assert result.result_meta.get("model_served") is None
+
+
+async def test_haiku_skip_is_visible_in_the_successful_sol_receipt(subscriptions, monkeypatch):
+    sol = "codex-sub/gpt-6.2-sol"
+    queue = _office(name="agent.office.pm", version=7,
+                    steps=(QueueStep("claude-sub", model=HAIKU, timeout_ms=8_000),
+                           QueueStep("codex-sub", model=sol, timeout_ms=20_000),
+                           QueueStep("claude-sub", model=CLAUDE, timeout_ms=15_000)))
+    row, _ = await _job(990988, {**REQ, "queue": queue.name})
+    monkeypatch.setattr(job_queue, "_job_queue_version", AsyncMock(return_value=(queue, None)))
+    monkeypatch.setattr(subscription_chain, "subscription_model_verified", lambda model: model != HAIKU)
+
+    await job_queue._execute(row)
+    await append_event(row.id, RunCompleted(final_text="ok"))
+    detail = await management_observability._request_detail(f"job-{row.id}")
+    route = detail.job.route.model_dump(mode="json")
+
+    assert (route["queue"], route["version"]) == (queue.name, 7)
+    assert route["chosen"] == {"provider": "codex-sub", "model": sol}
+    assert [(step["model"], step["outcome"]) for step in route["steps"]] == [(sol, "ok")]
+    assert route["skipped_steps"] == [
+        {"provider": "claude-sub", "model": HAIKU, "timeout_ms": 8_000,
+         "reason": "subscription_model_unverified"},
+    ]
 
 
 async def test_exhausted_codex_goes_to_claude_then_to_the_api_steps(subscriptions):
