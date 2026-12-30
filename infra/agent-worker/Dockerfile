@@ -14,7 +14,7 @@ ARG CLAUDE_CODE_VERSION=2.1.354
 ARG CODEX_VERSION=0.171.0
 # git + ssh: the agent-executor profile clones the project repo and pushes the run branch
 # with a per-repo deploy key (docs/agent-runs.md#profile-agent-executor).
-RUN apt-get update && apt-get install -y --no-install-recommends git openssh-client \
+RUN apt-get update && apt-get install -y --no-install-recommends git openssh-client coreutils util-linux \
     && rm -rf /var/lib/apt/lists/* \
     && git --version
 COPY --from=node /usr/local/bin/node /usr/local/bin/node

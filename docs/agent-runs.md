@@ -1142,7 +1142,16 @@ start, the run fails; nothing bypasses it).
   A project takes about 0.5 GB; older sets are removed once no other run of the project may use them. Only wheels are accepted and nothing of them is started in
   the worker, except `pyaes`, which is published as source only. Each set also holds `aibroker_loop_fix`: the sandbox
   refuses `send()`, without which asyncio never notices a result from another thread and aiosqlite tests hang.
-  The prompt names the interpreter to use (`<...>/venv/bin/python -m pytest`). A project without `pyproject.toml`,
+  The prompt names the interpreter and a sequential test command: `flock --close /tmp/aibroker-executor-tests.lock nice -n 10 ionice -c 3 env PYTEST_ADDOPTS= <...>/venv/bin/python -m pytest -o addopts= -p no:cacheprovider -p no:xdist <one affected test file>`.
+  The worker image supplies `flock`, `nice` and `ionice` (coreutils/util-linux). The lock is shared by cooperating
+  runs in the same worker container, including runs of different projects; each file runs to completion.
+  The prompt requires selection by `scripts/affected_tests.py` from the changed-file diff; a workspace without git
+  uses `selection(changed, tests)` with its supplied changed paths. No pytest xdist, background/parallel test commands
+  or full/broad suites on the production host: those suites stay in GitHub CI. If selection is broad or a required
+  tool is missing, report the unchecked tests and use CI. This is the executor's prescribed command, not a shell
+  security boundary: arbitrary shell commands are not intercepted. Docker separately caps the **whole Codex worker**
+  at 1 CPU (all concurrent runs and test children combined), with `cpu_shares: 256`; the Claude worker already has
+  a 1 CPU cap. Recreate the worker after deploying compose changes for the new quota to take effect. A project without `pyproject.toml`,
   or a failed install, does not stop the run: the prompt then says that CI runs the tests, and the worker log has
   the reason (`test packages of <project> were not installed`).
   There is no Postgres: skipped tests are checked only by CI. The prompt asks for the counts in the report and the
@@ -2056,3 +2065,22 @@ Release acceptance requires an authorized test card: stop a run after 120 second
 verify its branch on the remote, resume with the recorded branch and commit, then
 verify the second run's pull request contains both runs' edits. Worker unit tests do
 not replace this live acceptance or deployment verification.
+
+
+### Production acceptance of executor test load
+
+After deploying the worker image and recreating the Codex worker, the operator checks the active CPU quota,
+the priorities of test processes, absence of xdist workers and absence of overlapping pytest processes in that
+worker. The per-container lock does not serialize different containers. The Claude executor above has no shell;
+its quick-check container is a separate workload, not covered by this test command.
+
+The 2026-12-30 owner request requires a measurement with five simultaneous Office cards: load at most 8 and
+at least 1 GB of free swap. Baseline supplied by the task at 14:25 UTC: load 18.8 / 11.2 / 8.2, free RAM 196 MB,
+swap used 2.6 GB (total/free swap was not supplied). Record the same load averages, total/used/free swap, running
+card count, test process count and deployed version before and after; do not infer acceptance from unit tests.
+
+The coordinator must arrange the Vera resource owner's operation on `/var/www/vera3/infra/.env`:
+change only the existing `OFFICE_BROKER_EXECUTORS` Claude entry to two concurrent cards after the load controls
+are active, then measure after 30 minutes. Raise to four only if load is below 8. This repository does not
+change Vera settings. The PM coordinates the related `muai-executor-syncs-master-before-hand-in-20261230`
+card: run all affected tests after synchronization, sequentially at low priority; broad suites remain in CI.
