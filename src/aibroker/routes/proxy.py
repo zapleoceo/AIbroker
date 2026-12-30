@@ -803,7 +803,7 @@ class DeepJobResponse(BaseModel):
         None, description="first execution start -> end (or now while running); includes any "
                           "quota wait or tool wait after the start")
     pending_reason: str | None = Field(
-        None, description="status=pending only: queued | running | tool_wait | waiting_quota | "
+        None, description="status=pending only: queued | running | tool_wait | waiting_quota | waiting_memory | "
                           "capacity_busy")
     retry_at: datetime | None = Field(
         None, description="waiting_quota / capacity_busy: when the job becomes runnable again; "

@@ -148,7 +148,7 @@ class _Job(BaseModel):
     completed_at: _Timestamp | None
     retry_count: int
     key_tier: Literal["free", "paid", "auto"] | None
-    pending_reason: Literal["subscription_lane_full"] | None
+    pending_reason: Literal["subscription_lane_full", "waiting_memory"] | None
     route: _JobRoute | None = None
 
 
@@ -253,7 +253,7 @@ def _job(row: dict[str, Any] | None) -> _Job | None:
     if row is None:
         return None
     key_tier = row["key_tier"] if row["key_tier"] in ("free", "paid", "auto") else None
-    reason = row["pending_reason"] if row["pending_reason"] == "subscription_lane_full" else None
+    reason = row["pending_reason"] if row["pending_reason"] in ("subscription_lane_full", "waiting_memory") else None
     return _Job.model_validate({**row, "key_tier": key_tier, "pending_reason": reason})
 
 

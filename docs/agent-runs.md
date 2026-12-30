@@ -434,6 +434,10 @@ The OpenCode adapter `OpenCodeCLI` (`aibroker.agent.opencode_cli`, capability `a
   so the second pass accounts for them once. Running processes already affect MemAvailable.
   Independent workers may see the same free memory before their processes start. This guard
   limits each batch and cannot guarantee a global RAM reservation.
+  A selected job deferred for RAM stays pending with pending_reason=waiting_memory in the job
+  poll and request drawer. It keeps its queue position, retry count and deadline. The worker
+  retries on normal ticks. The unclaimed sweep treats this as evidence of a waiting worker
+  on the account. A wait that reaches the original deadline times out.
 - Optional shared admission: set AGENT_POOL_SLOTS equally on the API and all agent workers
   sharing a PostgreSQL database. Zero (default) preserves independent lanes. Drain before changing
   the value and restart all claimants together. Mixed versions or settings cannot enforce a shared cap.

@@ -469,6 +469,51 @@ async def test_memory_batch_accounts_for_both_passes_once(monkeypatch, pool):
     assert len(await worker.claim_agent_runs(cap, 1, interactive_only=True)) == 1
 
 
+async def test_memory_wait_visible_without_worker_loss_or_deadline_extension(monkeypatch):
+    from aibroker.agent.job_status import pending_detail
+    from aibroker.routes.management_observability import _job
+
+    cap = "agent:codex"
+    pid = await _project()
+    rid = await _pending(pid, cap, "waiting")
+    behind = await _pending(pid, cap, "behind")
+    now = worker._now()
+    monkeypatch.setattr(get_settings(), "AGENT_PENDING_MAX_S", 60)
+    async with get_session() as db:
+        for i, run_id in enumerate((rid, behind)):
+            job = await db.get(DeepJobRow, run_id)
+            job.created_at = now - timedelta(seconds=120 - i)
+            job.result_meta = {"kept": True}
+    checks = worker.quick_checks
+    monkeypatch.setattr(checks, "read_capacity", lambda: checks.CapacityReading(
+        0, 0, 0, worker.time.monotonic()))
+    for _ in range(2):
+        assert await worker.claim_agent_runs(cap, 1) == []
+        assert await worker.fail_unclaimed_runs() == 0
+        assert await worker.expire_overdue_waiting() == 0
+    run, job = await _row(rid)
+    assert job.result_meta == {"pending_reason": "waiting_memory", "kept": True}
+    assert run.last_seq == job.retry_count == 0 and job.started_at is None
+    assert pending_detail(job.status, job.run_after, job.result_meta["pending_reason"], False, now) == (
+        "waiting_memory", None)
+    view = _job({"id": rid, "created_at": job.created_at, "started_at": None, "completed_at": None,
+                 "status": job.status, "retry_count": 0, "key_tier": None,
+                 "pending_reason": job.result_meta["pending_reason"]})
+    assert view.pending_reason == "waiting_memory"
+    with pytest.raises(RunConflict):
+        await append_event(rid, ev.RunFailed(error_class="account_unavailable", message="stale sweep"),
+                           only_if_pending=True, unless_memory_wait=True)
+    async with get_session() as db:
+        (await db.get(DeepJobRow, rid)).created_at = now - timedelta(seconds=job.request["deadline_s"] + 1)
+    assert await worker.expire_overdue_waiting() == 1
+    assert await worker.expire_overdue_waiting() == 0
+    assert (await _types(rid)) == ["run.timed_out"]
+    assert await worker.claim_agent_runs(cap, 1) == []
+    monkeypatch.setattr(checks, "read_capacity", lambda: None)
+    assert await worker.claim_agent_runs(cap, 1) == [behind]
+    assert (await _row(behind))[1].result_meta == {"kept": True}
+
+
 async def test_shared_pool_counts_each_running_job_once_and_keeps_interactive_room(monkeypatch):
     monkeypatch.setattr(get_settings(), "AGENT_POOL_SLOTS", 3)
     monkeypatch.setattr(get_settings(), "AGENT_INTERACTIVE_RESERVE", 1)

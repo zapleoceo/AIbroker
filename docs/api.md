@@ -586,7 +586,9 @@ lacks `llm:agent`. No new scope or key is needed — the ordinary `X-Project-Key
   API job uses the row's `started_at`. While nothing has started it grows with the clock.
 - `run_ms`: first execution start -> end (or now while running). It includes any later quota wait or
   client-tool wait.
-- `pending_reason` (status `pending` only): `queued`, `running`, `tool_wait` (a client tool call is
+- `pending_reason` (status `pending` only): `queued`, `running`, `waiting_memory` (the worker
+  retries on its ordinary poll, without a fixed retry time or an extension of the original deadline),
+  `tool_wait` (a client tool call is
   waiting for your `POST /v1/jobs/{id}/tool-results`), `waiting_quota` (the subscription hit its
   usage limit; `retry_at` = the reported reset), `capacity_busy` (requeued, e.g. the Codex start-up auth
   gate; `retry_at` = when it is runnable again).

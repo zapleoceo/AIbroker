@@ -25,7 +25,7 @@
       <dt>{{ t("Retries", "Повторы") }}</dt><dd>{{ job.retry_count }}</dd>
       {% if job.completed_at %}<dt>{{ t("Finished", "Завершена") }}</dt><dd>{{ job.completed_at|time_tag("full") }}</dd>{% endif %}
       {% if job.error_message %}<dt>{{ t("Final error", "Итоговая ошибка") }}</dt><dd class="bad wrap-any">{{ job.error_message }}</dd>{% endif %}
-      {% if job.pending_reason and job.status == "pending" %}<dt>{{ t("Waiting for", "Ждёт") }}</dt><dd class="mono">{{ job.pending_reason }}</dd>{% endif %}
+      {% if job.pending_reason and job.status == "pending" %}<dt>{{ t("Waiting for", "Ждёт") }}</dt><dd class="mono">{{ t("Waiting for available RAM", "Недостаточно оперативной памяти, запуск отложен") if job.pending_reason == "waiting_memory" else job.pending_reason }}</dd>{% endif %}
       {% if job.key_tier %}<dt>{{ t("Key tier", "Тип ключа") }}</dt><dd>{{ job.key_tier }}</dd>{% endif %}
       {% if job.routing_tried %}<dt>{{ t("Subscriptions tried", "Пробовали подписки") }}</dt><dd class="mono wrap-any">{{ job.routing_tried }}</dd>{% endif %}
       {% if job.routing_error %}<dt>{{ t("Subscription failure", "Отказ подписки") }}</dt><dd class="bad wrap-any">{{ job.routing_error }}</dd>{% endif %}

@@ -156,13 +156,19 @@ async def claim_agent_runs(capability: str, limit: int, *,
             if not interactive_only and batch_room <= 0:
                 stmt = stmt.where(DeepJobRow.priority == PRIORITY_INTERACTIVE)
             limit = min(limit, free if interactive_only or batch_room <= 0 else batch_room)
-        limit = _memory_limit(limit, starting)
-        if not limit:
-            return []
+        admitted = _memory_limit(limit, starting)
         rows = (await s.execute(
             stmt.order_by(DeepJobRow.priority, DeepJobRow.created_at).limit(limit).with_for_update(skip_locked=True)
         )).scalars().all()
+        # Mark only due rows of this worker under the same locks used for claiming.
+        # No event, retry increment, or change to the absolute job deadline.
+        for r in rows[admitted:]:
+            if (r.result_meta or {}).get("pending_reason") != "waiting_memory":
+                r.result_meta = {**(r.result_meta or {}), "pending_reason": "waiting_memory"}
+        rows = rows[:admitted]
         for r in rows:
+            if (r.result_meta or {}).get("pending_reason") == "waiting_memory":
+                r.result_meta = {k: v for k, v in r.result_meta.items() if k != "pending_reason"}
             r.status = "running"
             r.started_at = now
         ids = [r.id for r in rows]
@@ -323,26 +329,32 @@ async def _drain(runs: dict[asyncio.Task[None], int], drain_s: float | None) -> 
 
 
 async def expire_overdue_waiting() -> int:
-    """A run waiting for quota past its overall deadline, or with no quota check left before it,
+    """A memory wait expires at the original job deadline. A run waiting for quota
+    past its overall deadline, or with no quota check left before it,
     ends `run.failed` (quota_exhausted) with the limit wording the CLI gave (kept on its last
     `run.waiting_quota` event)."""
     now = _now()
     async with get_session() as s:
+        memory_wait = DeepJobRow.result_meta["pending_reason"].as_string() == "waiting_memory"
         rows = (await s.execute(
             select(DeepJobRow.id, DeepJobRow.created_at, DeepJobRow.request["deadline_s"],
-                   DeepJobRow.run_after)
+                   DeepJobRow.run_after, memory_wait)
             .join(AgentRunRow, AgentRunRow.run_id == DeepJobRow.id).where(
-                DeepJobRow.status == "pending", AgentRunRow.quota_waits > 0,
+                DeepJobRow.status == "pending", (AgentRunRow.quota_waits > 0) | memory_wait,
                 AgentRunRow.outcome.is_(None))
         )).all()
         overdue = []
-        for run_id, created_at, deadline, run_after in rows:
+        for run_id, created_at, deadline, run_after, memory in rows:
             ends = created_at + timedelta(seconds=float(21600 if deadline is None else deadline))
-            if now >= ends or (run_after is not None and run_after >= ends):
-                overdue.append(run_id)
+            if now >= ends or (not memory and run_after is not None and run_after >= ends):
+                overdue.append((run_id, memory))
     done = 0
-    for run_id in overdue:
+    for run_id, memory in overdue:
         with contextlib.suppress(RunConflict):
+            if memory:
+                await append_event(run_id, ev.RunTimedOut(limit="deadline"), only_if_pending=True)
+                done += 1
+                continue
             async with get_session() as s:
                 reason = (await s.execute(
                     select(AgentRunEventRow.payload).where(
@@ -406,6 +418,8 @@ async def fail_unclaimed_runs() -> int:
             .join(DeepJobRow, DeepJobRow.id == AgentRunRow.run_id).where(
                 DeepJobRow.capability.like("agent:%"),
                 (DeepJobRow.status == "running") | (DeepJobRow.started_at >= cutoff)
+                | ((DeepJobRow.status == "pending")
+                   & (DeepJobRow.result_meta["pending_reason"].as_string() == "waiting_memory"))
                 | (DeepJobRow.completed_at >= cutoff) | (AgentRunRow.last_event_at >= cutoff))
             .distinct())).all())
     done = 0
@@ -416,7 +430,7 @@ async def fail_unclaimed_runs() -> int:
             await append_event(run_id, ev.RunFailed(
                 error_class="account_unavailable",
                 message=f"no worker claimed this run for account {account} "
-                        f"within {int(limit)}s"), only_if_pending=True)
+                        f"within {int(limit)}s"), only_if_pending=True, unless_memory_wait=True)
             done += 1
     return done
 
