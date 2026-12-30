@@ -19,7 +19,7 @@ services:
       AGENT_EXECUTOR_GIT_TIMEOUT_S: ${AGENT_EXECUTOR_GIT_TIMEOUT_S:-1800}
       # The volume has no size limit of its own: free space a run needs, and the most one workspace may use.
       AGENT_EXECUTOR_MIN_FREE_MB: ${AGENT_EXECUTOR_MIN_FREE_MB:-4096}
-      AGENT_EXECUTOR_MAX_WORKSPACE_MB: ${AGENT_EXECUTOR_MAX_WORKSPACE_MB:-2048}
+      AGENT_EXECUTOR_MAX_WORKSPACE_MB: ${AGENT_EXECUTOR_MAX_WORKSPACE_MB:-20480}
     volumes:
       # persistent per-project workspaces and git stores (own volume, never shared with Claude)
       - agent_codex_executor:/var/lib/aibroker/executor-workspaces

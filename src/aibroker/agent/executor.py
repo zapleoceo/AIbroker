@@ -46,6 +46,7 @@ from aibroker.agent.executor_repo import mark_unsaved, note_workspace_run, set_u
 from aibroker.agent.images import collect_out_images
 from aibroker.agent.lock import Lease, StaleLease, check_fence, run_ownership, session_lock
 from aibroker.agent.login_status import current_model_proof
+from aibroker.agent.office_update import OfficeMessages
 from aibroker.agent.policy import policy_violation, worker_model_allowed
 from aibroker.agent.project_access import refresh_access
 from aibroker.agent.quota_wait import (
@@ -891,6 +892,7 @@ async def _stream(run_id: int, adapter: AgentCLI, spec: AgentRunSpec,
     if (stop := _STOP_REQUESTS.get(run_id)) is not None and stop.is_set():
         return ev.RunFailed(error_class="worker_stopping"), []
     q: asyncio.Queue[ev.AnyEvent | None] = asyncio.Queue()
+    office = OfficeMessages() if spec.executor_project and spec.capability in {"agent:claude", "agent:codex"} else None
     changed: list[str] = []
     answered: set[str] = set()      # models read off API responses since the last usage
 
@@ -958,6 +960,9 @@ async def _stream(run_id: int, adapter: AgentCLI, spec: AgentRunSpec,
             if not answer_noted and proves_quota(item):
                 answer_noted = True
                 await note_answer(run_id, spec.account_id, spec.capability, began, _backoff(cfg), lease)
+            if (office is not None and isinstance(item, ev.MessageDelta | ev.RunCompleted)
+                    and (update := office.read(item))):
+                await append_event(run_id, update, lease)
             if isinstance(item, ev.RunCompleted | ev.RunFailed | ev.RunCancelled | ev.RunTimedOut):
                 terminal = item
                 break

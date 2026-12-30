@@ -537,7 +537,7 @@ async def test_a_lost_push_does_not_wait_for_agent_git_forever(agent_git, monkey
     await worker.stop_confirmations()
     async with get_session() as s:
         job = await s.get(DeepJobRow, rid)
-        job.created_at = worker._now() - timedelta(seconds=21601)
+        job.created_at = worker._now() - timedelta(seconds=worker.DEFAULT_DEADLINE_S + 1)
     assert await worker._settle_lost_publish("claude-2", "k", rid) is True
 
 
