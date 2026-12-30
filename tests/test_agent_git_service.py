@@ -797,3 +797,57 @@ async def test_fixed_imports_are_committed_and_a_failure_is_only_noted(
     assert _git(work, "show", f"origin/{result['branch']}:new.py") == ("import sys" if reason else "import os")
     ws = tmp_path / "volume" / "claude" / "muai"
     assert (ws / "new.py").read_text() == "import sys\n"         # the agent's own files are not touched
+
+
+@pytest.mark.parametrize("when", ["before", "during"])
+async def test_default_branch_conflict_is_resolved_without_git_in_the_executor(
+        agent_git, cfg, work, when):
+    _git(work, "checkout", "-q", "-b", "conflict-pr")
+    (work / "run.sh").write_text("#!/bin/sh\n# PR change\n")
+    _git(work, "add", "run.sh")
+    _git(work, "commit", "-m", "PR change")
+    branch = "office/muai/run-7"
+    _git(work, "push", "origin", f"HEAD:refs/heads/{branch}")
+    first = _git(work, "rev-parse", "HEAD")
+    rid = await _continuing(branch, first)
+
+    def advance_default():
+        _git(work, "checkout", "-q", "master")
+        (work / "run.sh").write_text("#!/bin/sh\n# default change\n")
+        _git(work, "add", "run.sh")
+        _git(work, "commit", "-m", "default change")
+        _git(work, "push", "origin", "HEAD:master")
+        return _git(work, "rev-parse", "HEAD")
+
+    main = advance_default() if when == "before" else None
+
+    class Resolver(FakeAgentCLI):
+        calls = 0
+
+        async def start(self, spec):
+            nonlocal main
+            self.calls += 1
+            text = Path(spec.workspace, "run.sh").read_text()
+            if when == "during" and self.calls == 1:
+                main = advance_default()
+                Path(spec.workspace, "notes.txt").write_text("work before the conflict")
+            else:
+                assert "<<<<<<<" in text and "default change" in text and "PR change" in text
+                assert "do not run git" in spec.prompt
+                Path(spec.workspace, "run.sh").write_text("#!/bin/sh\n# PR change\n# default change\n")
+            yield ev.RunCompleted(final_text="resolved")
+
+    fake = Resolver([])
+    register_adapter("agent:claude", lambda: fake)
+    assert await execute_run(rid, cfg) == "completed"
+    assert fake.calls == (1 if when == "before" else 2)
+    done = _published(list(reversed(await list_events(rid))))
+    assert done["error_class"] is None and done["branch"] == branch
+    _git(work, "fetch", "origin")
+    head = done["head_sha"]
+    parents = _git(work, "rev-list", "--parents", "-n", "1", head).split()[1:]
+    assert len(parents) == 2 and main in parents
+    _git(work, "merge-base", "--is-ancestor", first, head)
+    assert _git(work, "show", f"{head}:run.sh") == "#!/bin/sh\n# PR change\n# default change"
+    if when == "during":
+        assert _git(work, "show", f"{head}:notes.txt") == "work before the conflict"

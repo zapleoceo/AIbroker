@@ -2118,3 +2118,57 @@ change only the existing `OFFICE_BROKER_EXECUTORS` Claude entry to two concurren
 are active, then measure after 30 minutes. Raise to four only if load is below 8. This repository does not
 change Vera settings. The PM coordinates the related `muai-executor-syncs-master-before-hand-in-20261230`
 card: run all affected tests after synchronization, sequentially at low priority; broad suites remain in CI.
+
+### Default-branch merges in executor publication
+
+For a continued PR branch, the broker merges the freshly fetched default branch
+before the CLI starts. It keeps the original `base_sha` as the remote branch
+precondition and as the `workspace.ready` identity. A private merge snapshot is
+stored beside the git store and pinned under `refs/office-merges/<run_id>`;
+credentials, the index and merge metadata never enter the CLI workspace.
+The CLI receives the merged files, including conflict markers when necessary,
+the conflict path list (also for non-text conflicts), and an instruction to resolve them and run the affected tests without git.
+
+Publication compares the executor's edits against that snapshot, so upstream
+changes are not mistaken for executor edits to protected paths. Quick checks also
+receive the tracked files of the trusted merge snapshot while retaining the
+original run identity. The resolved
+commit has the PR head and the merged default head as its two parents. An empty
+executor diff still publishes a pending merge. Existing path restrictions and
+workflow patch handling continue to apply to the executor's own changes.
+Remaining conflict markers stop publication and request further resolution.
+
+Immediately before announcing a push, the broker fetches the default branch
+again and merges it into the candidate commit. A clean merge is silent. A
+conflict installs the merge result in the workspace, preserving untracked files,
+the CLI home, attachments and local Claude settings. `workspace.published` records
+`workspace_merge_conflict`; the worker gives the same adapter a resolution turn
+within the original wall deadline and retries publication after completion.
+The earlier project prompt remains part of that turn. A timeout or failed
+resolution leaves the conflict and private snapshot for recovery; it does not
+announce or push an unresolved result.
+
+Both the agent-git service and the worker's existing local git path use this
+protocol. The service accepts only a run id and derives the project and branch
+from the database. A continued branch is checked against its requested head
+before a normal push; no force option is used. A remote update between that check
+and the push is subject to ordinary server ancestry checks. Office must serialize
+writers to a continued PR branch through its existing task lease and fencing.
+The default branch can still move after the final fetch: a later conflict must
+return through the existing Office rework route.
+
+The snapshot pin and note are removed only after a confirmed push. An unconfirmed
+push retains recovery data. Supported deployments need git with
+`merge-tree --write-tree` (git 2.38 or newer). Branch eligibility remains controlled
+by `continued_branch`; extending eligibility to another task's confirmed PR branch
+belongs to the separate work-preservation task and grants no right to an active
+foreign branch or the default branch.
+
+Release acceptance is still a live operation: use two authorized trial Office
+cards changing the same documentation line, merge the first PR, return the second
+with its conflict, and verify that the server resolves it, retains both changes
+and produces a green PR without a laptop. Record the deployed worker and agent-git
+image versions, both card ids, PR heads, merge parents, CI and release results.
+Deploy the worker and agent-git together; an older service cannot provide this
+merge protocol merely because the worker has been updated.
+Unit tests or a successful deployment alone do not establish this acceptance.

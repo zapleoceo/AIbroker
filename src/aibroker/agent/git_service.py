@@ -28,6 +28,12 @@ from aibroker.agent.db_role import database_role_problem
 from aibroker.agent.executor_capacity import project_key_in_flight
 from aibroker.agent.executor_check import CheckReply, check_workspace, stop_checks
 from aibroker.agent.executor_disk import MIB, free_space_problem
+from aibroker.agent.executor_merge import (
+    ExecutorMergeConflict,
+    deliver_conflict,
+    prepare_merge,
+    read_merge,
+)
 from aibroker.agent.executor_profile import (
     ContinuedBranch,
     ExecutorProfileConfig,
@@ -43,6 +49,7 @@ from aibroker.agent.executor_publish import (
     ExecutorPublishUnconfirmed,
     PublishedBranch,
     commit_run_changes,
+    merge_for_publication,
     push_run_branch,
     run_branch,
 )
@@ -222,6 +229,8 @@ async def _sync(run: _Run) -> dict[str, Any]:
                                      run.base)
     leave_out = is_claude_settings if run.for_claude else (lambda _parts: False)
     try:
+        if run.base is not None:
+            await prepare_merge(run.staging, run.repo, cfg.git_timeout_s, run.run_id, synced.head_sha)
         # the CLI's file tools follow links, so none in the workspace may lead out of the project
         await _in_thread(copy_project_tree, run.staging, run.shared, run.limit_bytes, leave_out, True)
         note_workspace_run(run.staging, run.run_id, synced.head_sha)
@@ -236,7 +245,9 @@ async def _keep(run: _Run) -> dict[str, Any]:
             and noted_base(run.staging, run.run_id) is None):
         return {"kept": False}           # the volume of the stores was replaced meanwhile
     base = await _base_of(run)
-    return {"kept": await has_commit(project_git_dir(run.staging), base, run.cfg.git_timeout_s)}
+    state = read_merge(run.staging, run.run_id)
+    return {"kept": await has_commit(project_git_dir(run.staging), base, run.cfg.git_timeout_s),
+            "conflicts": list(state.conflicts) if state else []}
 
 
 async def _commit(run: _Run) -> dict[str, Any]:
@@ -266,6 +277,16 @@ async def _commit(run: _Run) -> dict[str, Any]:
             run.staging, run.repo, run.cfg.git_timeout_s, run_id=run.run_id, base_sha=base,
             message=run.message, leave_out=(CLAUDE_SETTINGS_SPEC,) if run.for_claude else (), base=run.base,
             lint=True)
+        if made is not None:
+            try:
+                made = await merge_for_publication(run.staging, run.repo, run.cfg.credentials_dir,
+                                                   run.cfg.git_timeout_s, run.run_id, made)
+            except ExecutorMergeConflict:
+                await deliver_conflict(run.staging, run.repo, run.cfg.git_timeout_s, run.run_id,
+                                       target=run.shared, limit_bytes=run.limit_bytes,
+                                       for_claude=run.for_claude)
+                _COPIED.pop(run.run_id, None)
+                raise
     finally:
         await _drop_staging(run)
     if made is None:
@@ -278,8 +299,9 @@ async def _tracked(run: _Run) -> dict[str, Any]:
     and object ids only."""
     base = await _base_of(run)
     store = project_git_dir(run.staging)
-    listed = await _git(["ls-tree", "-r", "-z", "--full-tree", base], store, _git_env({}),
-                        run.cfg.git_timeout_s, store=store)
+    state = read_merge(run.staging, run.run_id)
+    listed = await _git(["ls-tree", "-r", "-z", "--full-tree", state.snapshot if state else base],
+                        store, _git_env({}), run.cfg.git_timeout_s, store=store)
     files = []
     for line in filter(None, listed.split("\0")):
         about, _, path = line.partition("\t")
@@ -323,6 +345,9 @@ async def _answer_run_call(name: str, run_id: int) -> CheckReply:
     except _Refused as exc:
         log.warning("agent-git refused %s of run %d: %s", name, run_id, exc)
         return 409, {"error": str(exc), "kind": "refused"}
+    except ExecutorMergeConflict as exc:
+        _COPIED.pop(run_id, None)
+        return 409, {"error": str(exc)[:300], "kind": "merge_conflict"}
     except ExecutorPublishUnconfirmed as exc:
         return 502, {"error": str(exc), "kind": "unconfirmed"}
     except ExecutorPathRefused as exc:

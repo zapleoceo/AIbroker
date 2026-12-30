@@ -16,6 +16,7 @@ import httpx
 from aibroker.agent import events as ev
 from aibroker.agent.checks_snapshot import TrackedFile
 from aibroker.agent.constants import GIT_API_SOCKET, GIT_WORKER_SOCKET
+from aibroker.agent.executor_merge import ExecutorMergeConflict
 from aibroker.agent.executor_publish import (
     ExecutorPathRefused,
     ExecutorPublishUnconfirmed,
@@ -51,7 +52,7 @@ class _Unconfirmed(ExecutorRepoError):
 
 _ERRORS: dict[object, type[ExecutorRepoError]] = {
     "path_refused": ExecutorPathRefused, "in_the_way": WorkspaceInTheWay, "unconfirmed": _Unconfirmed,
-    "base_moved": ExecutorBaseMoved}
+    "base_moved": ExecutorBaseMoved, "merge_conflict": ExecutorMergeConflict}
 
 
 async def _call(name: str, body: dict[str, Any] | None = None, *, socket: Path | None = None,
@@ -95,6 +96,11 @@ async def sync_run(run_id: int) -> SyncedRepo:
 async def base_kept(run_id: int) -> bool:
     """Whether agent-git's store still has the commit this run started from."""
     return (await _run_call("keep", run_id)).get("kept") is True
+
+
+async def merge_conflicts(run_id: int) -> list[str]:
+    """Conflict paths of the trusted snapshot, including conflicts without textual markers."""
+    return [str(path) for path in (await _run_call("keep", run_id)).get("conflicts", [])]
 
 
 async def tracked_files(run_id: int) -> tuple[str, dict[str, TrackedFile]]:
