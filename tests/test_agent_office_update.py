@@ -22,7 +22,8 @@ FINISH = 'OFFICE {"step_done":1,"submit":"next","result":"Updated documentation.
     'OFFICE {"steps":[{"text":"x","ref":"fake"}]}', 'OFFICE {"submit":"send"}',
     'OFFICE {"progress":"x","task_id":"other"}', 'OFFICE {"step_done":true}',
     'OFFICE {"step_done":0}', 'OFFICE {"steps":[""]}', 'OFFICE {"progress":" "}',
-    'OFFICE {"result":"' + "x" * 2001 + '"}', "OFFICE " + " " * 33000 + '{"step_done":1}',
+    pytest.param('OFFICE {"result":"' + "x" * 2001 + '"}', id="large-result"),
+    pytest.param("OFFICE " + " " * 33000 + '{"step_done":1}', id="large-message"),
 ])
 def test_refused(text: str) -> None:
     assert OfficeMessages().read(ev.MessageDelta(text=text)) is None
