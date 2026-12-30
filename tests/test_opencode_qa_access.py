@@ -32,9 +32,9 @@ DASHBOARD = {"agent_enabled": True, "agent_models": [ACCOUNT_ONLY], "agent_accou
 LEGACY = {"agent_enabled": True, "agent_models": ["claude-sonnet-5-5"], "agent_accounts": ["owner"]}
 
 
-@pytest.fixture(params=[DASHBOARD, LEGACY, "env"], ids=["accounts", "models", "env"])
+@pytest.fixture(params=[DASHBOARD, LEGACY, "env"], ids=["accounts", "models", "dashboard-with-obsolete-env"])
 async def keys(request, cfg, subscriptions, monkeypatch) -> dict[int, str]:  # noqa: F811
-    """Projects 2 and 11 with the same settings; the policy comes from the table or from the environment."""
+    """Projects 2 and 11 use dashboard grants, including alongside obsolete env settings."""
     s = get_settings()
     for name in ("AGENT_OPENCODE_ENABLED", "ROUTE_QUEUES_ENABLED"):
         monkeypatch.setattr(s, name, True)
@@ -42,7 +42,7 @@ async def keys(request, cfg, subscriptions, monkeypatch) -> dict[int, str]:  # n
     await model_refresh.sync_offered("opencode-sub", {"kimi": None})
     values = request.param
     if values == "env":
-        values = {}
+        values = dict(LEGACY)
         monkeypatch.setattr(s, "AGENT_ALLOWED_PROJECT_IDS", f"{qa.PROJECT},{OTHER}")
         monkeypatch.setattr(s, "AGENT_PROJECT_POLICY", json.dumps({
             str(p): {"models": ["claude-sonnet-5-5"], "accounts": ["owner"]} for p in (qa.PROJECT, OTHER)}))

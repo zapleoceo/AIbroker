@@ -308,6 +308,7 @@ async def test_event_text_is_clipped():
     async with get_session() as s:
         row = (await s.execute(select(AgentRunEventRow))).scalars().one()
     assert len(row.payload["text"]) == ev.MAX_TEXT_CHARS
+    assert row.payload["text"].endswith("[truncated: text exceeds 1000000 characters]")
 
 
 # --- resume rules ------------------------------------------------------------

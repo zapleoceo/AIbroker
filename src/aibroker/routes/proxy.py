@@ -84,7 +84,6 @@ from aibroker.providers.subscriptions import (
     PROVIDERS,
     VIDEO_QUEUE,
     subscription_model,
-    subscription_model_verified,
     subscription_tools_accepted,
 )
 from aibroker.providers.vivix import VIVIX_VIDEO_IDS
@@ -1483,8 +1482,6 @@ async def jobs_submit(
             raise HTTPException(503, "codex subscription route is not enabled")
         if subscription.provider == "opencode-sub" and not get_settings().opencode_runs:
             raise HTTPException(503, "OpenCode runs are not enabled")
-        if not subscription_model_verified(subscription.id):
-            raise HTTPException(503, "subscription model availability is not verified")
         cli_model = subscription.id.split("/", 1)[1]
         account_id = "owner"      # Codex has a single login; only Claude rotates accounts
         policy = policy_for(ctx.project.id)

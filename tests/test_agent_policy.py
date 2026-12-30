@@ -40,7 +40,15 @@ def _adapters():
 
 def _policy(monkeypatch, value):
     raw = value if isinstance(value, str) else json.dumps(value)
+    from aibroker.agent import project_access
     monkeypatch.setattr(pol, "get_settings", lambda: SimpleNamespace(AGENT_PROJECT_POLICY=raw))
+    parsed = pol._parse(raw) or {}
+    from unittest.mock import AsyncMock
+    snapshot = {pid: project_access.AgentAccess(True, (), ()) for pid in (11, 12)}
+    snapshot.update({pid: project_access.AgentAccess(True, tuple(p.models), p.account_order)
+                     for pid, p in parsed.items()})
+    monkeypatch.setattr(project_access, "_snapshot", snapshot)
+    monkeypatch.setattr("aibroker.agent.executor.refresh_access", AsyncMock())
 
 
 async def _project(pid):
@@ -93,13 +101,13 @@ def test_empty_or_missing_lists_mean_no_policy(monkeypatch, entry):
                                  '{"11": {"models": [1], "accounts": ["o"]}}', "null"])
 def test_a_malformed_setting_refuses_everyone_and_logs_once(monkeypatch, caplog, raw):
     pol._parse.cache_clear()
-    _policy(monkeypatch, raw)
     with caplog.at_level(logging.ERROR, logger="aibroker.agent.policy"):
+        _policy(monkeypatch, raw)
         for pid in (11, 12):
             assert policy_for(pid) is None
             assert policy_violation(pid, MODEL, "owner") == "agent_policy_missing"
     errors = [r for r in caplog.records if "AGENT_PROJECT_POLICY is malformed" in r.getMessage()]
-    assert len(errors) == 1 and "EVERY agent run" in errors[0].getMessage()
+    assert len(errors) == 1 and "ignoring legacy policy" in errors[0].getMessage()
 
 
 def test_model_is_required_exact_and_never_implicit(monkeypatch):

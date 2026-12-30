@@ -20,7 +20,7 @@ from aibroker.services.tool_contract import validate_result
 
 log = logging.getLogger(__name__)
 
-MAX_CALLS = 16
+MAX_CALLS = 64
 MAX_ARGUMENT_BYTES = 64 * 1024
 MAX_RESULT_BYTES = 64 * 1024
 SNIFFER_CATALOG_NAMESPACE = "sniffer_catalog"

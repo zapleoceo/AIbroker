@@ -9,8 +9,8 @@ reaches every process within REFRESH_S, with no container restart.
 
 Before the first successful snapshot load every agent policy fails closed.
 Account-only overrides also replace the env allowlist and never fall back to env.
-For untouched legacy projects the env settings stay a fallback: AGENT_ALLOWED_PROJECT_IDS still admits a project, and
-AGENT_PROJECT_POLICY still applies to a project whose dashboard policy is empty.
+The dashboard is the sole source of project admission and model/account grants.
+Legacy environment allowlists and policies do not grant runtime access.
 After a successful load, a failed refresh keeps the last snapshot.
 """
 from __future__ import annotations
@@ -103,6 +103,11 @@ def snapshot_loaded() -> bool:
 def access_for(project_id: int) -> AgentAccess | None:
     """The dashboard access of a project, or None when it has none set."""
     return (_snapshot or {}).get(project_id)
+
+
+def enabled_project_ids() -> frozenset[int]:
+    """Only explicitly enabled dashboard projects have agent admission."""
+    return frozenset(pid for pid, access in (_snapshot or {}).items() if access.enabled)
 
 
 def _strings(values: object) -> tuple[str, ...]:

@@ -76,6 +76,11 @@ def _policy(monkeypatch, accounts: list[str], models=(MODEL,)) -> None:
     raw = json.dumps({str(pid): {"models": list(models), "accounts": accounts}
                       for pid in range(9501, 9700)})
     monkeypatch.setattr(pol, "get_settings", lambda: SimpleNamespace(AGENT_PROJECT_POLICY=raw))
+    from aibroker.agent import project_access
+    monkeypatch.setattr(project_access, "_snapshot", {
+        pid: project_access.AgentAccess(True, tuple(models), project_access._strings(accounts))
+        for pid in range(9501, 9700)})
+    monkeypatch.setattr("aibroker.agent.executor.refresh_access", AsyncMock())
 
 
 # --- worker claim -------------------------------------------------------------------------------
@@ -625,7 +630,8 @@ async def test_jobs_submit_refuses_when_every_candidate_is_excluded(monkeypatch,
 
 async def test_jobs_submit_without_policy_is_still_refused(monkeypatch, _jobs_env):
     _, plain = await _project()
-    monkeypatch.setattr(pol, "get_settings", lambda: SimpleNamespace(AGENT_PROJECT_POLICY=""))
+    from aibroker.agent import project_access
+    monkeypatch.setattr(project_access, "_snapshot", {})
     r = _submit(plain)
     assert r.status_code == 403 and r.json()["error"] == "agent_policy_missing"
 
@@ -673,13 +679,13 @@ async def test_attestation_records_the_account():
 # --- catalog ------------------------------------------------------------------------------------
 
 
-def test_catalog_lists_opus_and_haiku_but_keeps_them_unverified(monkeypatch):
+def test_catalog_admits_opus_and_haiku_without_a_separate_verified_list(monkeypatch):
     monkeypatch.setattr(get_settings(), "AGENT_SUBSCRIPTION_MODELS", "default")
     monkeypatch.setattr(get_settings(), "AGENT_SUBSCRIPTION_VERIFIED_MODELS", "default")
     rows = {r["id"]: r for r in listing()}
     for model in ("claude-opus-5-5", "claude-haiku-5-5"):
-        assert rows[f"claude-sub/{model}"]["available"] is False
-        assert subscription_model_verified(f"claude-sub/{model}") is False
+        assert rows[f"claude-sub/{model}"]["available"] is True
+        assert subscription_model_verified(f"claude-sub/{model}") is True
     assert rows["claude-sub/claude-sonnet-5-5"]["available"] is True
     # Fable is an API model (anthropic/, openrouter/) but not a claude-sub candidate.
     assert not any("fable" in r_id for r_id in rows if r_id.startswith("claude-sub/"))

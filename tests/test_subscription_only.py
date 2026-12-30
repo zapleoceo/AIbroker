@@ -146,7 +146,6 @@ async def test_ordinary_requests_still_ignore_unknown_fields(api):
 
 
 async def test_a_pinned_model_keeps_its_list_for_a_quota_failover(api, monkeypatch):
-    monkeypatch.setattr(proxy, "subscription_model_verified", lambda _: True)
     monkeypatch.setattr(proxy, "policy_for", lambda _: None)
     monkeypatch.setattr(proxy, "policy_violation", lambda *a, **k: None)
     monkeypatch.setattr(proxy, "wake_worker", AsyncMock())

@@ -43,8 +43,7 @@ or same `callId`), fails the run closed; a repeated `thread/start` reply is igno
    *only* the functions declared by this job as dynamic tools. It does not
    expose a host port, store a new credential, or call Orchestra directly.
 3. On `item/tool/call`, the worker checks the thread and turn IDs, then persists
-   the call ID, name, arguments, and a deadline (`AGENT_TOOL_WAIT_S`: 90 s in production,
-   code default 300 s) before exposing it. `GET
+   the call ID, name, arguments, and a deadline (`AGENT_TOOL_WAIT_S`: 300 s by default; check the deployed override) before exposing it. `GET
    /v1/jobs/{id}` reports `status: pending`, `tool_calls`, and a distinct
    `finish_reason: tool_calls` while the call waits (`is_waiting`). The model
    process remains paused. The deadline bounds only the wait for a result: once
@@ -128,12 +127,12 @@ invalid state. `ClientToolCancelled` (a `ClientToolConflict` subclass) marks a
 cancel during the tool wait; `is_waiting` decides whether poll advertises the
 call; `clear_pending_call` withdraws it. `ClientToolResultIn` validates the
 HTTP payload and `jobs_tool_result` enforces project ownership. The catalog uses
-`subscription_tool_model_verified` to require an exact verified Codex ID.
+`subscription_tool_model_verified` as a compatibility name for subscription catalog membership.
 Cancellation terminates the waiting App Server process and ends the run as
 `run.cancelled` (outcome `cancelled`), not `failed` / `client_tool_protocol`.
 Deadlines also terminate the waiting App Server process. A client
 should use the Broker call ID as its own idempotency key. One outstanding call,
-16 calls per run, 64 KiB arguments/results, and exact-result idempotent retries
+64 calls per run, 64 KiB arguments/results, and exact-result idempotent retries
 while the job runs are enforced. A result sent after terminal state is rejected.
 The current `deep_jobs` pending/done/error status values remain
 intact for clients that do not use tools. In a subscription result,
@@ -142,39 +141,14 @@ CLI has not independently attested which model served it. This does not block
 the functional callback canary. The raw client tool result is removed from pending
 metadata when consumed and withheld from the persistent tool event.
 
-This is a new authenticated write endpoint and a new path for client-provided
-tool output into the worker. Independent review and CI precede enabling one
-exact model ID for a controlled canary under the existing owner-only project
-policy. For project 12, the narrow canary settings are
-`AGENT_SUBSCRIPTION_CODEX_TOOLS_ENABLED=true`,
-`AGENT_SUBSCRIPTION_CODEX_TOOLS_CANARY_PROJECT_IDS=12`, and
-`AGENT_SUBSCRIPTION_CODEX_TOOLS_CANARY_MODELS=["codex-sub/gpt-6.1-sol"]`.
-The canary list works only alongside the existing `llm:agent` scope, project
-allowlist, and exact model/account policy; it does not advertise
-`supports_tools: true` in the catalog. The API and worker both check the same
-project/model gate. After one successful callback through Orchestra, clear the
-canary settings and put only that exact route in
-`AGENT_SUBSCRIPTION_CODEX_TOOLS_VERIFIED_MODELS` to advertise it. A failed
-canary leaves the verified list empty. No new
-scope, external port, credential, API-paid fallback, or wider Linux sandbox is
-part of this design. Claude uses the same durable callback contract over its
-own transport, below.
-
-One rule decides tools on a subscription route (2026-10-21, `providers/subscriptions.py`):
-`subscription_tools_accepted(model, project_id)` - the provider switch is on and the id is in
-`*_TOOLS_VERIFIED_MODELS`, or it is a canary (`subscription_tool_model_canary`: the id is in
-`*_TOOLS_CANARY_MODELS` and the project is in `canary_project_ids()`, the comma list
-`AGENT_SUBSCRIPTION_CODEX_TOOLS_CANARY_PROJECT_IDS`, ASCII digits only, at most 9 per id;
-duplicates, negatives, Unicode digits or other junk mean none). The submit
-route, the worker re-check and the catalog's `job_request.tools` all call it.
-`subscription_tools_advertised(model, project_id)` - the catalog's `supports_tools` - additionally
-needs proof: the id is verified, or attested (`subscription_tool_model_attested`: listed in
-`AGENT_SUBSCRIPTION_TOOLS_ATTESTED_MODELS` after a recorded live round-trip on that exact id). So
-`job_request.tools: true` with `supports_tools: false` means "accepted for this project, not yet
-proven live". Default attestation: `claude-sub/claude-sonnet-5-5` (job 557226, 2026-10-14). The POST
-job canary gate is unchanged. `ModelRerouted` records an explicit App Server reroute notification in
-the run event stream before the tool turn fails; no notification is not proof
-of the serving model.
+One rule decides tools on a subscription route (2026-12-30, `providers/subscriptions.py`):
+`subscription_tools_accepted(model, project_id)` requires the provider transport switch and
+subscription catalog membership. `subscription_tools_advertised` returns that same result for
+`supports_tools`. The former verified, canary and attested model lists no longer narrow this
+contract. API admission, worker re-checks and catalog metadata use the same rule.
+Project dashboard grants, scopes, account policy, budgets and quotas remain enforced.
+`ModelRerouted` still records an explicit App Server reroute notification before the tool turn
+fails; no notification is not proof of the serving model.
 
 ## Claude transport
 
@@ -220,15 +194,10 @@ in-process MCP servers (wire format taken from `claude-agent-sdk`, MIT):
 - `MCP_TOOL_TIMEOUT` is set for the CLI to `AGENT_TOOL_WAIT_S` + 60 s, so the CLI
   does not abandon a call the caller may still answer.
 
-Gates mirror Codex: `AGENT_SUBSCRIPTION_CLAUDE_TOOLS_ENABLED`, the exact-id lists
-`AGENT_SUBSCRIPTION_CLAUDE_TOOLS_VERIFIED_MODELS` and
-`AGENT_SUBSCRIPTION_CLAUDE_TOOLS_CANARY_MODELS` (only `claude-sub/` ids that are
-themselves account-verified; anything else empties the list), and the shared
-project canary `AGENT_SUBSCRIPTION_CODEX_TOOLS_CANARY_PROJECT_IDS` (a comma list; prod: 12).
-`subscription_tools_enabled(provider)` is the per-provider switch inside
-`subscription_tools_accepted`, which the catalog, the submit route and the worker share. A model is listed in the verified list
-only after a live round-trip (call -> caller result -> final answer) on that
-exact id.
+Gates mirror Codex: `AGENT_SUBSCRIPTION_CLAUDE_TOOLS_ENABLED` enables the transport, and
+subscription catalog membership admits a model. Separate exact-id and project canary lists are
+ignored. `subscription_tools_enabled(provider)` is the provider switch inside the shared
+`subscription_tools_accepted` rule.
 
 
 Interrupted-turn check (`interrupt_was_clean`, 2026-10-17): after a terminal result the CLI's

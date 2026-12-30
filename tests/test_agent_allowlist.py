@@ -1,5 +1,4 @@
-"""AGENT_ALLOWED_PROJECT_IDS: server-side allowlist for agent runs (fail-closed when empty),
-enforced on every /v1/agent/runs endpoint and re-checked by the worker before a run starts."""
+"""Dashboard project admission, enforced on every agent endpoint and worker start."""
 from __future__ import annotations
 
 import re
@@ -21,7 +20,6 @@ from aibroker.agent.fake import FakeAgentCLI
 from aibroker.agent.registry import clear_adapters, register_adapter
 from aibroker.agent.runs import create_run, list_events
 from aibroker.auth import generate_project_key, hash_project_key
-from aibroker.config import Settings
 from aibroker.db import get_session
 from aibroker.db.models import DeepJobRow, ProjectRow
 from aibroker.main import app
@@ -38,8 +36,12 @@ def _adapters():
 
 
 def _allow(monkeypatch, value: str):
+    from aibroker.agent import project_access
     monkeypatch.setattr("aibroker.config.get_settings",
                         lambda: SimpleNamespace(AGENT_ALLOWED_PROJECT_IDS=value))
+    monkeypatch.setattr(project_access, "_snapshot", {
+        int(pid): project_access.AgentAccess(True, (), ())
+        for pid in value.split(",") if pid.strip().isascii() and pid.strip().isdigit()})
 
 
 async def _project(pid: int, scopes=(AGENT_SCOPE,)):
@@ -75,17 +77,24 @@ async def _every_endpoint(key, rid=1):
 # --- parsing -----------------------------------------------------------------------------------------------
 
 
-def test_setting_defaults_to_empty_and_empty_means_nobody(monkeypatch):
-    assert Settings().AGENT_ALLOWED_PROJECT_IDS == ""
-    for value in ("", "   ", ",", "abc"):
+def test_empty_dashboard_denies_access_even_with_a_legacy_env_grant(monkeypatch):
+    from aibroker.agent import project_access
+    for value in ("", "   ", ",", "abc", "11"):
         _allow(monkeypatch, value)
+        monkeypatch.setattr(project_access, "_snapshot", {})
         assert allowed_project_ids() == frozenset() and not project_allowed(11)
 
 
-def test_parsing_takes_integers_only_and_never_widens(monkeypatch):
-    _allow(monkeypatch, " 11, 12 ,x,-3,1.5,,0013")
-    assert allowed_project_ids() == frozenset({11, 12, 13})
-    assert project_allowed(11) and not project_allowed(3) and not project_allowed(99)
+def test_only_enabled_dashboard_projects_are_listed(monkeypatch):
+    from aibroker.agent import project_access
+    _allow(monkeypatch, "11,12,13")
+    monkeypatch.setattr(project_access, "_snapshot", {
+        11: project_access.AgentAccess(True, (), ()),
+        12: project_access.AgentAccess(False, (), ()),
+        13: project_access.AgentAccess(True, (), ()),
+    })
+    assert allowed_project_ids() == frozenset({11, 13})
+    assert project_allowed(11) and not project_allowed(12) and not project_allowed(99)
 
 
 # --- the API --------------------------------------------------------------------------------------------------
@@ -197,5 +206,5 @@ def test_docs_name_the_setting_and_the_operator_step():
     for doc in ("agent-runs.md", "api.md", "deploy-ops.md"):
         text = (ROOT / "docs" / doc).read_text(encoding="utf-8")
         assert "AGENT_ALLOWED_PROJECT_IDS" in text, doc
-    assert "AGENT_ALLOWED_PROJECT_IDS=11" in (ROOT / "docs" / "deploy-ops.md").read_text(
+    assert "dashboard is the sole source of project admission" in (ROOT / "docs" / "deploy-ops.md").read_text(
         encoding="utf-8")

@@ -22,29 +22,16 @@ GIT_STORES_ROOT = Path("/var/lib/aibroker/git-stores")      # mounted in agent-g
 
 
 class AgentProjectNotAllowed(Exception):
-    """The project is neither in AGENT_ALLOWED_PROJECT_IDS nor allowed on the dashboard
-    (HTTP 403 agent_project_not_allowed)."""
+    """The dashboard has not enabled the project (HTTP 403 agent_project_not_allowed)."""
 
 
 def allowed_project_ids() -> frozenset[int]:
-    """AGENT_ALLOWED_PROJECT_IDS as ints. Empty or unset -> nobody (fail closed); a token that
-    is not an integer is ignored (never widens the list)."""
-    from aibroker.config import get_settings
-    out: set[int] = set()
-    for part in get_settings().AGENT_ALLOWED_PROJECT_IDS.split(","):
-        part = part.strip()
-        if part.isdigit():
-            out.add(int(part))
-    return frozenset(out)
+    """Project ids enabled on the dashboard."""
+    from aibroker.agent.project_access import enabled_project_ids
+    return enabled_project_ids()
 
 
 def project_allowed(project_id: int) -> bool:
-    """In AGENT_ALLOWED_PROJECT_IDS, or "agent runs allowed" ticked on the dashboard
-    (agent/project_access.py; a lazy import keeps this module free of the database layer)."""
-    from aibroker.agent.project_access import access_for, snapshot_loaded
-    if not snapshot_loaded():
-        return False
-    access = access_for(project_id)
-    if access is not None and access.account_only:
-        return access.enabled
-    return project_id in allowed_project_ids() or (access is not None and access.enabled)
+    """The dashboard is the project admission authority."""
+    from aibroker.agent.project_access import snapshot_loaded
+    return snapshot_loaded() and project_id in allowed_project_ids()

@@ -62,11 +62,11 @@ async def test_clearing_the_box_closes_the_project_on_the_next_refresh():
     assert not project_allowed(9703)
 
 
-async def test_env_allowlist_still_admits_a_project_with_the_box_clear(monkeypatch):
+async def test_env_allowlist_cannot_admit_a_project_with_the_box_clear(monkeypatch):
     monkeypatch.setattr(get_settings(), "AGENT_ALLOWED_PROJECT_IDS", "9704")
     await _project(9704)
     await pa.refresh_access()
-    assert project_allowed(9704)
+    assert not project_allowed(9704)
 
 
 async def test_dashboard_policy_replaces_the_env_entry(monkeypatch):
@@ -81,11 +81,11 @@ async def test_dashboard_policy_replaces_the_env_entry(monkeypatch):
     assert policy_violation(9705, "claude-opus-5-5", "claude-2") is None
 
 
-async def test_without_a_dashboard_policy_the_env_entry_applies(monkeypatch):
+async def test_without_a_dashboard_policy_the_env_entry_does_not_apply(monkeypatch):
     _env_policy(monkeypatch, {"9706": {"models": ["claude-sonnet-5-5"], "accounts": ["owner"]}})
     await _project(9706, agent_enabled=True, agent_models=["claude-opus-5-5"])   # no account
     await pa.refresh_access()
-    assert policy_for(9706).models == {"claude-sonnet-5-5"}
+    assert policy_for(9706) is None
     assert policy_for(9707) is None
 
 

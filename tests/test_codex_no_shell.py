@@ -45,7 +45,8 @@ async def test_a_no_shell_request_reaches_the_run_spec_and_the_disable_argv(monk
         await s.execute(insert(ProjectRow).values(
             id=79, name="noshell-req", project_key_hash=hash_project_key(plain),
             project_key_prefix=plain[:12], allowed_scopes=["llm:agent"], is_active=True, notes=""))
-    monkeypatch.setattr(get_settings(), "AGENT_ALLOWED_PROJECT_IDS", "79")
+    from aibroker.agent import project_access
+    monkeypatch.setattr(project_access, "_snapshot", {79: project_access.AgentAccess(True, (), ())})
     monkeypatch.setattr("aibroker.agent.executor.policy_violation", lambda *_a: None)
     # the submit path: the request flag lands in the stored client_job
     create = AsyncMock(return_value=(42, True))
@@ -54,7 +55,6 @@ async def test_a_no_shell_request_reaches_the_run_spec_and_the_disable_argv(monk
     monkeypatch.setattr(proxy, "project_allowed", lambda _id: True)
     monkeypatch.setattr(proxy, "policy_violation", lambda *_: None)
     monkeypatch.setattr(get_settings(), "AGENT_SUBSCRIPTION_CODEX_ENABLED", True)
-    monkeypatch.setattr(proxy, "subscription_model_verified", lambda _id: True)
     ctx = SimpleNamespace(project=SimpleNamespace(id=79, allowed_scopes=["llm:agent"]),
                           has_scope=lambda scope: True)
     for flag in (True, False):
@@ -107,7 +107,6 @@ async def test_no_shell_is_a_400_outside_a_toolless_codex_job(monkeypatch, model
     monkeypatch.setattr(proxy, "project_allowed", lambda _id: True)
     monkeypatch.setattr(proxy, "policy_violation", lambda *_: None)
     monkeypatch.setattr(get_settings(), "AGENT_SUBSCRIPTION_CODEX_ENABLED", True)
-    monkeypatch.setattr(proxy, "subscription_model_verified", lambda _id: True)
     ctx = SimpleNamespace(project=SimpleNamespace(id=79, allowed_scopes=["llm:agent", "llm:chat"]),
                           has_scope=lambda scope: True)
     with pytest.raises(HTTPException) as exc:

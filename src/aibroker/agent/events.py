@@ -11,7 +11,7 @@ from typing import Annotated, Literal
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter
 
 EVENT_SCHEMA_VERSION = 1
-MAX_TEXT_CHARS = 64_000
+MAX_TEXT_CHARS = 1_000_000
 
 
 class _Event(BaseModel):
