@@ -26,7 +26,7 @@ log = logging.getLogger(__name__)
 LEASE_ACCOUNT = "__login__"
 POLL_S = 1.0
 # the longest wall timeout a run may ask for (routes/agent.py) plus the stale-run sweep's grace
-WAIT_MAX_S = 7200.0 + 600.0
+WAIT_MAX_S = 10800.0 + 600.0
 WAITING = "waiting for running jobs to finish before the login is replaced"
 STILL_BUSY = "jobs were still running, the login was not replaced; start the sign-in again"
 LOST = "lost the hold on running jobs, the login was not replaced; start the sign-in again"

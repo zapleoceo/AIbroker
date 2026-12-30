@@ -958,3 +958,67 @@ def test_the_grace_period_and_the_lease_outlive_the_drain():
         assert grace > s.AGENT_DRAIN_S, name
         margin = s.AGENT_SESSION_LEASE_TTL_S - s.AGENT_SESSION_LEASE_HEARTBEAT_S
         assert grace - s.AGENT_DRAIN_S < margin, name
+
+
+@pytest.mark.parametrize(("ending", "publish_error"), [
+    ("wall", None), ("wall", "workspace_publish_failed"),
+    ("wall", "workspace_path_refused"), ("wall", "workspace_publish_unconfirmed"),
+    ("idle", None), ("cancelled", None), ("failed", None), ("completed", None),
+])
+async def test_executor_saves_wall_timeout_before_terminal(cfg, monkeypatch, tmp_path,
+                                                         ending, publish_error):
+    from aibroker.agent import executor
+    from aibroker.agent.executor_publish import PublishedBranch
+    from aibroker.agent.run_workspace import RunWorkspace
+
+    workspace = tmp_path / "project"
+    workspace.mkdir()
+    ready = ev.WorkspaceReady(project_key="aibroker", repo="owner/project",
+                              head_sha="a" * 40, branch="master", fresh_clone=False)
+    rid = await _run(wall=0.15 if ending == "wall" else 30,
+                     idle=0.15 if ending == "idle" else 30)
+    ws = RunWorkspace(str(workspace), project_key="aibroker", held=True, run_id=rid)
+    monkeypatch.setattr(executor, "open_run_workspace", lambda *a, **kw: ws)
+
+    async def prepare(*args, **kwargs):
+        return ready
+
+    async def test_env(*args, **kwargs):
+        return None
+
+    monkeypatch.setattr(executor, "prepare_run_workspace", prepare)
+    monkeypatch.setattr(executor.executor_test_env, "prepare", test_env)
+    monkeypatch.setattr(executor.executor_test_env, "guidance", lambda result: "")
+    monkeypatch.setattr(executor, "workspace_problem", lambda *args: None)
+    marked = []
+    monkeypatch.setattr(executor, "note_finished_run", lambda ws: marked.append(ws.run_id))
+    terminal = {"cancelled": ev.RunCancelled(), "failed": ev.RunFailed(error_class="test"),
+                "completed": ev.RunCompleted(final_text="done")}.get(ending)
+    fake = _use(FakeAgentCLI([("write", "change.py", "saved work"),
+                              terminal if terminal is not None else ("hang",)]))
+    published = []
+
+    async def publish(ws, prepared, run_id, request, *, project_id, before_push):
+        assert (workspace / "change.py").read_text() == "saved work"
+        if ending == "wall":
+            assert fake.cancel_calls == 1
+        assert not any(e.type in ev.TERMINAL_TYPES for e in await list_events(rid))
+        made = PublishedBranch(f"office/aibroker/run-{rid}", "b" * 40, 1)
+        await before_push(made)
+        published.append(run_id)
+        return ev.WorkspacePublished(project_key="aibroker", base_sha=ready.head_sha,
+                                     branch=made.branch, head_sha=made.head_sha, files=1,
+                                     error_class=publish_error)
+
+    monkeypatch.setattr(executor, "publish_run_workspace", publish)
+    outcome = await execute_run(rid, cfg)
+    assert outcome == ("timed_out" if ending in {"wall", "idle"} else ending)
+    events = await list_events(rid)
+    if ending in {"wall", "completed"}:
+        assert published == marked == [rid]
+        assert [e.type for e in events][-3:] == [
+            "workspace.publishing", "workspace.published", f"run.{outcome}"]
+        assert events[-2].payload["error_class"] == publish_error
+    else:
+        assert published == marked == []
+    assert sum(e.type in ev.TERMINAL_TYPES for e in events) == 1

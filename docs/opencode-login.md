@@ -174,7 +174,7 @@ The billing check that passed before the run is a `billing.attested` event. The 
 ### Cancel, time and loss
 
 - **Cancel**: the api asks the box to stop the run (`cancel()`, `POST /v1/run/cancel`). The CLI gets SIGTERM and 5 s to cancel its session. Then its process group is killed. The box deletes the sessions and reads the limits, which takes at most 30 s. The api waits up to 60 s for the answer. The lane's own grace is at least 65 s (`CANCEL_S` + 5, in `lane_config()`), so the stop is not cut off by `AGENT_CANCEL_GRACE_S` (15 s). The run ends as `cancelled`, also while it waits for a client tool result.
-- **Wall time**: the run's `wall_timeout_s` ends it as `timed_out`. The container also stops any task after 7500 s.
+- **Wall time**: the run's `wall_timeout_s` ends it as `timed_out`. The container also stops any task after 11100 s.
 - **Idle**: the run's `idle_timeout_s` ends it as `timed_out` when no event comes for that long.
 - **Lost api**: the container stops a task when the api has not polled for 60 s. The run is recorded as `worker_lost`.
 - **Lost container**: when the api gets no answer for 20 s, the run fails as `worker_lost`. A restarted container does not know the run and answers `unknown_run`, which also fails it as `worker_lost`.
@@ -295,7 +295,7 @@ The three windows (`5h`, `week` and `month`) are stored in `agent_login_status.q
 - **Files reported**: at most 100 files are listed (`5 * FILES_MAX`). Content is sent for the first 20 (`FILES_MAX`), each at most 256 KB (`FILE_LIMIT`), at most 1 MB together (`FILES_LIMIT`).
 - **Sessions**: the CLI's sessions are deleted before and after every run (`forget_sessions`).
 - **Client tools**: at most 64 tools (`TOOLS_MAX`) and 256 KB per request to the tool server (`BODY_LIMIT`). The calls and results have the limits of `client_tools.py` (`MAX_CALLS`, `MAX_ARGUMENT_BYTES`, `MAX_RESULT_BYTES`).
-- **Time**: a task runs at most 7500 s (`RUN_MAX_S`). Without a poll for 60 s it is stopped (`LOST_S`). The clean-up after a stop takes at most 30 s (`SETTLE_S`). The CLI gets 5 s after SIGTERM (`STOP_S`). The box looks at the limits and the sizes every second (`WATCH_S`).
+- **Time**: a task runs at most 11100 s (`RUN_MAX_S`). Without a poll for 60 s it is stopped (`LOST_S`). The clean-up after a stop takes at most 30 s (`SETTLE_S`). The CLI gets 5 s after SIGTERM (`STOP_S`). The box looks at the limits and the sizes every second (`WATCH_S`).
 
 ## Known limits
 
