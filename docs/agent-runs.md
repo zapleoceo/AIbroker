@@ -1612,6 +1612,8 @@ worker's git, reach the key, or change the next run's files.
   `.nvim.lua`, `opencode.json` and `.jsonc`, `.aider.conf.yml` and `.yaml`, `.pnpmfile.cjs`, `.mjs` and `.js`, `bunfig.toml`. A person makes such a change. It is not a complete
   list: `package.json` scripts, a `Makefile` or a test can run code too, so read the pull request before
   running the branch.
+- When every changed file is on that skip list, nothing is left to push: the result is
+  `workspace_path_refused` and `message` names the first such file.
 - Agent instruction notes (`CLAUDE.md`, `CLAUDE.local.md`, `AGENTS.md`, `AGENTS.override.md`, `GEMINI.md`)
   may be published. This does not authorize an individual run to edit them when its own instructions forbid it.
 - Changes under `office-proposed/` are skipped because only the broker writes that directory.
