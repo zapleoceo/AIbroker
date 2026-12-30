@@ -10,6 +10,7 @@ import contextlib
 import hashlib
 import logging
 import re
+import shlex
 import shutil
 import sys
 import tomllib
@@ -155,9 +156,19 @@ async def prepare(workspace: Path, name: str, root: Path = ENV_ROOT, *,
 
 def guidance(python: Path | None) -> str:
     how = (f"The packages of this project are installed for {python}: run its tests with "
-           f"`{python} -m pytest -p no:cacheprovider <test files>`." if python else
+           f"`flock --close /tmp/aibroker-executor-tests.lock nice -n 10 ionice -c 3 "
+           f"env PYTEST_ADDOPTS= {shlex.quote(str(python))} -m pytest -o addopts= "
+           "-p no:cacheprovider -p no:xdist <one affected test file>`." if python else
            "The packages of this project are not installed here: name the tests that only CI can run.")
-    return (f"\n\nTests on this server. {how} There is no Postgres here: a skipped test is checked only by CI, say so. "
+    return (f"\n\nTests on this server. {how} "
+            "Select only affected tests using scripts/affected_tests.py and the changed-file diff; "
+            "without git, use its selection(changed, tests) with the supplied changed paths. "
+            "Run every selected file to completion, one at a time through the command above. "
+            "Do not run pytest -n, background pytest, parallel test commands or full/broad suites on this server; "
+            "full/broad suites belong to GitHub CI. If selection requires a broad suite, leave it to CI and report it. "
+            "Keep the shared flock lock, nice and ionice for every test invocation; "
+            "if a required tool is unavailable, report the blocker and leave tests to CI. "
+            "There is no Postgres here: a skipped test is checked only by CI, say so. "
             "Put the command and the passed, failed and skipped counts in your report and the Office card. "
             "Keep raw test logs and other temporary files in $TMP, not in the repository (no docs/evidence/.../pytest.txt) "
             "and not in /tmp: it is 64 MB for all runs together.")

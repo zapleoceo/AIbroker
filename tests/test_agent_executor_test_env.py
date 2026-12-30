@@ -122,3 +122,40 @@ async def test_no_python_project_or_no_volume(workspace, tmp_path, pip):
 def test_the_prompt_names_the_interpreter_or_says_ci(tmp_path):
     assert f"{tmp_path} -m pytest" in envs.guidance(tmp_path)
     assert "only CI can run" in envs.guidance(None)
+
+
+def test_test_guidance_serializes_and_deprioritizes_affected_tests(tmp_path):
+    guidance = envs.guidance(tmp_path / "python")
+    assert "flock --close /tmp/aibroker-executor-tests.lock nice -n 10 ionice -c 3" in guidance
+    assert "env PYTEST_ADDOPTS=" in guidance
+    assert "-o addopts= -p no:cacheprovider -p no:xdist" in guidance
+    assert "scripts/affected_tests.py" in guidance
+    assert "selection(changed, tests)" in guidance
+    assert "one at a time" in guidance and "to completion" in guidance
+    assert "full/broad suites belong to GitHub CI" in guidance
+    assert "required tool is unavailable" in guidance
+
+
+def test_test_interpreter_is_shell_quoted(tmp_path):
+    python = tmp_path / "python with spaces"
+    assert f"'{python}' -m pytest" in envs.guidance(python)
+
+
+def test_guided_command_runs_with_low_priority_and_ignores_parallel_defaults(tmp_path):
+    import os
+    import shlex
+    import shutil
+    import subprocess
+    import sys
+
+    if os.name != "posix" or any(shutil.which(tool) is None for tool in ("flock", "nice", "ionice")):
+        pytest.skip("Linux test scheduling tools unavailable")
+    test = tmp_path / "test_priority.py"
+    test.write_text("import os\ndef test_priority():\n    assert os.getpriority(os.PRIO_PROCESS, 0) >= 10\n")
+    command = envs.guidance(sys.executable).split("`", 2)[1]
+    command = command.replace("<one affected test file>", shlex.quote(str(test)))
+    command = command.replace("/tmp/aibroker-executor-tests.lock", shlex.quote(str(tmp_path / "tests.lock")))
+    result = subprocess.run(shlex.split(command), cwd=tmp_path, capture_output=True, text=True,
+                            env={**os.environ, "PYTEST_ADDOPTS": "-n 8 --invalid-option"}, timeout=30)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "1 passed" in result.stdout
