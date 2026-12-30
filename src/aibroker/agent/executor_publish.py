@@ -222,6 +222,11 @@ async def commit_run_changes(workspace: Path, repo: ExecutorRepo, timeout_s: flo
     `base` the result names that branch as the one to push to; the store still uses the run's own.
     `lint`: fix the imports of the changed Python files first; it writes to the files of `workspace`, so
     only for a private copy."""
+    from aibroker.agent.executor_merge import ExecutorMergeUnresolved, read_merge
+
+    state = read_merge(workspace, run_id)
+    comparison = state.snapshot if state else base_sha
+    parents = state.parents if state else (base_sha,)
     branch = run_branch(repo.project_key, run_id)
     if branch == repo.branch:
         raise ExecutorRepoError("run branch equals the default branch")
@@ -229,8 +234,15 @@ async def commit_run_changes(workspace: Path, repo: ExecutorRepo, timeout_s: flo
     await refuse_submodules(store, base_sha, timeout_s)
     copy = store.with_name(f"{workspace.name}.publish")
     try:
-        made = await _commit_changes(workspace, copy, store, timeout_s, branch, run_id, base_sha, message,
-                                     leave_out, lint)
+        made = await _commit_changes(workspace, copy, store, timeout_s, branch, run_id, comparison, message,
+                                     leave_out, lint, parents, bool(state))
+        if made and state and state.conflicts:
+            markers = await _git(
+                ["grep", "--cached", "-l", "-e", "^<<<<<<< ", "-e", "^>>>>>>> ", "--",
+                 *(f":(top,literal){path}" for path in state.conflicts)],
+                copy, _git_env({}), timeout_s, store=store, work_tree=copy, allowed_codes=(0, 1))
+            if markers:
+                raise ExecutorMergeUnresolved("Resolve the remaining conflict markers: " + markers)
         return replace(made, branch=base.branch) if made and base else made
     finally:
         await _in_thread(_discard, copy, store)
@@ -238,15 +250,13 @@ async def commit_run_changes(workspace: Path, repo: ExecutorRepo, timeout_s: flo
 
 async def push_run_branch(store: Path, repo: ExecutorRepo, credentials_dir: str, timeout_s: float,
                           made: PublishedBranch, run_id: int, *, expected: str | None = None) -> None:
-    """Push that commit as that branch. With `expected` (a continued branch) the remote takes it only
-    while the branch is still exactly at that commit, the parent of the pushed one: a branch that moved,
-    was rolled back or deleted stays as it is (ExecutorBaseMoved). Only the push and the question about
-    its result get the deploy key, and they read the store alone. Raises ExecutorPublishUnconfirmed when
-    nobody knows."""
-    # the remote compares and updates in one step; nothing is overwritten, the commit sits on `expected`
-    lease = [f"--force-with-lease=refs/heads/{made.branch}:{expected}"] if expected else []
+    """Check a continued branch still matches `expected`, then push normally without force."""
+    if expected is not None:
+        found = await remote_head(repo, made.branch, credentials_dir, store.parent, timeout_s)
+        if found != expected:
+            raise ExecutorBaseMoved.at(made.branch, found, expected)
     try:
-        await _git(["push", "--no-verify", *lease, "--", repo.url, f"{made.head_sha}:refs/heads/{made.branch}"],
+        await _git(["push", "--no-verify", "--", repo.url, f"{made.head_sha}:refs/heads/{made.branch}"],
                    store, _git_env(ssh_env(credentials_dir, repo)), timeout_s, store=store)
     except ExecutorRepoError:       # the remote may have taken it all the same (a timeout, a lost answer)
         try:
@@ -262,8 +272,23 @@ async def push_run_branch(store: Path, repo: ExecutorRepo, credentials_dir: str,
     try:                            # the remote has it now, so the store need not keep it
         await _git(["update-ref", "-d", f"refs/heads/{stored}", made.head_sha], store, _git_env({}),
                    timeout_s, store=store)
-    except ExecutorRepoError as exc:
+        await _git(["update-ref", "-d", f"refs/office-merges/{run_id}"], store, _git_env({}),
+                   timeout_s, store=store)
+        store.with_name(f"{store.stem}.merge-{run_id}.json").unlink(missing_ok=True)
+    except (ExecutorRepoError, OSError) as exc:
         log.warning("could not drop the published %s from the store: %s", stored, exc)
+
+
+async def merge_for_publication(workspace: Path, repo: ExecutorRepo, credentials_dir: str,
+                                timeout_s: float, run_id: int, made: PublishedBranch) -> PublishedBranch:
+    from aibroker.agent.executor_merge import finish_merge
+
+    head = await finish_merge(workspace, repo, credentials_dir, timeout_s, run_id, made.head_sha)
+    if head != made.head_sha:
+        store = project_git_dir(workspace)
+        await _git(["update-ref", f"refs/heads/{run_branch(repo.project_key, run_id)}", head],
+                   store, _git_env({}), timeout_s, store=store)
+    return replace(made, head_sha=head)
 
 
 async def publish_project_changes(workspace: Path, repo: ExecutorRepo, credentials_dir: str,
@@ -278,6 +303,7 @@ async def publish_project_changes(workspace: Path, repo: ExecutorRepo, credentia
                                     message=message, base=base)
     if made is None:
         return None
+    made = await merge_for_publication(workspace, repo, credentials_dir, timeout_s, run_id, made)
     if before_push is not None:
         await before_push(made)
     await push_run_branch(project_git_dir(workspace), repo, credentials_dir, timeout_s, made, run_id,
@@ -287,7 +313,8 @@ async def publish_project_changes(workspace: Path, repo: ExecutorRepo, credentia
 
 async def _commit_changes(workspace: Path, copy: Path, store: Path, timeout_s: float, branch: str,
                           run_id: int, base_sha: str, message: object,
-                          leave_out: tuple[str, ...], lint: bool) -> PublishedBranch | None:
+                          leave_out: tuple[str, ...], lint: bool, parents: tuple[str, ...],
+                          merging: bool) -> PublishedBranch | None:
     env = _git_env({"GIT_AUTHOR_NAME": AUTHOR_NAME, "GIT_AUTHOR_EMAIL": AUTHOR_EMAIL,
                     "GIT_COMMITTER_NAME": AUTHOR_NAME, "GIT_COMMITTER_EMAIL": AUTHOR_EMAIL})
 
@@ -312,7 +339,7 @@ async def _commit_changes(workspace: Path, copy: Path, store: Path, timeout_s: f
         return [p for p in diff.split("\0") if p]
 
     paths = await changed()
-    if not paths:
+    if not paths and not merging:
         return None
     refused = next(filter(None, map(refused_change, paths)), None) or _refused_link(outside, paths)
     if refused is not None:
@@ -325,10 +352,11 @@ async def _commit_changes(workspace: Path, copy: Path, store: Path, timeout_s: f
     if fixed:
         await git("add", "--", *(f":(top,literal){path}" for path in fixed))
         paths = await changed()
-        if not paths:                    # an unused import was all the run had added
+        if not paths and not merging:
             return None
     tree = await git("write-tree")
-    head = await git("commit-tree", tree, "-p", base_sha, "-m", commit_message(message, run_id))
+    head = await git("commit-tree", tree, *(arg for parent in parents for arg in ("-p", parent)),
+                     "-m", commit_message(message, run_id))
     await git("update-ref", f"refs/heads/{branch}", head)       # kept if the push fails
     return PublishedBranch(branch=branch, head_sha=head, files=len(paths), lint=reason)
 

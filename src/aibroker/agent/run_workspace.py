@@ -14,6 +14,14 @@ from sqlalchemy import select
 
 from aibroker.agent import events as ev
 from aibroker.agent.executor_disk import free_space_problem
+from aibroker.agent.executor_merge import (
+    GUIDANCE,
+    ExecutorMergeConflict,
+    ExecutorMergeUnresolved,
+    deliver_conflict,
+    prepare_merge,
+    read_merge,
+)
 from aibroker.agent.executor_profile import (
     ContinuedBranch,
     ExecutorProfileConfig,
@@ -50,7 +58,13 @@ from aibroker.agent.executor_repo import (
     sync_project_repo,
     workspace_kept,
 )
-from aibroker.agent.git_client import WorkspaceInTheWay, base_kept, publish_run, sync_run
+from aibroker.agent.git_client import (
+    WorkspaceInTheWay,
+    base_kept,
+    merge_conflicts,
+    publish_run,
+    sync_run,
+)
 from aibroker.agent.redact import redact
 from aibroker.agent.workspace import cleanup_workspace, create_workspace
 from aibroker.db import get_session
@@ -151,6 +165,8 @@ async def _sync_for_run(ws: RunWorkspace, repo: ExecutorRepo,
         return ev.RunFailed(error_class="workspace_disk_full", message=problem)
     drop_run_note(path)
     synced = await sync_project_repo(path, repo, cfg.credentials_dir, cfg.git_timeout_s, base)
+    if base is not None:
+        await prepare_merge(path, repo, cfg.git_timeout_s, ws.run_id, synced.head_sha)
     note_workspace_run(path, ws.run_id, synced.head_sha)
     await prune_project_store(path, repo, cfg.credentials_dir, cfg.git_timeout_s)
     return synced
@@ -245,6 +261,18 @@ async def prepare_run_workspace(ws: RunWorkspace, cfg: ExecutorProfileConfig | N
                              branch=synced.branch, fresh_clone=synced.fresh_clone)
 
 
+async def workspace_merge_guidance(ws: RunWorkspace) -> str:
+    if ws.ephemeral:
+        return ""
+    if ws.via_agent_git:
+        conflicts = await merge_conflicts(ws.run_id)
+    else:
+        state = read_merge(Path(ws.path), ws.run_id)
+        conflicts = list(state.conflicts) if state else []
+    return GUIDANCE + (f"Merge conflict paths (including non-text conflicts): {conflicts!r}\n"
+                       if conflicts else "")
+
+
 def note_finished_run(ws: RunWorkspace) -> None:
     """The CLI stopped with edits: until agent-git has the commit, the next run must not delete these files."""
     if not (ws.held and ws.via_agent_git):
@@ -293,6 +321,12 @@ async def publish_run_workspace(ws: RunWorkspace, ready: ev.WorkspaceReady, run_
                                                    base_sha=ready.head_sha,
                                                    message=request.get("publish_message"),
                                                    before_push=before_push, base=base)
+    except ExecutorMergeConflict as exc:
+        if not ws.via_agent_git and not isinstance(exc, ExecutorMergeUnresolved):
+            await deliver_conflict(Path(ws.path), repo, cfg.git_timeout_s, run_id,
+                                   limit_bytes=cfg.max_workspace_mb * 1024**2)
+        return ev.WorkspacePublished(project_key=ready.project_key, base_sha=ready.head_sha,
+                                     error_class="workspace_merge_conflict", message=str(exc)[:300])
     except ExecutorPublishUnconfirmed as exc:
         log.warning("executor publish of %s has an unknown result", ws.project_key)
         return ev.WorkspacePublished(project_key=ready.project_key, base_sha=ready.head_sha,

@@ -104,3 +104,57 @@ def copy_project_tree(source: Path, target: Path, limit_bytes: int, leave_out: L
         raise ExecutorPathRefused("the workspace has a file or directory that cannot be read") from exc
     finally:
         os.close(into)
+
+
+def replace_project_tree(source: Path, target: Path, limit_bytes: int, leave_out: LeaveOut,
+                         tracked: frozenset[str] = frozenset()) -> None:
+    """Install the merge result, retaining untracked files and CLI state without following links."""
+    from aibroker.agent.executor_repo import _discard, project_git_dir
+
+    fresh = target.with_name(f"{target.name}.merge")
+    store = project_git_dir(target)
+    _discard(fresh, store)
+    copy_project_tree(source, fresh, limit_bytes, leave_out, True)
+    prefixes = {"/".join(path.split("/")[:i]) for path in tracked
+                for i in range(1, len(path.split("/")) + 1)}
+    opened: list[int] = []
+    moved: list[tuple[int, int, str]] = []
+
+    def preserve(old: int, new: int, above: tuple[str, ...] = ()) -> None:
+        if len(above) > MAX_DEPTH:
+            raise ExecutorPathRefused("the workspace directories are nested too deeply")
+        names = set(os.listdir(new))
+        for name in os.listdir(old):
+            parts = (*above, name)
+            path = "/".join(parts)
+            keep = parts[0] == ".agent-home" or is_claude_settings(parts)
+            if name not in names and (keep or path not in prefixes):
+                os.rename(name, name, src_dir_fd=old, dst_dir_fd=new)
+                moved.append((old, new, name))
+                continue
+            mode = os.stat(name, dir_fd=old, follow_symlinks=False).st_mode
+            if not stat.S_ISDIR(mode):
+                continue
+            if name not in names:
+                os.mkdir(name, 0o700, dir_fd=new)
+            elif not stat.S_ISDIR(os.stat(name, dir_fd=new, follow_symlinks=False).st_mode):
+                continue
+            before = os.open(name, _DIR, dir_fd=old)
+            opened.append(before)
+            after = os.open(name, _DIR, dir_fd=new)
+            opened.append(after)
+            preserve(before, after, parts)
+
+    old, new = os.open(target, _DIR), os.open(fresh, _DIR)
+    opened += [old, new]
+    try:
+        preserve(old, new)
+    except BaseException:
+        for before, after, name in reversed(moved):
+            os.rename(name, name, src_dir_fd=after, dst_dir_fd=before)
+        raise
+    finally:
+        for fd in reversed(opened):
+            os.close(fd)
+    _discard(target, store)
+    fresh.rename(target)
