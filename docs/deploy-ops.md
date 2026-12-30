@@ -202,6 +202,37 @@ The script vacuums with `PARALLEL 0`: parallel vacuum workers do not fit the con
 The older host cron job that prunes `done`/`error` `deep_jobs` after 7 days (see "Job retention")
 is separate. This script does not replace it.
 
+### Codex sessions
+
+`infra/aibroker-codex-sessions.py` removes old sessions of the Codex worker (owner decision 2026-12-29): 24 hours after
+a successful run, 56 hours after any other end (`failed`, `timed_out`, `cancelled`). The time and the outcome come from
+the last run of the session in the broker database, not from the date of the file.
+
+Without `--delete` it only counts sessions and MiB per group:
+
+- `due_ok`, `due_failed`: these go;
+- `recent`: the time has not come yet;
+- `live`: a run of the session is queued, waiting or running;
+- `card_open`: the session belongs to an unfinished Office card (`room_tasks` of the Vera database), whose next run may
+  continue it;
+- `unknown`: the broker has no run of the session (finished jobs are pruned after 7 days). Never touched here.
+
+`codex delete` removes the session file and the rows in both Codex databases. The database files themselves do not
+shrink: Codex reuses the freed pages. Every batch of 20 is checked again right before it goes. If either database does
+not answer, the script stops. A session that cannot be deleted is reported, the rest goes on, and the exit code is 1.
+
+Set up by hand after the owner agrees, like the other host jobs:
+
+```
+install -m 0755 infra/aibroker-codex-sessions.py /usr/local/bin/aibroker-codex-sessions
+```
+
+`/etc/cron.d/aibroker-codex-sessions`:
+
+```
+15 5 * * * root /usr/bin/flock -n /run/aibroker-codex-sessions.lock /usr/local/bin/aibroker-codex-sessions --delete >> /var/log/aibroker-codex-sessions.log 2>&1
+```
+
 ### Host cron jobs
 
 The host runs a few jobs outside docker compose (job pruning, log retention, CLI transcript expiry).
