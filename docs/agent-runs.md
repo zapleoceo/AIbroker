@@ -272,8 +272,8 @@ Migration `infra/sql/migrations/017_agent_runs.sql`, mirrored in `infra/sql/init
 Migration `infra/sql/migrations/018_agent_session_leases.sql` adds `agent_session_leases`.
 Migration `infra/sql/migrations/036_agent_runs_executor_project.sql` adds `agent_runs.executor_project_key` and the partial unique index `ux_agent_runs_executor_project` (see [Profile agent-executor](#profile-agent-executor)).
 Migrations 046 and 047 replaced that index with a Claude-only unique index.
-[Migration 048](../infra/sql/migrations/048_drop_claude_executor_project.sql) removes that index for slot-aware Claude workers; see
-[Claude executor deployment](claude-executor-parity.md).
+[Migration 048](../infra/sql/migrations/048_drop_claude_executor_project.sql) removes that index for slot-aware Claude workers
+(see Claude executor below).
 The LLM dispatcher (`services/job_queue.py`) never claims or stale-requeues `agent:%` rows;
 they belong to the dedicated worker lane (C2).
 
@@ -1152,8 +1152,9 @@ start, the run fails; nothing bypasses it).
   or full/broad suites on the production host: those suites stay in GitHub CI. If selection is broad or a required
   tool is missing, report the unchecked tests and use CI. This is the executor's prescribed command, not a shell
   security boundary: arbitrary shell commands are not intercepted. Docker separately caps the **whole Codex worker**
-  at 1 CPU (all concurrent runs and test children combined), with `cpu_shares: 256`. The Claude executor
-  has a separate 3 CPU / 3 GB limit; see [Claude deployment and load acceptance](claude-executor-parity.md). Recreate the worker after deploying compose changes for the new quota to take effect. A project without `pyproject.toml`,
+  at 1 CPU (all concurrent runs and test children combined), with `cpu_shares: 256`; the Claude executor worker
+  (`agent-worker-claude2`) has the same limits: 1 CPU, `cpu_shares: 256`, 3 GB, 768 pids. The two caps are separate,
+  compose has no shared one. Recreate the worker after deploying compose changes for the new quota to take effect. A project without `pyproject.toml`,
   or a failed install, does not stop the run: the prompt then says that CI runs the tests, and the worker log has
   the reason (`test packages of <project> were not installed`).
   There is no Postgres: skipped tests are checked only by CI. The prompt asks for the counts in the report and the
@@ -1491,8 +1492,7 @@ also while agent-git restarts or another run holds the project.
 
 
 **Tools.** The list is fixed by the server: `AGENT_EXECUTOR_ALLOWED_TOOLS`, default
-`Read(**),Glob(**),Grep(**),Edit(**),Write(**)` in base settings. The Claude overlay adds
-`Bash(*)` for executor runs; see [shell permissions and deployment](claude-executor-parity.md). The caller cannot choose
+`Read(**),Glob(**),Grep(**),Edit(**),Write(**)` (scope `**`, no Bash). The caller cannot choose
 it. A refused entry (see `tool_problem`) disables the whole list: the run gets no tools, never a
 partial list. Codex gets no list; it stays sandboxed to the workspace as on the ephemeral path.
 The executor applies this list again at run start (`profile_tools` in `agent/executor_profile.py`):
@@ -1845,12 +1845,42 @@ With the file in use, the profile is still off while `AGENT_EXECUTOR_REPOS` is e
 - (g) Deploy key write access on each repo (the publish push needs it, not only the sync), and the
   `AGENT_EXECUTOR_CREDENTIALS_HOST_DIR` secrets directory on the server (see [deploy-ops.md](deploy-ops.md)).
 
-**Claude executor.** The current overlay defaults to all configured repositories and five slots; see
-[Claude executor parity and deployment](claude-executor-parity.md). The description below records the
-legacy named-project mode and its original rollout. The new guide supersedes its resource limits,
-file-only tools, single-workspace restriction and Compose defaults.
+**Claude executor.** Off without `docker-compose.executor-claude.yml`. With it, login `claude-2` serves every repository
+bound in `AGENT_EXECUTOR_REPOS` (owner decision 2026-12-29: the server developers get all projects with a repo):
+`AGENT_EXECUTOR_CLAUDE_PROJECT` defaults to `*` there. A project key instead of `*` is the older one-project mode, which the
+rest of this section describes; what differs with `*`:
 
-**Legacy named-project rollout.** Off by default without the overlay. The owner decided on 2026-12-22: login `claude-2` serves only the executor, its first
+- *Projects and parallel runs.* Every bound project is served (`serves`, `allows`), and several runs of one project go at
+  once (`parallel_runs`), each in a directory of its own: `<project>`, `<project>.2`, ... (`project_workspace_path`), up to
+  `AGENT_EXECUTOR_SLOTS` (default 5 in the overlay). agent-git reads the slot from the stored workspace name of the run,
+  checks it against the run's project key (`_running`) and uses it for its staging tree and the shared directory. Git calls
+  of one project stay one after another; the model runs overlap. `AGENT_CONCURRENCY_CLAUDE` (default 5) reaches the worker
+  through the overlay. Migration 048 drops the one-run-per-project index; apply it after the deploy, until then a second
+  Claude run of a project answers 409. After 048 the one-project mode has only the submit pre-check
+  (`project_key_in_flight`) against two runs in one directory.
+- *Keys.* agent-git needs a write deploy key for EVERY bound repo in `AGENT_GIT_CREDENTIALS_HOST_DIR`; with one missing,
+  `claude_ready` stays false (`_claude_projects_ready`) and the worker claims nothing. No key and no git store is ever
+  mounted in the worker (`container_problem`).
+- *Limits.* The worker has the limits of the Codex worker: 1 CPU, `cpu_shares: 256`, 3 GB, 768 pids.
+- *Tools: files only, no shell.* `AGENT_EXECUTOR_ALLOWED_TOOLS` stays `Read,Glob,Grep,Edit,Write`; `Bash` is refused by
+  `tool_problem`, also for executor runs. Claude Code has no OS sandbox here and runs with the worker's uid: a shell
+  could read the subscription login in `CLAUDE_CONFIG_DIR`, the worker's database URL in `/proc` and call the agent-git
+  socket. A shell needs first what Codex has (`permission_overrides` in `agent/codex_cli.py`): the commands in a sandbox
+  that denies `CLAUDE_CONFIG_DIR`, `/proc`, the agent-git socket and the root of the other workspaces; bubblewrap in the
+  image; the seccomp and AppArmor profiles of the Codex worker on this container; `settings_guard.py` accepting exactly
+  that sandbox setting; a self-test before each run that fails closed (as `sandbox_unavailable`), and a live canary
+  check on the server. Until then tests of a Claude run are [quick checks](quick-checks.md), in their own container.
+- *Boundary.* The workspace volume now holds the directories of all bound projects. The file tools are scoped to the run's
+  own directory; an escape from them reaches the other projects' files as well as what "Remaining risk" below lists.
+- *Not changed by code:* the models a project may use (`AGENT_PROJECT_POLICY`) and the Claude models with client tools
+  (`AGENT_SUBSCRIPTION_CLAUDE_TOOLS_*`) are server settings; a model moves to VERIFIED only after a live tool call.
+  Executor runs get no MCP tools (`--strict-mcp-config`).
+- *Switching.* Drain the executor runs of `claude-2` (parked ones count) before changing between `*` and a project key or
+  removing the overlay: the workspace layout differs. An empty value in `.env` selects `*`; to turn the executor off,
+  remove the overlay from `COMPOSE_FILE`. Back to one run per project: drain, apply migration 046 again, deploy the older
+  commit of api, workers and agent-git together.
+
+**One-project mode and the first rollout.** Off by default without the overlay. The owner decided on 2026-12-22: login `claude-2` serves only the executor, its first
 project is `muai`, and Codex starts with another project. Claude Code has no OS sandbox here and runs with the worker's
 uid, so the container is the boundary: it holds the files of ONE project, no deploy key and no git store.
 
@@ -1984,7 +2014,7 @@ docker compose up -d --no-deps api
 ```
 `claude-2` then takes ordinary runs again, without the project's volume. A queued Claude executor run ends
 `workspace_not_allowed`. The volumes stay: `agent_git_stores` may hold the only copy of a branch whose push failed.
-An empty `AGENT_EXECUTOR_CLAUDE_PROJECT` is no rollback; compose refuses it while the file is in use. Roll back the database role
+An empty `AGENT_EXECUTOR_CLAUDE_PROJECT` is no rollback: the overlay then selects `*`. Roll back the database role
 (`apply.sh rollback`) only after this; the script refuses it earlier.
 
 *An unpushed branch* is in the store `/var/lib/aibroker/git-stores/.git-store/<key>.git` as `office/<key>/run-<id>`. Save it as a bundle
@@ -2075,9 +2105,8 @@ not replace this live acceptance or deployment verification.
 
 After deploying the worker image and recreating the Codex worker, the operator checks the active CPU quota,
 the priorities of test processes, absence of xdist workers and absence of overlapping pytest processes in that
-worker. The per-container lock does not serialize different containers. The Claude executor overlay enables shell
-tools and receives the same sequential test guidance. Its quick-check container is a separate workload, not covered
-by this test command.
+worker. The per-container lock does not serialize different containers. The Claude executor above has no shell;
+its quick-check container is a separate workload, not covered by this test command.
 
 The 2026-12-30 owner request requires a measurement with five simultaneous Office cards: load at most 8 and
 at least 1 GB of free swap. Baseline supplied by the task at 14:25 UTC: load 18.8 / 11.2 / 8.2, free RAM 196 MB,

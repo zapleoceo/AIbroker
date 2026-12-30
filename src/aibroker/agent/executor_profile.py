@@ -21,8 +21,10 @@ log = logging.getLogger(__name__)
 
 PROFILE_EPHEMERAL = "ephemeral"
 PROFILE_EXECUTOR = "agent-executor"
-# Claude is enabled separately by AGENT_EXECUTOR_CLAUDE_PROJECT; * serves every bound repo.
-# Its container has no deploy keys or git stores (agent/claude_executor.py).
+# Codex serves any bound project: its sandbox denies the deploy keys, the git stores and the other
+# workspaces to the run. Claude is enabled separately by AGENT_EXECUTOR_CLAUDE_PROJECT; * serves every
+# bound repo. Claude Code has no such sandbox, so its container has no deploy keys or git stores and its
+# runs get file tools only, no shell (agent/claude_executor.py, agent/tools.py).
 EXECUTOR_CAPABILITIES = frozenset({"agent:codex"})
 CLAUDE_EXECUTOR_ACCOUNT = "claude-2"      # the login of that container (owner decision 22.12)
 PROJECT_KEY_PATTERN = r"^[a-z0-9][a-z0-9_-]{0,62}$"
@@ -159,7 +161,7 @@ def parse_repos(raw: str, *, allow_file_remotes: bool = False) -> dict[str, Exec
 def parse_tools(raw: str) -> tuple[str, ...]:
     """The fixed tool list; one refused entry disables all of it (never a partial list)."""
     tools = tuple(t.strip() for t in raw.split(",") if t.strip())
-    bad = [t for t in tools if tool_problem(t, executor=True)]
+    bad = [t for t in tools if tool_problem(t)]
     if bad:
         log.error("AGENT_EXECUTOR_ALLOWED_TOOLS has refused entries %s: no tools", bad)
         return ()

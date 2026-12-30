@@ -2,7 +2,9 @@
 #   COMPOSE_FILE=docker-compose.yml:docker-compose.executor.yml:docker-compose.executor-claude.yml
 #
 # Login claude-2 serves all bound repositories by default (*), ordinary Claude runs use owner.
-# Deploy keys and git stores stay in agent-git. A named project retains the legacy restricted mode.
+# Deploy keys and git stores stay in agent-git. A project key instead of * is the older one-project mode.
+# File tools only, no Bash: Claude Code has no sandbox here and runs with the worker's uid, so a shell could
+# read the subscription login, the worker's database URL and call the agent-git socket (docs/agent-runs.md).
 # Rollback: drain runs before selecting a named project or removing this overlay.
 # AGENT_DATABASE_URL has no default here either: the fallback of the base file is the database superuser. Both
 # containers also check at run time that they are connected as aibroker_agent (agent/db_role.py).
@@ -11,7 +13,7 @@ services:
     environment:
       AGENT_EXECUTOR_REPOS: ${AGENT_EXECUTOR_REPOS:-}   # empty = off; a {} default breaks a set value
       AGENT_EXECUTOR_SLOTS: ${AGENT_EXECUTOR_SLOTS:-5}
-      AGENT_EXECUTOR_ALLOWED_TOOLS: ${AGENT_EXECUTOR_ALLOWED_TOOLS:-Read(**),Glob(**),Grep(**),Edit(**),Write(**),Bash(*)}
+      AGENT_EXECUTOR_ALLOWED_TOOLS: ${AGENT_EXECUTOR_ALLOWED_TOOLS:-Read(**),Glob(**),Grep(**),Edit(**),Write(**)}
       AGENT_EXECUTOR_CLAUDE_PROJECT: ${AGENT_EXECUTOR_CLAUDE_PROJECT:-*}
     volumes:
       # health and workspace-check only; the API gets no deploy key and cannot sync or push
@@ -31,7 +33,7 @@ services:
       DATABASE_URL: ${AGENT_DATABASE_URL:?run infra/agent-db-role/apply.sh first}
       AGENT_EXECUTOR_REPOS: ${AGENT_EXECUTOR_REPOS:-}   # empty = off; a {} default breaks a set value
       AGENT_EXECUTOR_SLOTS: ${AGENT_EXECUTOR_SLOTS:-5}
-      AGENT_EXECUTOR_ALLOWED_TOOLS: ${AGENT_EXECUTOR_ALLOWED_TOOLS:-Read(**),Glob(**),Grep(**),Edit(**),Write(**),Bash(*)}
+      AGENT_EXECUTOR_ALLOWED_TOOLS: ${AGENT_EXECUTOR_ALLOWED_TOOLS:-Read(**),Glob(**),Grep(**),Edit(**),Write(**)}
       AGENT_EXECUTOR_CLAUDE_PROJECT: ${AGENT_EXECUTOR_CLAUDE_PROJECT:-*}
       AGENT_CONCURRENCY_CLAUDE: ${AGENT_CONCURRENCY_CLAUDE:-5}
       AGENT_EXECUTOR_WORKSPACE_ROOT: /var/lib/aibroker/executor-workspaces

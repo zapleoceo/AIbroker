@@ -200,8 +200,7 @@ def test_file_remotes_only_in_the_test_environment():
 
 def test_parse_tools_is_all_or_nothing():
     assert parse_tools("Read(**),Grep(**)") == ("Read(**)", "Grep(**)")
-    assert parse_tools("Read(**),Bash(*)") == ("Read(**)", "Bash(*)")
-    assert parse_tools("Read(**),Unknown(*)") == ()
+    assert parse_tools("Read(**),Bash(*)") == ()
 
 
 def test_submit_rules(profile, upstream):

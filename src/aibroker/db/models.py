@@ -306,8 +306,6 @@ class AgentLoginSessionRow(Base):
     __table_args__ = (Index("ix_agent_login_sessions_account", "provider", "account_id", "state"),)
 
 
-
-
 class AgentRunRow(Base):
     """Agent-run side record (migration 017): one row per `agent:*` deep_jobs row.
 

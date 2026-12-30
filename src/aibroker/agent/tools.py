@@ -1,8 +1,8 @@
 """Strict ALLOW-list for the CLI tools a caller may request (no denylist logic).
 
 A tool string reaches the CLI command line, so it must be unable to become a flag, to widen
-its own scope with absolute paths / `..`, or to smuggle a second tool through a comma. Ordinary callers get file tools only. Executor runs may additionally use the exact
-server-controlled Bash(*) entry; their container provides the shell boundary.
+its own scope with absolute paths / `..`, or to smuggle a second tool through a comma. Only the
+file tools below exist in phase 1: Bash (and everything else) is not in the list at all.
 """
 from __future__ import annotations
 
@@ -16,10 +16,8 @@ _FILE_TOOLS = ("Read", "Glob", "Grep", "Edit", "Write")
 _CREDENTIAL_GLOBS = ("**/.credentials.json", "**/.claude.json")
 
 
-def tool_problem(tool: str, *, executor: bool = False) -> str | None:
+def tool_problem(tool: str) -> str | None:
     """Why `tool` is refused, or None when it is on the allow-list with a relative scope."""
-    if executor and tool == "Bash(*)":
-        return None
     if not _ALLOWED.match(tool):
         return f"tool {tool!r} is not on the allow-list (Read|Glob|Grep|Edit|Write, each with a relative scope: Tool(<path>))"
     scope = tool[tool.index("(") + 1:-1]
@@ -28,10 +26,10 @@ def tool_problem(tool: str, *, executor: bool = False) -> str | None:
     return None
 
 
-def validate_tools(tools: list[str], *, executor: bool = False) -> None:
+def validate_tools(tools: list[str]) -> None:
     """ValueError naming the first refused tool."""
     for tool in tools:
-        problem = tool_problem(tool, executor=executor)
+        problem = tool_problem(tool)
         if problem:
             raise ValueError(problem)
 

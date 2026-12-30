@@ -640,8 +640,7 @@ async def _drive_held_gate(run: AgentRunRow, job: DeepJobRow, adapter: AgentCLI,
             return await _finish(run_id, ev.RunFailed(error_class="attachment_invalid",
                                                       message=str(exc)[:500]), totals, mode, lease)
         prompt = req["prompt"]
-        if not ws.ephemeral and not client.get("no_shell") and (
-                run.capability == "agent:codex" or "Bash(*)" in profile_tools(run.capability)):
+        if not ws.ephemeral and run.capability == "agent:codex" and not client.get("no_shell"):
             prompt += executor_test_env.guidance(await executor_test_env.prepare(
                 Path(workspace), str(ws.project_key), alone=lambda: runs_of(str(ws.project_key)) == 1))
         spec = AgentRunSpec(

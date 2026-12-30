@@ -311,7 +311,7 @@ def test_each_missing_boundary_closes_the_container(isolated, claude2, monkeypat
             "muai": {"url": "file:///o/muai.git", "project_ids": []},
             "aibroker": {"url": "file:///o/a.git", "project_ids": [7]}}))
     elif fault == "tools":
-        monkeypatch.setattr(claude2, "AGENT_EXECUTOR_ALLOWED_TOOLS", "Read(**),Unknown(*)")
+        monkeypatch.setattr(claude2, "AGENT_EXECUTOR_ALLOWED_TOOLS", "Read(**),Bash(*)")
     else:
         monkeypatch.setattr(claude2, "AGENT_WORKER_CAPABILITIES", "agent:claude,agent:codex")
     assert text in claude_executor.container_problem()
@@ -451,26 +451,19 @@ def test_all_repositories_are_available_to_the_claude_executor(switched_on, monk
         check_executor_submit(cfg, 8, "agent:claude", "muai", [])
 
 
-def test_executor_shell_is_server_configured_and_reaches_the_cli(switched_on, monkeypatch):
+def test_the_claude_executor_gets_no_shell(switched_on, monkeypatch):
+    """Claude Code has no sandbox here: a shell would read the subscription login and the worker's database URL."""
     from aibroker.agent.adapter import AgentRunSpec
     from aibroker.agent.real_cli import build_claude_argv
-    from aibroker.agent.tools import tool_problem
 
     monkeypatch.setattr(switched_on, "AGENT_EXECUTOR_ALLOWED_TOOLS", "Read(**),Bash(*)")
-    assert executor_profile_config().allowed_tools == ("Read(**)", "Bash(*)")
+    assert executor_profile_config().allowed_tools == ()      # one refused entry: no tools at all
     spec = AgentRunSpec(1, "agent:claude", "p", "/w", "claude-2",
                         allowed_tools=["Read(**)", "Bash(*)"], executor_project=True)
-    argv = build_claude_argv(spec)
-    assert "--tools=Read,Bash" in argv
-    assert "--allowedTools=Read(**),Bash(*)" in argv
-    assert not any("skip-permissions" in arg for arg in argv)
-    assert tool_problem("Bash(*)") is not None
-    assert tool_problem("Bash(*)", executor=True) is None
-    assert tool_problem("Bash(echo *)", executor=True) is not None
-    from dataclasses import replace
-    spec = replace(spec, executor_project=False)
     with pytest.raises(ValueError, match="allow-list"):
         build_claude_argv(spec)
+    for service in ("api", "agent-worker-claude2"):
+        assert "Bash" not in CLAUDE_FILE["services"][service]["environment"]["AGENT_EXECUTOR_ALLOWED_TOOLS"]
 
 
 def test_all_project_container_accepts_slots_but_never_keys_or_stores(isolated, claude2, monkeypatch):
@@ -542,12 +535,12 @@ def test_all_projects_need_usable_keys_before_readiness(switched_on, monkeypatch
     assert not git_service._keeps_key_from("agent:codex", "muai")
 
 
-def test_claude_executor_resources_and_five_slots_preserve_codex_load_cap():
+def test_claude_executor_has_the_limits_of_the_codex_worker_and_five_slots():
     worker = BASE["services"]["agent-worker-claude2"]
     codex = BASE["services"]["agent-worker-codex"]
-    assert (worker["cpus"], worker["mem_limit"]) == (3, "3g")
-    assert (codex["cpus"], codex["mem_limit"]) == (1, "3g")
+    for limit in ("cpus", "cpu_shares", "mem_limit", "pids_limit"):
+        assert worker[limit] == codex[limit], limit
+    assert (worker["cpus"], worker["mem_limit"]) == (1, "3g")
     env = CLAUDE_FILE["services"]["agent-worker-claude2"]["environment"]
     assert env["AGENT_EXECUTOR_SLOTS"] == "${AGENT_EXECUTOR_SLOTS:-5}"
     assert env["AGENT_CONCURRENCY_CLAUDE"] == "${AGENT_CONCURRENCY_CLAUDE:-5}"
-    assert "Bash(*)" in env["AGENT_EXECUTOR_ALLOWED_TOOLS"]
