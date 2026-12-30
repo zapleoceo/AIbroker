@@ -75,11 +75,13 @@ async def context(monkeypatch, writable_audit_log):
     monkeypatch.setattr(s, "AGENT_ALLOWED_PROJECT_IDS", str(VIDEO_PROJECT))
     monkeypatch.setattr(s, "AGENT_PROJECT_POLICY", json.dumps(
         {str(VIDEO_PROJECT): {"models": ["other-model"], "accounts": ["owner"]}}))
-    monkeypatch.setattr(project_access, "_snapshot", {})
+    monkeypatch.setattr(project_access, "_snapshot", {
+        VIDEO_PROJECT: project_access.AgentAccess(True, ("other-model",), ("owner",))})
     monkeypatch.setattr(subscription_primary, "wake_worker", AsyncMock())
     monkeypatch.setattr(video_frames, "_run", _decoder)
     p = ProjectRow(id=VIDEO_PROJECT, name="sample", project_key_hash="test", project_key_prefix="pk",
-                   allowed_scopes=["llm:vision", "llm:agent"])
+                   allowed_scopes=["llm:vision", "llm:agent"], agent_enabled=True,
+                   agent_models=["other-model"], agent_accounts=["owner"])
     async with get_session() as db:
         db.add(p)
     body = queue_admin.SaveIn(capability="vision", data_policy="no_personal", deadline_ms=90000,

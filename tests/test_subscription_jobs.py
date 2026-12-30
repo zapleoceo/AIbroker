@@ -30,6 +30,11 @@ from aibroker.routes import proxy
 from tests.test_routes_proxy import _make_project
 
 
+@pytest.fixture(autouse=True)
+def _isolated_worker_wakeup(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(proxy, "wake_worker", AsyncMock())
+
+
 def _ctx(scopes: tuple[str, ...] = ("llm:chat", "llm:agent")) -> SimpleNamespace:
     return SimpleNamespace(project=SimpleNamespace(id=11, allowed_scopes=list(scopes)),
                            has_scope=lambda scope: scope in scopes)
@@ -155,8 +160,8 @@ def test_compose_default_catalog_sentinel_keeps_defaults_and_malformed_fails_clo
         "codex-sub/gpt-5.6-terra", "codex-sub/gpt-5.6-luna",
     }
     from aibroker.providers.subscriptions import subscription_model_verified
-    assert not subscription_model_verified("codex-sub/gpt-6.2-astra")
-    assert not subscription_model_verified("codex-sub/gpt-6.2-sol")
+    assert subscription_model_verified("codex-sub/gpt-6.2-astra")
+    assert subscription_model_verified("codex-sub/gpt-6.2-sol")
     monkeypatch.setattr(get_settings(), "AGENT_SUBSCRIPTION_MODELS", "broken")
     assert subscription_models() == []
 
@@ -172,16 +177,17 @@ def test_account_verified_catalog_expands_without_an_allow_all_pin(monkeypatch):
     rows = {r["id"]: r for r in listing()}
     assert rows["claude-sub/claude-opus-example"]["available"] is True
     assert rows["codex-sub/gpt-example"]["available"] is False  # route gate remains off
-    assert subscription_model_verified("codex-sub/gpt-6.1-sol") is False
+    assert subscription_model_verified("codex-sub/gpt-6.1-sol") is True
     monkeypatch.setattr(get_settings(), "AGENT_SUBSCRIPTION_VERIFIED_MODELS",
                         '{"claude-sub":["not-a-candidate"]}')
-    assert subscription_models() == []
+    assert subscription_models()
 
 
 @pytest.mark.asyncio
-async def test_unverified_candidate_cannot_enqueue_even_if_project_policy_allows(monkeypatch):
-    create = AsyncMock()
+async def test_catalog_candidate_can_enqueue_outside_former_verified_list(monkeypatch):
+    create = AsyncMock(return_value=(42, True))
     monkeypatch.setattr(proxy, "create_run", create)
+    monkeypatch.setattr(proxy, "admit_request", AsyncMock())
     monkeypatch.setattr(proxy, "project_allowed", lambda _id: True)
     monkeypatch.setattr(proxy, "policy_violation", lambda *_: None)
     monkeypatch.setattr(get_settings(), "AGENT_SUBSCRIPTION_MODELS",
@@ -190,10 +196,9 @@ async def test_unverified_candidate_cannot_enqueue_even_if_project_policy_allows
                         '{"claude-sub":["claude-sonnet-5-5"]}')
     body = proxy.ChatRequest(messages=[proxy.ChatMessage(role="user", content="hi")],
                              model="claude-sub/claude-opus-example")
-    with pytest.raises(HTTPException) as exc:
-        await proxy.jobs_submit(body, Response(), capability="chat:fast", ctx=_ctx())
-    assert exc.value.status_code == 503
-    create.assert_not_awaited()
+    result = await proxy.jobs_submit(body, Response(), capability="chat:fast", ctx=_ctx())
+    assert result.job_id == 42
+    assert create.await_args.kwargs["model"] == "claude-opus-example"
 
 
 @pytest.mark.asyncio
@@ -305,9 +310,9 @@ async def test_claude_image_needs_llm_vision_and_a_user_turn(monkeypatch):
     create.assert_not_awaited()
 
 
-def test_claude_vision_ids_must_be_verified_or_the_catalog_closes(monkeypatch):
+def test_claude_vision_capability_does_not_require_a_second_admission_list(monkeypatch):
     _claude_vision(monkeypatch, '{"claude-sub":["claude-fable-5-1"]}')   # candidate, not verified
-    assert subscription_models() == []
+    assert subscription_models()
 
 
 @pytest.mark.asyncio
@@ -420,7 +425,7 @@ def test_image_output_setting_fails_closed(monkeypatch):
     monkeypatch.setattr(get_settings(), "AGENT_SUBSCRIPTION_VERIFIED_MODELS",
                         '{"codex-sub":["gpt-6.1-sol"]}')
     # a listing-only flag: a bad value turns the flag off but never refuses the catalog
-    for bad in ('{"codex-sub":["gpt-6-luna"]}', '{"claude-sub":["gpt-6.1-sol"]}', "broken"):
+    for bad in ('{"codex-sub":["unknown"]}', '{"claude-sub":["gpt-6.1-sol"]}', "broken"):
         monkeypatch.setattr(get_settings(), "AGENT_SUBSCRIPTION_IMAGE_OUTPUT_VERIFIED_MODELS", bad)
         assert subscription_model_verified("codex-sub/gpt-6.1-sol"), bad
         assert subscription_image_output_verified("codex-sub/gpt-6.1-sol") is False
@@ -442,18 +447,18 @@ async def test_claude_tools_switch_and_verified_list_gate_catalog_and_submit(mon
                         f'["{claude}"]')
     assert {r["id"]: r for r in listing()}[claude]["supports_tools"] is True
     assert subscription_tool_model_verified(claude)
-    # a Codex or unverified id in the Claude list empties it (fails closed)
+    # Obsolete lists cannot narrow catalog membership.
     monkeypatch.setattr(settings, "AGENT_SUBSCRIPTION_CLAUDE_TOOLS_VERIFIED_MODELS",
                         f'["{claude}","codex-sub/gpt-6.1-sol"]')
-    assert not subscription_tool_model_verified(claude)
+    assert subscription_tool_model_verified(claude)
     monkeypatch.setattr(settings, "AGENT_SUBSCRIPTION_CLAUDE_TOOLS_VERIFIED_MODELS",
                         '["claude-sub/claude-opus-5-5"]')
-    assert not subscription_tool_model_verified("claude-sub/claude-opus-5-5")
-    # the canary: owner project 12 only, through the shared project switch
+    assert subscription_tool_model_verified("claude-sub/claude-opus-5-5")
+    # Former canary settings no longer restrict projects.
     monkeypatch.setattr(settings, "AGENT_SUBSCRIPTION_CLAUDE_TOOLS_CANARY_MODELS", f'["{claude}"]')
     monkeypatch.setattr(settings, "AGENT_SUBSCRIPTION_CODEX_TOOLS_CANARY_PROJECT_IDS", "12")
     assert subscription_tool_model_canary(claude, 12)
-    assert not subscription_tool_model_canary(claude, 11)
+    assert subscription_tool_model_canary(claude, 11)
     # submit: tools reach the job when switched on and verified, 503 when switched off
     monkeypatch.setattr(settings, "AGENT_SUBSCRIPTION_CLAUDE_TOOLS_VERIFIED_MODELS", f'["{claude}"]')
     monkeypatch.setattr(proxy, "project_allowed", lambda _id: True)
@@ -482,45 +487,20 @@ async def test_claude_tools_switch_and_verified_list_gate_catalog_and_submit(mon
     assert {r["id"]: r for r in listing()}[claude]["supports_tools"] is False
 
 
-def test_canary_projects_are_a_list_and_attestation_comes_from_settings(monkeypatch):
+def test_old_tool_tiers_cannot_restrict_catalog_models(monkeypatch):
     from aibroker.providers.subscriptions import (
-        canary_project_ids,
-        subscription_tool_model_attested,
         subscription_tools_accepted,
         subscription_tools_advertised,
     )
-    s = get_settings()
-    models = ["claude-sub/claude-sonnet-5-5", "claude-sub/claude-opus-5-5"]
-    monkeypatch.setattr(s, "AGENT_SUBSCRIPTION_VERIFIED_MODELS",
-                        '{"claude-sub":["claude-sonnet-5-5","claude-opus-5-5"],"codex-sub":[]}')
-    monkeypatch.setattr(s, "AGENT_SUBSCRIPTION_CLAUDE_TOOLS_ENABLED", True)
-    monkeypatch.setattr(s, "AGENT_SUBSCRIPTION_CLAUDE_TOOLS_VERIFIED_MODELS", "[]")
-    monkeypatch.setattr(s, "AGENT_SUBSCRIPTION_CLAUDE_TOOLS_CANARY_MODELS", json.dumps(models))
-    monkeypatch.setattr(s, "AGENT_SUBSCRIPTION_CODEX_TOOLS_CANARY_PROJECT_IDS", "12, 34")
-    assert canary_project_ids() == {12, 34}
-    monkeypatch.setattr(s, "AGENT_SUBSCRIPTION_TOOLS_ATTESTED_MODELS", json.dumps(models[:1]))
-    for pid in (12, 34):
-        assert subscription_tools_accepted(models[1], pid)          # canary: tools accepted
-        assert subscription_tools_advertised(models[0], pid)        # attested: advertised
-        assert not subscription_tools_advertised(models[1], pid)    # no live proof: not advertised
-    assert not subscription_tools_accepted(models[0], 99)           # not a canary project
-    assert not subscription_tools_accepted(models[0], None)
-    assert not {r["id"]: r for r in listing(None)}[models[0]]["supports_tools"]
-    rows = {r["id"]: r for r in listing(34)}
-    assert rows[models[1]]["job_request"]["tools"] is True and rows[models[1]]["supports_tools"] is False
-    monkeypatch.setattr(s, "AGENT_SUBSCRIPTION_TOOLS_ATTESTED_MODELS", json.dumps(models))
-    rows = {r["id"]: r for r in listing(34)}
-    assert rows[models[1]]["supports_tools"] is rows[models[1]]["job_request"]["tools"] is True
-    for bad in ("12,12", "12,x", "abc", "12,²", "٣", "-1", "1" * 12):
-        monkeypatch.setattr(s, "AGENT_SUBSCRIPTION_CODEX_TOOLS_CANARY_PROJECT_IDS", bad)
-        assert canary_project_ids() == frozenset()
-        assert not subscription_tools_accepted(models[0], 12)
-    monkeypatch.setattr(s, "AGENT_SUBSCRIPTION_TOOLS_ATTESTED_MODELS", "default")   # compose sentinel
-    assert subscription_tool_model_attested(models[0]) and not subscription_tool_model_attested(models[1])
-    monkeypatch.setattr(s, "AGENT_SUBSCRIPTION_TOOLS_ATTESTED_MODELS", "not json")
-    assert not subscription_tool_model_attested(models[0])
-    monkeypatch.setattr(s, "AGENT_SUBSCRIPTION_TOOLS_ATTESTED_MODELS", '["other-sub/x"]')
-    assert not subscription_tool_model_attested("other-sub/x")
-    monkeypatch.setattr(s, "AGENT_SUBSCRIPTION_CLAUDE_TOOLS_ENABLED", False)
-    monkeypatch.setattr(s, "AGENT_SUBSCRIPTION_CODEX_TOOLS_CANARY_PROJECT_IDS", "12")
-    assert not subscription_tools_accepted(models[0], 12)           # the provider switch wins
+    settings = get_settings()
+    model = "claude-sub/claude-sonnet-5-5"
+    monkeypatch.setattr(settings, "AGENT_SUBSCRIPTION_CLAUDE_TOOLS_ENABLED", True)
+    for value in ("[]", "broken", '["unknown"]'):
+        monkeypatch.setattr(settings, "AGENT_SUBSCRIPTION_CLAUDE_TOOLS_VERIFIED_MODELS", value)
+        monkeypatch.setattr(settings, "AGENT_SUBSCRIPTION_CLAUDE_TOOLS_CANARY_MODELS", value)
+        monkeypatch.setattr(settings, "AGENT_SUBSCRIPTION_TOOLS_ATTESTED_MODELS", value)
+        for pid in (None, 12, 99):
+            assert subscription_tools_accepted(model, pid)
+            assert subscription_tools_advertised(model, pid)
+    monkeypatch.setattr(settings, "AGENT_SUBSCRIPTION_CLAUDE_TOOLS_ENABLED", False)
+    assert not subscription_tools_accepted(model, 12)

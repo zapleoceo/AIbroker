@@ -32,9 +32,10 @@ def _configured_ids(field: str) -> dict[str, list[str]]:
 
 
 def _catalog() -> tuple[list[ModelSpec], frozenset[str]]:
-    """Candidate catalog and verified route ids: the owner's model table, or the settings while
+    """Catalog and admitted route ids: the owner's model table, or the settings while
     the table has no subscription models."""
-    return subscription_table() or configured_catalog()
+    models, _ = subscription_table() or configured_catalog()
+    return models, frozenset(model.id for model in models)
 
 
 def configured_catalog() -> tuple[list[ModelSpec], frozenset[str]]:
@@ -42,14 +43,7 @@ def configured_catalog() -> tuple[list[ModelSpec], frozenset[str]]:
     closed."""
     try:
         data = _configured_ids("AGENT_SUBSCRIPTION_MODELS")
-        verified = _configured_ids("AGENT_SUBSCRIPTION_VERIFIED_MODELS")
         vision = _configured_ids("AGENT_SUBSCRIPTION_VISION_VERIFIED_MODELS")
-        if any(set(ids) - set(data.get(provider, [])) for provider, ids in verified.items()):
-            raise ValueError("verified models must be catalog candidates")
-        if set(vision) - set(PROVIDERS) or any(
-            set(ids) - set(verified.get(provider, [])) for provider, ids in vision.items()
-        ):
-            raise ValueError("input vision models must be verified subscription models")
         models = []
         for provider, ids in data.items():
             for mid in ids:
@@ -58,7 +52,7 @@ def configured_catalog() -> tuple[list[ModelSpec], frozenset[str]]:
                 models.append(ModelSpec(id=f"{provider}/{mid}", provider=provider,
                                         capabilities=frozenset(capabilities), transport="agent",
                                         pricing="subscription", register=False))
-        return models, frozenset(f"{provider}/{mid}" for provider, ids in verified.items()
+        return models, frozenset(f"{provider}/{mid}" for provider, ids in data.items()
                                  for mid in ids)
     except ValueError:
         log.error("Subscription model catalog or verification invalid: refusing subscription catalog")
@@ -116,28 +110,16 @@ def subscription_models() -> list[ModelSpec]:
 
 
 def subscription_model_verified(model: str) -> bool:
+    """Compatibility alias for subscription catalog membership."""
     return model in _catalog()[1]
 
 
 def verified_subscription_ids() -> frozenset[str]:
-    """All model pins admitted by the existing exact subscription verification."""
+    """All model pins admitted by the subscription catalog."""
     return _catalog()[1]
 
 
 _TOOL_SETTINGS = {"codex-sub": "CODEX", "claude-sub": "CLAUDE"}
-
-
-def _tool_model_ids(field: str, provider: str) -> list[str]:
-    try:
-        value = json.loads(getattr(get_settings(), field))
-    except ValueError:
-        return []
-    if (not isinstance(value, list) or not all(isinstance(mid, str) for mid in value)
-            or len(value) != len(set(value))
-            or not all(mid.startswith(f"{provider}/") and subscription_model_verified(mid)
-                       for mid in value)):
-        return []
-    return value
 
 
 def subscription_tools_enabled(provider: str) -> bool:
@@ -150,62 +132,34 @@ def subscription_tools_enabled(provider: str) -> bool:
 
 
 def subscription_tool_model_verified(model: str) -> bool:
-    """Advertise client tools only after a live callback for this exact subscription id. Every model of
-    OpenCode has them: the CLI offers them to the model, whichever it is."""
-    provider = model.partition("/")[0]
-    if provider == "opencode-sub":
-        return subscription_model_verified(model)
-    key = _TOOL_SETTINGS.get(provider)
-    return bool(key) and model in _tool_model_ids(
-        f"AGENT_SUBSCRIPTION_{key}_TOOLS_VERIFIED_MODELS", provider)
-
-
-_PROJECT_ID = re.compile(r"[0-9]{1,9}")
+    """All catalog models use their provider's client-tool transport."""
+    return subscription_model_verified(model)
 
 
 def canary_project_ids() -> frozenset[int]:
-    """Projects allowed the exact-model tool canaries; duplicates or junk mean none."""
-    raw = [p.strip() for p in get_settings().AGENT_SUBSCRIPTION_CODEX_TOOLS_CANARY_PROJECT_IDS.split(",")
-           if p.strip()]
-    # ASCII digits only: str.isdigit() also accepts "²" or "٣", which int() rejects or remaps
-    if not all(_PROJECT_ID.fullmatch(p) for p in raw) or len(raw) != len(set(raw)):
-        return frozenset()
-    return frozenset(int(p) for p in raw)
+    """Compatibility view: catalog tools no longer require project canaries."""
+    return frozenset()
 
 
 def subscription_tool_model_canary(model: str, project_id: int) -> bool:
-    """The temporary exact-model canary, for the canary projects only."""
-    provider = model.partition("/")[0]
-    key = _TOOL_SETTINGS.get(provider)
-    return (bool(key) and project_id in canary_project_ids()
-            and model in _tool_model_ids(f"AGENT_SUBSCRIPTION_{key}_TOOLS_CANARY_MODELS",
-                                         provider))
+    """Compatibility view of catalog membership."""
+    return subscription_model_verified(model)
 
 
 def subscription_tool_model_attested(model: str) -> bool:
-    """A live client-tool round-trip on this exact id is on record (setting, any provider)."""
-    field = "AGENT_SUBSCRIPTION_TOOLS_ATTESTED_MODELS"
-    configured = getattr(get_settings(), field)
-    try:
-        value = json.loads(Settings.model_fields[field].default if configured == "default"
-                           else configured)
-    except ValueError:
-        return False
-    return isinstance(value, list) and model in value and model.partition("/")[0] in _TOOL_SETTINGS
+    """Compatibility view of catalog membership."""
+    return subscription_model_verified(model)
 
 
 def subscription_tools_accepted(model: str, project_id: int | None) -> bool:
-    """THE gate for tools on a subscription route (submit, worker, catalog job_request.tools):
-    the provider switch is on and the id is verified, or a canary for this project."""
+    """Catalog membership and the provider transport switch admit client tools."""
     return (subscription_tools_enabled(model.partition("/")[0])
-            and (subscription_tool_model_verified(model)
-                 or (project_id is not None and subscription_tool_model_canary(model, project_id))))
+            and subscription_model_verified(model))
 
 
 def subscription_tools_advertised(model: str, project_id: int | None) -> bool:
-    """catalog supports_tools: accepted AND proven - verified, or an attested canary."""
-    return subscription_tools_accepted(model, project_id) and (
-        subscription_tool_model_verified(model) or subscription_tool_model_attested(model))
+    """Advertise the same client-tool contract that admission accepts."""
+    return subscription_tools_accepted(model, project_id)
 
 
 # Queue-specific pins. They must never widen the ordinary project model policy.
