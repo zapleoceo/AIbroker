@@ -43,7 +43,6 @@ _PID = [9000]
 
 @pytest.fixture(autouse=True)
 def _adapters(monkeypatch):
-    monkeypatch.setattr(worker.quick_checks, "read_capacity", lambda: None)
     monkeypatch.setattr(get_settings(), "AGENT_SUBSCRIPTION_CODEX_ENABLED", True)
     clear_adapters()
     yield
@@ -433,85 +432,6 @@ async def _pending(pid, cap, task):
         account_id="acc", session_id=None, idempotency_key=None, wall_timeout_s=30,
         idle_timeout_s=30, allowed_tools=[])
     return rid
-
-
-@pytest.mark.parametrize("cap", ["agent:codex", "agent:claude", "agent:opencode"])
-async def test_memory_shortage_delays_claim_without_pool_and_recovers(monkeypatch, cap):
-    checks = worker.quick_checks
-    monkeypatch.setattr(get_settings(), "AGENT_POOL_SLOTS", 0)
-    rid = await _pending(await _project(), cap, "low")
-    minimum = checks.MIN_FREE_MB + checks.RUN_MEMORY_MB
-    monkeypatch.setattr(checks, "read_capacity", lambda: checks.CapacityReading(
-        minimum - 1, 0, 0, worker.time.monotonic()))
-    assert await worker.claim_agent_runs(cap, 1) == []
-    assert (await _row(rid))[1].status == "pending"
-    monkeypatch.setattr(checks, "read_capacity", lambda: checks.CapacityReading(
-        minimum, 0, 0, worker.time.monotonic()))
-    assert await worker.claim_agent_runs(cap, 1) == [rid]
-
-
-@pytest.mark.parametrize("pool", [0, 4])
-async def test_memory_batch_accounts_for_both_passes_once(monkeypatch, pool):
-    checks = worker.quick_checks
-    monkeypatch.setattr(get_settings(), "AGENT_POOL_SLOTS", pool)
-    monkeypatch.setattr(get_settings(), "AGENT_INTERACTIVE_RESERVE", 2)
-    pid = await _project()
-    await _run(pid, cap="agent:claude", task="already-in-sample")
-    cap = "agent:codex"
-    ids = [await _pending(pid, cap, f"urgent{i}") for i in range(4)]
-    async with get_session() as s:
-        await s.execute(update(DeepJobRow).where(DeepJobRow.id.in_(ids)).values(priority=0))
-    monkeypatch.setattr(checks, "read_capacity", lambda: checks.CapacityReading(
-        checks.MIN_FREE_MB + 2 * checks.RUN_MEMORY_MB, 0, 0, worker.time.monotonic()))
-    assert len(await worker.claim_for_lane(cap, 3, 3)) == 2
-    monkeypatch.setattr(checks, "read_capacity", lambda: checks.CapacityReading(
-        0, 0, 0, worker.time.monotonic() - checks.READING_MAX_AGE_S - 1))
-    assert len(await worker.claim_agent_runs(cap, 1, interactive_only=True)) == 1
-
-
-async def test_memory_wait_visible_without_worker_loss_or_deadline_extension(monkeypatch):
-    from aibroker.agent.job_status import pending_detail
-    from aibroker.routes.management_observability import _job
-
-    cap = "agent:codex"
-    pid = await _project()
-    rid = await _pending(pid, cap, "waiting")
-    behind = await _pending(pid, cap, "behind")
-    now = worker._now()
-    monkeypatch.setattr(get_settings(), "AGENT_PENDING_MAX_S", 60)
-    async with get_session() as db:
-        for i, run_id in enumerate((rid, behind)):
-            job = await db.get(DeepJobRow, run_id)
-            job.created_at = now - timedelta(seconds=120 - i)
-            job.result_meta = {"kept": True}
-    checks = worker.quick_checks
-    monkeypatch.setattr(checks, "read_capacity", lambda: checks.CapacityReading(
-        0, 0, 0, worker.time.monotonic()))
-    for _ in range(2):
-        assert await worker.claim_agent_runs(cap, 1) == []
-        assert await worker.fail_unclaimed_runs() == 0
-        assert await worker.expire_overdue_waiting() == 0
-    run, job = await _row(rid)
-    assert job.result_meta == {"pending_reason": "waiting_memory", "kept": True}
-    assert run.last_seq == job.retry_count == 0 and job.started_at is None
-    assert pending_detail(job.status, job.run_after, job.result_meta["pending_reason"], False, now) == (
-        "waiting_memory", None)
-    view = _job({"id": rid, "created_at": job.created_at, "started_at": None, "completed_at": None,
-                 "status": job.status, "retry_count": 0, "key_tier": None,
-                 "pending_reason": job.result_meta["pending_reason"]})
-    assert view.pending_reason == "waiting_memory"
-    with pytest.raises(RunConflict):
-        await append_event(rid, ev.RunFailed(error_class="account_unavailable", message="stale sweep"),
-                           only_if_pending=True, unless_memory_wait=True)
-    async with get_session() as db:
-        (await db.get(DeepJobRow, rid)).created_at = now - timedelta(seconds=job.request["deadline_s"] + 1)
-    assert await worker.expire_overdue_waiting() == 1
-    assert await worker.expire_overdue_waiting() == 0
-    assert (await _types(rid)) == ["run.timed_out"]
-    assert await worker.claim_agent_runs(cap, 1) == []
-    monkeypatch.setattr(checks, "read_capacity", lambda: None)
-    assert await worker.claim_agent_runs(cap, 1) == [behind]
-    assert (await _row(behind))[1].result_meta == {"kept": True}
 
 
 async def test_shared_pool_counts_each_running_job_once_and_keeps_interactive_room(monkeypatch):

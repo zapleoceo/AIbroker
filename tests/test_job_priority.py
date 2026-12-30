@@ -35,11 +35,6 @@ from tests.test_init_sql_mirrors_migrations import _init_columns, _migration_col
 CAP = "agent:codex"
 
 
-@pytest.fixture(autouse=True)
-def _host_independent_priority(monkeypatch):
-    monkeypatch.setattr(worker.quick_checks, "read_capacity", lambda: None)
-
-
 def _ctx() -> SimpleNamespace:
     scopes = ("llm:chat", "llm:agent")
     return SimpleNamespace(project=SimpleNamespace(id=11, allowed_scopes=list(scopes)),
@@ -209,7 +204,7 @@ async def test_worker_loop_takes_only_interactive_runs_in_the_reserved_slot():
     stop, wake, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
     calls: list[tuple[int, bool]] = []
 
-    async def claim(cap, free, *, interactive_only=False, starting=0):
+    async def claim(cap, free, *, interactive_only=False):
         calls.append((free, interactive_only))
         return [len(calls)] if free > 0 else []
 

@@ -388,7 +388,7 @@ def _fold_cache(seen: dict[str, Any] | None, event: Usage) -> dict[str, Any]:
 
 
 async def append_event(run_id: int, event: AnyEvent, lease: Lease | None = None,
-                       *, only_if_pending: bool = False, unless_memory_wait: bool = False,
+                       *, only_if_pending: bool = False,
                        only_if_unowned: tuple[str, str] | None = None) -> int:
     """Store the next event of a run (single writer per run) -> its seq. Terminal
     events also close the run: outcome set, queue row moved to done/error. With a `lease`
@@ -410,8 +410,6 @@ async def append_event(run_id: int, event: AnyEvent, lease: Lease | None = None,
                 .with_for_update(skip_locked=True))).scalar_one_or_none()
             if locked is None or locked.status != "pending":
                 raise RunConflict(f"agent run {run_id} was claimed or is locked")
-            if unless_memory_wait and (locked.result_meta or {}).get("pending_reason") == "waiting_memory":
-                raise RunConflict(f"agent run {run_id} is waiting for memory")
         run = await s.get(AgentRunRow, run_id)
         if run is None:
             raise LookupError(f"agent run {run_id} not found")

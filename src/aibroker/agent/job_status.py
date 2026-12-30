@@ -89,13 +89,11 @@ def job_timing(created_at: datetime | None, first_started_at: Any, started_at: d
 def pending_detail(status: str, run_after: datetime | None, reason: str | None,
                    tool_waiting: bool, now: datetime) -> tuple[str | None, datetime | None]:
     """(pending_reason, retry_at) for a job that is not finished; (None, None) otherwise.
-    pending_reason: queued | waiting_quota | waiting_memory | capacity_busy | running | tool_wait."""
+    pending_reason: queued | waiting_quota | capacity_busy | running | tool_wait."""
     if status in ("done", STATUS_ERROR, STATUS_CANCELLED):
         return (None, None)
     if status == "running":
         return ("tool_wait" if tool_waiting else "running", None)
-    if reason == "waiting_memory":
-        return ("waiting_memory", None)
     if run_after is not None and run_after > now:
         # the DB stores naive UTC; say so on the wire
         at = run_after if run_after.tzinfo else run_after.replace(tzinfo=UTC)
