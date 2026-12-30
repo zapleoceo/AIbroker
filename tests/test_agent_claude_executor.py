@@ -542,10 +542,11 @@ def test_all_projects_need_usable_keys_before_readiness(switched_on, monkeypatch
     assert not git_service._keeps_key_from("agent:codex", "muai")
 
 
-def test_claude_executor_has_codex_resources_and_five_slots():
+def test_claude_executor_resources_and_five_slots_preserve_codex_load_cap():
     worker = BASE["services"]["agent-worker-claude2"]
     codex = BASE["services"]["agent-worker-codex"]
-    assert (worker["cpus"], worker["mem_limit"]) == (codex["cpus"], codex["mem_limit"]) == (3, "3g")
+    assert (worker["cpus"], worker["mem_limit"]) == (3, "3g")
+    assert (codex["cpus"], codex["mem_limit"]) == (1, "3g")
     env = CLAUDE_FILE["services"]["agent-worker-claude2"]["environment"]
     assert env["AGENT_EXECUTOR_SLOTS"] == "${AGENT_EXECUTOR_SLOTS:-5}"
     assert env["AGENT_CONCURRENCY_CLAUDE"] == "${AGENT_CONCURRENCY_CLAUDE:-5}"

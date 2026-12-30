@@ -8,7 +8,8 @@ its readiness checks fail. A named project retains the legacy restricted mode.
 
 The overlay defaults both `AGENT_EXECUTOR_SLOTS` and `AGENT_CONCURRENCY_CLAUDE`
 to 5. Existing environment values override these defaults. Claude's base worker
-has the same 3 CPU and 3 GB memory limits as Codex. These are container limits,
+has 3 CPU and 3 GB memory limits. The subsequent production test-load change
+caps Codex at 1 CPU and 3 GB; reconciliation preserves that cap. These are container limits,
 not a claim that the host has capacity for every worker to reach them together.
 
 In all-repository mode, concurrent runs of one project get separate directories:
