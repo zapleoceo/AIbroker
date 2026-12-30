@@ -39,7 +39,7 @@ async def setup(monkeypatch):
     s = get_settings()
     monkeypatch.setattr(s, "AGENT_QUOTA_FAILOVER", json.dumps(
         {str(PID): {"codex-sub": HAIKU, "claude-sub": CODEX}}))
-    monkeypatch.setattr(s, "AGENT_SUBSCRIPTION_VERIFIED_MODELS", json.dumps(
+    monkeypatch.setattr(s, "AGENT_SUBSCRIPTION_MODELS", json.dumps(
         {"claude-sub": ["claude-haiku-5-5"], "codex-sub": ["gpt-6.1-sol"]}))
     monkeypatch.setattr(s, "AGENT_SUBSCRIPTION_CODEX_ENABLED", True)
     monkeypatch.setattr(s, "AGENT_CODEX_PAID_CONTINUATION_VERIFIED_OFF", True)
@@ -208,10 +208,11 @@ async def test_off_without_setting(setup, monkeypatch):
     assert await failover.failover_waiting_runs() == 0
 
 
-async def test_unverified_target_or_client_tools_block_the_move(setup, monkeypatch):
+async def test_missing_catalog_target_or_disabled_client_tools_block_the_move(setup, monkeypatch):
+    monkeypatch.setattr(get_settings(), "AGENT_SUBSCRIPTION_CLAUDE_TOOLS_ENABLED", False)
     await _job(12, client={"tools": [{"type": "function", "function": {"name": "f"}}]})
     assert await failover.failover_waiting_runs() == 0      # tools not accepted on Haiku
-    monkeypatch.setattr(get_settings(), "AGENT_SUBSCRIPTION_VERIFIED_MODELS",
+    monkeypatch.setattr(get_settings(), "AGENT_SUBSCRIPTION_MODELS",
                         json.dumps({"claude-sub": [], "codex-sub": ["gpt-6.1-sol"]}))
     await _job(13)
     assert await failover.failover_waiting_runs() == 0

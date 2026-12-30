@@ -55,10 +55,13 @@ def test_strict_families_and_numeric_versions():
     assert subscription_family("codex-sub/gpt-6.10-terra-preview") is None
 
 
-def test_explicit_family_grant_requires_verified_model_provider_and_account(project, monkeypatch):
+def test_explicit_family_grant_requires_catalog_model_provider_and_account(project, monkeypatch):
     _grants(monkeypatch, "gpt-6.1-terra", "family:codex-sub/terra", "family:claude-sub/haiku")
     assert policy.policy_violation(2, "gpt-6.2-terra", "owner", "agent:codex") is None
-    assert policy.policy_violation(2, "gpt-6.11-terra", "owner", "agent:codex") == "model_not_allowed"
+    # Listed only in the unified catalog. A family alone cannot admit an absent pin or another provider.
+    assert policy.policy_violation(2, "gpt-6.11-terra", "owner", "agent:codex") is None
+    assert policy.policy_violation(2, "gpt-6.12-terra", "owner", "agent:codex") == "model_not_allowed"
+    assert policy.policy_violation(2, "gpt-6.11-terra", "owner", "agent:claude") == "model_not_allowed"
     assert policy.policy_violation(2, "gpt-6.2-terra", "other", "agent:codex") == "account_not_allowed"
     assert policy.policy_violation(2, "gpt-6.3-sol", "owner", "agent:codex") == "model_not_allowed"
     assert policy.policy_violation(2, "claude-haiku-5-6", "owner", "agent:claude") is None
@@ -66,11 +69,11 @@ def test_explicit_family_grant_requires_verified_model_provider_and_account(proj
     assert policy.policy_violation(3, "gpt-6.2-terra", "owner", "agent:codex") == "agent_policy_missing"
 
 
-def test_tracking_uses_newest_verified_in_family_preserving_exact_steps_and_budgets(project, monkeypatch):
+def test_tracking_uses_newest_catalog_in_family_preserving_exact_steps_and_budgets(project, monkeypatch):
     _grants(monkeypatch, "gpt-6.1-terra", "family:codex-sub/terra", "family:claude-sub/haiku")
     steps = [QueueStep("codex-sub", PIN, timeout_ms=1101, follow_latest=True),
              QueueStep("claude-sub", HAIKU, timeout_ms=4000, follow_latest=True)]
-    latest = "codex-sub/gpt-6.10-terra"
+    latest = "codex-sub/gpt-6.11-terra"
     models, budgets = subscription_chain.queue_subscription_routes(project, steps, frozenset())
     assert models == (latest, HAIKU_NEXT)
     assert budgets == {latest: 2, HAIKU_NEXT: 4}
@@ -90,7 +93,7 @@ def test_falls_back_to_old_pin_and_does_not_repeat_the_same_step_after_an_attemp
     _grants(monkeypatch, "gpt-6.1-terra", "family:codex-sub/terra")
     assert subscription_chain.queue_subscription_routes(project, steps, frozenset({TERRA}))[0] == (TERRA,)
     assert subscription_chain.queue_subscription_routes(project, steps, frozenset({SOL}))[0] == (
-        "codex-sub/gpt-6.10-terra",)
+        "codex-sub/gpt-6.11-terra",)
 
 
 def test_queue_opt_in_is_validated_without_widening_api_steps(project):
@@ -113,7 +116,7 @@ def test_retired_seed_still_identifies_its_family(project, monkeypatch):
     v = QueueVersion("agent.office", 2, "chat:fast", (tracking,), 60_000)
     assert problems(v) == []
     assert subscription_chain.queue_subscription_routes(project, [tracking], frozenset())[0] == (
-        "codex-sub/gpt-6.10-terra",)
+        "codex-sub/gpt-6.11-terra",)
 
 
 @pytest.mark.asyncio
