@@ -298,7 +298,9 @@ async def list_events(run_id: int, after_seq: int = 0, limit: int = 500) -> list
 
 def _clip(value: Any) -> Any:
     if isinstance(value, str):
-        return value[:MAX_TEXT_CHARS]
+        marker = "\n[truncated: text exceeds 1000000 characters]"
+        return (value[:MAX_TEXT_CHARS - len(marker)] + marker
+                if len(value) > MAX_TEXT_CHARS else value)
     if isinstance(value, dict):
         return {k: _clip(v) for k, v in value.items()}
     if isinstance(value, list):

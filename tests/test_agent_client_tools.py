@@ -122,16 +122,27 @@ async def test_pending_job_exposes_only_declared_call_and_deadline_blocks_result
         await take_result(job_id, "c1")
 
 
-def test_tool_canary_is_exact_project_and_model(monkeypatch):
+def test_legacy_canary_alias_follows_catalog_without_project_restriction(monkeypatch):
     settings = SimpleNamespace(AGENT_SUBSCRIPTION_CODEX_TOOLS_CANARY_PROJECT_IDS="12",
                                AGENT_SUBSCRIPTION_CODEX_TOOLS_CANARY_MODELS='["codex-sub/gpt-6.1-sol"]')
     monkeypatch.setattr(subscriptions, "get_settings", lambda: settings)
-    monkeypatch.setattr(subscriptions, "subscription_model_verified", lambda _: True)
+    monkeypatch.setattr(subscriptions, "subscription_model_verified", lambda model: model == "codex-sub/gpt-6.1-sol")
     assert subscriptions.subscription_tool_model_canary("codex-sub/gpt-6.1-sol", 12)
-    assert not subscriptions.subscription_tool_model_canary("codex-sub/gpt-6.1-sol", 11)
+    assert subscriptions.subscription_tool_model_canary("codex-sub/gpt-6.1-sol", 11)
     assert not subscriptions.subscription_tool_model_canary("codex-sub/gpt-6-luna", 12)
     settings.AGENT_SUBSCRIPTION_CODEX_TOOLS_CANARY_PROJECT_IDS = "12,12"
-    assert not subscriptions.subscription_tool_model_canary("codex-sub/gpt-6.1-sol", 12)
+    assert subscriptions.subscription_tool_model_canary("codex-sub/gpt-6.1-sol", 12)
+
+
+async def test_sixty_four_tool_calls_are_allowed_and_next_is_refused() -> None:
+    job_id = await _job()
+    for number in range(64):
+        call_id = f"limit-{number}"
+        await publish_call(job_id, call_id, "lookup", {"id": number})
+        assert await submit_result(job_id, 91, call_id, True, "ok")
+        assert await take_result(job_id, call_id) == (True, "ok", False)
+    with pytest.raises(ClientToolConflict, match="limit reached"):
+        await publish_call(job_id, "limit-64", "lookup", {"id": 64})
 
 
 async def _expire(job_id: int) -> None:
@@ -210,11 +221,12 @@ async def test_cancel_during_tool_wait_yields_cancelled_outcome(monkeypatch, tmp
 
     class Adapter(_Adapter):
         def start(self, run):
-            return run_tool_turn(self, run)
+            # The fake subprocess needs an inert logical cwd; TMP can be inside the repository.
+            return run_tool_turn(self, replace(run, workspace="/isolated-client-tool-test"))
 
     cfg = replace(exec_config_from_settings(), cancel_poll_s=60.0)   # only the tool wait can notice
     terminal, _ = await _stream(job_id, Adapter(home), spec, {}, 60.0, 60.0, cfg)
-    assert ev.OUTCOME_BY_TYPE[terminal.type] == "cancelled"
+    assert ev.OUTCOME_BY_TYPE[terminal.type] == "cancelled", terminal.model_dump()
 
 
 async def test_usage_limit_of_a_tool_run_pauses_the_account_and_keeps_usage(
@@ -250,7 +262,7 @@ async def test_usage_limit_of_a_tool_run_pauses_the_account_and_keeps_usage(
 
     class Cli(FakeAgentCLI):
         def start(self, run):
-            return run_tool_turn(_Adapter(home), run)
+            return run_tool_turn(_Adapter(home), replace(run, workspace="/isolated-client-tool-test"))
 
     register_adapter("agent:codex", lambda: Cli([]))
     # the route, canary and project gates are not under test

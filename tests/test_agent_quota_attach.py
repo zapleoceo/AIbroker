@@ -346,9 +346,11 @@ async def _submit(key, **extra):
 async def test_api_accepts_valid_image_and_rejects_bad_ones(monkeypatch):
     key, _ = await _project()
     assert (await _submit(key, attachments=[_a()])).status_code == 202
+    twenty = [_a(name=f"f{i}.png") for i in range(20)]
+    assert (await _submit(key, attachments=twenty, task_id="twenty")).status_code == 202
     bad = [
         [_a(mt="application/pdf")], [_a(name="x.jpg")], [_a(data=b"not an image")],
-        [_a(name="../x.png")], [_a(), _a()], [_a(name=f"f{i}.png") for i in range(6)],
+        [_a(name="../x.png")], [_a(), _a()], [*twenty, _a(name="extra.png")],
         [{"name": "a.png", "media_type": "image/png", "data_b64": "!!!"}],
     ]
     for atts in bad:

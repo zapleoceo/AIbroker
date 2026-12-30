@@ -719,28 +719,21 @@ lost) until the idle pgbouncer server backends were terminated.
 
 ## Agent runs: legacy env setup and effective access
 
-Since migration 026 (2026-11-06), legacy dashboard grants can supplement the env allowlist and
-replace the env model/account policy. The current account-only Settings form is always enabled;
-saving requires the "confirm account access" checkbox. Existing policy is preserved until a confirmed save. Once converted to `accounts-v1`, the project's dashboard
-setting overrides both env gates, including explicit disable or no accounts selected.
+Since 2026-12-30 the dashboard is the sole source of project admission and model/account grants.
+The current account-only Settings form requires the "confirm account access" checkbox.
+Existing dashboard policy is preserved until a confirmed save. Explicit disable or no accounts
+selected refuses access. Before deploying this change, migrate any required env-only grants into
+the project's approved dashboard settings; do not broaden another project's access.
 
-For an approved legacy project managed through env, configure both gates in the compose `.env`
-(read by API and agent workers): `AGENT_ALLOWED_PROJECT_IDS` is comma-separated project ids and
-`AGENT_PROJECT_POLICY` is JSON with its allowed bare model ids and accounts. The original owner-test
-setup used `AGENT_ALLOWED_PROJECT_IDS=11` and
-`AGENT_PROJECT_POLICY='{"11": {"models": ["claude-sonnet-5-5"], "accounts": ["owner"]}}'`.
-These are legacy setup examples, not instructions to change or convert live project access during deploy.
+`AGENT_ALLOWED_PROJECT_IDS` and `AGENT_PROJECT_POLICY` are no longer runtime grants. Historical
+setup example: `AGENT_PROJECT_POLICY='{"11": {"models": ["claude-sonnet-5-5"], "accounts": ["owner"]}}'`.
+Every mode fails closed until the first access snapshot; later refresh failures retain the last
+good snapshot. See [agent access rules](agent-runs.md#legal--scope-note) for policy and error codes.
 
-An empty env allowlist denies env-only access but not a legacy dashboard grant. A missing/empty env
-policy refuses a legacy project only when it has no usable dashboard policy. Every mode fails closed
-until the process has loaded its first access snapshot; later refresh failures retain the last good
-snapshot. See [agent-runs.md](agent-runs.md#legal--scope-note) for effective policy and error codes.
-
-For the separately approved legacy env policy of Orchestra project 12, `"models": ["*"]` allows
-only candidate ids of the requested subscription provider; keep its
-`"accounts": ["owner"]` and every other project entry unchanged. This does
-not mark a candidate verified for ordinary jobs, change scope or budget, or
-permit API-billed fallback. A live model still needs the usual billing guard.
+Subscription model admission uses the catalog, without a second verified/canary/attested list.
+Provider switches, scopes, account policy, repository bindings, budgets, quotas and billing guards
+remain effective. Check that the deployed `AGENT_TOOL_WAIT_S` is at least 300 seconds; the code
+default is 300 seconds, but an existing environment override remains authoritative.
 
 The approved internal RPC uses `agent_claude_rpc` and `agent_codex_rpc` named
 volumes. The ordinary deploy recreates the API with both mounts, and the agent
@@ -778,8 +771,8 @@ runs are fully parallel. A two-run live canary is still worth doing as a smoke t
 `SUBSCRIPTION_PRIMARY` (`config.py`, default `"{}"` = off) lists the projects whose chat lanes try a subscription first (`"model"`, or an ordered `"models"` list of codex-sub and/or claude-sub models; the first that can serve takes the job). Value: JSON `{"<project id>": {"model": "codex-sub/<verified model>", "capabilities": ["chat:smart"]}}`. Only the lanes listed in [routing.md](routing.md#subscription-first-chat-lanes-2026-11-26) are allowed, never `chat:deep`. Invalid JSON logs one error per raw value (parsed once and cached) and turns the feature off. Each entry may also set `max_concurrent` (the project's share of the codex lane, default 2) and `queue_timeout_s` (how long a handed-off run may wait for a codex slot before the API fallback, default 20). A handoff also needs all of these, otherwise the job goes straight to the API walk with a warning:
 
 - `AGENT_SUBSCRIPTION_CODEX_ENABLED=true`;
-- the model in `AGENT_SUBSCRIPTION_VERIFIED_MODELS`;
-- the project in `AGENT_ALLOWED_PROJECT_IDS` (or allowed on the dashboard), with scope `llm:agent` granted to it;
+- the model in the subscription catalog;
+- the project enabled on the dashboard, with scope `llm:agent` and subscription account access granted to it;
 - `AGENT_CODEX_PAID_CONTINUATION_VERIFIED_OFF=true` (the billing gate; the `api` service reads it for the handoff too);
 - the codex login is not reported logged out in `agent_login_status`, and the account has no active quota or account-down pause (both checked per job, see [routing.md](routing.md#subscription-first-chat-lanes-2026-11-26)).
 
@@ -795,8 +788,8 @@ What to watch: the info log `job N: codex-sub/gpt-6.1-sol lane share full (2) - 
 
 Activation for vera (project 2) on prod, all chat lanes (owner decision 2026-11-27: Sol first for every chat lane):
 
-1. Confirm `codex-sub/gpt-6.1-sol` is in `AGENT_SUBSCRIPTION_VERIFIED_MODELS` and `AGENT_SUBSCRIPTION_CODEX_ENABLED=true`.
-2. Add `2` to `AGENT_ALLOWED_PROJECT_IDS`.
+1. Confirm `codex-sub/gpt-6.1-sol` is in the subscription catalog and `AGENT_SUBSCRIPTION_CODEX_ENABLED=true`.
+2. Enable project 2 on the dashboard and select its approved subscription account.
 3. Grant scope `llm:agent` to project 2.
 4. Set `AGENT_CODEX_PAID_CONTINUATION_VERIFIED_OFF=true` in the server `.env` (the same value the codex worker uses). `docker-compose.yml` passes it to the `api` service as well as `agent-worker-codex`; the `api` container must be recreated on deploy so it reads the value.
 5. Set `SUBSCRIPTION_PRIMARY={"2":{"model":"codex-sub/gpt-6.1-sol","capabilities":["chat:fast","chat:smart","chat:sales","chat:code","chat:edit","structured","prefilter","translate"],"max_concurrent":2,"queue_timeout_s":20}}` in the server `.env`, then recreate the services that read it, as for any `.env` change.

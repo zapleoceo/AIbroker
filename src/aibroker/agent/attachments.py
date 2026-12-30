@@ -12,9 +12,9 @@ import re
 from pathlib import Path
 from typing import Any
 
-MAX_FILES = 5
-MAX_BYTES = 5 * 1024 * 1024
-MAX_TOTAL_BYTES = 10 * 1024 * 1024
+MAX_FILES = 20
+MAX_BYTES = 20 * 1024 * 1024
+MAX_TOTAL_BYTES = 100 * 1024 * 1024
 NAME_PATTERN = r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$"
 INPUT_DIR = "inputs"
 

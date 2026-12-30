@@ -88,12 +88,11 @@ third parties or be offered as a service. Access needs the `llm:agent` scope
 (`aibroker.agent.constants`) must also admit the project. Before the first successful access-snapshot
 load, every project is refused, including env-listed projects. After loading:
 
-- **Legacy mode** (no `@accounts-v1` marker): the project id is in `AGENT_ALLOWED_PROJECT_IDS`
-  (comma-separated integers, parsed by `allowed_project_ids`) OR `projects.agent_enabled` is true.
-  An empty env list denies env-only access, not an explicit dashboard grant; clearing the legacy
-  dashboard box does not revoke an env allowlist entry.
-- **Account-only mode** (`AgentAccess.account_only`): only `projects.agent_enabled` decides.
-  Explicit disable overrides the env allowlist, and neither gate falls back to env.
+Only `projects.agent_enabled` decides project admission in both legacy and account-only mode.
+`enabled_project_ids()` reads the enabled ids from the current snapshot; `allowed_project_ids()`
+exposes the same dashboard view to the project gate.
+`AGENT_ALLOWED_PROJECT_IDS` no longer grants access. Repository bindings in `AGENT_EXECUTOR_REPOS`
+remain mandatory for the executor profile.
 
 A refused `/v1/agent/runs` request (create, get, events, cancel) gets 403
 `{"error": "agent_project_not_allowed"}` (`AgentProjectNotAllowed`) after the scope check.
@@ -134,8 +133,8 @@ account-only save.
 
 **Legacy model/account policy.** Before conversion, the stored `agent_models` (bare ids or `*`)
 and `agent_accounts` remain effective. `policy_for` uses this dashboard policy when both lists are
-nonempty (`AgentAccess.has_policy`), otherwise the project's `AGENT_PROJECT_POLICY` entry
-(`env_policy_for`). The legacy POST without `agent_access_mode` remains compatible only for
+nonempty (`AgentAccess.has_policy`); otherwise there is no policy. `AGENT_PROJECT_POLICY`
+is retained for legacy form display only and never grants runtime access. The legacy POST without `agent_access_mode` remains compatible only for
 unconverted projects. `agent_form_values` uses `clean_models` against `known_models()` (subscription
 catalog bare ids) plus `ALL_MODELS` (`*`), and `clean_accounts` in `KNOWN_ACCOUNTS` order
 (`claude-2`, `owner`, the legacy selection preference). These are compatibility rules, not model
@@ -170,12 +169,12 @@ re-check the effective policy against the run's stored model, bare account id an
 Revocation applies to previously created results too, subject to snapshot propagation.
 
 **Per-project policy (fail-closed).** `ProjectPolicy`, `policy_for` and `policy_violation`
-(`aibroker.agent.policy`) resolve dashboard overrides first and env policy only in legacy mode.
-The legacy env format is `AGENT_PROJECT_POLICY='{"11": {"models": ["claude-sonnet-5-5"], "accounts": ["owner"]}}'`.
+(`aibroker.agent.policy`) resolve dashboard grants only. Legacy environment policy is ignored
+at admission and worker start.
 After the scope and project checks, `POST /v1/agent/runs` returns 403 `{"error": ...}`
 (`AgentPolicyViolation`) for:
 
-- No effective policy (including empty legacy lists without a usable env fallback): `agent_policy_missing`.
+- No effective policy (including empty legacy dashboard lists): `agent_policy_missing`.
   An unloaded snapshot is refused earlier by the project gate as `agent_project_not_allowed`.
 - A missing or disallowed model: `model_not_allowed`. Legacy exact entries require an exact bare
   model id, with no prefix match or implicit default. An explicit legacy `"models": ["*"]`, or
@@ -323,7 +322,9 @@ Rules enforced at submit:
 
 Models in `aibroker.agent.events`; `parse_event` validates a raw dict (unknown type, extra
 field or other version -> `ValidationError`). `usage` carries tokens/turns as the CLI
-reported - never dollars. Text is clipped to `MAX_TEXT_CHARS` on store.
+reported - never dollars. Text strings are preserved up to `MAX_TEXT_CHARS` (1,000,000 characters) on store.
+Longer strings end with `[truncated: text exceeds 1000000 characters]`, within that limit.
+A 500,000-character final report is returned in full.
 
 | type | model | fields |
 |---|---|---|
@@ -739,8 +740,8 @@ Malformed JSON logs one error and turns the feature off.
 ## Input attachments
 
 `attachments` in `AgentRunRequest` (`AttachmentIn`: `name`, `media_type`, `data_b64`) carry real
-images: png / jpeg / webp / gif only, at most `MAX_FILES` files, `MAX_BYTES` each,
-`MAX_TOTAL_BYTES` together, name must match `NAME_PATTERN` and its extension the type, and the
+images: png / jpeg / webp / gif only, at most `MAX_FILES` (20) files, `MAX_BYTES` (20 MiB) each,
+`MAX_TOTAL_BYTES` (100 MiB) together, name must match `NAME_PATTERN` and its extension the type, and the
 bytes must match the type's magic number (`validate_attachments`, `decode_attachment`; 422 at
 submit). The executor writes them with `write_attachments` to `<workspace>/inputs/` (0600) and
 `AgentRunSpec.attachments` lists the paths. `ClaudeCLI` (`build_claude_prompt`) names those
@@ -810,9 +811,8 @@ and marked **needs owner OK**. Smoke (no login): `claude --version` -> `2.1.354 
    both readiness and model selection and leaves Codex and direct agent runs unchanged.
    Until then `autonomous` / `exam` runs are refused (`billing_mode_refused`); a single manual
    run needs `run_mode: "manual"` plus `accept_paid_continuation_risk: true` in the request.
-5. For legacy env-managed access, set `AGENT_ALLOWED_PROJECT_IDS` (e.g. `11`) and the matching
-   `AGENT_PROJECT_POLICY` model/account entry in the compose `.env`. A legacy dashboard grant can
-   replace these; for a converted project, only its confirmed account-only settings apply.
+5. Enable the project and select subscription accounts in its dashboard Settings.
+   Environment allowlists and `AGENT_PROJECT_POLICY` no longer grant runtime access.
    Start the lane (after step 6 for the first start): `docker compose --profile agent up -d agent-worker`;
    grant the project `llm:agent` separately through the admin API.
 
@@ -929,7 +929,7 @@ email, no token): `ClaudeCLI` reads only `authMethod` / `apiProvider` from the p
 - **Account selection** (`aibroker.agent.accounts`: `pick_account`, `quota_resets`; `ProjectPolicy.ordered_accounts(capability)`):
   `/v1/jobs` `claude-sub` takes candidates from the project's effective policy. Account-only mode
   filters qualified choices to `agent:claude` and returns bare ids in inventory order; legacy mode
-  uses the dashboard list, or the env `AGENT_PROJECT_POLICY` list, in its stored order.
+  uses the dashboard list in its stored order.
   Among candidates without an active quota pause it picks the one with the fewest
   unfinished runs (`unfinished_runs`: pending, queued or running; ties keep the listed order, 2026-10-17).
   A pause is the latest
@@ -998,10 +998,9 @@ email, no token): `ClaudeCLI` reads only `authMethod` / `apiProvider` from the p
    OFF (or capped at 0) for this seat. Only then set `AGENT_CLAUDE2_PAID_CONTINUATION_VERIFIED_OFF=true`
    in the compose `.env`. Until then `autonomous` / `exam` runs on `claude-2` are refused.
 5. `docker compose --profile agent up -d agent-worker-claude2` (first start is manual; deploy does not start it).
-6. Grant this account through the project's effective policy: for a converted project select
-   `claude-sub/claude-2` and confirm the account-only save in Settings. For a legacy env-managed
-   project, add `"claude-2"` to `AGENT_PROJECT_POLICY`, for example `"accounts": ["owner", "claude-2"]`.
-   An existing legacy dashboard policy overrides that env entry.
+6. Grant this account through the project's dashboard policy: select `claude-sub/claude-2`
+   and confirm the account-only save in Settings. Environment policy does not grant access.
+
 
 ### Rollback
 
@@ -2118,6 +2117,23 @@ change only the existing `OFFICE_BROKER_EXECUTORS` Claude entry to two concurren
 are active, then measure after 30 minutes. Raise to four only if load is below 8. This repository does not
 change Vera settings. The PM coordinates the related `muai-executor-syncs-master-before-hand-in-20261230`
 card: run all affected tests after synchronization, sequentially at low priority; broad suites remain in CI.
+
+### Subscription admission simplification (2026-12-30)
+
+Subscription routes accept every model in the subscription catalog (`AGENT_SUBSCRIPTION_MODELS`
+when the model table is empty). Separate verified, canary and attested model lists no longer gate
+chat admission or client tools. Provider transport switches, declared vision capabilities,
+project dashboard grants, repository bindings, scopes, budgets and quotas remain enforced.
+Client tools accept up to 64 calls per run; `AGENT_TOOL_WAIT_S` defaults to 300 seconds.
+The deployed environment value must also be checked during release.
+These attachment limits apply inside the agent. A reverse proxy's request-body limit can be
+lower (the current HTTP limits are documented in [API request limits](api.md)); raising that edge
+limit is a separate deployment change and is required to send the full 100 MiB in one request.
+
+GitLab repository support and result-file retention are separate tasks. GitLab needs an explicitly
+allowed SSH host and nested repository paths in executor URL validation, host-key configuration,
+a named deploy credential, repository binding and end-to-end clone/publish tests. This change does
+not alter executor remotes or retention settings.
 
 ### Default-branch merges in executor publication
 

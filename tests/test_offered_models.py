@@ -78,9 +78,9 @@ def test_a_saved_model_stays_available_when_no_account_offers_it(monkeypatch):
         return [(rows[m]["offered"], rows[m]["available"]) for m in (SOL, GONE, "codex-sub/gpt-6-sol")]
 
     offers = Offers(frozenset({SOL, "codex-sub/gpt-6-sol"}), frozenset({"codex-sub"}))
-    # offered is not proven: the third model stays unavailable until it is verified
-    assert shown(offers) == [(True, True), (False, True), (True, False)]
-    assert shown(Offers()) == [(None, True), (None, True), (None, False)]
+    # Neither offers nor the legacy verification list narrow the configured catalog.
+    assert shown(offers) == [(True, True), (False, True), (True, True)]
+    assert shown(Offers()) == [(None, True), (None, True), (None, True)]
 
 
 async def test_a_new_offered_model_is_shown_and_changes_no_route(console):  # noqa: F811
