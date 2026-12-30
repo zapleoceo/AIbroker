@@ -1,8 +1,7 @@
-"""The Claude executor container: login `claude-2`, one project, no deploy key and no git store.
+"""Claude executor readiness: a dedicated login and container without deploy keys or git stores.
 
-Claude Code has no OS sandbox here, so the container is the boundary. With
-AGENT_EXECUTOR_CLAUDE_PROJECT set, the worker of that login takes nothing until the checks below pass,
-and only agent-executor runs of that one project. Unset (the default), nothing here is active."""
+The selector enables all bound repositories (*) or the legacy single-project mode.
+"""
 from __future__ import annotations
 
 import asyncio
@@ -62,7 +61,8 @@ def container_problem() -> str | None:
     cfg, project = executor_profile_config(), claude_executor_project()
     if get_settings().AGENT_WORKER_CAPABILITIES.strip() != "agent:claude":
         return "the worker has other capabilities than agent:claude"
-    if not cfg.enabled_for("agent:claude") or not cfg.repos[project].project_ids:
+    if not cfg.enabled_for("agent:claude") or (
+            project != "*" and not cfg.repos[project].project_ids):
         return f"AGENT_EXECUTOR_REPOS binds no broker project to {project!r}"
     if not cfg.allowed_tools:
         return "AGENT_EXECUTOR_ALLOWED_TOOLS is empty or refused"
@@ -72,12 +72,25 @@ def container_problem() -> str | None:
     root = Path(cfg.workspace_root)
     try:
         # .git-store holds only this worker's own notes, trash and unsaved edits; the stores are in agent-git
-        found = {p.name for p in root.iterdir()} - {project, GIT_STORE_DIR}
+        projects = set(cfg.repos) if project == "*" else {project}
+        def permitted(name: str) -> bool:
+            key, dot, slot = name.partition(".")
+            return key in projects and (not dot or (project == "*" and slot.isdigit() and int(slot) > 1))
+
+        found = {p.name for p in root.iterdir() if p.name != GIT_STORE_DIR and not permitted(p.name)}
         own = root / GIT_STORE_DIR
-        if own.is_dir():
+        if own.is_dir() and project != "*":
             found |= {p.name for p in own.iterdir()
                       if not p.name.startswith(f"{project}.unsaved-")} - {
                 f"{project}.git.trash", f"{project}.run", f"{project}.run.part", f"{project}.unsaved"}
+        elif own.is_dir():
+            for entry in own.iterdir():
+                name = entry.name
+                match = next((suffix for suffix in (".git.trash", ".run", ".run.part", ".unsaved")
+                              if name.endswith(suffix)), None)
+                stem = name[:-len(match)] if match else name.partition(".unsaved-")[0]
+                if not permitted(stem) or (match is None and ".unsaved-" not in name):
+                    found.add(name)
     except OSError:
         return "the workspace volume cannot be read"
     if found:
@@ -133,7 +146,8 @@ async def fail_reserved_runs() -> int:
             .join(DeepJobRow, DeepJobRow.id == AgentRunRow.run_id).where(
                 DeepJobRow.status == "pending", AgentRunRow.capability == "agent:claude",
                 AgentRunRow.outcome.is_(None),
-                or_(account == CLAUDE_EXECUTOR_ACCOUNT, key == project)))).all()
+                or_(account == CLAUDE_EXECUTOR_ACCOUNT,
+                    key.is_not(None) if project == "*" else key == project)))).all()
     done = 0
     for run_id, run_account, run_key in rows:
         problem = reserved_run_problem(run_account, run_key)

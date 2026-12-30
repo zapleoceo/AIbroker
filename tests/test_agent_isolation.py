@@ -112,8 +112,9 @@ def test_all_workers_share_the_same_hardening(name):
                    "ANTHROPIC_", "OPENAI_", "CODEX_API"):
         assert banned not in svc, (name, banned)
     assert "DIRECT_DATABASE_URL" not in svc and "@pgbouncer:6432/" in svc
-    limits = ("cpus: 1", r"cpu_shares: 256\s+#.*", "mem_limit: 3g", "pids_limit: 768") if name == "agent-worker-codex" else (
-        "cpus: 1", "mem_limit: 1g", "pids_limit: 256")
+    # the two executor workers (Codex, claude-2) have the same limits; the ordinary Claude worker is smaller
+    limits = ("cpus: 1", "mem_limit: 1g", "pids_limit: 256") if name == "agent-worker" else (
+        "cpus: 1", r"cpu_shares: 256\s+#.*", "mem_limit: 3g", "pids_limit: 768")
     for line in limits:      # CPU quota is shared by every run and its test children.
         assert re.search(rf"^    {line}$", svc, re.M), (name, line)
 

@@ -362,9 +362,11 @@ services:
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]
     # NEEDS OWNER OK before first start: resource limits (security-sensitive container limits).
+    # The same limits as the Codex worker. The host has 4 cores: both workers at 3 CPUs would take all of it.
     cpus: 1
-    mem_limit: 1g
-    pids_limit: 256
+    cpu_shares: 256   # a quarter of the default: Office, the databases and the API go first when the host is busy
+    mem_limit: 3g
+    pids_limit: 768
     # SIGTERM -> the worker stops claiming and drains its runs (AGENT_DRAIN_S) before the kill
     stop_grace_period: 200s
     restart: unless-stopped   # survives a reboot; an owner `stop` (the rollback) still keeps it stopped
