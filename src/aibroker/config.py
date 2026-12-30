@@ -284,8 +284,8 @@ class Settings(BaseSettings):
     # A named volume has no size limit, so the worker keeps these two itself (agent/executor_disk.py)
     AGENT_EXECUTOR_MIN_FREE_MB: int = Field(4096, ge=0)
     AGENT_EXECUTOR_MAX_WORKSPACE_MB: int = Field(2048, ge=1)
-    # The ONE project key the Claude executor serves. Set = login claude-2 runs agent-executor runs of
-    # this project and nothing else, ordinary Claude runs use the other logins (agent/claude_executor.py).
+    # Claude executor selector: * = every bound repository; a key = legacy one-project mode.
+    # Empty = off. Ordinary Claude runs use other logins (agent/claude_executor.py).
     AGENT_EXECUTOR_CLAUDE_PROJECT: str = ""
     # Where the git of the Codex executor runs: in its own worker, or in agent-git (always for Claude)
     AGENT_EXECUTOR_GIT: Literal["local", "agent-git"] = "local"

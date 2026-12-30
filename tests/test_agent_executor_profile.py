@@ -61,7 +61,7 @@ from aibroker.agent.executor_repo import (
 from aibroker.agent.fake import FakeAgentCLI
 from aibroker.agent.lock import owner_key
 from aibroker.agent.registry import clear_adapters, register_adapter
-from aibroker.agent.runs import ExecutorProjectBusy, append_event, create_run, list_events
+from aibroker.agent.runs import append_event, create_run, list_events
 from aibroker.auth import generate_project_key, hash_project_key
 from aibroker.config import get_settings
 from aibroker.db import get_session
@@ -1199,15 +1199,15 @@ async def test_api_submit_and_capacity(profile):
         assert (got.json()["profile"], got.json()["project_key"]) == ("agent-executor", "vera3")
 
 
-async def test_database_refuses_a_second_unfinished_claude_run_per_project(profile):
+async def test_database_allows_separate_claude_runs_per_project(profile):
     _, pid = await _project()
     first = await _run(pid, idem="office:1", cap="agent:claude")
-    with pytest.raises(ExecutorProjectBusy, match="project_workspace_busy"):
-        await _run(pid, idem="office:2", cap="agent:claude")     # no pre-check here: the index refuses it
+    second = await _run(pid, idem="office:2", cap="agent:claude")
+    assert second != first
     assert await _run(pid, idem="office:1", cap="agent:claude") == first     # the same key still dedupes
     assert await _run(pid, idem="office:3") != await _run(pid, idem="office:4")      # Codex runs share it
     await append_event(first, ev.RunCancelled())
-    assert await _run(pid, idem="office:2", cap="agent:claude") != first
+    assert await _run(pid, idem="office:2", cap="agent:claude") == second
 
 
 @needs_git

@@ -28,6 +28,12 @@ from aibroker.agent.db_role import database_role_problem
 from aibroker.agent.executor_capacity import project_key_in_flight
 from aibroker.agent.executor_check import CheckReply, check_workspace, stop_checks
 from aibroker.agent.executor_disk import MIB, free_space_problem
+from aibroker.agent.executor_merge import (
+    ExecutorMergeConflict,
+    deliver_conflict,
+    prepare_merge,
+    read_merge,
+)
 from aibroker.agent.executor_profile import (
     ContinuedBranch,
     ExecutorProfileConfig,
@@ -43,6 +49,7 @@ from aibroker.agent.executor_publish import (
     ExecutorPublishUnconfirmed,
     PublishedBranch,
     commit_run_changes,
+    merge_for_publication,
     push_run_branch,
     run_branch,
 )
@@ -97,6 +104,7 @@ class _Run:
     repo: ExecutorRepo
     cfg: ExecutorProfileConfig
     base: ContinuedBranch | None = None
+    slot: int = 1
 
     @property
     def target(self) -> str:
@@ -106,13 +114,13 @@ class _Run:
     @property
     def staging(self) -> Path:
         """Here git works, on the volume of the stores; it exists only during a call."""
-        return project_workspace_path(self.cfg.workspace_root, self.repo.project_key)
+        return project_workspace_path(self.cfg.workspace_root, self.repo.project_key, self.slot)
 
     @property
     def shared(self) -> Path:
         """The agent's workspace, on the volume of its worker."""
         return project_workspace_path(str(RUN_WORKSPACES / self.capability.removeprefix("agent:")),
-                                      self.repo.project_key)
+                                      self.repo.project_key, self.slot)
 
     @property
     def limit_bytes(self) -> int:
@@ -147,8 +155,16 @@ async def _running(run_id: int) -> _Run:
         base = continued_branch(request, repo)
     except ValueError as exc:
         raise _Refused(str(exc)) from exc
+    slot = 1
+    if run.workspace is not None:
+        name = Path(run.workspace).name
+        if name != repo.project_key:
+            suffix = name.removeprefix(repo.project_key + ".")
+            if not suffix.isdigit() or int(suffix) < 2 or name != f"{repo.project_key}.{int(suffix)}":
+                raise _Refused("the run has an invalid workspace slot")
+            slot = int(suffix)
     return _Run(run_id=run_id, project_id=run.project_id, capability=run.capability,
-                message=request.get("publish_message"), repo=repo, cfg=cfg, base=base)
+                message=request.get("publish_message"), repo=repo, cfg=cfg, base=base, slot=slot)
 
 
 async def _event(run_id: int, event_type: str) -> dict[str, Any] | None:
@@ -213,6 +229,8 @@ async def _sync(run: _Run) -> dict[str, Any]:
                                      run.base)
     leave_out = is_claude_settings if run.for_claude else (lambda _parts: False)
     try:
+        if run.base is not None:
+            await prepare_merge(run.staging, run.repo, cfg.git_timeout_s, run.run_id, synced.head_sha)
         # the CLI's file tools follow links, so none in the workspace may lead out of the project
         await _in_thread(copy_project_tree, run.staging, run.shared, run.limit_bytes, leave_out, True)
         note_workspace_run(run.staging, run.run_id, synced.head_sha)
@@ -227,7 +245,9 @@ async def _keep(run: _Run) -> dict[str, Any]:
             and noted_base(run.staging, run.run_id) is None):
         return {"kept": False}           # the volume of the stores was replaced meanwhile
     base = await _base_of(run)
-    return {"kept": await has_commit(project_git_dir(run.staging), base, run.cfg.git_timeout_s)}
+    state = read_merge(run.staging, run.run_id)
+    return {"kept": await has_commit(project_git_dir(run.staging), base, run.cfg.git_timeout_s),
+            "conflicts": list(state.conflicts) if state else []}
 
 
 async def _commit(run: _Run) -> dict[str, Any]:
@@ -257,6 +277,16 @@ async def _commit(run: _Run) -> dict[str, Any]:
             run.staging, run.repo, run.cfg.git_timeout_s, run_id=run.run_id, base_sha=base,
             message=run.message, leave_out=(CLAUDE_SETTINGS_SPEC,) if run.for_claude else (), base=run.base,
             lint=True)
+        if made is not None:
+            try:
+                made = await merge_for_publication(run.staging, run.repo, run.cfg.credentials_dir,
+                                                   run.cfg.git_timeout_s, run.run_id, made)
+            except ExecutorMergeConflict:
+                await deliver_conflict(run.staging, run.repo, run.cfg.git_timeout_s, run.run_id,
+                                       target=run.shared, limit_bytes=run.limit_bytes,
+                                       for_claude=run.for_claude)
+                _COPIED.pop(run.run_id, None)
+                raise
     finally:
         await _drop_staging(run)
     if made is None:
@@ -269,8 +299,9 @@ async def _tracked(run: _Run) -> dict[str, Any]:
     and object ids only."""
     base = await _base_of(run)
     store = project_git_dir(run.staging)
-    listed = await _git(["ls-tree", "-r", "-z", "--full-tree", base], store, _git_env({}),
-                        run.cfg.git_timeout_s, store=store)
+    state = read_merge(run.staging, run.run_id)
+    listed = await _git(["ls-tree", "-r", "-z", "--full-tree", state.snapshot if state else base],
+                        store, _git_env({}), run.cfg.git_timeout_s, store=store)
     files = []
     for line in filter(None, listed.split("\0")):
         about, _, path = line.partition("\t")
@@ -314,6 +345,9 @@ async def _answer_run_call(name: str, run_id: int) -> CheckReply:
     except _Refused as exc:
         log.warning("agent-git refused %s of run %d: %s", name, run_id, exc)
         return 409, {"error": str(exc), "kind": "refused"}
+    except ExecutorMergeConflict as exc:
+        _COPIED.pop(run_id, None)
+        return 409, {"error": str(exc)[:300], "kind": "merge_conflict"}
     except ExecutorPublishUnconfirmed as exc:
         return 502, {"error": str(exc), "kind": "unconfirmed"}
     except ExecutorPathRefused as exc:
@@ -359,6 +393,14 @@ async def _check(value: dict[str, Any]) -> CheckReply:
     return await check_workspace(capability, project_id, key)
 
 
+def _claude_projects_ready(served: list[str]) -> bool:
+    cfg = executor_profile_config()
+    if cfg.claude_project == "*":
+        required = {key for key, repo in cfg.repos.items() if repo.project_ids}
+        return bool(required) and required.issubset(served)
+    return cfg.claude_project in served
+
+
 async def respond(method: str, path: str, body: bytes, *, for_workers: bool) -> bytes:
     """One request. The API's socket (`for_workers` False) gets health and the workspace check only."""
     name = path.removeprefix("/internal/v1/")
@@ -369,12 +411,12 @@ async def respond(method: str, path: str, body: bytes, *, for_workers: bool) -> 
         served = served_projects()
         seen = time.monotonic() - _CLAUDE_SEEN["at"] < READY_FOR_S
         return json_reply(200, {"projects": served, "claude_ready":
-                                seen and executor_profile_config().claude_project in served})
+                                seen and _claude_projects_ready(served)})
     if (method, name) == ("POST", "workspace-check"):
         return json_reply(*await _check(value))
     if for_workers and (method, name) == ("POST", "ready"):
         key = value.get("project_key")
-        if not key or key != executor_profile_config().claude_project or key not in served_projects():
+        if not key or key != executor_profile_config().claude_project or not _claude_projects_ready(served_projects()):
             return json_reply(503, {"error": "agent-git does not serve the Claude executor project"})
         if (problem := await database_role_problem()) is not None:
             return json_reply(503, {"error": f"agent-git: {problem}"})

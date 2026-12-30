@@ -270,7 +270,9 @@ files the API already reports as expired, so poll responses do not change; it is
 Migration `infra/sql/migrations/017_agent_runs.sql`, mirrored in `infra/sql/init.sql`.
 Migration `infra/sql/migrations/018_agent_session_leases.sql` adds `agent_session_leases`.
 Migration `infra/sql/migrations/036_agent_runs_executor_project.sql` adds `agent_runs.executor_project_key` and the partial unique index `ux_agent_runs_executor_project` (see [Profile agent-executor](#profile-agent-executor)).
-Migrations `046_agent_runs_claude_executor_project.sql` and `047_drop_agent_runs_executor_project.sql` replace that index by `ux_agent_runs_claude_executor_project`, for `agent:claude` only.
+Migrations 046 and 047 replaced that index with a Claude-only unique index.
+[Migration 048](../infra/sql/migrations/048_drop_claude_executor_project.sql) removes that index for slot-aware Claude workers
+(see Claude executor below).
 The LLM dispatcher (`services/job_queue.py`) never claims or stale-requeues `agent:%` rows;
 they belong to the dedicated worker lane (C2).
 
@@ -1149,8 +1151,9 @@ start, the run fails; nothing bypasses it).
   or full/broad suites on the production host: those suites stay in GitHub CI. If selection is broad or a required
   tool is missing, report the unchecked tests and use CI. This is the executor's prescribed command, not a shell
   security boundary: arbitrary shell commands are not intercepted. Docker separately caps the **whole Codex worker**
-  at 1 CPU (all concurrent runs and test children combined), with `cpu_shares: 256`; the Claude worker already has
-  a 1 CPU cap. Recreate the worker after deploying compose changes for the new quota to take effect. A project without `pyproject.toml`,
+  at 1 CPU (all concurrent runs and test children combined), with `cpu_shares: 256`; the Claude executor worker
+  (`agent-worker-claude2`) has the same limits: 1 CPU, `cpu_shares: 256`, 3 GB, 768 pids. The two caps are separate,
+  compose has no shared one. Recreate the worker after deploying compose changes for the new quota to take effect. A project without `pyproject.toml`,
   or a failed install, does not stop the run: the prompt then says that CI runs the tests, and the worker log has
   the reason (`test packages of <project> were not installed`).
   There is no Postgres: skipped tests are checked only by CI. The prompt asks for the counts in the report and the
@@ -1477,19 +1480,15 @@ also while agent-git restarts or another run holds the project.
   `project_key`, `publish_message`, `base_branch` or `base_sha` with the ephemeral profile; `base_branch` or
   `base_sha` alone, or one that fails `continued_branch` (not `office/<project_key>/run-<run_id>` of this
   project, the default branch, or a `base_sha` that is not a full commit id); with the Claude executor on also `agent:claude`
-  with any other project than its own, and `agent:claude` with another `account_id` than `claude-2`.
-- 409 `project_workspace_busy`, `agent:claude` only: an unfinished Claude run holds the project. Several
-  Codex runs of one project go at once (`parallel_runs`), up to `AGENT_EXECUTOR_SLOTS`. The slots are
-  counted in the transaction that inserts the run, one submit after another
-  (`_lock_dedup` takes the rows of all executor projects), and a full profile answers 409
-  `project_workspace_busy: no free agent-executor slot` (`ExecutorSlotsFull`, for both capabilities). Which changes may
-  go together is the caller's decision (Vera Office does not start two cards that name the same files).
-  The database enforces the Claude rule: `ux_agent_runs_claude_executor_project` (migration 046) is a unique
-  index on `agent_runs.executor_project_key` WHERE `outcome IS NULL` for `agent:claude`, and a violation in
-  `create_run` raises `ExecutorProjectBusy` (a `RunConflict`). The pre-check in the submit route
-  (`project_key_in_flight`) is only a fast path; the index is what closes the race of two concurrent
-  submits. A retry with the same `idempotency_key` from the same project still dedupes to the
-  existing run instead of 409.
+  with a different project in legacy named-project mode, and `agent:claude` with another `account_id` than `claude-2`.
+- 409 `project_workspace_busy`: the legacy named-project Claude mode refuses an occupied
+  project in the submit pre-check. In all-repository (`*`) mode both Claude and local-git
+  Codex use separate workspace slots, up to `AGENT_EXECUTOR_SLOTS` per capability.
+  Slots are counted in the insert transaction (`_lock_dedup` locks all executor project rows).
+  A full profile answers `project_workspace_busy: no free agent-executor slot` (`ExecutorSlotsFull`).
+  Migration 048 removes the Claude per-project unique index. Idempotency remains unique;
+  retries with the same key return the existing run. Callers must avoid conflicting file edits.
+
 
 **Tools.** The list is fixed by the server: `AGENT_EXECUTOR_ALLOWED_TOOLS`, default
 `Read(**),Glob(**),Grep(**),Edit(**),Write(**)` (scope `**`, no Bash). The caller cannot choose
@@ -1811,7 +1810,7 @@ base in the run note). `agent/run_workspace.py`: `RunWorkspace`,
 `agent/quota_probe.py`: `QUOTA_TIMEOUT_S`, `probe_quota`, `parse_codex_limits`, `parse_claude_usage`.
 `agent/accounts.py`: `ConfirmedLimit`, `confirmed_limits` (read by `reported_pause` too),
 `ADOPTED_CLI`. `agent/runs.py`:
-`ExecutorProjectBusy` (raised by `create_run` on the migration 046 index violation). `agent/events.py`:
+`ExecutorProjectBusy` (compatibility response while the old migration 046 index remains installed). `agent/events.py`:
 `WorkspaceReady`, `WorkspacePublished`. `agent/executor_publish.py`: `publish_project_changes`,
 `run_branch`, `commit_message`, `refused_change`, `link_leaves_project`, `PublishedBranch`, `AUTHOR_NAME`, `AUTHOR_EMAIL`. `agent/run_workspace.py`:
 `publish_run_workspace` (the worker's publish step). `agent/rpc.py`: `listen_private`, `close_private`, `json_reply` (the private
@@ -1845,7 +1844,42 @@ With the file in use, the profile is still off while `AGENT_EXECUTOR_REPOS` is e
 - (g) Deploy key write access on each repo (the publish push needs it, not only the sync), and the
   `AGENT_EXECUTOR_CREDENTIALS_HOST_DIR` secrets directory on the server (see [deploy-ops.md](deploy-ops.md)).
 
-**Claude executor.** Off by default. The owner decided on 2026-12-22: login `claude-2` serves only the executor, its first
+**Claude executor.** Off without `docker-compose.executor-claude.yml`. With it, login `claude-2` serves every repository
+bound in `AGENT_EXECUTOR_REPOS` (owner decision 2026-12-29: the server developers get all projects with a repo):
+`AGENT_EXECUTOR_CLAUDE_PROJECT` defaults to `*` there. A project key instead of `*` is the older one-project mode, which the
+rest of this section describes; what differs with `*`:
+
+- *Projects and parallel runs.* Every bound project is served (`serves`, `allows`), and several runs of one project go at
+  once (`parallel_runs`), each in a directory of its own: `<project>`, `<project>.2`, ... (`project_workspace_path`), up to
+  `AGENT_EXECUTOR_SLOTS` (default 5 in the overlay). agent-git reads the slot from the stored workspace name of the run,
+  checks it against the run's project key (`_running`) and uses it for its staging tree and the shared directory. Git calls
+  of one project stay one after another; the model runs overlap. `AGENT_CONCURRENCY_CLAUDE` (default 5) reaches the worker
+  through the overlay. Migration 048 drops the one-run-per-project index; apply it after the deploy, until then a second
+  Claude run of a project answers 409. After 048 the one-project mode has only the submit pre-check
+  (`project_key_in_flight`) against two runs in one directory.
+- *Keys.* agent-git needs a write deploy key for EVERY bound repo in `AGENT_GIT_CREDENTIALS_HOST_DIR`; with one missing,
+  `claude_ready` stays false (`_claude_projects_ready`) and the worker claims nothing. No key and no git store is ever
+  mounted in the worker (`container_problem`).
+- *Limits.* The worker has the limits of the Codex worker: 1 CPU, `cpu_shares: 256`, 3 GB, 768 pids.
+- *Tools: files only, no shell.* `AGENT_EXECUTOR_ALLOWED_TOOLS` stays `Read,Glob,Grep,Edit,Write`; `Bash` is refused by
+  `tool_problem`, also for executor runs. Claude Code has no OS sandbox here and runs with the worker's uid: a shell
+  could read the subscription login in `CLAUDE_CONFIG_DIR`, the worker's database URL in `/proc` and call the agent-git
+  socket. A shell needs first what Codex has (`permission_overrides` in `agent/codex_cli.py`): the commands in a sandbox
+  that denies `CLAUDE_CONFIG_DIR`, `/proc`, the agent-git socket and the root of the other workspaces; bubblewrap in the
+  image; the seccomp and AppArmor profiles of the Codex worker on this container; `settings_guard.py` accepting exactly
+  that sandbox setting; a self-test before each run that fails closed (as `sandbox_unavailable`), and a live canary
+  check on the server. Until then tests of a Claude run are [quick checks](quick-checks.md), in their own container.
+- *Boundary.* The workspace volume now holds the directories of all bound projects. The file tools are scoped to the run's
+  own directory; an escape from them reaches the other projects' files as well as what "Remaining risk" below lists.
+- *Not changed by code:* the models a project may use (`AGENT_PROJECT_POLICY`) and the Claude models with client tools
+  (`AGENT_SUBSCRIPTION_CLAUDE_TOOLS_*`) are server settings; a model moves to VERIFIED only after a live tool call.
+  Executor runs get no MCP tools (`--strict-mcp-config`).
+- *Switching.* Drain the executor runs of `claude-2` (parked ones count) before changing between `*` and a project key or
+  removing the overlay: the workspace layout differs. An empty value in `.env` selects `*`; to turn the executor off,
+  remove the overlay from `COMPOSE_FILE`. Back to one run per project: drain, apply migration 046 again, deploy the older
+  commit of api, workers and agent-git together.
+
+**One-project mode and the first rollout.** Off by default without the overlay. The owner decided on 2026-12-22: login `claude-2` serves only the executor, its first
 project is `muai`, and Codex starts with another project. Claude Code has no OS sandbox here and runs with the worker's
 uid, so the container is the boundary: it holds the files of ONE project, no deploy key and no git store.
 
@@ -1979,7 +2013,7 @@ docker compose up -d --no-deps api
 ```
 `claude-2` then takes ordinary runs again, without the project's volume. A queued Claude executor run ends
 `workspace_not_allowed`. The volumes stay: `agent_git_stores` may hold the only copy of a branch whose push failed.
-An empty `AGENT_EXECUTOR_CLAUDE_PROJECT` is no rollback; compose refuses it while the file is in use. Roll back the database role
+An empty `AGENT_EXECUTOR_CLAUDE_PROJECT` is no rollback: the overlay then selects `*`. Roll back the database role
 (`apply.sh rollback`) only after this; the script refuses it earlier.
 
 *An unpushed branch* is in the store `/var/lib/aibroker/git-stores/.git-store/<key>.git` as `office/<key>/run-<id>`. Save it as a bundle
@@ -2100,3 +2134,57 @@ GitLab repository support and result-file retention are separate tasks. GitLab n
 allowed SSH host and nested repository paths in executor URL validation, host-key configuration,
 a named deploy credential, repository binding and end-to-end clone/publish tests. This change does
 not alter executor remotes or retention settings.
+
+### Default-branch merges in executor publication
+
+For a continued PR branch, the broker merges the freshly fetched default branch
+before the CLI starts. It keeps the original `base_sha` as the remote branch
+precondition and as the `workspace.ready` identity. A private merge snapshot is
+stored beside the git store and pinned under `refs/office-merges/<run_id>`;
+credentials, the index and merge metadata never enter the CLI workspace.
+The CLI receives the merged files, including conflict markers when necessary,
+the conflict path list (also for non-text conflicts), and an instruction to resolve them and run the affected tests without git.
+
+Publication compares the executor's edits against that snapshot, so upstream
+changes are not mistaken for executor edits to protected paths. Quick checks also
+receive the tracked files of the trusted merge snapshot while retaining the
+original run identity. The resolved
+commit has the PR head and the merged default head as its two parents. An empty
+executor diff still publishes a pending merge. Existing path restrictions and
+workflow patch handling continue to apply to the executor's own changes.
+Remaining conflict markers stop publication and request further resolution.
+
+Immediately before announcing a push, the broker fetches the default branch
+again and merges it into the candidate commit. A clean merge is silent. A
+conflict installs the merge result in the workspace, preserving untracked files,
+the CLI home, attachments and local Claude settings. `workspace.published` records
+`workspace_merge_conflict`; the worker gives the same adapter a resolution turn
+within the original wall deadline and retries publication after completion.
+The earlier project prompt remains part of that turn. A timeout or failed
+resolution leaves the conflict and private snapshot for recovery; it does not
+announce or push an unresolved result.
+
+Both the agent-git service and the worker's existing local git path use this
+protocol. The service accepts only a run id and derives the project and branch
+from the database. A continued branch is checked against its requested head
+before a normal push; no force option is used. A remote update between that check
+and the push is subject to ordinary server ancestry checks. Office must serialize
+writers to a continued PR branch through its existing task lease and fencing.
+The default branch can still move after the final fetch: a later conflict must
+return through the existing Office rework route.
+
+The snapshot pin and note are removed only after a confirmed push. An unconfirmed
+push retains recovery data. Supported deployments need git with
+`merge-tree --write-tree` (git 2.38 or newer). Branch eligibility remains controlled
+by `continued_branch`; extending eligibility to another task's confirmed PR branch
+belongs to the separate work-preservation task and grants no right to an active
+foreign branch or the default branch.
+
+Release acceptance is still a live operation: use two authorized trial Office
+cards changing the same documentation line, merge the first PR, return the second
+with its conflict, and verify that the server resolves it, retains both changes
+and produces a green PR without a laptop. Record the deployed worker and agent-git
+image versions, both card ids, PR heads, merge parents, CI and release results.
+Deploy the worker and agent-git together; an older service cannot provide this
+merge protocol merely because the worker has been updated.
+Unit tests or a successful deployment alone do not establish this acceptance.

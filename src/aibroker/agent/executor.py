@@ -17,7 +17,7 @@ import logging
 import os
 import time
 from collections.abc import Coroutine, Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -35,6 +35,7 @@ from aibroker.agent.codex_refresh_proof import PROOF as REFRESH_PROOF
 from aibroker.agent.codex_refresh_proof import RefreshProof
 from aibroker.agent.constants import OPENCODE_CAPABILITY, project_allowed
 from aibroker.agent.executor_disk import watch_workspace, workspace_problem
+from aibroker.agent.executor_merge import GUIDANCE
 from aibroker.agent.executor_profile import (
     executor_profile_config,
     profile_tools,
@@ -69,6 +70,7 @@ from aibroker.agent.run_workspace import (
     prepare_run_workspace,
     publish_run_workspace,
     runs_of,
+    workspace_merge_guidance,
 )
 from aibroker.agent.runs import (
     RunConflict,
@@ -639,7 +641,7 @@ async def _drive_held_gate(run: AgentRunRow, job: DeepJobRow, adapter: AgentCLI,
         except ValueError as exc:
             return await _finish(run_id, ev.RunFailed(error_class="attachment_invalid",
                                                       message=str(exc)[:500]), totals, mode, lease)
-        prompt = req["prompt"]
+        prompt = req["prompt"] + await workspace_merge_guidance(ws)
         if not ws.ephemeral and run.capability == "agent:codex" and not client.get("no_shell"):
             prompt += executor_test_env.guidance(await executor_test_env.prepare(
                 Path(workspace), str(ws.project_key), alone=lambda: runs_of(str(ws.project_key)) == 1))
@@ -672,6 +674,7 @@ async def _drive_held_gate(run: AgentRunRow, job: DeepJobRow, adapter: AgentCLI,
                        req.get("idle_timeout_s", 300))
         if spec.checks_base_sha is not None:      # the CLI is silent while a check runs
             idle_s = max(idle_s, CALL_LIMIT_S)
+        deadline = time.monotonic() + float(req.get("wall_timeout_s", 1800))
         terminal, changed = await _stream(
             run_id, adapter, spec, totals, float(req.get("wall_timeout_s", 1800)),
             idle_s, cfg, lease, gate, limited=not ws.ephemeral)
@@ -687,16 +690,6 @@ async def _drive_held_gate(run: AgentRunRow, job: DeepJobRow, adapter: AgentCLI,
                 error_class="model_unavailable",
                 message=f"{run.model} is not available on this subscription account "
                         f"({terminal.message[:500]})")
-        if isinstance(terminal, ev.RunCompleted):
-            paths = changed + [f.path for f in terminal.files]
-            files = await asyncio.to_thread(
-                collect_files, workspace, paths, max_bytes=cfg.file_max_bytes,
-                total_bytes=cfg.files_total_bytes, max_count=cfg.files_max_count,
-                ttl_s=cfg.files_ttl_s)
-            images = await asyncio.to_thread(_export_images, adapter, spec, started_at, cfg)
-            out_images = await asyncio.to_thread(_collect_out_images, workspace, files, images, cfg)
-            terminal = ev.RunCompleted(final_text=terminal.final_text,
-                                       files=[*files, *images, *out_images])
         if (isinstance(terminal, ev.RunCompleted)
                 or isinstance(terminal, ev.RunTimedOut) and terminal.limit == "wall"):
             note_finished_run(ws)
@@ -711,15 +704,46 @@ async def _drive_held_gate(run: AgentRunRow, job: DeepJobRow, adapter: AgentCLI,
                         head_sha=made.head_sha, files=made.files), lease)
 
                 try:
-                    published = await publish_run_workspace(
-                        ws, prepared, run_id, req, project_id=job.project_id,
-                        before_push=announce)
+                    while True:
+                        published = await publish_run_workspace(
+                            ws, prepared, run_id, req, project_id=job.project_id,
+                            before_push=announce)
+                        if published is None or published.error_class != "workspace_merge_conflict":
+                            break
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            terminal = ev.RunTimedOut(limit="wall")
+                            break
+                        if not isinstance(terminal, ev.RunCompleted):
+                            break
+                        await append_event(run_id, published, lease)
+                        resolve = replace(spec, prompt=spec.prompt + GUIDANCE + (published.message or ""),
+                                          session_id=None)
+                        terminal, merge_changed = await _stream(run_id, adapter, resolve, totals, remaining,
+                                                    idle_s, cfg, lease, gate, limited=True)
+                        changed += merge_changed
+                        note_finished_run(ws)
+                        if isinstance(terminal, ev.RunFailed) and terminal.error_class == "quota_exhausted":
+                            return await _wait_for_quota(run, job, terminal, totals, mode, cfg, lease)
+                        if not isinstance(terminal, ev.RunCompleted):
+                            published = None
+                            break
                 except _PublishCancelled:
                     return await _finish(run_id, ev.RunCancelled(), totals, mode, lease)
                 if published is not None:
                     await append_event(run_id, published, lease)
                 if await _cancel_flag(run_id):     # came during the push: the branch stays on record
                     terminal = ev.RunCancelled()
+        if isinstance(terminal, ev.RunCompleted):
+            paths = changed + [f.path for f in terminal.files]
+            files = await asyncio.to_thread(
+                collect_files, workspace, paths, max_bytes=cfg.file_max_bytes,
+                total_bytes=cfg.files_total_bytes, max_count=cfg.files_max_count,
+                ttl_s=cfg.files_ttl_s)
+            images = await asyncio.to_thread(_export_images, adapter, spec, started_at, cfg)
+            out_images = await asyncio.to_thread(_collect_out_images, workspace, files, images, cfg)
+            terminal = ev.RunCompleted(final_text=terminal.final_text,
+                                       files=[*files, *images, *out_images])
         return await _finish(run_id, terminal, totals, mode, lease)
     finally:
         close_run_workspace(ws)

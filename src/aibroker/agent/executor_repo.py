@@ -122,7 +122,8 @@ async def _kill_group(proc: asyncio.subprocess.Process) -> None:
 
 
 async def _git(args: list[str], cwd: Path, env: dict[str, str], timeout_s: float, *,
-               store: Path | None = None, work_tree: Path | None = None) -> str:
+               store: Path | None = None, work_tree: Path | None = None,
+               allowed_codes: tuple[int, ...] = (0,)) -> str:
     """One git call. However it ends (timeout and cancellation included), no process of it is left:
     a survivor could still write the store while the next run uses it."""
     argv = ["git"]
@@ -142,7 +143,7 @@ async def _git(args: list[str], cwd: Path, env: dict[str, str], timeout_s: float
         if isinstance(exc, TimeoutError):
             raise ExecutorRepoTimeout(f"git {args[0]} timed out after {timeout_s:.0f}s") from exc
         raise
-    if proc.returncode != 0:
+    if proc.returncode not in allowed_codes:
         # git's stderr can echo the remote URL or a header: only the exit code leaves this function
         raise ExecutorRepoError(f"git {args[0]} failed with exit code {proc.returncode}")
     return out.decode("utf-8", "replace").strip()
