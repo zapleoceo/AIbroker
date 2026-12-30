@@ -122,6 +122,12 @@ class ModelObserved(_Event):
     source: str = Field(min_length=1, max_length=64)
 
 
+class OfficeUpdate(_Event):
+    """A proposal for the Office consumer. The run cannot name a card, lease or PR."""
+    type: Literal["office.update"] = "office.update"
+    update: dict[str, object]
+
+
 class MessageDelta(_Event):
     type: Literal["message.delta"] = "message.delta"
     text: str
@@ -245,7 +251,7 @@ class RunTimedOut(_Event):
 
 AnyEvent = (RunStarted | WorkspaceReady | WorkspacePublishing | WorkspacePublished | SessionAssigned | ModelRerouted | ModelObserved | MessageDelta | ToolCall | ToolResult
             | FileChanged | Usage | RunCompleted | RunFailed | RunCancelled | RunTimedOut | RunWaitingQuota
-            | BillingAttested | RunFailover | RunQuotaRecovered | CheckFinished)
+            | BillingAttested | RunFailover | RunQuotaRecovered | CheckFinished | OfficeUpdate)
 AgentEvent = Annotated[AnyEvent, Field(discriminator="type")]
 _ADAPTER: TypeAdapter[AgentEvent] = TypeAdapter(AgentEvent)
 
