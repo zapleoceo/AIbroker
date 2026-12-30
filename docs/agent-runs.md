@@ -427,6 +427,13 @@ The OpenCode adapter `OpenCodeCLI` (`aibroker.agent.opencode_cli`, capability `a
   When the drain time runs out, the run tasks are cancelled and NOTHING terminal is written. The lease (TTL 120 s) expires only after the old container is gone, so the run is failed about 5 minutes after SIGTERM (the last heartbeat plus the TTL, then the next sweep). A run is never put back into the queue for the CLI. Keep `AGENT_DRAIN_S` below the `stop_grace_period` of 200 s that compose gives the three worker services.
 - **Abandoned runs.** `fail_abandoned_runs` (part of the stale-run sweep, every housekeeping tick, any worker) fails as `run.failed worker_lost` only `running` runs whose ownership lease has expired (`expired_owner_leases`); it takes that lease over atomically and writes the terminal event while holding it, and account strings play no part. A run with no lease row is left to the old deadline reaper (`fail_stale_agent_runs`).
   Both sweeps use `reap_attempt_session` to acquire the lease generation and lock the current attempt in the transaction that records `worker_lost`. A replacement attempt or live holder keeps running. If the event write fails, the lease takeover rolls back and the next sweep can retry.
+- Before claiming subscription jobs, even with AGENT_POOL_SLOTS=0, a fresh read_capacity sample
+  limits new starts to one per 768 MiB above 2048 MiB of MemAvailable. These are the quick-check
+  memory estimates. Missing or stale samples leave the normal claim limits in force. This RAM guard
+  does not use swap or PSI thresholds. Jobs taken in the first pass of a lane have yet to start,
+  so the second pass accounts for them once. Running processes already affect MemAvailable.
+  Independent workers may see the same free memory before their processes start. This guard
+  limits each batch and cannot guarantee a global RAM reservation.
 - Optional shared admission: set AGENT_POOL_SLOTS equally on the API and all agent workers
   sharing a PostgreSQL database. Zero (default) preserves independent lanes. Drain before changing
   the value and restart all claimants together. Mixed versions or settings cannot enforce a shared cap.

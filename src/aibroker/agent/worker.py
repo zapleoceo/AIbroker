@@ -16,6 +16,7 @@ from typing import Any
 from sqlalchemy import func, select, update
 
 from aibroker.agent import events as ev
+from aibroker.agent import quick_checks
 from aibroker.agent.claude_executor import (
     claude_executor_open,
     fail_reserved_runs,
@@ -103,8 +104,17 @@ def effective_interactive_reserve(reserve: int, concurrency: int) -> int:
     return max(0, min(reserve, concurrency - 1))
 
 
+def _memory_limit(limit: int, starting: int) -> int:
+    """One fresh host sample. Only this tick's unstarted claims are absent from MemAvailable."""
+    reading = quick_checks.read_capacity()
+    if reading is None or not 0 <= time.monotonic() - reading.taken_at <= quick_checks.READING_MAX_AGE_S:
+        return limit
+    room = (reading.available_mb - quick_checks.MIN_FREE_MB) // quick_checks.RUN_MEMORY_MB
+    return max(0, min(limit, int(room) - starting))
+
+
 async def claim_agent_runs(capability: str, limit: int, *,
-                           interactive_only: bool = False) -> list[int]:
+                           interactive_only: bool = False, starting: int = 0) -> list[int]:
     """Atomically move up to `limit` eligible pending runs of ONE capability to running,
     interactive (priority 0) before batch, oldest first within a priority.
     `interactive_only` skips batch runs (the reserved slots). Claims nothing while a re-login
@@ -146,6 +156,9 @@ async def claim_agent_runs(capability: str, limit: int, *,
             if not interactive_only and batch_room <= 0:
                 stmt = stmt.where(DeepJobRow.priority == PRIORITY_INTERACTIVE)
             limit = min(limit, free if interactive_only or batch_room <= 0 else batch_room)
+        limit = _memory_limit(limit, starting)
+        if not limit:
+            return []
         rows = (await s.execute(
             stmt.order_by(DeepJobRow.priority, DeepJobRow.created_at).limit(limit).with_for_update(skip_locked=True)
         )).scalars().all()
@@ -180,7 +193,8 @@ async def claim_for_lane(capability: str, free: int, concurrency: int) -> list[i
     if (any_priority := free - reserve) > 0:
         ids += await claim_agent_runs(capability, any_priority)
     if (left := free - len(ids)) > 0:
-        ids += await claim_agent_runs(capability, left, interactive_only=True)
+        # The first pass starts only after this function returns.
+        ids += await claim_agent_runs(capability, left, interactive_only=True, starting=len(ids))
     return ids
 
 
