@@ -1,15 +1,10 @@
-"""monitor's stack checks (2026-09-07): backup freshness, queue backlog. Pure
-parts are tested directly; the DB edge is patched at the boundary."""
+"""monitor's stack checks (2026-09-07): backup freshness. Pure parts are tested
+directly; the edge is patched at the boundary."""
 from __future__ import annotations
 
-from datetime import UTC, datetime, timedelta
 from unittest.mock import AsyncMock, patch
 
-import pytest
-
 from aibroker import monitor
-from aibroker.db import get_session
-from aibroker.db.models import AgentRunRow, DeepJobRow, ProjectRow
 
 
 def test_backup_is_fresh_decision():
@@ -51,56 +46,6 @@ async def test_check_backup_freshness_disabled_when_unset(monkeypatch):
     alert.assert_not_awaited()
 
 
-async def _queued(job_id: int, status: str = "pending", age_min: int = 120,
-                  due_min: int | None = None, waits: int = 0) -> None:
-    """A subscription run of `age_min`, due `due_min` from now after `waits` quota waits."""
-    now = datetime.now(UTC).replace(tzinfo=None)
-    async with get_session() as s:
-        if await s.get(ProjectRow, 1) is None:
-            s.add(ProjectRow(id=1, name="queue-check", project_key_hash="h", project_key_prefix="p"))
-            await s.flush()
-        s.add(DeepJobRow(id=job_id, project_id=1, capability="agent:codex", status=status, request={},
-                         created_at=now - timedelta(minutes=age_min),
-                         run_after=None if due_min is None else now + timedelta(minutes=due_min)))
-        await s.flush()
-        s.add(AgentRunRow(run_id=job_id, project_id=1, capability="agent:codex", task_id="jobs",
-                          account_id="owner", quota_waits=waits))
-
-
-async def _backlog() -> str | None:
-    alert, recover = AsyncMock(), AsyncMock()
-    with patch.object(monitor, "alert", alert), patch.object(monitor, "recover", recover):
-        await monitor.check_queue_backlog()
-    assert alert.await_count + recover.await_count == 1
-    return alert.await_args.args[1] if alert.await_count else None
-
-
-@pytest.mark.parametrize("job", [
-    {"waits": 6, "due_min": 29},                          # just parked again, half an hour at a time
-    {"waits": 6, "due_min": -1},                          # its time came, the worker is about to take it
-    {"waits": 6, "due_min": -1, "status": "running"},     # the short attempt between two waits
-    {"waits": 1, "due_min": 3 * 24 * 60},                 # the CLI named a reset days ahead
-    {"age_min": 10},
-    {"status": "done"},
-])
-async def test_queue_backlog_is_silent_about_a_known_wait(job):
-    await _queued(1, **job)
-    assert await _backlog() is None
-
-
-@pytest.mark.parametrize("job", [
-    {},
-    {"status": "running"},
-    {"waits": 2, "due_min": -40},                         # its time came, no worker took it
-    {"waits": 1, "due_min": -40, "status": "running"},    # it hangs after the wait
-    {"due_min": 20},                                      # postponed, but not for a quota
-])
-async def test_queue_backlog_alerts_on_a_stuck_job_during_a_subscription_pause(job):
-    await _queued(1, waits=1, due_min=20)                 # the pause: this one only waits
-    await _queued(2, **job)
-    assert "1 job(s) stuck" in (await _backlog() or "")
-
-
 def _compose_monitor_service() -> str:
     import re
     from pathlib import Path
@@ -121,10 +66,10 @@ def test_compose_monitor_has_no_local_dump_age_check():
     assert "MONITOR_INTERVAL_S" in service        # the other monitor inputs stay
 
 
-def test_monitor_loop_keeps_the_other_checks():
-    import inspect
-    source = inspect.getsource(monitor)
-    assert "check_queue_backlog, check_backup_freshness" in source
+def test_monitor_has_no_queue_age_alarm():
+    """Owner 2026-12-30: the "N job(s) stuck pending/running" alarm is removed. Developer runs
+    legitimately last for hours, so job age says nothing about a hang."""
+    assert not hasattr(monitor, "check_queue_backlog")
 
 
 def test_newest_dump_mtime_falls_back_to_child_dir_mtime_when_unreadable(tmp_path):

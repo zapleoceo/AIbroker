@@ -22,12 +22,12 @@ import logging
 import os
 from datetime import UTC, datetime, timedelta
 
-from sqlalchemy import case, func, select, update
+from sqlalchemy import case, select, update
 
 from aibroker.agent.login_alerts import check_subscription_logins
 from aibroker.crypto import decrypt
 from aibroker.db import close_engine, get_session, init_engine
-from aibroker.db.models import AgentRunRow, ApiKeyRow, DeepJobRow
+from aibroker.db.models import ApiKeyRow
 from aibroker.logging_setup import configure_logging
 from aibroker.providers.health_probes import probe_all
 from aibroker.providers.provider_errors import is_billing_error
@@ -289,14 +289,10 @@ async def tick(sweep: int = 0) -> None:
 
 
 # ─── Stack checks beyond key liveness (2026-09-07 review) ────────────────────
-# Two blind spots the review found: nothing watches the job queue, and the
-# nightly dump is made by ANOTHER project's script (vera3's vera-backup.sh)
-# that this stack never verified. Each check is keyed for notifier's
+# The nightly dump is made by ANOTHER project's script (vera3's vera-backup.sh)
+# that this stack never verified. The check is keyed for notifier's
 # alert/recover pair, so a fix clears itself.
 
-# A job waiting longer than this is a wedged dispatcher, not a slow provider:
-# the chat walk itself is capped at 18 min and stale-running reclaim at 25.
-_QUEUE_STUCK_MIN = int(os.environ.get("MONITOR_QUEUE_STUCK_MIN", "30"))
 # Dumps land nightly; 36h tolerates one missed run plus the NAS pull window.
 _BACKUP_MAX_AGE_H = float(os.environ.get("MONITOR_BACKUP_MAX_AGE_H", "36"))
 
@@ -349,28 +345,6 @@ async def check_backup_freshness() -> None:
                     throttle_min=24 * 60)
 
 
-async def check_queue_backlog() -> None:
-    """Alert when jobs sit pending/running past _QUEUE_STUCK_MIN — a wedged
-    dispatcher is otherwise invisible until a client complains. A run parked for a
-    subscription limit (`quota_waits`) is due at `run_after`: its age counts from that time,
-    so a worker that never takes it back still raises the alert. A move to another
-    subscription or lane clears `quota_waits`: a moved job is judged like any other."""
-    since = datetime.now(UTC).replace(tzinfo=None) - timedelta(minutes=_QUEUE_STUCK_MIN)
-    parked = select(AgentRunRow.run_id).where(
-        AgentRunRow.run_id == DeepJobRow.id, AgentRunRow.quota_waits > 0,
-        DeepJobRow.run_after > since)
-    async with get_session() as s:
-        stuck = (await s.execute(select(func.count()).select_from(DeepJobRow).where(
-            DeepJobRow.status.in_(("pending", "running")),
-            DeepJobRow.created_at < since, ~parked.exists()))).scalar() or 0
-    if stuck:
-        await alert("queue:backlog",
-                    f"{stuck} job(s) stuck pending/running for over {_QUEUE_STUCK_MIN} min",
-                    throttle_min=60)
-    else:
-        await recover("queue:backlog", "job queue drained")
-
-
 async def main() -> None:  # pragma: no cover — process entrypoint loop
     configure_logging()
     await init_engine()
@@ -391,11 +365,10 @@ async def main() -> None:  # pragma: no cover — process entrypoint loop
                     except Exception:
                         log.exception("nightly catalog check failed")
                 catalog_task = asyncio.create_task(nightly_catalog.run())
-            for check in (check_queue_backlog, check_backup_freshness):
-                try:
-                    await check()
-                except Exception as e:  # noqa: BLE001 — one check must not stop the others
-                    log.exception("monitor check %s failed: %s", check.__name__, e)
+            try:
+                await check_backup_freshness()
+            except Exception as e:  # noqa: BLE001 — a failing check must not stop the loop
+                log.exception("monitor check check_backup_freshness failed: %s", e)
             sweep += 1
             await asyncio.sleep(INTERVAL_S)
     finally:
