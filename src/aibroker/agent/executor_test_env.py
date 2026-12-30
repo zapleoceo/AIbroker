@@ -154,7 +154,14 @@ async def prepare(workspace: Path, name: str, root: Path = ENV_ROOT, *,
         return None
 
 
-def guidance(python: Path | None) -> str:
+def guidance(python: Path | None, *, checks_only: bool = False) -> str:
+    if checks_only:
+        return ("\n\nTests on this server. Claude has no shell: use the authorized quick-checks tool "
+                "when available; otherwise report the affected tests for CI. A prepared Python interpreter "
+                "does not grant shell access or install packages in the separate checks container. "
+                "PHP needs a supported PHP runtime, Composer and locked dependencies; Node needs a "
+                "supported Node runtime, the lockfile's package manager and locked dependencies. "
+                "Neither runtime is provisioned by this Python environment. No Postgres is available.")
     how = (f"The packages of this project are installed for {python}: run its tests with "
            f"`flock --close /tmp/aibroker-executor-tests.lock nice -n 10 ionice -c 3 "
            f"env PYTEST_ADDOPTS= {shlex.quote(str(python))} -m pytest -o addopts= "

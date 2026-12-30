@@ -57,8 +57,8 @@ def workspace_problem(workspace: str, cfg: ExecutorProfileConfig) -> ev.RunFaile
     limit = cfg.max_workspace_mb * MIB
     if tree_bytes(workspace, limit) > limit:
         return ev.RunFailed(error_class="workspace_too_large", message=(
-            f"the workspace grew over {cfg.max_workspace_mb} MB; nothing was published, the files stay "
-            "until the next run of this project"))
+            f"the workspace grew over {cfg.max_workspace_mb} MB; the CLI was stopped; "
+            "see workspace.published for the saved branch"))
     problem = free_space_problem(Path(cfg.workspace_root), cfg.min_free_mb / 2)
     if problem is not None:
         return ev.RunFailed(error_class="workspace_disk_full",

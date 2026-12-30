@@ -59,8 +59,8 @@ decision, 2026-12-29).
    The wrapper (`infra/aibroker-deploy.sh`) receives it in `SSH_ORIGINAL_COMMAND`, checks
    it is a full 40-hex id on `origin/master` and not older than the server checkout, then
    `git reset --hard` to that exact commit → `docker compose build` → one build of
-   the shared agent worker image → `up -d --remove-orphans` → up to 30 minutes for running executor
-   runs to end ("Executor runs finish first") → recreate of the workers that
+   the shared agent worker image → `up -d --remove-orphans` → checkpoint shutdown of running executor
+   runs ("Executor checkpoint before replacement") → recreate of the workers that
    were running → drift gate (exit 12) → health gate, up to 180s (exit 11). It prints
    `deployed-sha: <HEAD>` after the health gate, and the job fails unless that equals `GITHUB_SHA`.
    See "Deploy entrypoint" below.
@@ -1091,14 +1091,19 @@ was at #62.
 - **First start is manual:** `agent-worker-claude2` starts after the owner's
   login and `docker compose --profile agent up -d agent-worker-claude2` (see
   [agent-runs.md](agent-runs.md#multiple-claude-subscription-accounts)).
-- **Executor runs finish first** (`executor_runs_ended`; only when compose plans to change a worker).
+- **Executor checkpoint before replacement** (`executor_runs_ended`; only when compose plans to change a worker).
   The API and the other services are updated at once. Then the script writes the lease `__deploy__` /
   `executor-runs` in `agent_session_leases`. While it is live the workers claim no new executor run
   (a run with `executor_project_key`); chats and other runs go on (`agent/deploy_gate.py`: `deploy_waiting`,
-  `executor_runs_among`). Every 15 s the script renews the lease and counts the executor runs that are on.
-  It recreates the workers only right after the database confirmed both the lease and zero runs.
-  - **Not confirmed (exit 18).** Runs still on after 30 minutes, a database that does not answer, or no readable
-    `--dry-run` plan: the workers are not recreated. They work on with their previous version and claim again,
+  `executor_runs_among`). The script stops the initially active CLI workers with SIGTERM while agent-git
+  remains available for checkpoint publication. Compose waits for their stop grace period. A successful
+  stop confirms those CLI processes are gone: the script then brings up only the initially active services.
+  It does not wait for all database rows to settle before replacement; the new worker recovers abandoned
+  workspaces and confirms announced pushes under ownership fencing.
+  - **Not confirmed (exit 18).** Jobs still running after checkpoint settlement, a database that does not answer,
+    failure to stop workers, or no readable `--dry-run` plan: replacement is deferred. Stopped CLI workers may
+    require operator restart; agent-git remains available. Do not treat this as a completed release.
+    After diagnosis, restart only the previously active workers;
     the other services stay new, and the job ends red with the names of the workers and the reason. Re-run the
     failed `deploy` job (or deploy a newer commit): compose sees that the workers have an older image and the
     script finishes the job.
@@ -1435,7 +1440,7 @@ Obsolete `SIGNUP_*` variables (settings of the removed public registration) may 
 | `AGENT_EXECUTOR_SLOTS` | api (default `1`, range 0-16, `0` = profile off): the profile's own concurrent-run budget per capability, separate from ephemeral runs; several Codex runs may be in one project |
 | `AGENT_EXECUTOR_GIT_TIMEOUT_S` | agent workers (default 300, range 10-1800): timeout of each git call in the workspace sync and in the publish push (`workspace.published`) |
 | `AGENT_EXECUTOR_MIN_FREE_MB` | executor worker (default 4096, `0` = no check): free disk an agent-executor run or workspace check needs before it fetches; half of it must stay free while the run works, otherwise `workspace_disk_full` |
-| `AGENT_EXECUTOR_MAX_WORKSPACE_MB` | executor worker (default 2048): most one executor workspace may hold; over it the run ends `workspace_too_large` and publishes nothing |
+| `AGENT_EXECUTOR_MAX_WORKSPACE_MB` | executor worker (code default 20480 MiB; executor compose overlays still default explicitly to 2048): workspace size limit; over it the CLI stops with `workspace_too_large` and attempts publication. Set the existing variable to 20480 only after checking free disk; reserve stays 4096 MiB |
 | `COMPOSE_FILE` | server `.env`, read by docker compose itself: unset = `docker-compose.yml` plus `docker-compose.override.yml` if there is one; `docker-compose.yml:docker-compose.executor.yml` adds the agent-executor profile for Codex (settings, volume, deploy-key mount); adding `:docker-compose.executor-claude.yml` turns the Claude executor on (see [agent-runs.md](agent-runs.md#profile-agent-executor)) |
 | `AGENT_EXECUTOR_CLAUDE_PROJECT` | api, agent workers, agent-git (default empty = off): `*` = the Claude executor serves every repo bound in `AGENT_EXECUTOR_REPOS`, a project key = that one project. Set = login `claude-2` serves only agent-executor runs and ordinary Claude runs use `owner`. Reaches containers only through `docker-compose.executor-claude.yml`, whose default is `*` (an empty value there selects `*` too) |
 | `AGENT_EXECUTOR_GIT` | Codex worker (`local` default, or `agent-git`): where the git of its executor runs happens; compose does not set it yet |

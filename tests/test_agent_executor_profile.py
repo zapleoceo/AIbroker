@@ -399,18 +399,21 @@ async def test_a_nested_repo_refuses_the_publish(tmp_path, upstream):
 @pytest.mark.parametrize("path", [
     "office-proposed/run-1.patch", ".claude/hooks/start.sh", "sub/.VSCode/tasks.json",
     ".mcp.json", "sub/.envrc", ".husky/pre-commit", "CLAUDE~1/settings.json", "docs/AGENTS.md"])
-async def test_changes_that_run_elsewhere_refuse_the_whole_publish(profile, cfg, upstream, path):
+async def test_restricted_files_do_not_drop_ordinary_work(profile, cfg, upstream, path):
     _, pid = await _project()
     rid = await _run(pid)
     register_adapter("agent:codex", lambda: FakeAgentCLI([
         ("write", path, "x"), ("write", "notes.txt", "hi"), ev.RunCompleted(final_text="done")]))
     assert await execute_run(rid, cfg) == "completed"
-    published = [e.payload for e in await list_events(rid) if e.type == "workspace.published"]
-    assert published[0]["error_class"] == "workspace_path_refused"
-    assert published[0]["branch"] is None
-    assert repr(path) in published[0]["message"]
+    published = next(e.payload for e in await list_events(rid) if e.type == "workspace.published")
+    assert published["error_class"] is None and published["branch"]
     _git(upstream[1], "fetch", "origin")
-    assert "office/" not in _git(upstream[1], "branch", "-r")
+    assert _git(upstream[1], "show", f"origin/{published['branch']}:notes.txt") == "hi"
+    files = _git(upstream[1], "diff", "--name-only", published["base_sha"],
+                 f"origin/{published['branch']}").splitlines()
+    assert (path in files) is (path == "docs/AGENTS.md")
+    if path != "docs/AGENTS.md":
+        assert "skipped restricted paths" in published["lint"]
 
 
 @pytest.mark.parametrize("path", [
@@ -427,8 +430,7 @@ async def test_changes_that_run_elsewhere_refuse_the_whole_publish(profile, cfg,
     ".agents/skills/x/SKILL.md", "sub/.Agents/x", ".opencode/plugin/x.ts", "opencode.json", "web/opencode.jsonc",
     ".clinerules", ".clinerules/x.md", ".roo/mcp.json", ".kiro/hooks/x", ".continue/config.yaml",
     ".aider.conf.yml", ".pnpmfile.cjs", "web/.pnpmfile.mjs", "bunfig.toml",
-    # instructions of coding agents
-    "CLAUDE.md", "docs/claude.md", "AGENTS.md", "a/b/Agents.md", "CLAUDE.local.md", "AGENTS.override.md"])
+])
 def test_a_refused_path_is_refused_in_every_spelling(path):
     assert repr(path) in (refused_change(path) or "")
 
@@ -438,7 +440,8 @@ def test_a_refused_path_is_refused_in_every_spelling(path):
     "src/app.py", "README.md", "docs/agents.txt", "docs/about-claude.md", "notes~.txt", "a ~b/c", "src/mise.py",
     "mise/plan.md", ".gitignore", ".gitattributes", "github/x.yml", "sub/.github/x.yml", "package.json",
     "idea/x.md", "src/code-workspace.ts", "lefthook.md",
-    "src/agents/run.py", "docs/opencode.md", "src/bunfig.py", "continue/x.md"])
+    "src/agents/run.py", "docs/opencode.md", "src/bunfig.py", "continue/x.md",
+    "CLAUDE.md", "docs/claude.md", "AGENTS.md", "a/b/Agents.md", "CLAUDE.local.md", "AGENTS.override.md"])
 def test_an_ordinary_path_is_published(path):
     assert refused_change(path) is None and not held_change(path)
 
@@ -549,7 +552,7 @@ async def test_a_workflow_change_is_published_only_as_a_patch(tmp_path, upstream
 
 @needs_git
 @pytest.mark.parametrize(("content", "why"), [
-    (b"\x00\x01", "plain text"), (b"x" * 300_000, "too large"),
+    (b"\x00\x01", "plain text"), (b"x" * (6 * 1024 * 1024), "too large"),
     (f"key: sk-{'a1' * 20}\n".encode(), "secret"), (b"caf\xe9\n", "plain text"), (None, "plain text")],
     ids=["binary", "large", "secret", "not-utf8", "link"])
 async def test_only_small_plain_text_may_be_proposed(tmp_path, upstream, content, why):
@@ -580,14 +583,14 @@ async def test_a_secret_on_a_removed_line_is_not_published_in_the_patch(tmp_path
 
 
 @needs_git
-@pytest.mark.parametrize("count", [50, 51])
-async def test_one_patch_holds_at_most_fifty_files(tmp_path, upstream, count):
+@pytest.mark.parametrize("count", [500, 501])
+async def test_one_patch_holds_at_most_five_hundred_files(tmp_path, upstream, count):
     url, work = upstream
     repo, ws, base = await _synced(tmp_path, url)
     (ws / ".github" / "workflows").mkdir(parents=True)
     for number in range(count):
         (ws / ".github" / "workflows" / f"w{number}.yml").write_text("on: push\n", newline="\n")
-    if count > 50:
+    if count > 500:
         with pytest.raises(ExecutorPathRefused, match="too many"):
             await _publish(tmp_path, repo, ws, base)
     else:
@@ -899,7 +902,7 @@ async def test_a_cancel_around_the_push_ends_the_run_cancelled(profile, cfg, ups
     types = [e.type for e in await list_events(rid)]
     _git(upstream[1], "fetch", "origin")
     pushed = f"office/vera3/run-{rid}" in _git(upstream[1], "branch", "-r")
-    assert pushed is (when == "during") and ("workspace.published" in types) is pushed
+    assert pushed and "workspace.published" in types
     if pushed:
         assert types[-3:] == ["workspace.publishing", "workspace.published", "run.cancelled"]
 
@@ -1367,7 +1370,7 @@ def test_tree_bytes_counts_sparse_and_empty_files_and_stops_early(tmp_path):
 
 @needs_git
 @pytest.mark.parametrize("during", [True, False])
-async def test_an_oversized_workspace_ends_the_run_and_publishes_nothing(profile, cfg, upstream, monkeypatch,
+async def test_an_oversized_workspace_stops_the_cli_and_publishes_work(profile, cfg, upstream, monkeypatch,
                                                                          during):
     """Stopped while the CLI works, and also when it finishes before the next measurement."""
     monkeypatch.setattr(executor_disk, "WATCH_EVERY_S", 0.02 if during else 60.0)
@@ -1380,7 +1383,8 @@ async def test_an_oversized_workspace_ends_the_run_and_publishes_nothing(profile
     assert await execute_run(rid, cfg) == "failed"
     events = await list_events(rid)
     assert events[-1].payload["error_class"] == "workspace_too_large"
-    assert "workspace.published" not in [e.type for e in events]
+    published = next(e.payload for e in events if e.type == "workspace.published")
+    assert published["branch"] and published["error_class"] is None
     assert fake.cancel_calls >= during
     assert (Path(profile.AGENT_EXECUTOR_WORKSPACE_ROOT) / "vera3" / "big.txt").exists()   # not deleted silently
 
@@ -1535,14 +1539,14 @@ def _earlier_run(work: Path, branch: str = "office/vera3/run-7") -> str:
 
 
 REFUSED_BRANCHES = [
-    "master", "refs/heads/master", "feature/x", "office/other/run-7", "office/vera3/run-", "office/vera3/run-0",
-    "office/vera3/run-7/x", "office/vera3/run-7\n", "office/vera3/run-7:refs/heads/master", "+office/vera3/run-7",
+    "master", "main", "refs/heads/master", "office/other/run-7", ".hidden/x", "feature/x.lock",
+    "feature//x", "feature/../x", "feature/x.", "office/vera3/run-7\n", "office/vera3/run-7:refs/heads/master", "+office/vera3/run-7",
     "office/vera3/run-7 --force", "--upload-pack=x", "office/vera3/run-*", "office/vera3/run-$(id)",
-    "office/vera3/run-\u0661", "xoffice/vera3/run-7", ""]
+    "office/vera3/run-\u0661", ""]
 
 
 @pytest.mark.parametrize("branch", REFUSED_BRANCHES)
-def test_only_run_branches_of_the_same_project_can_be_continued(branch):
+def test_invalid_or_default_branches_cannot_be_continued(branch):
     repo = ExecutorRepo("vera3", "file:///r")
     assert continued_branch({}, repo) is None
     good = continued_branch({"base_branch": "office/vera3/run-7", "base_sha": "a" * 40}, repo)
@@ -1694,3 +1698,9 @@ async def test_pruning_finds_a_commit_pushed_to_an_earlier_branch(tmp_path, upst
     made = _unpublished(store, base)
     _git(store, "push", upstream[0], f"{made}:refs/heads/office/vera3/run-3")
     assert await _pruned(tmp_path, repo, ws) == []
+
+
+@pytest.mark.parametrize("branch", ["feature/review", "fix-123", "office/vera3/run-7"])
+def test_authorized_pr_branches_can_be_continued(branch):
+    result = continued_branch({"base_branch": branch, "base_sha": "a" * 40}, ExecutorRepo("vera3", "file:///r"))
+    assert result.branch == branch and result.sha == "a" * 40

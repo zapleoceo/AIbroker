@@ -587,7 +587,8 @@ async def test_stale_scan_reads_only_the_deadline_columns_and_defaults_the_timeo
     finally:
         sa_event.remove(sync_engine, "before_cursor_execute", record)
     assert [c.args[0] for c in append.await_args_list] == [default]
-    scan = [q for q in seen if "FROM deep_jobs" in q]
+    # The scan covers every running job; settling one abandoned run may read its own row by id.
+    scan = [q for q in seen if "FROM deep_jobs" in q and "wall_timeout_s" in q or "agent_runs.account_id \nFROM deep_jobs" in q]
     import re
     # the request column may appear only as a JSON path (JSON_EXTRACT(request, ?) / request -> $n)
     select_lists = [re.sub(r"deep_jobs\.request(?=, \?| ->)", "", q.split("FROM")[0]) for q in scan]
@@ -964,8 +965,10 @@ def test_the_grace_period_and_the_lease_outlive_the_drain():
     ("wall", None), ("wall", "workspace_publish_failed"),
     ("wall", "workspace_path_refused"), ("wall", "workspace_publish_unconfirmed"),
     ("idle", None), ("cancelled", None), ("failed", None), ("completed", None),
+    ("shutdown", None), ("shutdown", "workspace_publish_failed"), ("cancel_flag", None),
+    ("disk", None), ("shutdown_agent_git", None),
 ])
-async def test_executor_saves_wall_timeout_before_terminal(cfg, monkeypatch, tmp_path,
+async def test_executor_saves_every_ending_before_terminal(cfg, monkeypatch, tmp_path,
                                                          ending, publish_error):
     from aibroker.agent import executor
     from aibroker.agent.executor_publish import PublishedBranch
@@ -973,6 +976,8 @@ async def test_executor_saves_wall_timeout_before_terminal(cfg, monkeypatch, tmp
 
     workspace = tmp_path / "project"
     workspace.mkdir()
+    if ending == "shutdown_agent_git":
+        monkeypatch.setattr(get_settings(), "AGENT_EXECUTOR_GIT", "agent-git")
     ready = ev.WorkspaceReady(project_key="aibroker", repo="owner/project",
                               head_sha="a" * 40, branch="master", fresh_clone=False)
     rid = await _run(wall=0.15 if ending == "wall" else 30,
@@ -988,12 +993,24 @@ async def test_executor_saves_wall_timeout_before_terminal(cfg, monkeypatch, tmp
 
     monkeypatch.setattr(executor, "prepare_run_workspace", prepare)
     monkeypatch.setattr(executor.executor_test_env, "prepare", test_env)
-    monkeypatch.setattr(executor.executor_test_env, "guidance", lambda result: "")
-    monkeypatch.setattr(executor, "workspace_problem", lambda *args: None)
+    monkeypatch.setattr(executor.executor_test_env, "guidance", lambda result, **kw: "")
+    monkeypatch.setattr(executor, "workspace_problem", lambda *args: (
+        ev.RunFailed(error_class="workspace_too_large") if ending == "disk" else None))
+    monkeypatch.setattr(executor, "note_workspace_run", lambda *args: None)
+    stream = executor._stream
+
+    async def drive(*args, **kwargs):
+        assert args[5] == args[4]   # executor idle limit always equals its wall limit
+        if ending == "idle":
+            args = (*args[:5], 0.15, *args[6:])
+        return await stream(*args, **kwargs)
+
+    monkeypatch.setattr(executor, "_stream", drive)
     marked = []
     monkeypatch.setattr(executor, "note_finished_run", lambda ws: marked.append(ws.run_id))
     terminal = {"cancelled": ev.RunCancelled(), "failed": ev.RunFailed(error_class="test"),
-                "completed": ev.RunCompleted(final_text="done")}.get(ending)
+                "completed": ev.RunCompleted(final_text="done"),
+                "disk": ev.RunCompleted(final_text="done")}.get(ending)
     fake = _use(FakeAgentCLI([("write", "change.py", "saved work"),
                               terminal if terminal is not None else ("hang",)]))
     published = []
@@ -1011,14 +1028,151 @@ async def test_executor_saves_wall_timeout_before_terminal(cfg, monkeypatch, tmp
                                      error_class=publish_error)
 
     monkeypatch.setattr(executor, "publish_run_workspace", publish)
-    outcome = await execute_run(rid, cfg)
-    assert outcome == ("timed_out" if ending in {"wall", "idle"} else ending)
+    task = asyncio.create_task(execute_run(rid, cfg))
+    if ending in {"shutdown", "shutdown_agent_git", "cancel_flag"}:
+        await _until(lambda: (workspace / "change.py").exists())
+        if ending in {"shutdown", "shutdown_agent_git"}:
+            assert executor.stop_executor_run(rid)
+        else:
+            await cancel_run(rid, (await _row(rid))[0].project_id)
+    outcome = await asyncio.wait_for(task, 5)
+    expected = (None if ending == "shutdown" else "timed_out" if ending in {"wall", "idle"}
+                else "cancelled" if ending == "cancel_flag" else "failed" if ending in {"disk", "shutdown_agent_git"} else ending)
+    assert outcome == expected
     events = await list_events(rid)
-    if ending in {"wall", "completed"}:
-        assert published == marked == [rid]
+    assert published == marked == [rid]
+    result = next(e for e in events if e.type == "workspace.published")
+    assert result.payload["error_class"] == publish_error
+    if ending == "shutdown":
+        assert not any(e.type in ev.TERMINAL_TYPES for e in events)
+        run, job = await _row(rid)
+        assert run.outcome is None and job.status == "pending"
+        assert (workspace / "change.py").read_text() == "saved work"
+        assert job.result_meta["pending_reason"] == "worker_checkpoint"
+        if publish_error is None:
+            assert job.request["base_sha"] == "b" * 40
+            assert job.request["base_branch"] == f"office/aibroker/run-{rid}"
+            assert events[-1].type == "workspace.ready" and events[-1].payload["head_sha"] == "b" * 40
+        else:
+            assert "base_branch" not in job.request
+    else:
         assert [e.type for e in events][-3:] == [
             "workspace.publishing", "workspace.published", f"run.{outcome}"]
-        assert events[-2].payload["error_class"] == publish_error
-    else:
-        assert published == marked == []
-    assert sum(e.type in ev.TERMINAL_TYPES for e in events) == 1
+        assert sum(e.type in ev.TERMINAL_TYPES for e in events) == 1
+        if ending == "shutdown_agent_git":
+            assert events[-1].payload["error_class"] == "checkpoint_resume_required"
+            assert (await _row(rid))[1].status == "error"
+
+
+async def test_worker_requests_checkpoint_before_waiting_for_the_drain(monkeypatch):
+    from aibroker.agent import executor
+    stop = asyncio.Event()
+    monkeypatch.setitem(executor._STOP_REQUESTS, 123, stop)
+
+    async def executor_ids(ids):
+        assert ids == [123]
+        return ids
+
+    monkeypatch.setattr(worker, "executor_runs_among", executor_ids)
+    saved = []
+
+    async def run():
+        await stop.wait()
+        saved.append("branch")
+
+    task = asyncio.create_task(run())
+    await worker._drain({task: 123}, 1)
+    assert task.done() and not task.cancelled() and saved == ["branch"]
+
+
+async def test_a_dead_workers_workspace_is_published_without_restarting_the_cli(cfg, monkeypatch, tmp_path):
+    from aibroker.agent import executor
+    from aibroker.agent.executor_publish import PublishedBranch
+    from aibroker.agent.run_workspace import RunWorkspace
+
+    rid = await _run()
+    async with get_session() as s:
+        run = await s.get(AgentRunRow, rid)
+        run.executor_project_key = "aibroker"
+        run.workspace = str(tmp_path / "aibroker")
+    ready = ev.WorkspaceReady(project_key="aibroker", repo="owner/project", head_sha="a" * 40,
+                              branch="master", fresh_clone=False)
+    await append_event(rid, ready)
+    run, job = await _row(rid)
+    ws = RunWorkspace(run.workspace, project_key="aibroker", held=True, run_id=rid)
+    monkeypatch.setattr(executor, "open_run_workspace", lambda *a, **kw: ws)
+    monkeypatch.setattr(worker, "_can_confirm", lambda run: True)
+
+    async def prepare(*args, **kwargs):
+        assert kwargs["kept"] == ready
+        return ready
+
+    async def publish(*args, **kwargs):
+        made = PublishedBranch(f"office/aibroker/run-{rid}", "b" * 40, 1)
+        await kwargs["before_push"](made)
+        return ev.WorkspacePublished(project_key="aibroker", base_sha=ready.head_sha,
+                                     branch=made.branch, head_sha=made.head_sha, files=1)
+
+    monkeypatch.setattr(executor, "prepare_run_workspace", prepare)
+    monkeypatch.setattr(executor, "publish_run_workspace", publish)
+    fake = _use(FakeAgentCLI([ev.RunCompleted(final_text="must not start")]))
+    key = owner_key(rid, job.started_at)
+    assert await worker._settle_lost_publish(run.account_id, key, rid) is False
+    await asyncio.gather(*worker._CONFIRMING.values())
+    assert fake.started is None
+    assert (await _row(rid))[0].outcome == "failed"
+    assert await worker._fail_unowned(run.account_id, key, rid, "worker stopped") == 0
+    events = await list_events(rid)
+    assert [e.type for e in events][-3:] == ["workspace.publishing", "workspace.published", "run.failed"]
+    assert events[-2].payload["head_sha"] == "b" * 40
+
+
+async def test_failed_local_publication_is_set_aside_before_the_next_sync(tmp_path):
+    from aibroker.agent import executor
+    from aibroker.agent.run_workspace import RunWorkspace
+
+    workspace = tmp_path / "project"
+    workspace.mkdir()
+    (workspace / "change.py").write_text("saved work")
+    (tmp_path / ".git-store").mkdir()
+    ws = RunWorkspace(str(workspace), project_key="project", held=True, run_id=7)
+    await executor._preserve_unpublished(ws)
+    assert not workspace.exists()
+    assert (tmp_path / ".git-store/project.unsaved-7/change.py").read_text() == "saved work"
+
+
+async def test_shutdown_requested_before_stream_start_does_not_spawn_a_cli(cfg, monkeypatch):
+    from aibroker.agent import executor
+    from aibroker.agent.adapter import AgentRunSpec
+
+    monkeypatch.setattr(executor, "_STOP_REQUESTS", {})
+    executor.stop_executor_run(123)
+    fake = FakeAgentCLI([ev.RunCompleted(final_text="must not start")])
+    spec = AgentRunSpec(123, "agent:codex", "p", cfg.workspace_root, "acc")
+    terminal, changes = await executor._stream(123, fake, spec, {}, 30, 30, cfg)
+    assert terminal.error_class == "worker_stopping" and changes == []
+    assert fake.started is None
+
+
+async def test_unconfirmed_push_waits_past_the_old_attempt_cap_until_the_deadline(monkeypatch):
+    rid = await _run()
+    run, job = await _row(rid)
+    publishing = ev.WorkspacePublishing(project_key="aibroker", base_sha="a" * 40,
+        branch=f"office/aibroker/run-{rid}", head_sha="b" * 40, files=1)
+    await append_event(rid, publishing)
+    monkeypatch.setattr(worker, "_can_confirm", lambda run: True)
+    monkeypatch.setitem(worker._UNANSWERED, rid, 1000)
+
+    async def confirm(*args):
+        return ev.WorkspacePublished(**publishing.model_dump(exclude={"type", "v"}),
+                                     error_class="workspace_publish_unconfirmed")
+
+    monkeypatch.setattr(worker, "confirm_lost_publish", confirm)
+    key = owner_key(rid, job.started_at)
+    for _ in range(2):
+        assert await worker._settle_lost_publish(run.account_id, key, rid) is False
+        await asyncio.gather(*worker._CONFIRMING.values())
+    async with get_session() as s:
+        job = await s.get(DeepJobRow, rid)
+        job.created_at = worker._now() - timedelta(seconds=21601)
+    assert await worker._settle_lost_publish(run.account_id, key, rid) is True

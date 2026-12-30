@@ -160,7 +160,7 @@ async def test_a_globally_verified_model_is_proven_only_on_the_account_that_ran_
     await _finished_run(99102, "owner", listed.now - timedelta(hours=5))
     assert (await listed.read("owner"))["account_models"] == {
         "checked_at": "2026-12-23T13:00:00Z", "current": True,
-        "models": [{"id": "claude-sub/claude-opus-5-5", "catalog": "unverified", "proven_at": None},
+        "models": [{"id": "claude-sub/claude-opus-5-5", "catalog": "verified", "proven_at": None},
                    {"id": "claude-sub/claude-opus-5-6", "catalog": "absent", "proven_at": None},
                    {"id": "claude-sub/claude-sonnet-5-5", "catalog": "verified",
                     "proven_at": "2026-12-23T11:00:00Z"}],

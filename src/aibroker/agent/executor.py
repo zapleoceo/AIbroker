@@ -40,8 +40,10 @@ from aibroker.agent.executor_profile import (
     executor_profile_config,
     profile_tools,
     reserved_run_problem,
+    uses_agent_git,
 )
 from aibroker.agent.executor_publish import PublishedBranch
+from aibroker.agent.executor_repo import mark_unsaved, note_workspace_run, set_unsaved_aside
 from aibroker.agent.images import collect_out_images
 from aibroker.agent.lock import Lease, StaleLease, check_fence, run_ownership, session_lock
 from aibroker.agent.login_status import current_model_proof
@@ -63,6 +65,7 @@ from aibroker.agent.quota_wait import (
 from aibroker.agent.registry import make_adapter
 from aibroker.agent.run_scopes import run_has_queue_scopes
 from aibroker.agent.run_workspace import (
+    RunWorkspace,
     close_run_workspace,
     free_slot,
     note_finished_run,
@@ -98,6 +101,15 @@ from aibroker.services.project_gate import is_disabled, project_enabled
 
 log = logging.getLogger(__name__)
 
+_STOP_REQUESTS: dict[int, asyncio.Event] = {}
+
+
+def stop_executor_run(run_id: int) -> bool:
+    """Ask an executor to checkpoint, including one still preparing its workspace."""
+    _STOP_REQUESTS.setdefault(run_id, asyncio.Event()).set()
+    return True
+
+
 
 @dataclass(frozen=True)
 class ExecConfig:
@@ -112,7 +124,7 @@ class ExecConfig:
     image_max_count: int = 4
     image_total_bytes: int = 24 * 1024 * 1024
     session_busy_delay_s: float = 5.0
-    session_busy_max: int = 60
+    session_busy_max: int = 60       # compatibility only; deadline_s now bounds retries
     lease_ttl_s: float = 120.0         # > 3 x heartbeat: a crashed worker's lease expires
     lease_heartbeat_s: float = 30.0
     paid_continuation_verified_off: bool = False
@@ -355,9 +367,7 @@ async def _execute_with_session(run: AgentRunRow, job: DeepJobRow, adapter: Agen
     async with session_lock(run.account_id, resume, run.run_id, ttl_s=cfg.lease_ttl_s,
                             heartbeat_s=cfg.lease_heartbeat_s) as lease:
         if lease is None:
-            if await requeue_run(run.run_id, cfg.session_busy_delay_s) > cfg.session_busy_max:
-                return await _finish(run.run_id, ev.RunFailed(
-                    error_class="session_busy", message="session stayed locked"), {})
+            await requeue_run(run.run_id, cfg.session_busy_delay_s)
             return None
         return await _held_drive(run, job, adapter, cfg, lease)
 
@@ -428,14 +438,10 @@ async def _held_drive(run: AgentRunRow, job: DeepJobRow, adapter: AgentCLI, cfg:
         # Nothing was written yet (the gate is taken before run.started): the cancel is terminal.
         return await _finish(run.run_id, ev.RunCancelled(), {}, lease=lease)
     except _AuthRefreshBusy:
-        # Nothing was written for this attempt (the lease is taken before run.started), so a
-        # requeue repeats no event. Capped like session_busy_max.
+        # The overall deadline, checked before each claim, bounds this wait.
         if await _cancel_flag(run.run_id):    # a cancel that raced the last poll still wins
             return await _finish(run.run_id, ev.RunCancelled(), {}, lease=lease)
-        if await requeue_run(run.run_id, cfg.session_busy_delay_s) > cfg.session_busy_max:
-            return await _finish(run.run_id, ev.RunFailed(
-                error_class="codex_auth_busy",
-                message="the Codex auth-refresh start-up lease stayed taken"), {}, lease=lease)
+        await requeue_run(run.run_id, cfg.session_busy_delay_s)
         return None
 
 
@@ -550,33 +556,34 @@ async def _known_account_pause(run: AgentRunRow, job: DeepJobRow, cfg: ExecConfi
 
 
 async def _drive(run: AgentRunRow, job: DeepJobRow, adapter: AgentCLI,
-                 cfg: ExecConfig, lease: Lease | None = None) -> str:
+                 cfg: ExecConfig, lease: Lease | None = None) -> str | None:
     run_id = run.run_id
     req = dict(job.request)
     totals: dict[str, int | None] = {}
     # Before ANY event or workspace: a requeue (_AuthRefreshBusy) then leaves nothing behind.
-    gate = await _codex_auth_gate(adapter, cfg, run_id)
+    gate = None
     try:
+        gate = await _codex_auth_gate(adapter, cfg, run_id)
         if gate is not None and await _cancel_flag(run_id):   # cancelled while it waited for the gate
             return await _finish(run_id, ev.RunCancelled(), totals, lease=lease)
         return await _drive_held_gate(run, job, adapter, cfg, lease, req, totals, gate)
     finally:
         if gate is not None:
             await gate.close()
-
-
-class _PublishCancelled(Exception):
-    """The run was cancelled before its edits were pushed."""
+        _STOP_REQUESTS.pop(run_id, None)
 
 
 async def _drive_held_gate(run: AgentRunRow, job: DeepJobRow, adapter: AgentCLI, cfg: ExecConfig,
                            lease: Lease | None, req: dict[str, Any], totals: dict[str, int | None],
-                           gate: _AuthGate | None) -> str:
+                           gate: _AuthGate | None) -> str | None:
     run_id = run.run_id
     slot = 1 if run.executor_project_key is None else await free_slot(
         run.capability, run.executor_project_key, run_id)
     ws = open_run_workspace(cfg.workspace_root, run_id, run.executor_project_key, slot=slot)
     workspace = ws.path
+    published = None
+    if not ws.ephemeral:
+        _STOP_REQUESTS.setdefault(run_id, asyncio.Event())
     try:
         async with get_session() as s:
             await check_fence(s, lease)          # a stale holder writes nothing, not even this
@@ -642,9 +649,10 @@ async def _drive_held_gate(run: AgentRunRow, job: DeepJobRow, adapter: AgentCLI,
             return await _finish(run_id, ev.RunFailed(error_class="attachment_invalid",
                                                       message=str(exc)[:500]), totals, mode, lease)
         prompt = req["prompt"] + await workspace_merge_guidance(ws)
-        if not ws.ephemeral and run.capability == "agent:codex" and not client.get("no_shell"):
+        if not ws.ephemeral and not client.get("no_shell"):
             prompt += executor_test_env.guidance(await executor_test_env.prepare(
-                Path(workspace), str(ws.project_key), alone=lambda: runs_of(str(ws.project_key)) == 1))
+                Path(workspace), str(ws.project_key), alone=lambda: runs_of(str(ws.project_key)) == 1),
+                checks_only=run.capability == "agent:claude")
         spec = AgentRunSpec(
             run_id=run_id, capability=run.capability,
             prompt=prompt,
@@ -670,11 +678,12 @@ async def _drive_held_gate(run: AgentRunRow, job: DeepJobRow, adapter: AgentCLI,
         if gate is not None and gate.lease.lost.is_set():
             # run.started is already written, so a requeue would repeat it: end the run instead.
             return await _finish(run_id, _AUTH_LEASE_LOST, totals, mode, lease)
-        idle_s = float(req.get("wall_timeout_s", 1800) if spec.client_tools else
+        idle_s = float(req.get("wall_timeout_s", 1800) if not ws.ephemeral or spec.client_tools else
                        req.get("idle_timeout_s", 300))
         if spec.checks_base_sha is not None:      # the CLI is silent while a check runs
             idle_s = max(idle_s, CALL_LIMIT_S)
         deadline = time.monotonic() + float(req.get("wall_timeout_s", 1800))
+        note_finished_run(ws)
         terminal, changed = await _stream(
             run_id, adapter, spec, totals, float(req.get("wall_timeout_s", 1800)),
             idle_s, cfg, lease, gate, limited=not ws.ephemeral)
@@ -682,7 +691,8 @@ async def _drive_held_gate(run: AgentRunRow, job: DeepJobRow, adapter: AgentCLI,
             # the last measurement may be older than the last files
             over = await asyncio.to_thread(workspace_problem, workspace, executor_profile_config())
             terminal = over or terminal
-        if isinstance(terminal, ev.RunFailed) and terminal.error_class == "quota_exhausted":
+        if (isinstance(terminal, ev.RunFailed) and terminal.error_class == "quota_exhausted"
+                and not (run_id in _STOP_REQUESTS and _STOP_REQUESTS[run_id].is_set())):
             return await _wait_for_quota(run, job, terminal, totals, mode, cfg, lease)
         if (isinstance(terminal, ev.RunFailed) and terminal.error_class == "model_unavailable"
                 and run.model):
@@ -690,50 +700,46 @@ async def _drive_held_gate(run: AgentRunRow, job: DeepJobRow, adapter: AgentCLI,
                 error_class="model_unavailable",
                 message=f"{run.model} is not available on this subscription account "
                         f"({terminal.message[:500]})")
-        if (isinstance(terminal, ev.RunCompleted)
-                or isinstance(terminal, ev.RunTimedOut) and terminal.limit == "wall"):
-            note_finished_run(ws)
-            if isinstance(prepared, ev.WorkspaceReady):
-                base_sha, project_key = prepared.head_sha, prepared.project_key
+        if isinstance(prepared, ev.WorkspaceReady):
+            base_sha, project_key = prepared.head_sha, prepared.project_key
 
-                async def announce(made: PublishedBranch) -> None:
-                    if await _cancel_flag(run_id):
-                        raise _PublishCancelled
-                    await append_event(run_id, ev.WorkspacePublishing(
-                        project_key=project_key, branch=made.branch, base_sha=base_sha,
-                        head_sha=made.head_sha, files=made.files), lease)
+            async def announce(made: PublishedBranch) -> None:
+                await append_event(run_id, ev.WorkspacePublishing(
+                    project_key=project_key, branch=made.branch, base_sha=base_sha,
+                    head_sha=made.head_sha, files=made.files), lease)
 
-                try:
-                    while True:
-                        published = await publish_run_workspace(
-                            ws, prepared, run_id, req, project_id=job.project_id,
-                            before_push=announce)
-                        if published is None or published.error_class != "workspace_merge_conflict":
-                            break
-                        remaining = deadline - time.monotonic()
-                        if remaining <= 0:
-                            terminal = ev.RunTimedOut(limit="wall")
-                            break
-                        if not isinstance(terminal, ev.RunCompleted):
-                            break
-                        await append_event(run_id, published, lease)
-                        resolve = replace(spec, prompt=spec.prompt + GUIDANCE + (published.message or ""),
-                                          session_id=None)
-                        terminal, merge_changed = await _stream(run_id, adapter, resolve, totals, remaining,
-                                                    idle_s, cfg, lease, gate, limited=True)
-                        changed += merge_changed
-                        note_finished_run(ws)
-                        if isinstance(terminal, ev.RunFailed) and terminal.error_class == "quota_exhausted":
-                            return await _wait_for_quota(run, job, terminal, totals, mode, cfg, lease)
-                        if not isinstance(terminal, ev.RunCompleted):
-                            published = None
-                            break
-                except _PublishCancelled:
-                    return await _finish(run_id, ev.RunCancelled(), totals, mode, lease)
-                if published is not None:
-                    await append_event(run_id, published, lease)
-                if await _cancel_flag(run_id):     # came during the push: the branch stays on record
-                    terminal = ev.RunCancelled()
+            while True:
+                published = await publish_run_workspace(
+                    ws, prepared, run_id, req, project_id=job.project_id,
+                    before_push=announce)
+                if published is None or published.error_class != "workspace_merge_conflict":
+                    break
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    terminal = ev.RunTimedOut(limit="wall")
+                    break
+                if not isinstance(terminal, ev.RunCompleted):
+                    break
+                await append_event(run_id, published, lease)
+                resolve = replace(spec, prompt=spec.prompt + GUIDANCE + (published.message or ""),
+                                  session_id=None)
+                terminal, merge_changed = await _stream(run_id, adapter, resolve, totals, remaining,
+                                            idle_s, cfg, lease, gate, limited=True)
+                changed += merge_changed
+                note_finished_run(ws)
+                if not isinstance(terminal, ev.RunCompleted):
+                    published = await publish_run_workspace(
+                        ws, prepared, run_id, req, project_id=job.project_id, before_push=announce)
+                    break
+            if published is not None:
+                await append_event(run_id, published, lease)
+            if await _cancel_flag(run_id):     # came during the push: the branch stays on record
+                terminal = ev.RunCancelled()
+        if _STOP_REQUESTS.get(run_id) is not None and _STOP_REQUESTS[run_id].is_set():
+            await record_usage(run_id, totals, mode, lease)
+            return await _requeue_checkpoint(run, job, ws.path, prepared, published, lease)
+        if isinstance(terminal, ev.RunFailed) and terminal.error_class == "quota_exhausted":
+            return await _wait_for_quota(run, job, terminal, totals, mode, cfg, lease)
         if isinstance(terminal, ev.RunCompleted):
             paths = changed + [f.path for f in terminal.files]
             files = await asyncio.to_thread(
@@ -744,9 +750,105 @@ async def _drive_held_gate(run: AgentRunRow, job: DeepJobRow, adapter: AgentCLI,
             out_images = await asyncio.to_thread(_collect_out_images, workspace, files, images, cfg)
             terminal = ev.RunCompleted(final_text=terminal.final_text,
                                        files=[*files, *images, *out_images])
+        if published is not None and published.error_class is not None:
+            await _preserve_unpublished(ws)
         return await _finish(run_id, terminal, totals, mode, lease)
     finally:
+        _STOP_REQUESTS.pop(run_id, None)
         close_run_workspace(ws)
+
+
+async def _preserve_unpublished(ws: RunWorkspace) -> None:
+    """Keep a local-git workspace out of the next sync's deletion path after failed publication."""
+    if ws.ephemeral or ws.via_agent_git:
+        return
+    try:
+        mark_unsaved(Path(ws.path), ws.run_id)
+        await asyncio.to_thread(set_unsaved_aside, Path(ws.path))
+    except OSError:
+        log.exception("could not set aside unpublished files of run %d", ws.run_id)
+
+
+async def recover_executor_workspace(run: AgentRunRow, job: DeepJobRow) -> None:
+    """Publish a dead worker's kept workspace under a new ownership fence, without starting a CLI."""
+    async with run_ownership(run.account_id, run.run_id, job.started_at) as owner:
+        if owner is None:
+            return
+        async with get_session() as s:
+            await check_fence(s, owner)
+            current = await s.get(DeepJobRow, run.run_id, with_for_update=True)
+            row = await s.get(AgentRunRow, run.run_id)
+            if (current is None or row is None or row.outcome is not None or current.status != "running"
+                    or current.started_at != job.started_at):
+                return
+        ready = await stored_workspace_ready(run.run_id)
+        if ready is None:
+            await append_event(run.run_id, ev.WorkspacePublished(
+                project_key=run.executor_project_key, base_sha="unknown",
+                error_class="workspace_lost"), owner)
+            await _finish(run.run_id, ev.RunFailed(error_class="worker_lost"), {}, lease=owner)
+            return
+        slot = await free_slot(run.capability, str(run.executor_project_key), run.run_id)
+        ws = open_run_workspace("", run.run_id, run.executor_project_key, slot=slot)
+        try:
+            if ws.path != run.workspace:
+                raise RunConflict("recovery workspace no longer matches the recorded path")
+            kept = await prepare_run_workspace(ws, project_id=run.project_id,
+                capability=run.capability, kept=ready, request=job.request)
+            if isinstance(kept, ev.RunFailed):
+                await append_event(run.run_id, ev.WorkspacePublished(
+                    project_key=ready.project_key, base_sha=ready.head_sha,
+                    error_class=kept.error_class, message=kept.message), owner)
+                await _finish(run.run_id, ev.RunFailed(error_class="worker_lost"), {}, lease=owner)
+                return
+
+            async def announce(made: PublishedBranch) -> None:
+                if owner.lost.is_set():
+                    raise StaleLease("recovery lost its ownership lease")
+                await append_event(run.run_id, ev.WorkspacePublishing(
+                    project_key=ready.project_key, branch=made.branch, base_sha=ready.head_sha,
+                    head_sha=made.head_sha, files=made.files), owner)
+
+            note_finished_run(ws)
+            published = await publish_run_workspace(ws, ready, run.run_id, job.request,
+                project_id=run.project_id, before_push=announce)
+            if published is not None:
+                await append_event(run.run_id, published, owner)
+                if published.error_class is not None:
+                    await _preserve_unpublished(ws)
+            await _finish(run.run_id, ev.RunFailed(error_class="worker_lost"), {}, lease=owner)
+        finally:
+            close_run_workspace(ws)
+
+
+async def _requeue_checkpoint(run: AgentRunRow, job: DeepJobRow, workspace: str,
+                              ready: ev.WorkspaceReady | ev.RunFailed | None,
+                              published: ev.WorkspacePublished | None, lease: Lease | None) -> str | None:
+    """Keep a local workspace on requeue; agent-git's single-publication protocol needs a new run."""
+    if uses_agent_git(run.capability) and published is not None and published.branch:
+        await append_event(run.run_id, ev.RunFailed(error_class="checkpoint_resume_required", message=(
+            "worker stopped after publication; confirm workspace.published on the remote, then submit "
+            "a new run with that base_branch and base_sha; agent-git permits one publication per run")), lease)
+        return "failed"
+    if isinstance(ready, ev.WorkspaceReady) and published is not None and (
+            published.error_class is None and published.branch and published.head_sha):
+        ready = ready.model_copy(update={"branch": published.branch, "head_sha": published.head_sha,
+                                         "fresh_clone": False})
+        note_workspace_run(Path(workspace), run.run_id, ready.head_sha)
+        await append_event(run.run_id, ready, lease)
+    async with get_session() as s:
+        await check_fence(s, lease)
+        row = await s.get(AgentRunRow, run.run_id, with_for_update=True)
+        queued = await s.get(DeepJobRow, run.run_id, with_for_update=True)
+        if row is None or queued is None or row.outcome is not None or queued.started_at != job.started_at:
+            raise RunConflict("the checkpoint no longer owns this attempt")
+        if published is not None and published.error_class is None and published.branch and published.head_sha:
+            queued.request = {**queued.request, "base_branch": published.branch, "base_sha": published.head_sha}
+        if row.session_id:
+            row.resume_session_id = row.session_id
+        queued.status, queued.started_at, queued.run_after = "pending", None, None
+        queued.result_meta = {**(queued.result_meta or {}), "pending_reason": "worker_checkpoint"}
+    return None
 
 
 def _export_images(adapter: AgentCLI, spec: AgentRunSpec, since: float,
@@ -792,6 +894,8 @@ async def _stream(run_id: int, adapter: AgentCLI, spec: AgentRunSpec,
                   cfg: ExecConfig, lease: Lease | None = None,
                   gate: _AuthGate | None = None, limited: bool = False) -> tuple[ev.AnyEvent, list[str]]:
     """`limited`: the workspace is a project's persistent one, so its disk limits apply."""
+    if (stop := _STOP_REQUESTS.get(run_id)) is not None and stop.is_set():
+        return ev.RunFailed(error_class="worker_stopping"), []
     q: asyncio.Queue[ev.AnyEvent | None] = asyncio.Queue()
     changed: list[str] = []
     answered: set[str] = set()      # models read off API responses since the last usage
@@ -821,6 +925,10 @@ async def _stream(run_id: int, adapter: AgentCLI, spec: AgentRunSpec,
                 break
             if gate is not None and gate.lease.lost.is_set():
                 terminal = _AUTH_LEASE_LOST     # refresh must not go on unfenced: stop the CLI now
+                stop_cli = True
+                break
+            if (stop := _STOP_REQUESTS.get(run_id)) is not None and stop.is_set():
+                terminal = ev.RunFailed(error_class="worker_stopping")
                 stop_cli = True
                 break
             if size_watch is not None and size_watch.done():
@@ -856,7 +964,7 @@ async def _stream(run_id: int, adapter: AgentCLI, spec: AgentRunSpec,
             if not answer_noted and proves_quota(item):
                 answer_noted = True
                 await note_answer(run_id, spec.account_id, spec.capability, began, _backoff(cfg), lease)
-            if isinstance(item, ev.RunCompleted | ev.RunFailed | ev.RunCancelled):
+            if isinstance(item, ev.RunCompleted | ev.RunFailed | ev.RunCancelled | ev.RunTimedOut):
                 terminal = item
                 break
             if isinstance(item, ev.ModelObserved) and item.kind == "response":
@@ -888,19 +996,15 @@ async def _stream(run_id: int, adapter: AgentCLI, spec: AgentRunSpec,
         # Still holding the gate: the CLI ended its start-up by itself (an error before any model
         # event), so make sure it is gone too - cancel() is idempotent - before the gate opens.
         if (terminal is None or stop_cli or gate is not None
-                or isinstance(terminal, ev.RunCancelled | ev.RunTimedOut)):
+                or isinstance(terminal, ev.RunCancelled | ev.RunTimedOut | ev.RunFailed)):
             await _stop_adapter(adapter, cfg.cancel_grace_s)
         task.cancel()
         with contextlib.suppress(asyncio.CancelledError, Exception):
             await task
         # Released only now: a waiting run must not start while this CLI is still in its TERM->KILL window.
-        # A run task is cancelled when the drain time of a stopping agent-worker runs out
-        # (agent/worker._drain), when the ownership lease is lost (_while_owned), and by the
-        # in-API worker (main.py, AGENT_WORKER_ENABLED - not set in compose) after 30 s. Nothing
-        # terminal is written then: the ownership lease is left to expire and the sweep fails the
-        # run. A cancel that lands during _stop_adapter would leave here early and _drive's
-        # finally would open the gate. A hard container kill runs no finally and takes the CLI
-        # with it.
+        # Forced task cancellation leaves ownership to expire: recovery must use a new fence.
+        # Normal worker shutdown requests a checkpoint without cancelling this task, so the
+        # heartbeat and publication stay alive throughout the drain budget.
         if gate is not None:
             await gate.close()
         if lease_lost:

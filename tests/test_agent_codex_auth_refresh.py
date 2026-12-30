@@ -333,19 +333,18 @@ async def test_a_run_that_cannot_get_the_lease_in_time_is_requeued_without_event
         assert row.status == "pending" and row.retry_count == 1
 
 
-async def test_requeues_are_capped_with_a_clear_error_class(tmp_path, monkeypatch):
+async def test_requeues_ignore_the_old_attempt_cap(tmp_path, monkeypatch):
     home = tmp_path / "home"
     _auth(home)
     (rid,) = await _runs(1, base=9450)
     _Rig(monkeypatch, [rid]).holder = 4242
     _register(home)
     cfg = _cfg(tmp_path, codex_auth_wait_s=0.02, session_busy_max=0)
-    assert await execute_run(rid, cfg) == "failed"
-    failed = [e for e in await list_events(rid) if e.type == "run.failed"]
-    assert len(failed) == 1 and failed[0].payload["error_class"] == "codex_auth_busy"
+    assert await execute_run(rid, cfg) is None
+    assert await list_events(rid) == []
 
 
-async def test_real_lease_row_requeues_without_events_then_fails_after_the_cap(tmp_path, monkeypatch):
+async def test_real_lease_row_keeps_waiting_beyond_the_old_cap(tmp_path, monkeypatch):
     """Through the REAL session_lock / lease table (no fake), no concurrency needed."""
     home = tmp_path / "home"
     _auth(home)                                      # refresh due
@@ -366,10 +365,8 @@ async def test_real_lease_row_requeues_without_events_then_fails_after_the_cap(t
         row = await s.get(DeepJobRow, rid)
         assert row.status == "pending" and row.retry_count == 1
         row.status = "running"                       # claimed again
-    assert await execute_run(rid, cfg) == "failed"   # 2nd refusal exceeds session_busy_max=1
-    events = await list_events(rid)
-    assert [e.type for e in events] == ["run.failed"]
-    assert events[0].payload["error_class"] == "codex_auth_busy" and started == []
+    assert await execute_run(rid, cfg) is None
+    assert await list_events(rid) == [] and started == []
     assert await acquire_lease("__codex_auth__", "refresh", 1) is None    # still the other holder's
 
 

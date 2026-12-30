@@ -58,8 +58,8 @@ MESSAGE_CHARS = 200
 # what the workflows execute: proposed in a patch, never committed in place.
 HELD_UNDER_GITHUB = frozenset({"workflows", "actions", "scripts", "dependabot.yml", "dependabot.yaml"})
 PROPOSED_DIR = "office-proposed"  # only the broker writes here
-MAX_HELD = 50                    # paths in one patch: they are git arguments
-MAX_PATCH_BYTES = 200_000
+MAX_HELD = 500                    # paths in one patch: they are git arguments
+MAX_PATCH_BYTES = 5 * 1024 * 1024
 # Read by an agent CLI, an editor, a shell or a git hook on the machine of whoever checks the branch out,
 # before anybody reviewed it: refused in every directory.
 REFUSED_DIRS = frozenset({
@@ -72,8 +72,6 @@ REFUSED_FILES = re.compile(
     r"|.*\.code-workspace|\.cursorrules|\.windsurfrules|[._]exrc|[._]vimrc|\.nvimrc|\.nvim\.lua"
     r"|opencode\.jsonc?|\.aider\.conf\.ya?ml|\.pnpmfile\.[cm]?js|bunfig\.toml", re.DOTALL)
 REFUSED_MISE = re.compile(r"(^|/)(\.config/mise(/|$)|mise/(config[^/]*\.toml$|conf\.d(/|$)))")
-# Instructions the next agent in the checkout follows. The owner may relax this (docs/agent-runs.md).
-REFUSED_AGENT_NOTES = frozenset({"agents.md", "agents.override.md", "claude.md", "claude.local.md", "gemini.md"})
 _SHORT_NAME = re.compile(r"~[0-9]")      # CLAUDE~1: how Windows also names .claude
 PATH_CHARS = 160                         # of a path in a refusal
 MAX_DEPTH = 100                  # directories inside each other; bounds the recursion and the open files
@@ -138,8 +136,6 @@ def refused_change(path: str) -> str | None:
     if (REFUSED_DIRS.intersection(parts) or REFUSED_FILES.fullmatch(parts[-1])
             or REFUSED_MISE.search("/".join(parts))):
         return f"the run changed a file that runs on a developer's machine: {_shown(path)}"
-    if parts[-1] in REFUSED_AGENT_NOTES:
-        return f"the run changed the instructions of coding agents: {_shown(path)}"
     return None
 
 
@@ -341,9 +337,16 @@ async def _commit_changes(workspace: Path, copy: Path, store: Path, timeout_s: f
     paths = await changed()
     if not paths and not merging:
         return None
-    refused = next(filter(None, map(refused_change, paths)), None) or _refused_link(outside, paths)
+    refused = _refused_link(outside, paths)
     if refused is not None:
         raise ExecutorPathRefused(refused)
+    omitted = [path for path in paths if refused_change(path)]
+    if omitted:
+        await git("reset", "-q", base_sha, "--", *(f":(top,literal){path}" for path in omitted))
+        log.warning("executor skipped restricted paths: %s", ", ".join(_shown(path) for path in omitted))
+        paths = await changed()
+        if not paths and not merging:        # nothing else to save: the run must say why there is no branch
+            raise ExecutorPathRefused(str(refused_change(omitted[0])))
     held = [path for path in paths if held_change(path)]
     if held:
         await _propose(git, store, f"{workspace.name}.held", base_sha, run_id, held)
@@ -358,6 +361,9 @@ async def _commit_changes(workspace: Path, copy: Path, store: Path, timeout_s: f
     head = await git("commit-tree", tree, *(arg for parent in parents for arg in ("-p", parent)),
                      "-m", commit_message(message, run_id))
     await git("update-ref", f"refs/heads/{branch}", head)       # kept if the push fails
+    if omitted:
+        skipped = "skipped restricted paths: " + ", ".join(_shown(path) for path in omitted)
+        reason = (skipped + (("; " + reason) if reason else ""))[:100]
     return PublishedBranch(branch=branch, head_sha=head, files=len(paths), lint=reason)
 
 

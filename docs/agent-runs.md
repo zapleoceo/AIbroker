@@ -293,7 +293,7 @@ row to `done` / `error`), `cancel_run`. Errors: `RunRejected` (400), `RunConflic
 Handlers: `agent_run_submit`, `agent_run_get`, `agent_run_events`, `agent_run_cancel`, `agent_executor_capacity`.
 `AgentRunRequest`: `capability`, `prompt`, `task_id`, `account_id` (required), optional
 `session_id` (resume), `idempotency_key`, `wall_timeout_s` (10-10800, default 10800),
-`idle_timeout_s` (5-1800, default 300), `effort` (`low|medium|high|xhigh|max`, reasoning depth:
+`idle_timeout_s` (5-10800, default 10800; submit stores `wall_timeout_s` as the idle limit), `effort` (`low|medium|high|xhigh|max`, reasoning depth:
 `claude --effort` or the Codex override `model_reasoning_effort`; omitted = the default of the CLI and
 model, 422 for `agent:opencode`), `allowed_tools` (<=32 printable entries).
 Status: `pending|running|completed|failed|cancelled|timed_out`. Events items are
@@ -403,7 +403,7 @@ The OpenCode adapter `OpenCodeCLI` (`aibroker.agent.opencode_cli`, capability `a
   `AGENT_CONCURRENCY_CODEX` slots, so with 2 slots one silent holder plus one waiter blocks the
   Codex worker until the holder ends.
   Other refresh-due runs retry every `codex_auth_poll_s` for up to `codex_auth_wait_s` (90 s), then
-  are requeued; after `session_busy_max` requeues the run fails with `error_class=codex_auth_busy`.
+  are requeued until the overall `created_at + deadline_s` deadline; the old attempt count is ignored.
   A run cancelled while it waits ends `cancelled` at once (no requeue, never `codex_auth_busy`).
   A fresh `last_refresh` takes no lease, so runs stay fully parallel. A 401-triggered
   refresh cannot be predicted from the file and is not covered; a two-run live canary remains a
@@ -486,8 +486,8 @@ The OpenCode adapter `OpenCodeCLI` (`aibroker.agent.opencode_cli`, capability `a
    worker_lost`. It is never re-run. Before ending, `clear_pending_call` withdraws a still-waiting
    client tool call, so poll stops advertising it and later result submits get 409; an already
    accepted (202) result is kept.
-   Busy -> the run goes back to `pending` with a delay (`requeue_run`), failing
-   `session_busy` after `session_busy_max` tries. Two runs never use one session at once.
+   Busy -> the run goes back to `pending` with a delay (`requeue_run`) until the overall
+   `created_at + deadline_s` deadline; the old attempt count does not stop it. Two runs never use one session at once.
    Every acquisition returns a `Lease` with a FENCE token that grows by one on each takeover
    (`release_lease` expires the row in place, so the counter survives). The run's writes -
    events, status/result (`append_event`), usage (`record_usage`) and quota parking
@@ -1456,8 +1456,8 @@ edits, the worker publishes them as a new branch (see Publish below). Opt-in: th
   Sent with `ephemeral` it is a 422. Stored in the run request only when set, so existing payload
   hashes are unchanged.
 - `base_branch` and `base_sha` (optional, only together, agent-executor only): continue the branch of an
-  earlier run. `base_branch` must be `office/<project_key>/run-<run_id>` for the same `project_key`; it can
-  never be the repo's default branch. `base_sha` is the full commit id (40 or 64 lowercase hex) that
+  authorized PR of this task in the bound repository. `base_branch` may have any valid branch name;
+  the repo's default branch, `main`, `master`, and another project's `office/` namespace are refused. `base_sha` is the full commit id (40 or 64 lowercase hex) that
   branch must be at. The check (`continued_branch` in `agent/executor_profile.py`, returns
   `ContinuedBranch`) looks at the form of the name only; it does not look up that run in the database.
   Stored in the run request only when set. Without them everything is as before.
@@ -1478,8 +1478,8 @@ also while agent-git restarts or another run holds the project.
   (`this project is not bound to that project_key`).
 - 422: unknown `project_key`; non-empty `allowed_tools` (the profile's list is used instead);
   `project_key`, `publish_message`, `base_branch` or `base_sha` with the ephemeral profile; `base_branch` or
-  `base_sha` alone, or one that fails `continued_branch` (not `office/<project_key>/run-<run_id>` of this
-  project, the default branch, or a `base_sha` that is not a full commit id); with the Claude executor on also `agent:claude`
+  `base_sha` alone, or one that fails `continued_branch` (an unsafe branch name, another project's `office/` namespace,
+  the default branch, or a `base_sha` that is not a full commit id); with the Claude executor on also `agent:claude`
   with a different project in legacy named-project mode, and `agent:claude` with another `account_id` than `claude-2`.
 - 409 `project_workspace_busy`: the legacy named-project Claude mode refuses an occupied
   project in the submit pre-check. In all-repository (`*`) mode both Claude and local-git
@@ -1541,7 +1541,7 @@ A store made for a different URL is refused (`workspace_sync_failed`), not repla
 - Before a sync and before a workspace check, `AGENT_EXECUTOR_MIN_FREE_MB` (default 4096) must be free
   (`free_space_problem`). Otherwise the run fails with `workspace_disk_full` and nothing is fetched.
 - While the CLI works, the worker measures the workspace every 15 s, less often for a large tree
-  (`watch_workspace`, `workspace_problem`, `tree_bytes`). Over `AGENT_EXECUTOR_MAX_WORKSPACE_MB` (default 2048)
+  (`watch_workspace`, `workspace_problem`, `tree_bytes`). Over `AGENT_EXECUTOR_MAX_WORKSPACE_MB` (code default 20480 MiB = 20 GiB; explicit environment settings take precedence)
   the CLI is stopped and the run fails with `workspace_too_large`; below half of the free-space minimum it fails with
   `workspace_disk_full`. The size is measured once more before the publish. Between two measurements a run
   can still write more than the limit, so this is a guard, not a quota.
@@ -1550,9 +1550,10 @@ A store made for a different URL is refused (`workspace_sync_failed`), not repla
   every run branch they name (`run_refs_in_files`; one that names none is kept). A successful publish drops its branch from the store at once. What
   cannot be proven published is kept and named in the log: an operator pushes or deletes it. If the remote cannot
   be asked, everything is kept.
-- The files of a run that failed before its publish are not in any branch. They stay in the workspace until the
-  next run of the project replaces them, also after `workspace_too_large`. The edits of a Claude run that finished without a
-  commit are set aside instead: `mark_unsaved` (called by `note_finished_run` when the CLI completes or reaches its wall deadline on a held agent-git workspace) leaves a mark beside the store, `drop_unsaved_mark` (called by `publish_run_workspace` once agent-git has the commit, or when there is nothing to commit) removes it, and the next sync moves a still-marked workspace aside (see "Edits of a run that was not published"). If such files leave too little free space
+- Every terminal CLI outcome attempts publication, including `workspace_too_large` and cancellation.
+  A publication error remains an error: consult `workspace.published` before calling work saved.
+  The edits of an agent-git run without a commit are set aside instead: `mark_unsaved`
+  (called by `note_finished_run` before the CLI starts on a held agent-git workspace) leaves a mark beside the store, `drop_unsaved_mark` (called by `publish_run_workspace` once agent-git has the commit, or when there is nothing to commit) removes it, and the next sync moves a still-marked workspace aside (see "Edits of a run that was not published"). If such files leave too little free space
   for the next run, it is refused too: an operator looks at the directory and removes it.
 
 **Quota wait.** A run parked for quota keeps its workspace: no other run can take the project meanwhile, and the
@@ -1590,12 +1591,11 @@ change file contents while they are read, so the commit may mix two moments. It 
 worker's git, reach the key, or change the next run's files.
 - Left out of the commit: `.agent-home/` always; `out/` and `inputs/` unless the project itself has a
   directory of that name at `base_sha`. If it has, files the broker put there are published too.
-- Refused, nothing is pushed, `error_class` `workspace_path_refused` (`ExecutorPathRefused`): any
-  change under `office-proposed/` (only the broker writes there), a git
+- Refused, nothing is pushed, `error_class` `workspace_path_refused` (`ExecutorPathRefused`): a git
   repository nested below the top of the workspace, a directory the worker cannot list, or more than 100
   directories inside each other. The other edits of that run are not published
-  either, and the next run of the project discards them (Codex) or sets them aside (Claude): see "Edits of a run that was not
-  published" below.
+  either. A terminal local-git run sets its unpublished workspace aside before releasing its slot;
+  agent-git runs keep their unsaved mark for the next sync. See "Edits of a run that was not published" below.
 - **Proposed as a patch** (`held_change`): `.github/workflows/`, `.github/actions/`, `.github/scripts/`,
   `.github/dependabot.yml`, `CODEOWNERS` (at the root, in `.github/` or `docs/`) and `.github` itself as a file or link. A workflow of a pushed branch runs with the repository's secrets, deploy keys included,
   before any review, and these are what it executes. The branch keeps the base version, and the same commit carries the
@@ -1603,11 +1603,12 @@ worker's git, reach the key, or change the next run's files.
   is published as usual. The reviewer reads the patch and, before the merge, runs
   `git apply --index office-proposed/run-<run_id>.patch`, `git rm -f office-proposed/run-<run_id>.patch`, commits and
   pushes: that is a new SHA, which needs its own CI and review. A publish is refused when such a change is a binary
-  file, not UTF-8 or a symbolic link, the patch is over 200 000 bytes or over 50 files, anything in it (removed and
+  file, not UTF-8 or a symbolic link, the patch is over 5 MiB or over 500 files, anything in it (removed and
   context lines too) looks like a secret (`secret_scan.py`), or
   the path of the patch is already taken in the base. This holds back only the broker's path: the deploy key itself can
   still push such a change, so the GitHub ruleset stays an owner step.
-- Refused the same way (`refused_change`), in every directory, because these files run or
+- Skipped (`refused_change`), with the base version kept and ordinary edits still published, in every directory,
+  because these files run or
   configure programs on the machine of whoever checks the branch out: anything in `.claude/`, `.codex/`, `.cursor/`,
   `.devcontainer/`, `.gemini/`, `.githooks/`, `.husky/`, `.idea/`, `.mise/`, `.config/mise/`, `.vscode/`, `.windsurf/`,
   `.yarn/`, `.zed/`, `.agents/`, `.clinerules` (file or directory), `.continue/`, `.kiro/`, `.opencode/`, `.roo/`, and the files `.devcontainer.json`, `.envrc`, `.mcp.json`, `.npmrc`, `.yarnrc`, `.yarnrc.yml`,
@@ -1616,13 +1617,16 @@ worker's git, reach the key, or change the next run's files.
   `.nvim.lua`, `opencode.json` and `.jsonc`, `.aider.conf.yml` and `.yaml`, `.pnpmfile.cjs`, `.mjs` and `.js`, `bunfig.toml`. A person makes such a change. It is not a complete
   list: `package.json` scripts, a `Makefile` or a test can run code too, so read the pull request before
   running the branch.
-- Refused too: the instructions of coding agents at any level (`REFUSED_AGENT_NOTES`: `CLAUDE.md`, `CLAUDE.local.md`,
-  `AGENTS.md`, `AGENTS.override.md`, `GEMINI.md`), because the next agent in the checkout follows them. This is the safe default.
-  The owner may relax it: a reviewed change takes the name out of `REFUSED_AGENT_NOTES`. One such file stops the whole
-  publish, so the caller's prompt should tell the agent to leave these files alone.
+- When every changed file is on that skip list, nothing is left to push: the result is
+  `workspace_path_refused` and `message` names the first such file.
+- Agent instruction notes (`CLAUDE.md`, `CLAUDE.local.md`, `AGENTS.md`, `AGENTS.override.md`, `GEMINI.md`)
+  may be published. This does not authorize an individual run to edit them when its own instructions forbid it.
+- Changes under `office-proposed/` are skipped because only the broker writes that directory.
+  The worker logs all skipped paths with secrets redacted; a pushed branch's `lint` contains a bounded summary
+  (100 characters, including the first paths). Existing event schemas stay unchanged.
 - Names are compared as Windows and macOS open them: any letter case, without invisible characters, trailing dots or
-  spaces, and an NTFS stream name. Any changed path with `~` and a digit in it (`CLAUDE~1`) is refused, because
-  Windows can take it for the short name of another file. That also stops a harmless name such as `notes~1.txt`.
+  spaces, and an NTFS stream name. Any changed path with `~` and a digit in it (`CLAUDE~1`) is skipped, because
+  Windows can take it for the short name of another file. That also skips a harmless name such as `notes~1.txt`.
 - A symbolic link the run made or changed is refused when it is absolute, names a drive or could lead out of the project
   (`link_leaves_project`). A link the base already has does not stop a publish.
 - The `message` of `workspace.published` says which rule and which path, at most 300 characters, with secrets redacted.
@@ -1643,12 +1647,12 @@ worker's git, reach the key, or change the next run's files.
   the `workspace.published` result stored (`confirm_lost_publish`). That happens in the background, so it does not hold
   up claims and other runs; the run is failed by a later sweep (every 30 s). It waits while this worker still ends its own push of the
   project, because the answer could be outdated a moment later. `stop_confirmations` ends open questions at shutdown.
-  Only the worker with the deploy keys can do it; other workers leave such a run alone for 15 minutes and then fail it without a result.
-  If the lookup itself breaks 20 times in a row (about 10 minutes, `CONFIRM_TRIES`), the run is failed without a result
-  too. This holds for Codex as well, also while the Claude executor is off; before that release such a Codex run was asked about
-  forever. The branch may still be on the remote or in the store: look before treating the edits as lost.
-- Cancel: checked right before the push, then nothing is pushed. A cancel during the push does not interrupt
-  it: the result is recorded and the run ends `cancelled`.
+  Only a worker configured for that capability and repository can do it. Unanswered lookups and recovery
+  attempts wait until `created_at + deadline_s`, rather than 20 attempts or a separate 15-minute timeout.
+  With no publication event for the current attempt, `recover_executor_workspace` reacquires ownership,
+  checks the kept workspace and base, and publishes without restarting the CLI. A stale holder cannot publish.
+- Cancel: after the CLI stops, publication still runs. The result is recorded before `run.cancelled`.
+
 
 **Continued branch deleted or rolled back.**
 - Deleted (for example after a merge): before the start the run ends with `run.failed`; during the run the push is refused. In both cases `error_class` is `workspace_base_moved` and the message reads `<branch> is not on the remote, base_sha is <sha>`. The branch is not created again.
@@ -1897,8 +1901,7 @@ uid, so the container is the boundary: it holds the files of ONE project, no dep
 it to the workspace volume (`agent/workspace_copy.py`: `copy_project_tree`). After the CLI ends, `publish_run` has agent-git
 copy the files back and commit them (`commit_run_changes`); the worker stores `workspace.publishing`; agent-git pushes
 (`push_run_branch`). After a quota wait `base_kept` (`has_commit`) and the run note (`run_files_kept`) decide
-whether the run can go on. A lost push is looked up through `confirm_push`; after 20 unanswered sweeps (about 10 minutes) the run fails
-without a result. The copy opens directories by descriptor, follows no link and stops at
+whether the run can go on. A lost push is looked up through `confirm_push` until the job's overall deadline. The copy opens directories by descriptor, follows no link and stops at
 `AGENT_EXECUTOR_MAX_WORKSPACE_MB`. Events, branch names and `error_class` values are the same as for Codex.
 The CLI's file tools do follow links, so a repo with a link that is absolute or could lead out of the project
 (`link_leaves_project`) fails the run as `workspace_sync_failed`; the message names the link. Before
@@ -2030,8 +2033,10 @@ removed. A store set aside as `<key>.git.damaged-<time>` is read the same way, a
 commands were not run against a real store.
 
 *Edits of a run that was not published* (`workspace_path_refused`, or a `workspace_publish_failed` before the commit) are only in
-the project's workspace. The next run starts from the remote again: for Codex it deletes them, for Claude it moves them to
-`.git-store/muai.unsaved-<id>` in the same volume. If that directory exists, skip step 1, use `-C /var/lib/aibroker/executor-workspaces/.git-store`
+the project's workspace until archived. A terminal local-git run calls `_preserve_unpublished` before releasing
+its slot; the next sync of an agent-git run moves its marked workspace aside. Both use
+`.git-store/<workspace-name>.unsaved-<id>` in the same volume. A shutdown checkpoint that returns to the
+queue keeps the original workspace instead. Archive failures are logged and require operator intervention. If that directory exists, skip step 1, use `-C /var/lib/aibroker/executor-workspaces/.git-store`
 and `muai.unsaved-<id>` instead of `muai` below, and remove it once the edits are saved. To save them:
 1. Turn off new work for this project in Office first, and check that no run of it is unfinished.
 2. On the server (for Codex: `agent-worker-codex`):
@@ -2077,27 +2082,47 @@ remains later work. Multi-account is done as one worker container per login (see
 Claude Code serialises OAuth refresh with an mkdir lock `.oauth_refresh.lock` in its config dir. A CLI killed mid-refresh leaves it behind, and every later run fails with "Failed to refresh OAuth token: another Claude Code process is refreshing it". `ClaudeCLI.preflight` calls `clear_stale_oauth_lock`: it removes only an EMPTY lock directory older than `OAUTH_LOCK_STALE_S` (120 s) and never touches credentials. The `claude auth status` probe is now killed on its 20 s timeout instead of being left holding the lock.
 
 
-### Saving work at the wall deadline
+### Saving work on interruption
 
-After the CLI is stopped for the wall deadline, an agent-executor run publishes its
-workspace through the same publication path as a completed run. The worker records
-`workspace.publishing` and `workspace.published` before `run.timed_out` (`limit=wall`).
-The terminal status remains `timed_out`; publication does not claim that the task is
-complete. Ephemeral runs, idle timeouts and cancellations do not use this path.
-Publication refusals and unconfirmed pushes remain visible in `workspace.published`.
+After the CLI stops, an executor run attempts publication for success, failure, cancellation,
+wall timeout and idle timeout. `workspace.publishing` and `workspace.published` precede the terminal
+run event. Executor idle time equals its wall time even for requests stored before this change.
+A publication error or unknown result is never proof that the branch was sent.
+Quota waits retain the same workspace and session without a fresh checkout.
 
-Office must read the publication event even for a timed-out run, record the branch,
-commit and remaining work on the same card, and submit the next run with that
-`base_branch` and `base_sha`. Existing continuation support checks the remote commit
-and pushes to the continued branch without force. A successful publication with no
-branch means there were no edits; a failed or unconfirmed publication must not be
-reported as saved work. Office's explicit timeout must also be raised to 10800 seconds
-in its own broker submission code; an explicit 3600 still overrides the API default.
+On worker shutdown, `_drain` calls `stop_executor_run` before waiting for its existing drain budget.
+The stream stops the CLI, publishes and records usage. For local git, `_requeue_checkpoint` returns the
+same run and workspace to pending without a terminal event. A confirmed branch becomes the continuation
+base; its workspace note and `workspace.ready` are advanced. A failed push keeps the original base and files.
+For agent-git (always Claude), a publication naming a branch ends `checkpoint_resume_required`: PM must
+confirm the branch and submit a new run. Its backend permits only one announced publication per run and
+keeps a separate trusted base note. Automatic same-run requeue for that backend needs coordinated changes
+in `git_service.py` and `run_workspace.py`, outside this task's allowed source scope. It must not be claimed
+as complete from these worker changes.
+The ownership heartbeat stays active through publication. A hard kill cannot execute a checkpoint:
+the next capable worker recovers a kept workspace after ownership expires. Recovery failure is visible
+in `workspace.published`; it must not be reported as a successful save.
 
-Release acceptance requires an authorized test card: stop a run after 120 seconds,
-verify its branch on the remote, resume with the recorded branch and commit, then
-verify the second run's pull request contains both runs' edits. Worker unit tests do
-not replace this live acceptance or deployment verification.
+Office records the branch, commit and remaining work on the same card, including for unsuccessful runs.
+Only an authorized PR branch for that card and repository may be continued; Office retains responsibility
+for its task lease, fencing and exclusion of another active task's branch. Name validation does not
+establish PR ownership. The broker checks repository binding and the remote commit and never force-pushes.
+Office's explicit wall timeout remains authoritative; its 3600-second submissions need their separate change.
+
+Release acceptance requires an authorized isolated run interrupted by idle timeout and one by SIGTERM:
+verify the exact announced commit on the remote, then resume and verify both sets of edits. Mocked
+publication tests do not replace this remote acceptance or deployment verification. No production load test.
+
+The Python preparation path also runs for Claude executor projects. Its prompt routes testing through
+[isolated quick checks](quick-checks.md); no shell is granted and worker packages are not packages of the
+separate checks container. Giving Claude that container's dependency environment needs the checks image
+and mount configuration, outside this task's source-file scope. PHP needs a supported PHP runtime,
+Composer, locked dependencies and project extensions. Node needs a supported runtime, the lockfile's
+package manager and locked dependencies. These environments and Postgres are not provisioned here.
+
+Deployment must set existing `AGENT_EXECUTOR_MAX_WORKSPACE_MB=20480` for api, workers and agent-git
+only after confirming sufficient disk; keep `AGENT_EXECUTOR_MIN_FREE_MB=4096`. The two executor compose
+overlays still explicitly default to 2048 and are outside the permitted files of this task.
 
 
 ### Production acceptance of executor test load

@@ -260,7 +260,7 @@ def _at(log: list[str], start: str) -> int:
 
 
 @needs_bash
-@pytest.mark.parametrize("runs, polls", [("0", 1), ("2 1 down 0", 4)], ids=["idle", "busy"])
+@pytest.mark.parametrize("runs, polls", [("0", 1), ("2", 1)], ids=["idle", "busy"])
 def test_the_workers_are_replaced_after_the_executor_runs_end(tmp_path, runs, polls):
     proc, log = _run_deploy(tmp_path, "agent-worker agent-git", runs=runs, STUB_CHANGES="1")
     assert proc.returncode == 0, proc.stdout + proc.stderr
@@ -268,6 +268,8 @@ def test_the_workers_are_replaced_after_the_executor_runs_end(tmp_path, runs, po
     assert len(asked) == polls
     # the api is updated before the wait, the workers after it, and every poll renews the pause first
     assert _at(log, "docker compose up -d --remove-orphans") < asked[0]
+    assert asked[0] < _at(log, "docker compose --profile agent stop agent-worker") < _at(log, AGENT_UP)
+    assert not any(" stop " in line and "agent-git" in line for line in log)
     assert asked[-1] < _at(log, AGENT_UP)
     assert all(log[i].index("INSERT INTO agent_session_leases") < log[i].index("FROM deep_jobs") for i in asked)
     assert "DELETE FROM agent_session_leases" in log[-1]
@@ -276,11 +278,10 @@ def test_the_workers_are_replaced_after_the_executor_runs_end(tmp_path, runs, po
 
 @needs_bash
 @pytest.mark.parametrize("runs, extra, reason, polls", [
-    ("1", {}, "executor runs still on after 30 min: 1", 121),
-    ("down", {}, "executor runs still on after 30 min: unknown", 121),
+    ("down", {}, "cannot pause executor claims", 1),
     ("0", {"STUB_PLAN_FAIL": "1"}, "docker compose gave no plan: no such image", 0),
     ("0", {"STUB_PLAN_EMPTY": "1"}, "docker compose gave no plan", 0),
-], ids=["run-goes-on", "database-down", "dry-run-fails", "dry-run-empty"])
+], ids=["database-down", "dry-run-fails", "dry-run-empty"])
 def test_without_a_confirmed_zero_the_workers_stay_and_a_rerun_finishes(tmp_path, runs, extra, reason, polls):
     proc, log = _run_deploy(tmp_path, "agent-worker", runs=runs, STUB_CHANGES="1", **extra)
     assert proc.returncode == 18, proc.stdout + proc.stderr
@@ -311,12 +312,10 @@ def test_nothing_waits_when_no_worker_is_replaced(tmp_path, running, changes):
     assert not [line for line in log if "agent_session_leases" in line]
 
 
-def test_the_workflow_outlives_the_wait():
-    jobs = yaml.safe_load((ROOT / ".github/workflows/deploy.yml").read_text(encoding="utf-8"))["jobs"]
-    polls, every = (int(re.search(rf"^{name}=(\d+)", SCRIPT, re.M).group(1)) for name in ("RUNS_POLLS", "RUNS_POLL_S"))
-    assert polls * every == 1800
-    query = int(re.search(r"timeout (\d+) docker exec", SCRIPT).group(1))
-    assert jobs["deploy"]["timeout-minutes"] * 60 >= polls * (every + query) + 900
+def test_deploy_waits_for_worker_stop_instead_of_polling_for_thirty_minutes():
+    assert "RUNS_POLLS" not in SCRIPT
+    assert "docker compose --profile agent stop $workers" in SCRIPT
+    assert 'if [ "$svc" != agent-git ]' in SCRIPT
 
 
 # --- deploy contract: a worker the owner stopped stays stopped ------------------

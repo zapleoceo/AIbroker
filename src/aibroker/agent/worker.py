@@ -23,7 +23,13 @@ from aibroker.agent.claude_executor import (
 )
 from aibroker.agent.constants import AGENT_CAPABILITIES, SUBSCRIPTION_CAPABILITIES
 from aibroker.agent.deploy_gate import deploy_waiting, executor_runs_among
-from aibroker.agent.executor import ExecConfig, exec_config_from_settings, execute_run
+from aibroker.agent.executor import (
+    ExecConfig,
+    exec_config_from_settings,
+    execute_run,
+    recover_executor_workspace,
+    stop_executor_run,
+)
 from aibroker.agent.executor_profile import (
     claude_executor_project,
     executor_profile_config,
@@ -44,12 +50,9 @@ from aibroker.services.deep_jobs import PRIORITY_INTERACTIVE
 log = logging.getLogger(__name__)
 
 STALE_GRACE_S = 300.0
-# How long another worker leaves a run with an unknown push to the one that has the deploy keys.
-LOST_PUBLISH_WAIT_S = 900.0
 # Questions to the remote about a lost push, by run id: they can take a minute, the claim loop cannot.
 _CONFIRMING: dict[int, asyncio.Task[None]] = {}
-# Questions that got no answer at all (agent-git away). After this many sweeps the run fails without one.
-CONFIRM_TRIES = 20
+# Failed questions are diagnostic only; the job's overall deadline bounds retries.
 _UNANSWERED: dict[int, int] = {}
 # Housekeeping (stale / overdue-waiting / unclaimed sweeps) deals in minutes-to-hours
 # deadlines, so it runs on this cadence; only the claim runs on every tick.
@@ -257,23 +260,32 @@ async def _settle_lost_publish(account_id: str, key: str, run_id: int) -> bool:
     background; a later sweep finds the stored result."""
     async with get_session() as s:
         run = await s.get(AgentRunRow, run_id)
+        job = await s.get(DeepJobRow, run_id)
         last = (await s.execute(
             select(AgentRunEventRow).where(
                 AgentRunEventRow.run_id == run_id,
                 AgentRunEventRow.type.in_(("workspace.publishing", "workspace.published")))
             .order_by(AgentRunEventRow.seq.desc()).limit(1))).scalar_one_or_none()
-    if (run is None or run.outcome is not None or last is None
-            or last.type != "workspace.publishing"):
+    if run is None or run.outcome is not None or job is None or job.status != "running":
         return True
-    if _UNANSWERED.get(run_id, 0) >= CONFIRM_TRIES:
-        del _UNANSWERED[run_id]
+    if last is not None and job.started_at is not None and last.ts < job.started_at:
+        last = None
+    if last is not None and last.type == "workspace.published" and (
+            last.payload.get("error_class") != "workspace_publish_unconfirmed"):
+        return True
+    if last is None and (run.executor_project_key is None or run.workspace is None):
+        return True
+    if _now() >= job.created_at + timedelta(seconds=float(job.request.get("deadline_s", 21600))):
+        _UNANSWERED.pop(run_id, None)
         return True
     if not _can_confirm(run):
-        return _now() - last.ts > timedelta(seconds=LOST_PUBLISH_WAIT_S)
+        return False
     # This process lost the lease but may still be ending its own push: an answer now could say "not
     # there" and the branch would appear a moment later.
     if not holds_workspace(run_id) and run_id not in _CONFIRMING:
-        task = asyncio.create_task(_record_lost_publish(last.payload, run, account_id, key))
+        task = asyncio.create_task(
+            _record_lost_publish(last.payload, run, account_id, key) if last is not None
+            else recover_executor_workspace(run, job))
         _CONFIRMING[run_id] = task
         task.add_done_callback(partial(_confirmed, run_id))
     return False
@@ -288,16 +300,17 @@ async def _fail_unowned(account_id: str, key: str, run_id: int, message: str) ->
 
 
 async def _drain(runs: dict[asyncio.Task[None], int], drain_s: float | None) -> None:
-    """Shutdown: give the runs in flight `drain_s` to finish, then cancel them, which stops their
-    CLIs. Nothing terminal is written here: their ownership leases expire after this process is
-    gone and fail_abandoned_runs fails them then. None waits for all of them (the in-process
-    lane: its owner decides when to cancel)."""
+    """Checkpoint executors before waiting for the drain; cancel remaining tasks only at its limit."""
     if not runs:
         return
     if drain_s is None:
         await asyncio.gather(*runs, return_exceptions=True)
         return
-    log.info("agent worker draining %d run(s), at most %.0fs", len(runs), drain_s)
+    checkpointing = await executor_runs_among(list(runs.values()))
+    for run_id in checkpointing:
+        stop_executor_run(run_id)
+    log.info("agent worker draining %d run(s), checkpointing %s, at most %.0fs",
+             len(runs), checkpointing, drain_s)
     _done, left = await asyncio.wait(list(runs), timeout=drain_s)
     if not left:
         return
