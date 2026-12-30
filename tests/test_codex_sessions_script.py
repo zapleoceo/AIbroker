@@ -4,6 +4,7 @@ from __future__ import annotations
 import importlib.util
 import os
 import subprocess
+import sys
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -24,6 +25,10 @@ def sid(n: int) -> str:
     return f"01a2c33b-0000-7000-8000-{n:012d}"
 
 
+def path(session: str) -> str:
+    return f"/codex/sessions/2026/12/29/rollout-2026-12-29T10-00-00-{session}.jsonl"
+
+
 OK, FAILED, RECENT, LIVE, CARD, UNKNOWN = map(sid, range(6))
 
 
@@ -33,6 +38,8 @@ def host(monkeypatch):
     class Host:
         states = {OK: "due_ok|", FAILED: "due_failed|", RECENT: "recent|", LIVE: "live|", CARD: "due_ok|done,open"}
         broken: set[str] = set()
+        rewritten: set[str] = set()
+        on_ask = staticmethod(lambda: None)
         deleted: list[str] = []
         asked = 0
 
@@ -43,15 +50,20 @@ def host(monkeypatch):
         if database == "vera":
             return ["open"]
         fake.asked += 1
+        fake.on_ask()
         return [f"{s}|{state}" for s, state in fake.states.items()]
 
     def files(*args):
-        return "".join(f"1048576 rollout-2026-12-29T10-00-00-{s}.jsonl\n" for s in (*fake.states, UNKNOWN))
+        return "".join(f"1048576 1798538400.5 {path(s)}\n" for s in (*fake.states, UNKNOWN))
 
     def run(command, **_):
-        assert command[:6] == ["docker", "exec", script.WORKER, "codex", "delete", "--force"]
-        fake.deleted.append(command[6])
-        return subprocess.CompletedProcess(command, int(command[6] in fake.broken))
+        assert command[:-2] == ["docker", "exec", script.WORKER, "sh", "-c", script.REMOVE, "sh"]
+        assert command[-1] == "1048576 1798538400.5"
+        session = command[-2][-42:-6]
+        if session in fake.rewritten:
+            return subprocess.CompletedProcess(command, script.CHANGED)
+        fake.deleted.append(session)
+        return subprocess.CompletedProcess(command, int(session in fake.broken))
 
     monkeypatch.setattr(script, "_psql", psql)
     monkeypatch.setattr(script, "_docker", files)
@@ -75,9 +87,39 @@ def test_only_due_sessions_go(host, monkeypatch):
 
 
 def test_a_session_resumed_meanwhile_stays(host):
-    host.states[OK] = "live|"
-    assert script.delete([OK, FAILED]) == (1, 0)
+    due = {s: script.session_files()[s] for s in (OK, FAILED)}
+
+    def resume_the_second_once_the_first_is_gone():
+        if host.deleted:
+            host.states[FAILED] = "live|"
+    host.on_ask = resume_the_second_once_the_first_is_gone
+    assert script.delete(due) == (1, 0)
+    assert host.deleted == [OK]
+
+
+def test_a_file_written_after_the_listing_stays(host):
+    host.rewritten = {OK}
+    assert script.delete({s: script.session_files()[s] for s in (OK, FAILED)}) == (1, 0)
     assert host.deleted == [FAILED]
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="needs GNU find")
+def test_the_shell_removes_only_an_unchanged_file(tmp_path):
+    file = tmp_path / f"rollout-2026-12-29T10-00-00-{OK}.jsonl"
+    file.write_text("one")
+    find = script.FIND.replace("$CODEX_HOME/sessions", str(tmp_path))
+
+    def listed():
+        line = subprocess.run(["sh", "-c", find], text=True, capture_output=True, check=True).stdout.strip()
+        return script.SESSION_FILE.fullmatch(line)
+
+    def remove(stamp):
+        return subprocess.run(["sh", "-c", script.REMOVE, "sh", str(file), stamp], check=False).returncode
+    found = listed()
+    assert (found[3], found[4]) == (str(file), OK)
+    os.utime(file, (0, 0))   # same size, another write time
+    assert remove(found[1]) == script.CHANGED and file.exists()
+    assert remove(listed()[1]) == 0 and not file.exists()
 
 
 def test_a_failed_delete_is_reported_and_the_rest_goes_on(host, monkeypatch):

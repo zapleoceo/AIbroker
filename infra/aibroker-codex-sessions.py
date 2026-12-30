@@ -12,13 +12,17 @@ import re
 import subprocess
 import sys
 from collections.abc import Iterable
+from typing import NamedTuple
 
 PG = os.environ.get("AIBROKER_PG_CONTAINER", "aibroker-postgres")
 VERA_PG = os.environ.get("VERA_PG_CONTAINER", "vera3-postgres")
 WORKER = os.environ.get("AIBROKER_CODEX_CONTAINER", "aibroker-agent-worker-codex")
 OK_HOURS, FAILED_HOURS = 24, 56
-BATCH = 20   # a session can be resumed while the cleanup runs, so each batch is asked about again
-SESSION_FILE = re.compile(r"(\d+) rollout-.+-([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})\.jsonl")
+SESSION_FILE = re.compile(r"((\d+) \S+) (\S*rollout-\S+-([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})\.jsonl)")
+FIND = 'find "$CODEX_HOME/sessions" -type f -name "rollout-*.jsonl" -printf "%s %T@ %p\\n"'
+CHANGED = 3
+# Exit 3 unless size and write time are still those of the listing.
+REMOVE = f'[ "$(find "$1" -maxdepth 0 -printf "%s %T@")" = "$2" ] || exit {CHANGED}; rm -- "$1"'
 DUE = ("due_ok", "due_failed")
 
 # A run can start several sessions (retry, failover): agent_runs keeps the last one, the events keep all.
@@ -50,6 +54,12 @@ FROM last"""
 OPEN_CARDS_SQL = "SELECT task_id FROM room_tasks WHERE status NOT IN ('done', 'cancelled')"
 
 
+class SessionFile(NamedTuple):
+    size: int
+    stamp: str   # "size mtime" as find prints it
+    path: str
+
+
 def _docker(*args: str) -> str:
     return subprocess.run(["docker", "exec", *args], check=True, text=True, stdout=subprocess.PIPE).stdout
 
@@ -71,29 +81,26 @@ def known_sessions(only: Iterable[str] = ()) -> dict[str, str]:
     return known
 
 
-def session_files() -> dict[str, int]:
-    """Session id -> bytes, for every session file of the worker."""
-    listing = _docker(WORKER, "sh", "-c",
-                      'find "$CODEX_HOME/sessions" -type f -name "rollout-*.jsonl" -printf "%s %f\\n"')
-    return {m[2]: int(m[1]) for line in listing.splitlines() if (m := SESSION_FILE.fullmatch(line))}
+def session_files() -> dict[str, SessionFile]:
+    """Session id -> its file, for every session of the worker."""
+    lines = _docker(WORKER, "sh", "-c", FIND).splitlines()
+    return {m[4]: SessionFile(int(m[2]), m[1], m[3]) for line in lines if (m := SESSION_FILE.fullmatch(line))}
 
 
-def delete(due: list[str]) -> tuple[int, int]:
-    """(deleted, failed). `codex delete` removes the file and the rows of both Codex databases."""
+def delete(due: dict[str, SessionFile]) -> tuple[int, int]:
+    """(deleted, failed). Only files: `codex delete` reads the whole state database for every session.
+    A session can be resumed while the cleanup runs, so each one is asked about right before it goes."""
     deleted = failed = 0
-    for start in range(0, len(due), BATCH):
-        batch = due[start:start + BATCH]
-        still = known_sessions(batch)
-        for sid in batch:
-            if still.get(sid) not in DUE:
-                continue
-            done = subprocess.run(["docker", "exec", WORKER, "codex", "delete", "--force", sid],
-                                  text=True, capture_output=True, check=False)
-            if done.returncode:
-                failed += 1
-                print(f"failed {sid}: exit {done.returncode}", file=sys.stderr)
-            else:
-                deleted += 1
+    for sid, file in due.items():
+        if known_sessions([sid]).get(sid) not in DUE:
+            continue
+        code = subprocess.run(["docker", "exec", WORKER, "sh", "-c", REMOVE, "sh", file.path, file.stamp],
+                              text=True, capture_output=True, check=False).returncode
+        if code == 0:
+            deleted += 1
+        elif code != CHANGED:
+            failed += 1
+            print(f"failed {sid}: exit {code}", file=sys.stderr)
     return deleted, failed
 
 
@@ -106,10 +113,10 @@ def main() -> int:
     for sid in files:
         groups[known.get(sid, "unknown")].append(sid)
     for name, sids in groups.items():
-        print(f"{name}: {len(sids)} sessions, {sum(files[s] for s in sids) / 2**20:.1f} MiB")
+        print(f"{name}: {len(sids)} sessions, {sum(files[s].size for s in sids) / 2**20:.1f} MiB")
     if not args.delete:
         return 0
-    deleted, failed = delete([sid for name in DUE for sid in groups[name]])
+    deleted, failed = delete({sid: files[sid] for name in DUE for sid in groups[name]})
     print(f"deleted: {deleted}, failed: {failed}")
     return 1 if failed else 0
 

@@ -217,9 +217,11 @@ Without `--delete` it only counts sessions and MiB per group:
   continue it;
 - `unknown`: the broker has no run of the session (finished jobs are pruned after 7 days). Never touched here.
 
-`codex delete` removes the session file and the rows in both Codex databases. The database files themselves do not
-shrink: Codex reuses the freed pages. Every batch of 20 is checked again right before it goes. If either database does
-not answer, the script stops. A session that cannot be deleted is reported, the rest goes on, and the exit code is 1.
+The script removes only the session file. The rows in the Codex databases stay, as with the older 30-day cleanup.
+`codex delete` would remove them too, but it took about two minutes and 1.5 GB of disk reads per session (measured
+2026-12-30). Right before each file goes, the script asks both databases about the session again and compares the size
+and write time of the file with the listing: a resumed session stays. If either database does not answer, the script
+stops. A session that cannot be deleted is reported, the rest goes on, and the exit code is 1.
 
 Set up by hand after the owner agrees, like the other host jobs:
 
