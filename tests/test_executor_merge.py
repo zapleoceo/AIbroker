@@ -264,7 +264,7 @@ async def test_worker_requests_resolution_before_announcing_a_push(monkeypatch, 
                               codex_paid_continuation_verified_off=True)
     result = await executor._drive_held_gate(run, job, FakeAgentCLI([]), cfg, None, request, {}, None)
     assert result == ("completed" if resolution_ok else "failed")
-    assert len(calls) == (2 if resolution_ok else 1)
+    assert len(calls) == 2      # a failed resolution saves the work of the run too
     second_spec = stream.await_args_list[1].args[2]
     assert "Keep the owner's requirements" in second_spec.prompt
     assert "docs/readme.md" in second_spec.prompt
@@ -273,4 +273,4 @@ async def test_worker_requests_resolution_before_announcing_a_push(monkeypatch, 
     assert sum(e.type == "workspace.published" and e.payload["error_class"] == "workspace_merge_conflict"
                for e in events) == 1
     announcements = [e for e in events if e.type == "workspace.publishing"]
-    assert bool(announcements) is resolution_ok
+    assert len(announcements) == 1

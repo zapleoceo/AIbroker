@@ -345,8 +345,8 @@ async def _commit_changes(workspace: Path, copy: Path, store: Path, timeout_s: f
         await git("reset", "-q", base_sha, "--", *(f":(top,literal){path}" for path in omitted))
         log.warning("executor skipped restricted paths: %s", ", ".join(_shown(path) for path in omitted))
         paths = await changed()
-        if not paths and not merging:
-            return None
+        if not paths and not merging:        # nothing else to save: the run must say why there is no branch
+            raise ExecutorPathRefused(str(refused_change(omitted[0])))
     held = [path for path in paths if held_change(path)]
     if held:
         await _propose(git, store, f"{workspace.name}.held", base_sha, run_id, held)

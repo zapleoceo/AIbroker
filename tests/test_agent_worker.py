@@ -587,7 +587,8 @@ async def test_stale_scan_reads_only_the_deadline_columns_and_defaults_the_timeo
     finally:
         sa_event.remove(sync_engine, "before_cursor_execute", record)
     assert [c.args[0] for c in append.await_args_list] == [default]
-    scan = [q for q in seen if "FROM deep_jobs" in q]
+    # The scan covers every running job; settling one abandoned run may read its own row by id.
+    scan = [q for q in seen if "FROM deep_jobs" in q and "wall_timeout_s" in q or "agent_runs.account_id \nFROM deep_jobs" in q]
     import re
     # the request column may appear only as a JSON path (JSON_EXTRACT(request, ?) / request -> $n)
     select_lists = [re.sub(r"deep_jobs\.request(?=, \?| ->)", "", q.split("FROM")[0]) for q in scan]
@@ -1093,7 +1094,7 @@ async def test_a_dead_workers_workspace_is_published_without_restarting_the_cli(
     async with get_session() as s:
         run = await s.get(AgentRunRow, rid)
         run.executor_project_key = "aibroker"
-        run.workspace = str(tmp_path / "project")
+        run.workspace = str(tmp_path / "aibroker")
     ready = ev.WorkspaceReady(project_key="aibroker", repo="owner/project", head_sha="a" * 40,
                               branch="master", fresh_clone=False)
     await append_event(rid, ready)
