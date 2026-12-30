@@ -41,14 +41,6 @@ def forbidden_env_present(capability: str, env: Mapping[str, str]) -> list[str]:
             if name in FORBIDDEN_ENV.get(capability, ()) or name.startswith(prefixes)]
 
 
-def paid_continuation_flag(provider: str, account: str) -> str:
-    """The setting with the owner's confirmation for this login, as the api container sees it."""
-    if provider == "codex-sub":
-        return "AGENT_CODEX_PAID_CONTINUATION_VERIFIED_OFF"
-    return ("AGENT_CLAUDE2_PAID_CONTINUATION_VERIFIED_OFF" if account == "claude-2"
-            else "AGENT_PAID_CONTINUATION_VERIFIED_OFF")
-
-
 def paid_continuation_refusal(run_mode: str, risk_ack: bool, verified_off: bool) -> RunFailed | None:
     """Absence of API env does not prove no paid continuation (usage credits / extra usage on
     the account can spend after wrap-up). Until the owner verified it OFF, only a manual run

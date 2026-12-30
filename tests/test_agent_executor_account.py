@@ -39,7 +39,7 @@ BOTH, CODEX_ONLY, UNBOUND = 7, 8, 9
 def profile(monkeypatch):
     s = get_settings()
     for name, value in {
-            "AGENT_EXECUTOR_ALLOW_FILE_REMOTES": True,
+            "AGENT_EXECUTOR_ALLOW_FILE_REMOTES": True, "AGENT_EXECUTOR_SLOTS": 1,
             "AGENT_EXECUTOR_CLAUDE_PROJECT": "muai",
             "AGENT_EXECUTOR_REPOS": json.dumps({
                 "muai": {"url": "file:///o/muai.git", "project_ids": [BOTH]},

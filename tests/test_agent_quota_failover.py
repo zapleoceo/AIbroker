@@ -13,7 +13,7 @@ from sqlalchemy import select
 
 from aibroker.agent import failover, worker
 from aibroker.agent.project_access import refresh_access
-from aibroker.config import Settings, get_settings
+from aibroker.config import get_settings
 from aibroker.db import get_session
 from aibroker.db.models import (
     AgentLoginStatusRow,
@@ -40,9 +40,7 @@ async def setup(monkeypatch):
     monkeypatch.setattr(s, "AGENT_SUBSCRIPTION_MODELS", json.dumps(
         {"claude-sub": ["claude-haiku-5-5"], "codex-sub": ["gpt-6.1-sol"]}))
     monkeypatch.setattr(s, "AGENT_SUBSCRIPTION_CODEX_ENABLED", True)
-    for flag in ("AGENT_PAID_CONTINUATION_VERIFIED_OFF", "AGENT_CLAUDE2_PAID_CONTINUATION_VERIFIED_OFF",
-                 "AGENT_CODEX_PAID_CONTINUATION_VERIFIED_OFF"):
-        monkeypatch.setattr(s, flag, True)
+    monkeypatch.setattr(s, "AGENT_CODEX_PAID_CONTINUATION_VERIFIED_OFF", True)
     monkeypatch.setattr(s, "AGENT_LOGIN_ENABLED", True)
     monkeypatch.setattr(failover, "wake_worker", AsyncMock())
     monkeypatch.setattr(failover, "audit", AsyncMock())
@@ -136,34 +134,6 @@ async def test_codex_out_of_quota_moves_to_a_free_claude_account(setup):
                                 .order_by(AgentRunEventRow.seq.desc()))).scalars().first()
     assert last.type == "run.failover" and last.seq == run.last_seq
     failover.wake_worker.assert_awaited_once_with("agent:claude", 1)
-
-
-@pytest.mark.parametrize("configured", [Settings.model_fields["AGENT_QUOTA_FAILOVER"].default, "default"])
-async def test_codex_out_of_quota_moves_to_claude_without_any_setting(setup, monkeypatch, configured):
-    """What a server without AGENT_QUOTA_FAILOVER in its .env does ("default" is what Compose passes)."""
-    s = get_settings()
-    monkeypatch.setattr(s, "AGENT_QUOTA_FAILOVER", configured)
-    for name in ("AGENT_SUBSCRIPTION_MODELS", "AGENT_SUBSCRIPTION_VERIFIED_MODELS"):
-        monkeypatch.setattr(s, name, "default")
-    await _job(1)
-    assert await failover.failover_waiting_runs() == 1
-    job, run = await _rows(1)
-    assert (job.capability, job.status, run.model) == ("agent:claude", "pending", "claude-sonnet-5-5")
-    monkeypatch.setattr(s, "AGENT_ACCOUNT_ID", run.account_id)
-    assert await worker.claim_agent_runs("agent:codex", 1) == []
-    assert await worker.claim_agent_runs("agent:claude", 1) == [1]      # Claude serves it at once
-
-
-async def test_a_claude_login_without_the_billing_confirmation_is_no_target(setup, monkeypatch):
-    """Its worker would end the run; it keeps waiting for Codex instead."""
-    monkeypatch.setattr(get_settings(), "AGENT_PAID_CONTINUATION_VERIFIED_OFF", False)
-    await _job(1)
-    assert await failover.failover_waiting_runs() == 1
-    assert (await _rows(1))[1].account_id == "claude-2"
-    monkeypatch.setattr(get_settings(), "AGENT_CLAUDE2_PAID_CONTINUATION_VERIFIED_OFF", False)
-    await _job(2)
-    assert await failover.failover_waiting_runs() == 0
-    assert (await _rows(2))[0].capability == "agent:codex"
 
 
 async def test_claude_out_of_quota_moves_to_codex(setup):

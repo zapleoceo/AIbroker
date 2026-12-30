@@ -3,7 +3,7 @@ takes the job". A queued /v1/jobs subscription run whose account is parked on a 
 before it starts again, to a compatible model of the OTHER subscription provider whose account
 has quota now (codex-sub <-> claude-sub). docs/agent-runs.md "Quota failover".
 
-Setting AGENT_QUOTA_FAILOVER (JSON, "{}" = off; by default every project moves codex-sub to Claude Sonnet):
+Setting AGENT_QUOTA_FAILOVER (JSON, "{}" = off):
     {"21": {"codex-sub": "claude-sub/claude-haiku-5-5", "claude-sub": "codex-sub/gpt-6.1-sol"},
      "*":  {"codex-sub": "claude-sub/claude-sonnet-5-5"}}
 A project's own entry replaces "*" entirely. Each value is the exact subscription model the run
@@ -20,8 +20,7 @@ Which runs move (all must hold; anything else stays where the client put it):
 - the target model is verified, its route enabled, the project's agent policy allows it with the
   picked account, client tools / image input / the Codex billing gate are accepted there, and a
   `no_shell` job only moves to Codex (the only adapter that runs without command tools);
-- an account of the target provider is free now: listed by the project policy, not excluded, paid
-  continuation confirmed off for it, no
+- an account of the target provider is free now: listed by the project policy, not excluded, no
   quota or account-down pause, and PROVEN able to serve: its worker reports the login OK, or, with
   login probes off (AGENT_LOGIN_ENABLED=false), a run completed on it within POOL_PROOF_WINDOW;
 - the run has moved fewer than MAX_HOPS times.
@@ -54,13 +53,13 @@ from aibroker.agent.accounts import (
     stamp_pool,
     unfinished_runs,
 )
-from aibroker.agent.billing import paid_continuation_flag, paid_continuation_refusal
+from aibroker.agent.billing import paid_continuation_refusal
 from aibroker.agent.constants import AGENT_CAPABILITIES, project_allowed
 from aibroker.agent.events import RunFailover
 from aibroker.agent.login_status import OK, verdict
 from aibroker.agent.policy import policy_for, policy_violation
 from aibroker.agent.rpc import wake_worker
-from aibroker.config import Settings, get_settings
+from aibroker.config import get_settings
 from aibroker.db import get_session
 from aibroker.db.models import AgentLoginStatusRow, AgentRunEventRow, AgentRunRow, DeepJobRow
 from aibroker.providers.subscriptions import (
@@ -95,9 +94,7 @@ def _now() -> datetime:
 
 @functools.lru_cache(maxsize=4)
 def _parse(raw: str) -> dict[str, dict[str, str]]:
-    """Parsed AGENT_QUOTA_FAILOVER ("default" = the default of Settings); malformed = off (one error log)."""
-    if raw == "default":
-        raw = Settings.model_fields["AGENT_QUOTA_FAILOVER"].default
+    """Parsed AGENT_QUOTA_FAILOVER; malformed = off (one error log)."""
     try:
         table = json.loads(raw or "{}")
         if not isinstance(table, dict):
@@ -257,12 +254,12 @@ async def _recent_success(capability: str, account: str, now: datetime) -> bool:
     return found is not None
 
 
-async def _free_account(job: DeepJobRow, target: str, cli_model: str, st: _State) -> str | None:
+async def _free_account(project_id: int, target: str, cli_model: str, st: _State) -> str | None:
     """The least-loaded account of the target provider that may serve this project now."""
     spec = subscription_model(target)
     if spec is None:
         return None
-    capability, project_id, req = PROVIDERS[spec.provider], job.project_id, job.request or {}
+    capability = PROVIDERS[spec.provider]
     policy = policy_for(project_id)
     if policy is None:
         return None
@@ -270,11 +267,6 @@ async def _free_account(job: DeepJobRow, target: str, cli_model: str, st: _State
     free = []
     for account in policy.ordered_accounts(capability):
         if account in excluded or policy_violation(project_id, cli_model, account, capability):
-            continue
-        # the worker of that login would end the run instead of serving it: leave it waiting
-        if paid_continuation_refusal(str(req.get("run_mode", "autonomous")),
-                                     bool(req.get("accept_paid_continuation_risk", False)),
-                                     getattr(get_settings(), paid_continuation_flag(spec.provider, account))):
             continue
         if await st.pause_end(account, capability) is not None:
             continue
@@ -400,7 +392,7 @@ async def failover_waiting_runs(now: datetime | None = None) -> int:
             continue
         if await _did_work_now(job.id):
             continue
-        account = await _free_account(job, target, target.split("/", 1)[1], st)
+        account = await _free_account(job.project_id, target, target.split("/", 1)[1], st)
         if account is None:
             continue                       # nobody on the other side has quota either
         reason: Reason = "quota_wait" if run.quota_waits else "primary_paused"

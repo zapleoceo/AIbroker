@@ -454,11 +454,11 @@ docker exec -i aibroker-postgres psql -v ON_ERROR_STOP=1 -U aibroker aibroker \
 
 `infra/sql/init.sql` mirrors both DDLs. Rollback: deploy the previous code; the tables can stay.
 
-**Setting `ROUTE_QUEUES_ENABLED`** (default `true` since 2026-12-31, `config.py`; both tables are in `infra/sql/required-schema.txt`, so a deploy stops without them). `false` makes `POST /v1/jobs?queue=` answer
+**Setting `ROUTE_QUEUES_ENABLED`** (default `false`, `config.py`: off until the owner turns it on; the tables above can be applied while it is off). `false` makes `POST /v1/jobs?queue=` answer
 `503` and keeps capability calls from reading the tables (they run the built-in system versions; a read error does the same). Leases need no migration: they
 live in Redis (`aib:qslot:<name>`) and are per process without it. Set it
 in the server `.env` and recreate `api` (`docker-compose.yml` passes it to `api` only; the route queue dispatcher runs there), as for any `.env` change. See
-[routing.md](routing.md#route-queues-2026-12-18) for the queue rules. While on, named queues work for any project with the lane's scope.
+[routing.md](routing.md#route-queues-2026-12-18) for the queue rules. Turning it on is a separate owner decision: named queues then work for any project with the lane's scope.
 
 ### Removing the compare page (migration 034)
 
@@ -474,7 +474,7 @@ SELECT id, status, created_at FROM deep_jobs WHERE labels->>'page' = 'compare' A
 ```
 
 Reason: the new worker no longer removes command tools from jobs based on the `page=compare` label.
-Runs waiting for quota end at their job deadline (7 days by default).
+Runs waiting for quota end at their job deadline (6 h by default).
 
 (b) Deploy.
 
@@ -620,11 +620,22 @@ Retention is unchanged (7 days; the cascade removes the bytes with the job).
 Honest expectation: the raw bytes are ~25% smaller than their base64 (3/4), and pglz is no longer run on PNG.
 That is ~25% of the base64 payload of the NEW files only, not 25% of the database.
 
-Since 2026-12-31 there is no setting for it (`AGENT_FILES_IN_TABLE` is gone): `store_files` writes images and any file
-over 384 KB to the table, smaller text-like files stay inline. The migration is in `infra/sql/required-schema.txt`, so
-a deploy stops when the table is missing. Inline rows of older jobs are still served.
+Rollout in two steps, so that a rollback is a config flip:
 
-Rollback: the code before this change reads both formats, so a plain revert is safe.
+1. Apply the migration, then deploy code that reads both formats (`aibroker.agent.job_files.live_files`) with
+   `AGENT_FILES_IN_TABLE` unset/false: new jobs still write inline exactly as before.
+   `psql -v ON_ERROR_STOP=1 < infra/sql/migrations/025_deep_job_files.sql`
+2. Set `AGENT_FILES_IN_TABLE=true` (the writer: `store_files` for png/jpeg/webp/gif only; text-like
+   files stay inline because they are small and pglz compresses them) and restart.
+   The flag lives in the server `.env` (`AGENT_FILES_IN_TABLE=true`); `docker-compose.yml` passes it to `api`
+   and the three agent workers (the writer runs in the workers), so a flip is `.env` + `docker compose up -d`
+   of those services.
+
+Rollback: set the flag back to false (new jobs write inline; rows already written to the table are still served by
+the dual-read code until they are purged, <= 7 days). A plain revert to the pre-025 code is only safe after all
+jobs written with the flag on are gone from retention (7 days after the flag was turned off): the old code returns
+`content_b64: null` (without `expired`) for such a job. The table is dropped only by a separate decision, after that
+(`SET aibroker.allow_destructive_ddl = 'on'; DROP TABLE deep_job_files;`).
 
 Notes. (a) Only PNG was measured (100% of inline content); jpeg/webp/gif are an assumption (codecs are already
 compressed), pdf/zip/gz are deliberately left inline (a PDF can be uncompressed). (b) After a full code revert the old
@@ -633,7 +644,7 @@ shrink physically: freed space is reused after retention, and the files only shr
 decision, takes an exclusive lock). (d) `SET LOCAL` timeouts end with the
 transaction, which is the same effect as `SET` + `RESET` in 020/022/023.
 
-Verify (still to be measured live): `pg_total_relation_size('deep_job_files')` against the growth of
+Verify after enabling (still to be measured live): `pg_total_relation_size('deep_job_files')` against the growth of
 `pg_total_relation_size('deep_jobs')` over 24 h, and a `GET /v1/agent/runs/{id}` of a new job returning the PNG.
 
 ### Clearing expired agent file bytes (opt-in tool, Room #4040)
@@ -787,15 +798,13 @@ Rollback: set `SUBSCRIPTION_PRIMARY={}` and recreate the same services. A handed
 
 ## Quota failover (AGENT_QUOTA_FAILOVER)
 
-`AGENT_QUOTA_FAILOVER` (`config.py`; on by default since 2026-12-31: `{"*":{"codex-sub":"claude-sub/claude-sonnet-5-5"}}`,
-so every project moves from Codex to Claude at a usage limit) lets a queued `/v1/jobs` subscription run
+`AGENT_QUOTA_FAILOVER` (`config.py`, default `"{}"` = off) lets a queued `/v1/jobs` subscription run
 whose account is out of quota move to the other subscription provider (`codex-sub` <-> `claude-sub`)
 when an account there has quota. Rules and guarantees: [agent-runs.md](agent-runs.md#quota-failover).
 Keys are project ids, or `"*"` for all projects; a project's own entry replaces `"*"`. Malformed JSON
 logs one error and turns it off.
 
-Nothing has to be set for that. To choose other models or the opposite direction, set it in the server `.env` and recreate `api`
-(compose passes `default` when it is unset):
+Enable in the `api` service env (server `.env`, then recreate `api`):
 
 ```
 AGENT_QUOTA_FAILOVER={"21":{"codex-sub":"claude-sub/claude-haiku-5-5"}}
@@ -808,8 +817,6 @@ Prerequisites, all needed on the target route:
 - the target model is in `AGENT_SUBSCRIPTION_VERIFIED_MODELS`, and its provider is enabled
   (`AGENT_SUBSCRIPTION_CODEX_ENABLED=true` for `codex-sub`);
 - the project's agent policy allows the target provider's accounts (`llm:agent` and the account list);
-- paid continuation is confirmed off for the target login (`AGENT_PAID_CONTINUATION_VERIFIED_OFF` for `owner`,
-  `AGENT_CLAUDE2_PAID_CONTINUATION_VERIFIED_OFF` for `claude-2`, the Codex flag for `codex-sub`), as the `api` container sees it;
 - client tools are accepted on the target model (the tools gate), and image input is verified there;
 - at least one target-provider account has a login reported OK and no quota pause. With login probes
   off (`AGENT_LOGIN_ENABLED=false`), a run of that capability must have completed on the account within
@@ -1394,7 +1401,6 @@ the checkout to the tip of `master` without the gates for that commit.
 ### Server `.env` (at `/var/www/aibroker/.env`, mode 600)
 
 Obsolete `SIGNUP_*` variables (settings of the removed public registration) may still be in this file. Settings ignores them, so start-up is not affected, and they can be deleted.
-Also obsolete since 2026-12-31 and safe to delete: `AGENT_EXECUTOR_SLOTS`, `AGENT_PENDING_MAX_S`, `AGENT_FILES_IN_TABLE`, `AGENT_QUICK_CHECKS_ENABLED`, `AGENT_CHECKS_BASE_IMAGE`. A value kept in `.env` still overrides a new default: remove `AGENT_EXECUTOR_GIT_TIMEOUT_S`, `AGENT_EXECUTOR_MAX_WORKSPACE_MB`, `AGENT_IMAGE_MAX_BYTES`, `ROUTE_QUEUES_ENABLED`, `AGENT_CODEX_DISCOVERY_ENABLED`, `AGENT_CLAUDE_DISCOVERY_ENABLED` and `AGENT_CLAUDE2_DISCOVERY_ENABLED` there to get them. `COMPOSE_FILE` must not name `docker-compose.executor-checks.yml`: the file is gone and a deploy stops on it.
 
 | Var | Purpose |
 |---|---|
@@ -1431,10 +1437,10 @@ Also obsolete since 2026-12-31 and safe to delete: `AGENT_EXECUTOR_SLOTS`, `AGEN
 | `AGENT_EXECUTOR_WORKSPACE_ROOT` | agent workers (default `/var/lib/aibroker/executor-workspaces`): parent of the persistent directories of each project key (`<key>`, and `<key>.2` ... for Codex runs side by side) and of `.git-store/` (the git directories, never visible to the agent); one volume per worker container, owned by uid 10001 |
 | `AGENT_EXECUTOR_CREDENTIALS_DIR` | agent workers (default `/run/secrets/aibroker-executor`): directory of named 0400/0600 deploy-key files `<credential>` (one write key per repo) plus a pinned `known_hosts`; never a token, never an env value |
 | `AGENT_EXECUTOR_ALLOWED_TOOLS` | api, read at submit and stored in the run (default `Read(**),Glob(**),Grep(**),Edit(**),Write(**)`): the fixed tool list of every claude run in the profile (`agent:claude` is off there today); one refused entry empties it |
-| `AGENT_CONCURRENCY_CODEX` / `AGENT_CONCURRENCY_CLAUDE` | agent workers and api (compose defaults 1 / 5 in the executor overlay): the only limit of parallel runs of a lane, executor runs included; `api` reports it as `slots` of the capacity answer. A run above it waits in the queue |
-| `AGENT_EXECUTOR_GIT_TIMEOUT_S` | agent workers (default 1800, range 10-1800): timeout of each git call in the workspace sync and in the publish push (`workspace.published`) |
+| `AGENT_EXECUTOR_SLOTS` | api (default `1`, range 0-16, `0` = profile off): the profile's own concurrent-run budget per capability, separate from ephemeral runs; several Codex runs may be in one project |
+| `AGENT_EXECUTOR_GIT_TIMEOUT_S` | agent workers (default 300, range 10-1800): timeout of each git call in the workspace sync and in the publish push (`workspace.published`) |
 | `AGENT_EXECUTOR_MIN_FREE_MB` | executor worker (default 4096, `0` = no check): free disk an agent-executor run or workspace check needs before it fetches; half of it must stay free while the run works, otherwise `workspace_disk_full` |
-| `AGENT_EXECUTOR_MAX_WORKSPACE_MB` | executor worker (default 20480 MiB in the code and in the executor compose overlays): workspace size limit; over it the CLI stops with `workspace_too_large` and attempts publication. Nothing is reserved in advance: a run needs only the free space of `AGENT_EXECUTOR_MIN_FREE_MB` |
+| `AGENT_EXECUTOR_MAX_WORKSPACE_MB` | executor worker (code default 20480 MiB; executor compose overlays still default explicitly to 2048): workspace size limit; over it the CLI stops with `workspace_too_large` and attempts publication. Set the existing variable to 20480 only after checking free disk; reserve stays 4096 MiB |
 | `COMPOSE_FILE` | server `.env`, read by docker compose itself: unset = `docker-compose.yml` plus `docker-compose.override.yml` if there is one; `docker-compose.yml:docker-compose.executor.yml` adds the agent-executor profile for Codex (settings, volume, deploy-key mount); adding `:docker-compose.executor-claude.yml` turns the Claude executor on (see [agent-runs.md](agent-runs.md#profile-agent-executor)) |
 | `AGENT_EXECUTOR_CLAUDE_PROJECT` | api, agent workers, agent-git (default empty = off): `*` = the Claude executor serves every repo bound in `AGENT_EXECUTOR_REPOS`, a project key = that one project. Set = login `claude-2` serves only agent-executor runs and ordinary Claude runs use `owner`. Reaches containers only through `docker-compose.executor-claude.yml`, whose default is `*` (an empty value there selects `*` too) |
 | `AGENT_EXECUTOR_GIT` | Codex worker (`local` default, or `agent-git`): where the git of its executor runs happens; compose does not set it yet |

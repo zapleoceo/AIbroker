@@ -8,17 +8,9 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 
+from aibroker.agent.checks_runner import _cgroup_number
+
 PROC = Path("/proc")
-CGROUP = Path("/sys/fs/cgroup")
-
-
-def _cgroup_number(name: str, key: str = "") -> int | None:
-    """One number of a cgroup (v2); None where it cannot be read."""
-    try:
-        text = (CGROUP / name).read_text("ascii")
-        return int(text if not key else dict(line.split() for line in text.splitlines())[key])
-    except (OSError, ValueError, KeyError):
-        return None
 
 
 @dataclass(frozen=True)

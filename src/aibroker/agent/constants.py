@@ -9,7 +9,6 @@ AGENT_CAPABILITIES = ("agent:codex", "agent:claude")
 OPENCODE_CAPABILITY = "agent:opencode"
 SUBSCRIPTION_CAPABILITIES = (*AGENT_CAPABILITIES, OPENCODE_CAPABILITY)
 AGENT_SCOPE = "llm:agent"
-DEFAULT_DEADLINE_S = 7 * 24 * 3600     # overall limit of a run from its creation, quota waits included
 # Private sockets between the API and the workers (agent/rpc.py); the Codex sandbox denies its own.
 RPC_SOCKETS = {
     "agent:claude": Path("/run/aibroker-agent-rpc/claude/worker.sock"),

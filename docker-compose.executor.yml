@@ -9,6 +9,7 @@ services:
   api:
     environment:
       AGENT_EXECUTOR_REPOS: ${AGENT_EXECUTOR_REPOS:-}   # empty = off; a {} default breaks a set value
+      AGENT_EXECUTOR_SLOTS: ${AGENT_EXECUTOR_SLOTS:-1}
       AGENT_EXECUTOR_ALLOWED_TOOLS: ${AGENT_EXECUTOR_ALLOWED_TOOLS:-Read(**),Glob(**),Grep(**),Edit(**),Write(**)}
 
   agent-worker-codex:
@@ -16,10 +17,10 @@ services:
       AGENT_EXECUTOR_REPOS: ${AGENT_EXECUTOR_REPOS:-}   # empty = off; a {} default breaks a set value
       AGENT_EXECUTOR_WORKSPACE_ROOT: /var/lib/aibroker/executor-workspaces
       AGENT_EXECUTOR_CREDENTIALS_DIR: /run/secrets/aibroker-executor
-      AGENT_EXECUTOR_GIT_TIMEOUT_S: ${AGENT_EXECUTOR_GIT_TIMEOUT_S:-1800}
+      AGENT_EXECUTOR_GIT_TIMEOUT_S: ${AGENT_EXECUTOR_GIT_TIMEOUT_S:-300}
       # The volume has no size limit of its own: free space a run needs, and the most one workspace may use.
       AGENT_EXECUTOR_MIN_FREE_MB: ${AGENT_EXECUTOR_MIN_FREE_MB:-4096}
-      AGENT_EXECUTOR_MAX_WORKSPACE_MB: ${AGENT_EXECUTOR_MAX_WORKSPACE_MB:-20480}
+      AGENT_EXECUTOR_MAX_WORKSPACE_MB: ${AGENT_EXECUTOR_MAX_WORKSPACE_MB:-2048}
     volumes:
       # persistent per-project workspaces and git stores (own volume, never shared with Claude)
       - agent_codex_executor:/var/lib/aibroker/executor-workspaces

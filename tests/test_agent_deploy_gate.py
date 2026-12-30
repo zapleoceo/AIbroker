@@ -55,9 +55,10 @@ async def test_a_waiting_deploy_holds_back_executor_runs_only():
     assert await acquire_lease(*LEASE, 0, 60) is not None
     assert await worker.claim_agent_runs(CAP, 5) == [chat]
     assert await _status(executor) == "pending"
-    async with get_session() as s:
+    async with get_session() as s:                                  # longer than AGENT_PENDING_MAX_S
         await s.execute(update(DeepJobRow).where(DeepJobRow.id.in_([chat, executor]))
                         .values(created_at=worker._now().replace(year=2000), started_at=None, status="pending"))
+    assert await worker.fail_unclaimed_runs() == 0
     async with get_session() as s:
         await s.execute(update(AgentSessionLeaseRow)
                         .values(lease_until=worker._now().replace(year=2000)))

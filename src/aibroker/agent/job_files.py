@@ -23,8 +23,7 @@ log = logging.getLogger(__name__)
 
 REF_KEY = "content_ref"
 # Already-compressed formats only: pglz cannot shrink them (measured 733 vs 723 MB on PNG), so
-# they go to a STORAGE EXTERNAL column. Text-like files are compressible: they stay inline while small.
-INLINE_MAX_B64 = 512 * 1024
+# they go to a STORAGE EXTERNAL column. Text-like files are small and compressible: stay inline.
 _BINARY_MIMES = {".png": "image/png",                                    # measured 2026-10-22: 100% of inline content
                  ".jpg": "image/jpeg", ".jpeg": "image/jpeg",             # assumption: image codecs are
                  ".webp": "image/webp", ".gif": "image/gif"}              # already compressed (not measured)
@@ -56,19 +55,21 @@ def _naive_utc(iso: str | None) -> datetime | None:
     return parsed.astimezone(UTC).replace(tzinfo=None) if parsed.tzinfo else parsed
 
 
-async def store_files(s: AsyncSession, job_id: int, files: list[dict[str, Any]]) -> list[dict[str, Any]]:
+async def store_files(s: AsyncSession, job_id: int, files: list[dict[str, Any]], *,
+                      enabled: bool) -> list[dict[str, Any]]:
     """Move each file's base64 into a deep_job_files row in the caller's transaction and return
-    the metadata list for result_meta; a small file that is not an image stays inline.
+    the metadata list for result_meta. `enabled` False returns the files unchanged (inline).
     Idempotent: rows of this job are rewritten, never doubled."""
+    if not enabled:
+        return files
     await s.execute(delete(DeepJobFileRow).where(DeepJobFileRow.job_id == job_id))
     out: list[dict[str, Any]] = []
     for idx, f in enumerate(files):
         content = f.get("content_b64")
         mime = _mime(f.get("path"))
-        wanted = content and (mime != "application/octet-stream" or len(content) > INLINE_MAX_B64)
-        data = _decode_exact(content) if wanted else None
+        data = _decode_exact(content) if content and mime != "application/octet-stream" else None
         if data is None:
-            if wanted:
+            if content and mime != "application/octet-stream":
                 log.warning("job %d file %s: content is not canonical base64, kept inline",
                             job_id, f.get("path"))
             out.append(f)

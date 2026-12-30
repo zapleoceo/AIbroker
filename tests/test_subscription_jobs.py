@@ -388,7 +388,7 @@ async def test_subscription_run_polls_through_normal_job_with_png_and_null_cost(
         final_text="Image generated", files=[FileRef(path="out/generated.png", size=len(png),
             content_b64=base64.b64encode(png).decode())]))
     row = (await get_run(run_id, 11))[1]
-    result = proxy._job_response(row, await proxy._row_files(row))
+    result = proxy._job_response(row)
     assert result.status == "done"
     assert result.provider == "codex-sub" and result.model == "codex-sub/gpt-6.1-sol"
     assert result.billing_type == "subscription" and result.cost_usd is None

@@ -222,7 +222,8 @@ async def test_worker_loop_takes_only_interactive_runs_in_the_reserved_slot():
                                                          AGENT_INTERACTIVE_RESERVE=1)),
                 ("claim_agent_runs", claim), ("_guarded", guarded),
                 ("fail_stale_agent_runs", AsyncMock(return_value=0)),
-                ("expire_overdue_waiting", AsyncMock(return_value=0))):
+                ("expire_overdue_waiting", AsyncMock(return_value=0)),
+                ("fail_unclaimed_runs", AsyncMock(return_value=0))):
             stack.enter_context(patch.object(worker, name, repl))
         task = asyncio.create_task(worker.agent_worker_loop(stop, wake))
         await asyncio.sleep(0.2)
