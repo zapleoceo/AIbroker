@@ -96,6 +96,8 @@ services:
       redis:
         condition: service_started
     environment:
+      AGENT_POOL_SLOTS: ${AGENT_POOL_SLOTS:-0}
+      AGENT_INTERACTIVE_RESERVE: ${AGENT_INTERACTIVE_RESERVE:-1}
       CATALOG_REFRESH_HOUR_ICT: ${CATALOG_REFRESH_HOUR_ICT:-}
       DATABASE_URL: postgresql+asyncpg://aibroker:${POSTGRES_PASSWORD}@pgbouncer:6432/aibroker
       DIRECT_DATABASE_URL: postgresql+asyncpg://aibroker:${POSTGRES_PASSWORD}@postgres:5432/aibroker
@@ -252,6 +254,7 @@ services:
       AGENT_WORKER_CAPABILITIES: "agent:claude"
       # Claims only runs of this subscription login (agent_runs.account_id); see docs/agent-runs.md.
       AGENT_ACCOUNT_ID: owner
+      AGENT_POOL_SLOTS: ${AGENT_POOL_SLOTS:-0}
       AGENT_INTERACTIVE_RESERVE: ${AGENT_INTERACTIVE_RESERVE:-1}
       AGENT_DRAIN_S: ${AGENT_DRAIN_S:-180}
       # Stays false until the owner has checked the Claude account settings (docs/agent-runs.md).
@@ -327,6 +330,7 @@ services:
       AGENT_WORKER_CAPABILITIES: "agent:claude"
       # Claims only runs of this subscription login (agent_runs.account_id); see docs/agent-runs.md.
       AGENT_ACCOUNT_ID: claude-2
+      AGENT_POOL_SLOTS: ${AGENT_POOL_SLOTS:-0}
       AGENT_INTERACTIVE_RESERVE: ${AGENT_INTERACTIVE_RESERVE:-1}
       AGENT_DRAIN_S: ${AGENT_DRAIN_S:-180}
       # Its OWN confirmation: the owner's check of the first account never covers this Team seat.
@@ -408,6 +412,7 @@ services:
       # Parallel Codex runs per container; the limits below are sized for 7. The code default is 1.
       AGENT_CONCURRENCY_CODEX: ${AGENT_CONCURRENCY_CODEX:-1}
       # Slots kept for interactive (priority 0) runs, capped at concurrency - 1.
+      AGENT_POOL_SLOTS: ${AGENT_POOL_SLOTS:-0}
       AGENT_INTERACTIVE_RESERVE: ${AGENT_INTERACTIVE_RESERVE:-1}
       AGENT_DRAIN_S: ${AGENT_DRAIN_S:-180}
       # A caller that never answers a tool call frees the slot after this many seconds.
