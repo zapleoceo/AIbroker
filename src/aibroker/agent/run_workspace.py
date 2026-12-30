@@ -246,7 +246,7 @@ async def prepare_run_workspace(ws: RunWorkspace, cfg: ExecutorProfileConfig | N
 
 
 def note_finished_run(ws: RunWorkspace) -> None:
-    """The CLI ended well: until agent-git has the commit, the next run must not delete these files."""
+    """The CLI stopped with edits: until agent-git has the commit, the next run must not delete these files."""
     if not (ws.held and ws.via_agent_git):
         return
     try:
@@ -260,7 +260,7 @@ async def publish_run_workspace(ws: RunWorkspace, ready: ev.WorkspaceReady, run_
                                 project_id: int | None = None,
                                 before_push: Callable[[PublishedBranch], Awaitable[None]] | None = None,
                                 ) -> ev.WorkspacePublished | None:
-    """After a completed executor run: push its edits as a new branch, or to the branch it continues
+    """After a completed or wall-timed-out executor run: push its edits as a new branch, or to the branch it continues
     (`base_branch` of the stored `request`). None for ephemeral runs.
     What `before_push` raises is not a publish failure and reaches the caller."""
     if ws.ephemeral or not ws.held:

@@ -688,7 +688,6 @@ async def _drive_held_gate(run: AgentRunRow, job: DeepJobRow, adapter: AgentCLI,
                 message=f"{run.model} is not available on this subscription account "
                         f"({terminal.message[:500]})")
         if isinstance(terminal, ev.RunCompleted):
-            note_finished_run(ws)
             paths = changed + [f.path for f in terminal.files]
             files = await asyncio.to_thread(
                 collect_files, workspace, paths, max_bytes=cfg.file_max_bytes,
@@ -698,6 +697,9 @@ async def _drive_held_gate(run: AgentRunRow, job: DeepJobRow, adapter: AgentCLI,
             out_images = await asyncio.to_thread(_collect_out_images, workspace, files, images, cfg)
             terminal = ev.RunCompleted(final_text=terminal.final_text,
                                        files=[*files, *images, *out_images])
+        if (isinstance(terminal, ev.RunCompleted)
+                or isinstance(terminal, ev.RunTimedOut) and terminal.limit == "wall"):
+            note_finished_run(ws)
             if isinstance(prepared, ev.WorkspaceReady):
                 base_sha, project_key = prepared.head_sha, prepared.project_key
 

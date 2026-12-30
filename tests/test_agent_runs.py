@@ -450,3 +450,17 @@ async def test_a_capped_project_gets_no_run_at_all():
         jobs = (await s.execute(select(DeepJobRow.id).where(DeepJobRow.project_id == pid))).all()
         used = (await s.get(ProjectRow, pid)).total_requests_used
     assert len(jobs) == 1 and used == 1
+
+
+def test_agent_run_wall_default_and_three_hour_request():
+    from aibroker.agent.login_gate import WAIT_MAX_S
+    from aibroker.agent.opencode_box import RUN_MAX_S
+    from aibroker.routes.agent import AgentRunRequest
+
+    assert WAIT_MAX_S > 10800
+    assert RUN_MAX_S > 10800
+    assert AgentRunRequest(**_body()).wall_timeout_s == 10800
+    assert AgentRunRequest(**_body(wall_timeout_s=10800)).wall_timeout_s == 10800
+    assert AgentRunRequest(**_body(wall_timeout_s=120)).wall_timeout_s == 120
+    with pytest.raises(ValidationError):
+        AgentRunRequest(**_body(wall_timeout_s=10801))

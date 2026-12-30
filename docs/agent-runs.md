@@ -291,7 +291,7 @@ row to `done` / `error`), `cancel_run`. Errors: `RunRejected` (400), `RunConflic
 
 Handlers: `agent_run_submit`, `agent_run_get`, `agent_run_events`, `agent_run_cancel`, `agent_executor_capacity`.
 `AgentRunRequest`: `capability`, `prompt`, `task_id`, `account_id` (required), optional
-`session_id` (resume), `idempotency_key`, `wall_timeout_s` (10-7200, default 1800),
+`session_id` (resume), `idempotency_key`, `wall_timeout_s` (10-10800, default 10800),
 `idle_timeout_s` (5-1800, default 300), `effort` (`low|medium|high|xhigh|max`, reasoning depth:
 `claude --effort` or the Codex override `model_reasoning_effort`; omitted = the default of the CLI and
 model, 422 for `agent:opencode`), `allowed_tools` (<=32 printable entries).
@@ -394,7 +394,7 @@ The OpenCode adapter `OpenCodeCLI` (`aibroker.agent.opencode_cli`, capability `a
   request - the ordering is UNVERIFIED), or until the run ends and its CLI is fully stopped. There is
   no time-based early release: a silent start-up is not proof that the refresh finished, so it stays
   under the lease and is bounded only by the run's idle timeout (300 s by default) or, for a
-  client-tool run where idle equals wall, the wall timeout (1800 s). A CLI that ends its own
+  client-tool run where idle equals wall, the wall timeout (default 10800 s). A CLI that ends its own
   start-up (an error before any model event) is stopped before the lease is released. While one
   run holds the lease, each waiting refresh-due run occupies one of the worker's
   `AGENT_CONCURRENCY_CODEX` slots, so with 2 slots one silent holder plus one waiter blocks the
@@ -1545,7 +1545,7 @@ A store made for a different URL is refused (`workspace_sync_failed`), not repla
   be asked, everything is kept.
 - The files of a run that failed before its publish are not in any branch. They stay in the workspace until the
   next run of the project replaces them, also after `workspace_too_large`. The edits of a Claude run that finished without a
-  commit are set aside instead: `mark_unsaved` (called by `note_finished_run` when the CLI completes on a held agent-git workspace) leaves a mark beside the store, `drop_unsaved_mark` (called by `publish_run_workspace` once agent-git has the commit, or when there is nothing to commit) removes it, and the next sync moves a still-marked workspace aside (see "Edits of a run that was not published"). If such files leave too little free space
+  commit are set aside instead: `mark_unsaved` (called by `note_finished_run` when the CLI completes or reaches its wall deadline on a held agent-git workspace) leaves a mark beside the store, `drop_unsaved_mark` (called by `publish_run_workspace` once agent-git has the commit, or when there is nothing to commit) removes it, and the next sync moves a still-marked workspace aside (see "Edits of a run that was not published"). If such files leave too little free space
   for the next run, it is refused too: an operator looks at the directory and removes it.
 
 **Quota wait.** A run parked for quota keeps its workspace: no other run can take the project meanwhile, and the
@@ -1558,7 +1558,7 @@ in `inputs/` (`kept_attachments`).
 Submodules are not supported: a base with a gitlink (mode 160000) is refused by the sync, the publish and the
 workspace check (`refuse_submodules`), because git would open whatever repository the agent put there.
 
-**Publish.** After the CLI's `run.completed` and before the terminal event, the worker
+**Publish.** After the CLI completes or is stopped for its wall deadline, and before the terminal event, the worker
 (`publish_run_workspace` in `agent/run_workspace.py`, which calls `publish_project_changes` in
 `agent/executor_publish.py`) turns the final state of the workspace into ONE commit on top of the
 run's `base_sha` and pushes it as a NEW branch `office/<project_key>/run-<run_id>` (`run_branch`)
@@ -1623,7 +1623,7 @@ worker's git, reach the key, or change the next run's files.
 - Edits pushed: `branch`, `head_sha` and `files` (changed paths) set. With `base_branch`, `branch` in
   `workspace.ready`, `workspace.publishing` and `workspace.published` is the continued branch, and `head_sha`
   of `workspace.ready` equals `base_sha`.
-- Failure: the run outcome stays `completed`. `error_class` is `workspace_publish_failed` (git
+- Failure: the run outcome stays `completed` or `timed_out`. `error_class` is `workspace_publish_failed` (git
   error or timeout; only the git exit code is kept, never git output) or `workspace_not_allowed`
   (the broker project was removed from the repo's `project_ids` after submit). For a continued branch that moved,
   was rolled back or was deleted, it is `workspace_base_moved`; the commit stays in the store under `office/<project_key>/run-<run_id>`.
@@ -1646,7 +1646,7 @@ worker's git, reach the key, or change the next run's files.
 **Continued branch deleted or rolled back.**
 - Deleted (for example after a merge): before the start the run ends with `run.failed`; during the run the push is refused. In both cases `error_class` is `workspace_base_moved` and the message reads `<branch> is not on the remote, base_sha is <sha>`. The branch is not created again.
 - Rolled back to an older commit, or moved forward: same class, message `<branch> is at <found sha>, base_sha is <sha>`. The branch stays where it was put.
-- When the push is refused, the run outcome stays `completed`, `branch` and `head_sha` of `workspace.published` are null, and the commit is kept in the store under `office/<project_key>/run-<run_id>`; an operator can push it by hand.
+- When the push is refused, the run outcome stays `completed` or `timed_out`, `branch` and `head_sha` of `workspace.published` are null, and the commit is kept in the store under `office/<project_key>/run-<run_id>`; an operator can push it by hand.
 - What the caller does: submit a new run with a new `idempotency_key`, either with `base_branch` and the branch's new head as `base_sha`, or without both fields to start from the default branch.
 - Through agent-git the text travels as error kind `base_moved`, and `git_client` turns it back into `ExecutorBaseMoved`; the text is built by `ExecutorBaseMoved.at`.
 
@@ -2033,3 +2033,26 @@ remains later work. Multi-account is done as one worker container per login (see
 ### Abandoned Claude OAuth refresh lock (2026-10-17)
 
 Claude Code serialises OAuth refresh with an mkdir lock `.oauth_refresh.lock` in its config dir. A CLI killed mid-refresh leaves it behind, and every later run fails with "Failed to refresh OAuth token: another Claude Code process is refreshing it". `ClaudeCLI.preflight` calls `clear_stale_oauth_lock`: it removes only an EMPTY lock directory older than `OAUTH_LOCK_STALE_S` (120 s) and never touches credentials. The `claude auth status` probe is now killed on its 20 s timeout instead of being left holding the lock.
+
+
+### Saving work at the wall deadline
+
+After the CLI is stopped for the wall deadline, an agent-executor run publishes its
+workspace through the same publication path as a completed run. The worker records
+`workspace.publishing` and `workspace.published` before `run.timed_out` (`limit=wall`).
+The terminal status remains `timed_out`; publication does not claim that the task is
+complete. Ephemeral runs, idle timeouts and cancellations do not use this path.
+Publication refusals and unconfirmed pushes remain visible in `workspace.published`.
+
+Office must read the publication event even for a timed-out run, record the branch,
+commit and remaining work on the same card, and submit the next run with that
+`base_branch` and `base_sha`. Existing continuation support checks the remote commit
+and pushes to the continued branch without force. A successful publication with no
+branch means there were no edits; a failed or unconfirmed publication must not be
+reported as saved work. Office's explicit timeout must also be raised to 10800 seconds
+in its own broker submission code; an explicit 3600 still overrides the API default.
+
+Release acceptance requires an authorized test card: stop a run after 120 seconds,
+verify its branch on the remote, resume with the recorded branch and commit, then
+verify the second run's pull request contains both runs' edits. Worker unit tests do
+not replace this live acceptance or deployment verification.

@@ -67,7 +67,7 @@ class AgentRunRequest(BaseModel):
     session_id: str | None = Field(None, min_length=1, max_length=128, pattern=_ID,
                                    description="exact CLI session to resume")
     idempotency_key: str | None = Field(None, min_length=1, max_length=128)
-    wall_timeout_s: int = Field(1800, ge=10, le=7200)
+    wall_timeout_s: int = Field(10800, ge=10, le=10800)
     idle_timeout_s: int = Field(300, ge=5, le=1800)
     allowed_tools: list[str] = Field(default_factory=list, max_length=32)
     run_mode: Literal["manual", "autonomous", "exam"] = Field(
