@@ -29,7 +29,6 @@ from aibroker.agent import (
     run_workspace,
     worker,
 )
-from aibroker.agent.checks_snapshot import inspect_workspace
 from aibroker.agent.constants import AGENT_SCOPE
 from aibroker.agent.executor import ExecConfig, execute_run
 from aibroker.agent.executor_profile import executor_profile_config
@@ -86,7 +85,7 @@ async def agent_git(monkeypatch, tmp_path, work):
     """A running agent-git and the settings of the claude-2 worker."""
     s = get_settings()
     for name, value in {
-            "AGENT_EXECUTOR_ALLOW_FILE_REMOTES": True, "AGENT_EXECUTOR_SLOTS": 1,
+            "AGENT_EXECUTOR_ALLOW_FILE_REMOTES": True,
             "AGENT_EXECUTOR_GIT_TIMEOUT_S": 60.0, "AGENT_EXECUTOR_MIN_FREE_MB": 0,
             "AGENT_EXECUTOR_CLAUDE_PROJECT": "muai", "AGENT_ACCOUNT_ID": "claude-2",
             "AGENT_WORKER_CAPABILITIES": "agent:claude",
@@ -192,48 +191,6 @@ async def test_a_claude_run_edits_and_publishes_without_ever_seeing_a_store(agen
     assert not (agent_git / "muai").exists()                          # the staging copy is gone
 
 
-@pytest.mark.parametrize("enabled", [False, True])
-async def test_the_quick_checks_setting_alone_decides_about_the_tool(agent_git, cfg, monkeypatch, enabled):
-    monkeypatch.setattr(get_settings(), "AGENT_QUICK_CHECKS_ENABLED", enabled)
-    rid = await _run()
-    fake = FakeAgentCLI([ev.CheckFinished(base_sha="a" * 40, profile="unit", outcome="refused", reason="r",
-                                          started_at="t", finished_at="t"), ev.RunCompleted(final_text="done")])
-    register_adapter("agent:claude", lambda: fake)
-    assert await execute_run(rid, cfg) == "completed"
-    events = await list_events(rid)
-    assert fake.started.checks_base_sha == (events[1].payload["head_sha"] if enabled else None)
-    assert next(e for e in events if e.type == "check.finished").payload["reason"] == "r"
-
-
-async def test_agent_git_names_the_files_of_the_base_commit_whatever_the_workspace_has(
-        agent_git, tmp_path, work):
-    rid = await _run()
-    with pytest.raises(ExecutorRepoError, match="no synced workspace"):
-        await git_client.tracked_files(rid)
-    synced = await git_client.sync_run(rid)
-    await append_event(rid, ev.WorkspaceReady(project_key="muai", head_sha=synced.head_sha,
-                                              branch="master", fresh_clone=True))
-    ws = tmp_path / "volume" / "claude" / "muai"
-    (ws / "extra.txt").write_text("untracked")
-    base, files = await git_client.tracked_files(rid)
-    assert base == synced.head_sha
-    assert {path: file.mode for path, file in files.items()} == {
-        ".claude/settings.json": "100644", ".claude/notes.md": "100644", "run.sh": "100755", "link": "120000"}
-    assert files["run.sh"].oid == _git(work, "hash-object", "run.sh")
-    snapshot = inspect_workspace(str(ws), files)
-    assert {entry.path for entry in snapshot.entries} == {".claude/notes.md", "run.sh", "link"}
-    assert snapshot.left_out == 1
-
-
-async def test_a_broken_list_of_tracked_files_is_an_error(monkeypatch):
-    async def answer(*_a):
-        return {"base_sha": "a" * 40, "files": [["100644", "x"]]}
-
-    monkeypatch.setattr(git_client, "_run_call", answer)
-    with pytest.raises(ExecutorRepoError, match="no valid list"):
-        await git_client.tracked_files(1)
-
-
 async def test_the_next_run_starts_from_the_remote_again(agent_git, cfg, tmp_path):
     for name in ("first.txt", "second.txt"):
         rid = await _run()
@@ -317,7 +274,7 @@ async def test_the_claude_key_checks_no_workspace_for_codex(agent_git):
 async def test_the_calls_have_one_order(agent_git):
     """A prompted process that reaches the socket cannot push early, twice or something else."""
     rid = await _run()
-    for call in ("commit", "keep", "push", "confirm", "tracked"):
+    for call in ("commit", "keep", "push", "confirm"):
         with pytest.raises(ExecutorRepoError):
             await git_client._run_call(call, rid)
     synced = await git_client.sync_run(rid)
@@ -580,7 +537,7 @@ async def test_a_lost_push_does_not_wait_for_agent_git_forever(agent_git, monkey
     await worker.stop_confirmations()
     async with get_session() as s:
         job = await s.get(DeepJobRow, rid)
-        job.created_at = worker._now() - timedelta(seconds=21601)
+        job.created_at = worker._now() - timedelta(seconds=worker.DEFAULT_DEADLINE_S + 1)
     assert await worker._settle_lost_publish("claude-2", "k", rid) is True
 
 

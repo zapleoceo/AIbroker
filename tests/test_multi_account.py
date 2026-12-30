@@ -123,85 +123,22 @@ async def _age(rid: int, seconds: float) -> None:
         (await s.get(DeepJobRow, rid)).created_at = _now() - timedelta(seconds=seconds)
 
 
-def _pending_max(monkeypatch, value: float) -> None:
-    monkeypatch.setattr(worker, "get_settings", lambda: SimpleNamespace(AGENT_PENDING_MAX_S=value))
-
-
-async def test_unclaimed_run_for_an_unserved_account_fails_with_a_clear_error(monkeypatch):
+async def test_a_run_nobody_serves_waits_until_its_own_deadline():
     pid, _ = await _project()
     old, fresh = await _run(pid, "ghost", "a"), await _run(pid, "ghost", "b")
-    await _age(old, 3600)
-    _pending_max(monkeypatch, 1800)
-    assert await worker.fail_unclaimed_runs() == 1
+    await _age(old, 7 * 24 * 3600 + 60)
+    await _age(fresh, 6 * 24 * 3600)
+    assert await worker.expire_overdue_waiting() == 1
     row, job = await get_run(old, pid)
-    assert row.outcome == "failed" and job.status == "error"
-    assert job.error_message.startswith("account_unavailable: no worker claimed this run for account ghost")
+    assert row.outcome == "timed_out" and job.status == "error"
+    assert (await list_events(old))[-1].payload["limit"] == "deadline"
     assert (await get_run(fresh, pid))[1].status == "pending"
 
 
-async def test_reaper_skips_quota_parked_started_and_claimed_runs(monkeypatch):
-    pid, _ = await _project()
-    parked, started, claimed = [await _run(pid, "owner", t) for t in "abc"]
-    await park_for_quota(parked, _now() + timedelta(days=1))
-    await append_event(started, ev.SessionAssigned(session_id="S"))
-    async with get_session() as s:
-        (await s.get(DeepJobRow, claimed)).status = "running"
-    for rid in (parked, started, claimed):
-        await _age(rid, 7200)
-    _pending_max(monkeypatch, 1800)
-    assert await worker.fail_unclaimed_runs() == 0
-    for rid in (parked, started, claimed):
-        assert (await get_run(rid, pid))[0].outcome is None
-
-
-async def test_run_queued_behind_a_running_run_of_the_account_is_not_reaped(monkeypatch):
-    pid, _ = await _project()
-    busy, queued = await _run(pid, "owner", "a"), await _run(pid, "owner", "b")
-    async with get_session() as s:
-        (await s.get(DeepJobRow, busy)).status = "running"
-    await _age(queued, 7200)
-    _pending_max(monkeypatch, 1800)
-    assert await worker.fail_unclaimed_runs() == 0
-    assert (await get_run(queued, pid))[1].status == "pending"
-
-
-async def test_recent_start_on_the_account_means_a_live_worker(monkeypatch):
-    pid, _ = await _project()
-    done, queued = await _run(pid, "owner", "a"), await _run(pid, "owner", "b")
-    async with get_session() as s:
-        job = await s.get(DeepJobRow, done)
-        job.status, job.started_at = "done", _now() - timedelta(seconds=60)
-    await _age(queued, 7200)
-    _pending_max(monkeypatch, 1800)
-    assert await worker.fail_unclaimed_runs() == 0
-    async with get_session() as s:      # an OLD start no longer counts
-        (await s.get(DeepJobRow, done)).started_at = _now() - timedelta(seconds=7200)
-    assert await worker.fail_unclaimed_runs() == 1
-
-
-async def test_run_queued_behind_a_long_run_that_just_finished_is_not_reaped(monkeypatch):
-    pid, _ = await _project()
-    long_run, queued = await _run(pid, "owner", "a"), await _run(pid, "owner", "b")
-    async with get_session() as s:       # started 2 h ago (wall timeout up to 7200 s), done now
-        job = await s.get(DeepJobRow, long_run)
-        job.status, job.started_at = "done", _now() - timedelta(hours=2)
-        job.completed_at = _now() - timedelta(seconds=30)
-    await _age(queued, 7200)
-    _pending_max(monkeypatch, 1800)
-    assert await worker.fail_unclaimed_runs() == 0
-    assert (await get_run(queued, pid))[1].status == "pending"
-    async with get_session() as s:       # only its last event is recent
-        job = await s.get(DeepJobRow, long_run)
-        job.completed_at = None
-        (await s.get(AgentRunRow, long_run)).last_event_at = _now() - timedelta(seconds=30)
-    assert await worker.fail_unclaimed_runs() == 0
-
-
-async def test_a_run_claimed_between_the_scan_and_the_write_is_not_failed(monkeypatch):
+async def test_a_run_claimed_between_the_scan_and_the_write_is_not_ended(monkeypatch):
     pid, _ = await _project()
     rid = await _run(pid, "ghost")
-    await _age(rid, 7200)
-    _pending_max(monkeypatch, 1800)
+    await _age(rid, 8 * 24 * 3600)
     real = worker.append_event
 
     async def claim_first(run_id, event, *a, **kw):
@@ -211,18 +148,10 @@ async def test_a_run_claimed_between_the_scan_and_the_write_is_not_failed(monkey
         return await real(run_id, event, *a, **kw)
 
     monkeypatch.setattr(worker, "append_event", claim_first)
-    assert await worker.fail_unclaimed_runs() == 0
+    assert await worker.expire_overdue_waiting() == 0
     row, job = await get_run(rid, pid)
     assert job.status == "running" and row.outcome is None
     assert [e.type for e in await list_events(rid)] == []
-
-
-async def test_reaper_can_be_disabled(monkeypatch):
-    pid, _ = await _project()
-    rid = await _run(pid, "ghost")
-    await _age(rid, 99999)
-    _pending_max(monkeypatch, 0)
-    assert await worker.fail_unclaimed_runs() == 0
 
 
 def test_claude_worker_without_an_account_refuses_to_start(tmp_path):

@@ -24,7 +24,7 @@ from sqlalchemy import select
 
 from aibroker.agent.account_choices import OPENCODE
 from aibroker.agent.accounts import pick_account, quota_resets
-from aibroker.agent.billing import paid_continuation_refusal
+from aibroker.agent.billing import paid_continuation_flag, paid_continuation_refusal
 from aibroker.agent.constants import AGENT_SCOPE, project_allowed
 from aibroker.agent.executor_profile import reserved_accounts
 from aibroker.agent.login_status import LOGGED_OUT, current_model_proof, verdict
@@ -176,14 +176,8 @@ def _billing_gate(provider: str, account: str = "owner") -> str | None:
     run is refused by itself unless the subscription pays."""
     if provider == OPENCODE.provider:
         return None
-    s = get_settings()
-    if provider == "codex-sub":
-        flag = "AGENT_CODEX_PAID_CONTINUATION_VERIFIED_OFF"
-    elif account == "claude-2":
-        flag = "AGENT_CLAUDE2_PAID_CONTINUATION_VERIFIED_OFF"
-    else:
-        flag = "AGENT_PAID_CONTINUATION_VERIFIED_OFF"
-    if paid_continuation_refusal("autonomous", False, getattr(s, flag)):
+    flag = paid_continuation_flag(provider, account)
+    if paid_continuation_refusal("autonomous", False, getattr(get_settings(), flag)):
         return f"billing gate: {flag} is not set"
     return None
 

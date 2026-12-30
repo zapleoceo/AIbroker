@@ -91,7 +91,6 @@ class ExecutorProfileConfig:
     repos: dict[str, ExecutorRepo]
     credentials_dir: str
     allowed_tools: tuple[str, ...]
-    slots: int
     git_timeout_s: float
     min_free_mb: int = 0
     max_workspace_mb: int = 20480
@@ -104,8 +103,8 @@ class ExecutorProfileConfig:
 
     @property
     def enabled(self) -> bool:
-        """Off while no repo is bound to any project (all project_ids empty) or no slots."""
-        return bool(self.project_ids) and self.slots > 0
+        """Off while no repo is bound to any project (all project_ids empty)."""
+        return bool(self.project_ids)
 
     def allows(self, capability: str) -> bool:
         return capability in EXECUTOR_CAPABILITIES or (
@@ -221,7 +220,7 @@ def executor_profile_config() -> ExecutorProfileConfig:
         repos=parse_repos(s.AGENT_EXECUTOR_REPOS,
                           allow_file_remotes=s.AGENT_EXECUTOR_ALLOW_FILE_REMOTES),
         credentials_dir=s.AGENT_EXECUTOR_CREDENTIALS_DIR,
-        allowed_tools=parse_tools(s.AGENT_EXECUTOR_ALLOWED_TOOLS), slots=s.AGENT_EXECUTOR_SLOTS,
+        allowed_tools=parse_tools(s.AGENT_EXECUTOR_ALLOWED_TOOLS),
         git_timeout_s=s.AGENT_EXECUTOR_GIT_TIMEOUT_S, min_free_mb=s.AGENT_EXECUTOR_MIN_FREE_MB,
         max_workspace_mb=s.AGENT_EXECUTOR_MAX_WORKSPACE_MB, claude_project=claude_executor_project())
 
