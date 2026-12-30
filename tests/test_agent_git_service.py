@@ -10,6 +10,7 @@ import os
 import shutil
 import subprocess
 from dataclasses import replace
+from datetime import timedelta
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -568,7 +569,6 @@ async def test_the_sweep_asks_agent_git_about_a_lost_push(agent_git, monkeypatch
 
 async def test_a_lost_push_does_not_wait_for_agent_git_forever(agent_git, monkeypatch, tmp_path):
     monkeypatch.setattr(git_client, "GIT_WORKER_SOCKET", tmp_path / "nobody.sock")
-    monkeypatch.setattr(worker, "CONFIRM_TRIES", 2)
     rid = await _run()
     await append_event(rid, ev.WorkspacePublishing(
         project_key="muai", branch="b", base_sha="a" * 40, head_sha="b" * 40, files=1))
@@ -576,6 +576,11 @@ async def test_a_lost_push_does_not_wait_for_agent_git_forever(agent_git, monkey
         assert await worker._settle_lost_publish("claude-2", "k", rid) is False
         await asyncio.gather(*worker._CONFIRMING.values(), return_exceptions=True)
         await asyncio.sleep(0)
+    assert await worker._settle_lost_publish("claude-2", "k", rid) is False
+    await worker.stop_confirmations()
+    async with get_session() as s:
+        job = await s.get(DeepJobRow, rid)
+        job.created_at = worker._now() - timedelta(seconds=21601)
     assert await worker._settle_lost_publish("claude-2", "k", rid) is True
 
 

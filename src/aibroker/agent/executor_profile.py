@@ -67,16 +67,19 @@ class ContinuedBranch:
 
 def continued_branch(request: Mapping[str, Any], repo: ExecutorRepo) -> ContinuedBranch | None:
     """`base_branch` and `base_sha` of a run request; None without them, ValueError when refused. Only
-    branches the executor makes itself for this project (executor_publish.run_branch) are accepted.
+    valid non-default branches in the bound repository are accepted.
     Checked again wherever git gets them: the workers' database role can rewrite a request."""
     branch, sha = request.get("base_branch"), request.get("base_sha")
     if branch is None and sha is None:
         return None
     if not isinstance(branch, str) or not isinstance(sha, str):
         raise ValueError("base_branch and base_sha must be given together")
-    if branch == repo.branch or not re.fullmatch(
-            rf"office/{re.escape(repo.project_key)}/run-[1-9][0-9]{{0,18}}", branch):
-        raise ValueError(f"base_branch must be a branch of an earlier run: office/{repo.project_key}/run-<run_id>")
+    parts = branch.split("/")
+    if (branch in {repo.branch, "main", "master"} or not _BRANCH.fullmatch(branch)
+            or branch.startswith("refs/") or ".." in branch or "//" in branch
+            or any(part.startswith(".") or part.endswith((".", ".lock")) or not part for part in parts)
+            or branch.startswith("office/") and not branch.startswith(f"office/{repo.project_key}/")):
+        raise ValueError("base_branch must be a valid non-default PR branch of this project")
     if not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", sha):
         raise ValueError("base_sha must be a full commit id")
     return ContinuedBranch(branch, sha)
@@ -91,7 +94,7 @@ class ExecutorProfileConfig:
     slots: int
     git_timeout_s: float
     min_free_mb: int = 0
-    max_workspace_mb: int = 2048
+    max_workspace_mb: int = 20480
     claude_project: str = ""
 
     @property

@@ -68,7 +68,7 @@ class AgentRunRequest(BaseModel):
                                    description="exact CLI session to resume")
     idempotency_key: str | None = Field(None, min_length=1, max_length=128)
     wall_timeout_s: int = Field(10800, ge=10, le=10800)
-    idle_timeout_s: int = Field(300, ge=5, le=1800)
+    idle_timeout_s: int = Field(10800, ge=5, le=10800)
     allowed_tools: list[str] = Field(default_factory=list, max_length=32)
     run_mode: Literal["manual", "autonomous", "exam"] = Field(
         "autonomous", description="autonomous/exam runs are refused until the owner verified "
@@ -93,8 +93,8 @@ class AgentRunRequest(BaseModel):
         description="agent-executor only: commit message of the pushed run branch")
     base_branch: str | None = Field(
         None, max_length=100, examples=["office/muai/run-123"],
-        description="agent-executor only, with base_sha: continue the branch of an earlier run of this "
-                    "project (office/<project_key>/run-<run_id>). The run starts from it and its result "
+        description="agent-executor only, with base_sha: continue an authorized non-default PR branch "
+                    "of this project. The run starts from it and its result "
                     "is pushed to it, never by force")
     base_sha: str | None = Field(
         None, max_length=64,
@@ -255,7 +255,7 @@ async def agent_run_submit(
             project=ctx.project, capability=body.capability, prompt=body.prompt,
             task_id=body.task_id, account_id=body.account_id, session_id=body.session_id,
             idempotency_key=body.idempotency_key, wall_timeout_s=body.wall_timeout_s,
-            idle_timeout_s=body.idle_timeout_s,
+            idle_timeout_s=body.wall_timeout_s,
             allowed_tools=body.allowed_tools if allowed_tools is None else allowed_tools,
             model=body.model, deadline_s=body.deadline_s, run_mode=body.run_mode,
             accept_paid_continuation_risk=body.accept_paid_continuation_risk,

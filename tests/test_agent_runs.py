@@ -464,3 +464,12 @@ def test_agent_run_wall_default_and_three_hour_request():
     assert AgentRunRequest(**_body(wall_timeout_s=120)).wall_timeout_s == 120
     with pytest.raises(ValidationError):
         AgentRunRequest(**_body(wall_timeout_s=10801))
+
+
+async def test_submit_uses_wall_time_for_idle_even_when_the_caller_sends_five_seconds():
+    key, _ = await _project([AGENT_SCOPE])
+    response = await _submit(key, wall_timeout_s=120, idle_timeout_s=5)
+    assert response.status_code == 202
+    async with get_session() as s:
+        job = await s.get(DeepJobRow, response.json()["run_id"])
+        assert job.request["wall_timeout_s"] == job.request["idle_timeout_s"] == 120

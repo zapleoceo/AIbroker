@@ -283,7 +283,7 @@ class Settings(BaseSettings):
     AGENT_EXECUTOR_GIT_TIMEOUT_S: float = Field(300.0, ge=10, le=1800)
     # A named volume has no size limit, so the worker keeps these two itself (agent/executor_disk.py)
     AGENT_EXECUTOR_MIN_FREE_MB: int = Field(4096, ge=0)
-    AGENT_EXECUTOR_MAX_WORKSPACE_MB: int = Field(2048, ge=1)
+    AGENT_EXECUTOR_MAX_WORKSPACE_MB: int = Field(20480, ge=1)
     # Claude executor selector: * = every bound repository; a key = legacy one-project mode.
     # Empty = off. Ordinary Claude runs use other logins (agent/claude_executor.py).
     AGENT_EXECUTOR_CLAUDE_PROJECT: str = ""

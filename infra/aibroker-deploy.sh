@@ -286,7 +286,6 @@ return_previous() {
     if [ -n "$WORKERS_UP" ]; then
         changes="$(planned_changes --profile agent up -d --dry-run --no-deps $ACTIVE_AGENT)" || return 1
         if [ -n "$changes" ]; then
-            RUNS_POLLS=20         # 5 minutes: new runs were paused before the workers were replaced
             executor_runs_ended || { DEFERRED=""; return 1; }
             docker compose --profile agent up -d --no-deps $ACTIVE_AGENT || return 1
         fi
@@ -347,14 +346,9 @@ planned_changes() {
         | grep -E '^ *Container ' || true
 }
 
-# ── Executor runs finish first ──────────────────────────────────────────────
-# Recreating a worker stops the run in it, and an executor run then starts again from zero. So the workers
-# take no new executor run (agent/deploy_gate.py reads this lease; chats go on) and the deploy waits for the
-# ones that are on. Each poll renews the lease: when a deploy dies, the workers take runs again by themselves.
-# Without a confirmed zero the workers are not recreated: the old ones work on and the deploy ends red (exit 18).
-# A run whose worker died is ended by the workers' own sweep (fail_stale_agent_runs), which goes on meanwhile.
-RUNS_POLL_S=15
-RUNS_POLLS=120                # 30 minutes
+# ── Executor checkpoints before replacement ─────────────────────────────────
+# Pause claims, then TERM the live CLI workers while agent-git is still available for their push.
+# Compose stop waits for their configured grace period; only afterwards may agent-git be replaced.
 PAUSE_S=300                   # longer than one `up` of the workers with its stop_grace_period
 PAUSE_SQL="INSERT INTO agent_session_leases (account_id, session_id, run_id, lease_until, heartbeat_at, fence) VALUES ('__deploy__', 'executor-runs', 0, (now() AT TIME ZONE 'utc') + interval '$PAUSE_S seconds', now() AT TIME ZONE 'utc', 1) ON CONFLICT (account_id, session_id) DO UPDATE SET lease_until = excluded.lease_until, heartbeat_at = excluded.heartbeat_at"
 RUNS_SQL="SELECT count(*) FROM deep_jobs j JOIN agent_runs r ON r.run_id = j.id WHERE j.status = 'running' AND r.executor_project_key IS NOT NULL"
@@ -366,21 +360,25 @@ lift_pause() {
     PAUSED=""
     deploy_db -c "DELETE FROM agent_session_leases WHERE account_id = '__deploy__'" >/dev/null 2>&1 || true
 }
-executor_runs_ended() {   # true only right after the database confirmed both the pause and zero runs
-    local poll left=unknown
+executor_runs_ended() {   # confirmed process stop; pending/running rows are recovered by the new worker
+    local workers="" svc
     PAUSED=1
-    for poll in $(seq 0 "$RUNS_POLLS"); do
-        if [ "$poll" != 0 ]; then sleep "$RUNS_POLL_S"; fi
-        # Two -c = two transactions: the count must see a run claimed just before the pause.
-        left="$(deploy_db -c "$PAUSE_SQL" -c "$RUNS_SQL")" || left="unknown"
-        if [ "$left" = 0 ]; then return; fi
-        if [ $((poll % 4)) = 0 ]; then
-            echo "waiting for executor runs: $left on, $((poll * RUNS_POLL_S / 60)) of $((RUNS_POLLS * RUNS_POLL_S / 60)) min"
-        fi
+    # Separate transactions let a claim racing the pause become visible before any worker is stopped.
+    deploy_db -c "$PAUSE_SQL" -c "$RUNS_SQL" >/dev/null || {
+        DEFERRED="cannot pause executor claims"
+        return 1
+    }
+    for svc in $ACTIVE_AGENT; do
+        if [ "$svc" != agent-git ]; then workers="$workers $svc"; fi
     done
-    DEFERRED="executor runs still on after $((RUNS_POLLS * RUNS_POLL_S / 60)) min: $left"
-    return 1
+    if [ -n "$workers" ]; then
+        docker compose --profile agent stop $workers || {
+            DEFERRED="executor workers did not stop cleanly"
+            return 1
+        }
+    fi
 }
+
 
 echo "--- compose up ---"
 # Without the profile, --remove-orphans leaves profile containers alone (prod:
@@ -390,7 +388,7 @@ if [ -n "$ACTIVE_AGENT" ]; then
     if ! CHANGES="$(planned_changes --profile agent up -d --dry-run --no-deps $ACTIVE_AGENT)"; then
         DEFERRED="$CHANGES"
     elif [ -n "$CHANGES" ] && executor_runs_ended; then
-        find_active_agents        # the owner may have stopped a worker meanwhile
+        :                         # ACTIVE_AGENT was captured before our own stop
     fi
 fi
 if [ -z "$DEFERRED" ]; then WORKERS_UP="$ACTIVE_AGENT"; fi
