@@ -335,6 +335,7 @@ A 500,000-character final report is returned in full.
 | `check.finished` | `CheckFinished` | base_sha, snapshot_sha256, profile, paths, outcome (finished, timed_out, failed, refused), started_at, finished_at, exit_code, peak_memory_bytes, cpu_seconds, reason (agent-executor with quick checks on only; see [quick-checks.md](quick-checks.md)) |
 | `session.assigned` | `SessionAssigned` | session_id (first one wins) |
 | `message.delta` | `MessageDelta` | text |
+| `office.update` | `OfficeUpdate` | update, a proposal scoped to this executor run |
 | `tool.call` / `tool.result` | `ToolCall` / `ToolResult` | call_id, name, input / ok, output |
 | `file.changed` | `FileChanged` | path, action (created/modified/deleted) |
 | `usage` | `Usage` | input_tokens, output_tokens, total_tokens, cache_read_tokens, reasoning_tokens, turns, source, cache_write_tokens, cache_in_input, model, account_id |
@@ -1440,6 +1441,18 @@ met the PNG generation and export criterion. Delivery through the universal
 HTTP route and Orchestra remains to be checked by its client.
 
 ## Profile agent-executor
+
+Codex and Claude can report to the card that owns their run. Send a standalone assistant
+message such as `OFFICE {"steps":["Prepare","Verify"],"progress":"Plan ready"}`, then
+`OFFICE {"step_done":1,"submit":"next","result":"Prepared the change."}`.
+Step numbers start at one. A list replaces the plan and can contain objects with
+`text` and `done`. The Office consumes `next` to resume after a successful release,
+`review` to hand in the final PR and `done` for completed work without a branch.
+The server decides which branch and PR belong to this run and verifies the lease.
+No target, credentials, personal inbox or outgoing message tools are part of this channel.
+Each message is capped at 32,768 characters, each text at 2,000, each plan at 100 steps.
+The CLI's copy of the last message in the terminal event causes no second update.
+Ordinary assistant text, tool results and ephemeral runs keep their existing behaviour.
 
 Purpose: a Vera Office executor drives a broker subscription worker (Claude Code or Codex CLI)
 on a real project repo. The run works in a persistent per-project directory with the repo
