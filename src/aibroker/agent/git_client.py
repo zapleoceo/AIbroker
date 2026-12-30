@@ -14,7 +14,6 @@ from typing import Any
 import httpx
 
 from aibroker.agent import events as ev
-from aibroker.agent.checks_snapshot import TrackedFile
 from aibroker.agent.constants import GIT_API_SOCKET, GIT_WORKER_SOCKET
 from aibroker.agent.executor_merge import ExecutorMergeConflict
 from aibroker.agent.executor_publish import (
@@ -101,16 +100,6 @@ async def base_kept(run_id: int) -> bool:
 async def merge_conflicts(run_id: int) -> list[str]:
     """Conflict paths of the trusted snapshot, including conflicts without textual markers."""
     return [str(path) for path in (await _run_call("keep", run_id)).get("conflicts", [])]
-
-
-async def tracked_files(run_id: int) -> tuple[str, dict[str, TrackedFile]]:
-    """The run's base commit and its files. The workspace cannot say it: the agent writes there."""
-    answer = await _run_call("tracked", run_id)
-    try:
-        return str(answer["base_sha"]), {
-            str(path): TrackedFile(str(mode), str(oid)) for mode, oid, path in answer["files"]}
-    except (KeyError, TypeError, ValueError) as exc:
-        raise GitServiceSilent("agent-git gave no valid list of tracked files") from exc
 
 
 async def confirm_push(run_id: int) -> ev.WorkspacePublished:

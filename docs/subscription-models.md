@@ -47,7 +47,7 @@ independent served-model evidence, and
 there is no API-billed fallback. A Claude Code weekly or session cap (for example "You've hit
 your weekly limit - resets Oct 15, 8pm (UTC)") is such a wait: the job stays pending until the
 stated reset, or ends `failed` with `error_message` `quota_exhausted: <limit wording> (reset ... is past the job
-deadline)` if the request deadline (`deadline_s`, default 6 h) falls first.
+deadline)` if the request deadline (`deadline_s`, 7 days) falls first.
 
 For `claude-sub`, the account is chosen once at submit from the project's effective policy:
 provider-filtered account-only choices, or the legacy dashboard/env account list. Among eligible

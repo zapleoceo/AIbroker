@@ -1,9 +1,9 @@
 """Agent job files: raw bytes in deep_job_files (migration 025), API JSON unchanged.
 
-With AGENT_FILES_IN_TABLE on, binary files of a new job keep their bytes in the table and only
+Images and large files of a new job keep their bytes in the table and only
 metadata + content_ref in result_meta; the served JSON must equal the legacy inline format for
-live and expired files, rows written under either mode are readable under either flag value, and
-the bytes die with the job. SQLite-runnable; the retention purge runs on Postgres."""
+live and expired files, older inline rows stay readable, and the bytes die with the job.
+SQLite-runnable; the retention purge runs on Postgres."""
 from __future__ import annotations
 
 import base64
@@ -22,7 +22,6 @@ from aibroker.agent import events as ev
 from aibroker.agent.constants import AGENT_SCOPE
 from aibroker.agent.job_files import store_files
 from aibroker.agent.runs import RunConflict, append_event
-from aibroker.config import get_settings
 from aibroker.db import get_session
 from aibroker.db.models import AgentRunRow, DeepJobFileRow, DeepJobRow
 from aibroker.routes import proxy
@@ -30,14 +29,6 @@ from aibroker.routes import proxy
 ON_SQLITE = "sqlite" in os.environ.get("DATABASE_URL", "")
 PNG = b"\x89PNG\r\n\x1a\n" + bytes(range(256)) * 40
 OTHER = b"hello \x00\xff binary"
-
-
-@pytest.fixture
-def flag(monkeypatch):
-    def set_to(value: bool) -> None:
-        monkeypatch.setattr(get_settings(), "AGENT_FILES_IN_TABLE", value)
-    set_to(True)
-    return set_to
 
 
 def _iso(delta: timedelta) -> str:
@@ -84,7 +75,7 @@ async def _rows(rid: int) -> list[DeepJobFileRow]:
                                      .order_by(DeepJobFileRow.idx))).scalars())
 
 
-async def test_flag_on_stores_binary_bytes_in_the_table_and_not_inline(flag):
+async def test_stores_binary_bytes_in_the_table_and_not_inline():
     _, rid = await _new_run()
     skipped = ev.FileRef(path="big.bin", size=9, skipped="too_large")
     text_file = _file("notes.txt", b"plain text")
@@ -101,14 +92,7 @@ async def test_flag_on_stores_binary_bytes_in_the_table_and_not_inline(flag):
         1, PNG, "image/png", hashlib.sha256(PNG).hexdigest())
 
 
-async def test_flag_off_writes_inline_exactly_as_before():
-    _, rid = await _new_run()
-    f = _file("out/a.png", PNG)
-    await append_event(rid, ev.RunCompleted(final_text="ok", files=[f]))
-    assert (await _meta(rid))["files"] == [f.model_dump()] and await _rows(rid) == []
-
-
-async def test_size_accounting_is_the_decoded_base64_length(flag):
+async def test_size_accounting_is_the_decoded_base64_length():
     _, rid = await _new_run()
     files = [_file("out/a.png", PNG), _file("b.jpg", OTHER)]
     await append_event(rid, ev.RunCompleted(final_text="ok", files=files))
@@ -120,7 +104,7 @@ async def test_size_accounting_is_the_decoded_base64_length(flag):
     assert sum(r.size for r in rows) < sum(len(f.content_b64) for f in files)   # ~25% less than base64
 
 
-async def test_api_response_is_identical_to_the_legacy_inline_format_live_and_expired(flag):
+async def test_api_response_is_identical_to_the_legacy_inline_format_live_and_expired():
     files = [_file("out/live.png", PNG), _file("old.png", OTHER, expires=timedelta(hours=-1)),
              ev.FileRef(path="skip.bin", size=3, skipped="cap_reached")]
     new_key, new_id = await _new_run()
@@ -136,7 +120,7 @@ async def test_api_response_is_identical_to_the_legacy_inline_format_live_and_ex
     assert "content_ref" not in json.dumps(new_files)
 
 
-async def test_jobs_poll_route_shape_serves_the_same_files(flag):
+async def test_jobs_poll_route_shape_serves_the_same_files():
     files = [_file("out/live.png", PNG), _file("old.png", OTHER, expires=timedelta(hours=-1))]
     _, new_id = await _new_run()
     await append_event(new_id, ev.RunCompleted(final_text="ok", files=files))
@@ -149,29 +133,23 @@ async def test_jobs_poll_route_shape_serves_the_same_files(flag):
     assert proxy._job_response(old_row, await proxy._row_files(old_row)).files == old_resp.files
 
 
-async def test_legacy_inline_rows_are_still_served_unchanged(flag):
+async def test_legacy_inline_rows_are_still_served_unchanged():
     f = _file("out/a.png", PNG)
     key, rid = await _legacy_run([f])
     assert (await _get(key, f"/{rid}")).json()["files"] == [f.model_dump()]
     assert await _rows(rid) == []
 
 
-async def test_mixed_rollout_rows_of_either_mode_are_read_under_either_flag_value(flag):
-    f = _file("out/a.png", PNG)
-    ids = {}
-    for mode in (True, False, True):                              # on -> off -> on
-        flag(mode)
-        key, rid = await _new_run()
-        await append_event(rid, ev.RunCompleted(final_text="ok", files=[f]))
-        ids.setdefault(mode, []).append((key, rid))
-    for reading in (False, True):                                 # rollback = flag off: still readable
-        flag(reading)
-        for key, rid in ids[True] + ids[False]:
-            assert (await _get(key, f"/{rid}")).json()["files"] == [f.model_dump()]
-    assert [len(await _rows(r)) for _, r in ids[True] + ids[False]] == [1, 1, 0]
+async def test_a_large_file_of_any_type_goes_to_the_table():
+    key, rid = await _new_run()
+    f = _file("report.pdf", b"%PDF" + bytes(500_000))
+    await append_event(rid, ev.RunCompleted(final_text="ok", files=[f]))
+    assert (await _meta(rid))["files"][0]["content_b64"] is None
+    assert [r.size for r in await _rows(rid)] == [f.size]
+    assert (await _get(key, f"/{rid}")).json()["files"] == [f.model_dump()]
 
 
-async def test_non_canonical_base64_stays_inline_and_is_served_verbatim(flag):
+async def test_non_canonical_base64_stays_inline_and_is_served_verbatim():
     f = ev.FileRef(path="x.png", size=1, content_b64="eA", expires_at=_iso(timedelta(hours=1)))
     key, rid = await _new_run()
     await append_event(rid, ev.RunCompleted(final_text="ok", files=[f]))
@@ -179,7 +157,7 @@ async def test_non_canonical_base64_stays_inline_and_is_served_verbatim(flag):
     assert (await _get(key, f"/{rid}")).json()["files"] == [f.model_dump()]
 
 
-async def test_repeated_result_write_is_idempotent(flag):
+async def test_repeated_result_write_is_idempotent():
     _, rid = await _new_run()
     f = _file("out/a.png", PNG)
     await append_event(rid, ev.RunCompleted(final_text="ok", files=[f]))
@@ -188,11 +166,11 @@ async def test_repeated_result_write_is_idempotent(flag):
     assert [r.data for r in await _rows(rid)] == [PNG]
     for _ in range(2):                                         # and the store itself never doubles
         async with get_session() as s:
-            await store_files(s, rid, [f.model_dump()], enabled=True)
+            await store_files(s, rid, [f.model_dump()])
     assert [(r.idx, r.data) for r in await _rows(rid)] == [(0, PNG)]
 
 
-async def test_error_mid_write_leaves_no_orphan_rows_and_no_half_result(flag, monkeypatch):
+async def test_error_mid_write_leaves_no_orphan_rows_and_no_half_result(monkeypatch):
     key, rid = await _new_run()
     import aibroker.agent.runs as runs_mod
 
@@ -217,7 +195,7 @@ async def test_error_mid_write_leaves_no_orphan_rows_and_no_half_result(flag, mo
     assert (await _get(key, f"/{rid}")).json()["status"] == "completed"
 
 
-async def test_deleting_the_job_removes_its_file_rows(flag):
+async def test_deleting_the_job_removes_its_file_rows():
     _, rid = await _new_run()
     await append_event(rid, ev.RunCompleted(final_text="ok", files=[_file("out/a.png", PNG)]))
     assert len(await _rows(rid)) == 1
@@ -230,7 +208,7 @@ async def test_deleting_the_job_removes_its_file_rows(flag):
 
 
 @pytest.mark.skipif(ON_SQLITE, reason="retention uses make_interval / DELETE...LIMIT: Postgres only")
-async def test_retention_purge_removes_file_rows_with_the_job(flag):
+async def test_retention_purge_removes_file_rows_with_the_job():
     from aibroker.services.job_queue import JOB_RETENTION_DAYS, purge_finished_jobs
 
     _, rid = await _new_run()
@@ -258,7 +236,7 @@ async def _scalar(sql: str):
 
 
 @pytest.mark.skipif(ON_SQLITE, reason="applies the real SQL migration: Postgres only (CI integration job)")
-async def test_real_migration_025_on_postgres_then_dual_read_and_retention_cascade(flag):
+async def test_real_migration_025_on_postgres_then_dual_read_and_retention_cascade():
     """The ORM-built test schema minus deep_job_files stands in for the schema after migrations <= 024
     (the repo has no migration runner: migrations are applied by hand with psql)."""
     async with engine_mod._engine.begin() as conn:
@@ -280,7 +258,7 @@ async def test_real_migration_025_on_postgres_then_dual_read_and_retention_casca
         "AND a.attname = 'job_id'"))[0] >= 1                       # PK (job_id, idx) leads with job_id
 
     f = _file("out/a.png", PNG)
-    new_key, new_id = await _new_run()                              # written after the migration, flag on
+    new_key, new_id = await _new_run()                              # written after the migration
     await append_event(new_id, ev.RunCompleted(final_text="ok", files=[f]))
     old_key, old_id = await _legacy_run([f])                        # legacy inline row
     assert len(await _rows(new_id)) == 1 and await _rows(old_id) == []

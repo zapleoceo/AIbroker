@@ -21,7 +21,11 @@ from aibroker.agent.claude_executor import (
     fail_reserved_runs,
     is_claude_executor_worker,
 )
-from aibroker.agent.constants import AGENT_CAPABILITIES, SUBSCRIPTION_CAPABILITIES
+from aibroker.agent.constants import (
+    AGENT_CAPABILITIES,
+    DEFAULT_DEADLINE_S,
+    SUBSCRIPTION_CAPABILITIES,
+)
 from aibroker.agent.deploy_gate import deploy_waiting, executor_runs_among
 from aibroker.agent.executor import (
     ExecConfig,
@@ -275,7 +279,7 @@ async def _settle_lost_publish(account_id: str, key: str, run_id: int) -> bool:
         return True
     if last is None and (run.executor_project_key is None or run.workspace is None):
         return True
-    if _now() >= job.created_at + timedelta(seconds=float(job.request.get("deadline_s", 21600))):
+    if _now() >= job.created_at + timedelta(seconds=float(job.request.get("deadline_s", DEFAULT_DEADLINE_S))):
         _UNANSWERED.pop(run_id, None)
         return True
     if not _can_confirm(run):
@@ -322,26 +326,30 @@ async def _drain(runs: dict[asyncio.Task[None], int], drain_s: float | None) -> 
 
 
 async def expire_overdue_waiting() -> int:
-    """A run waiting for quota past its overall deadline, or with no quota check left before it,
-    ends `run.failed` (quota_exhausted) with the limit wording the CLI gave (kept on its last
-    `run.waiting_quota` event)."""
+    """A queued run past its overall deadline ends, also when no worker serves its account. One that waits
+    for quota, or has no quota check left before the deadline, ends `run.failed` (quota_exhausted) with the
+    limit wording the CLI gave (kept on its last `run.waiting_quota` event); any other `run.timed_out`."""
     now = _now()
     async with get_session() as s:
         rows = (await s.execute(
             select(DeepJobRow.id, DeepJobRow.created_at, DeepJobRow.request["deadline_s"],
-                   DeepJobRow.run_after)
+                   DeepJobRow.run_after, AgentRunRow.quota_waits)
             .join(AgentRunRow, AgentRunRow.run_id == DeepJobRow.id).where(
-                DeepJobRow.status == "pending", AgentRunRow.quota_waits > 0,
+                DeepJobRow.status == "pending", DeepJobRow.capability.in_(AGENT_CAPABILITIES),
                 AgentRunRow.outcome.is_(None))
         )).all()
         overdue = []
-        for run_id, created_at, deadline, run_after in rows:
-            ends = created_at + timedelta(seconds=float(21600 if deadline is None else deadline))
-            if now >= ends or (run_after is not None and run_after >= ends):
-                overdue.append(run_id)
+        for run_id, created_at, deadline, run_after, quota_waits in rows:
+            ends = created_at + timedelta(seconds=float(DEFAULT_DEADLINE_S if deadline is None else deadline))
+            if now >= ends or (quota_waits and run_after is not None and run_after >= ends):
+                overdue.append((run_id, quota_waits))
     done = 0
-    for run_id in overdue:
+    for run_id, quota_waits in overdue:
         with contextlib.suppress(RunConflict):
+            if not quota_waits:
+                await append_event(run_id, ev.RunTimedOut(limit="deadline"), only_if_pending=True)
+                done += 1
+                continue
             async with get_session() as s:
                 reason = (await s.execute(
                     select(AgentRunEventRow.payload).where(
@@ -380,44 +388,6 @@ async def _guarded(run_id: int, cfg: ExecConfig) -> None:  # pragma: no cover
         await execute_run(run_id, cfg)
     except Exception:  # noqa: BLE001 - left `running`; fail_stale_agent_runs closes it
         log.exception("agent run %d crashed", run_id)
-
-
-async def fail_unclaimed_runs() -> int:
-    """A run nobody claimed within AGENT_PENDING_MAX_S because NO worker is alive for its account
-    ends `run.failed` account_unavailable instead of waiting forever. Only never-started runs
-    (no events, no quota wait) are candidates, and only when the account has no `running` run and
-    no run that started within the window (a run queued behind a long run on a live worker is
-    never reaped). The failure is written atomically with a still-`pending` check."""
-    limit = get_settings().AGENT_PENDING_MAX_S
-    if limit <= 0 or await deploy_waiting():     # held back by a deploy, not left without a worker
-        return 0
-    cutoff = _now() - timedelta(seconds=limit)
-    async with get_session() as s:
-        rows = (await s.execute(
-            select(DeepJobRow.id, AgentRunRow.account_id, DeepJobRow.capability)
-            .join(AgentRunRow, AgentRunRow.run_id == DeepJobRow.id).where(
-                DeepJobRow.status == "pending", DeepJobRow.capability.like("agent:%"),
-                DeepJobRow.created_at < cutoff, AgentRunRow.last_seq == 0,
-                AgentRunRow.quota_waits == 0, AgentRunRow.outcome.is_(None))
-        )).all()
-        live = set((await s.execute(
-            select(AgentRunRow.account_id, DeepJobRow.capability)
-            .join(DeepJobRow, DeepJobRow.id == AgentRunRow.run_id).where(
-                DeepJobRow.capability.like("agent:%"),
-                (DeepJobRow.status == "running") | (DeepJobRow.started_at >= cutoff)
-                | (DeepJobRow.completed_at >= cutoff) | (AgentRunRow.last_event_at >= cutoff))
-            .distinct())).all())
-    done = 0
-    for run_id, account, capability in rows:
-        if (account, capability) in live:
-            continue
-        with contextlib.suppress(RunConflict):
-            await append_event(run_id, ev.RunFailed(
-                error_class="account_unavailable",
-                message=f"no worker claimed this run for account {account} "
-                        f"within {int(limit)}s"), only_if_pending=True)
-            done += 1
-    return done
 
 
 async def _wait_stop_or_wake(stop: asyncio.Event | None, wake: asyncio.Event,
@@ -469,7 +439,6 @@ async def agent_worker_loop(stop: asyncio.Event, wake: asyncio.Event | None = No
                     # a finished run frees its slot: refill it now, not at the next 1 s tick
                     t.add_done_callback(lambda _t: refill.set())
             if housekeeping_due:
-                await fail_unclaimed_runs()     # after the claim: a free slot takes queued work first
                 last_housekeeping = time.monotonic()
         except Exception:  # noqa: BLE001 - a bad tick must not kill the lane
             log.exception("agent worker tick failed")

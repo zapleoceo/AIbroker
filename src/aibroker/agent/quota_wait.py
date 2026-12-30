@@ -19,6 +19,7 @@ from sqlalchemy.orm import aliased
 
 from aibroker.agent import events as ev
 from aibroker.agent.accounts import QUOTA_LOOKBACK, QUOTA_RESET_MARGIN_S
+from aibroker.agent.constants import DEFAULT_DEADLINE_S
 from aibroker.agent.lock import Lease, StaleLease, acquire_lease, release_lease
 from aibroker.agent.parsers import classify_failure
 from aibroker.agent.quota_recovery import one_model_limit
@@ -209,7 +210,7 @@ async def postpone_waiting(account: str, capability: str, next_check: datetime) 
     async with get_session() as s:
         moves: dict[datetime, list[int]] = {}
         for run_id, run_after, created_at, deadline_s in await _waiting(s, account, capability):
-            ends = created_at + timedelta(seconds=float(21600 if deadline_s is None else deadline_s))
+            ends = created_at + timedelta(seconds=float(DEFAULT_DEADLINE_S if deadline_s is None else deadline_s))
             if run_after < (at := backup_at(next_check, ends)):
                 moves.setdefault(at, []).append(run_id)
         for at, ids in moves.items():
