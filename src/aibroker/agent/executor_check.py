@@ -15,10 +15,11 @@ from aibroker.agent.executor_profile import (
     ExecutorProfileConfig,
     ExecutorRepo,
     executor_profile_config,
+    parallel_runs,
     project_workspace_path,
 )
 from aibroker.agent.executor_repo import ExecutorRepoError, ExecutorRepoTimeout, read_project_heads
-from aibroker.agent.run_workspace import store_lock, workspace_in_use
+from aibroker.agent.run_workspace import free_slot, store_lock, workspace_in_use
 
 log = logging.getLogger(__name__)
 
@@ -34,16 +35,17 @@ class _InUse(Exception):
     """A run took the project before the check got the store."""
 
 
-async def _heads(cfg: ExecutorProfileConfig, repo: ExecutorRepo) -> tuple[str, str]:
-    async with store_lock(repo.project_key):
+async def _heads(cfg: ExecutorProfileConfig, repo: ExecutorRepo, capability: str) -> tuple[str, str]:
+    slot = await free_slot(capability, repo.project_key, cfg=cfg)      # the store the next run would get
+    workspace = project_workspace_path(cfg.workspace_root, repo.project_key, slot)
+    async with store_lock(workspace.name):
         # Asked under the lock: a run that opens from here on waits for the lock before its sync, so
         # the store cannot be replaced under a run that already has its base commit from it.
-        if workspace_in_use(repo.project_key):
+        if workspace_in_use(workspace.name):
             raise _InUse
         problem = free_space_problem(Path(cfg.workspace_root), cfg.min_free_mb)
         if problem is not None:
             raise ExecutorRepoError(problem)
-        workspace = project_workspace_path(cfg.workspace_root, repo.project_key)
         return await read_project_heads(workspace, repo, cfg.credentials_dir, cfg.git_timeout_s)
 
 
@@ -70,7 +72,7 @@ async def check_workspace(capability: str, project_id: int, project_key: str) ->
     repo = cfg.repo_for(project_id, project_key)       # the worker's own config decides, not the API
     if repo is None or not cfg.serves(capability, project_key):
         return 403, {"error": "this project is not bound to that project_key"}
-    if workspace_in_use(project_key):
+    if not parallel_runs(capability) and workspace_in_use(project_key):
         return _busy(project_key)
     now = time.monotonic()
     left = _LAST_START.get(project_key, float("-inf")) + CHECK_EVERY_S - now
@@ -78,7 +80,7 @@ async def check_workspace(capability: str, project_id: int, project_key: str) ->
         return 429, {"error": "workspace_check_rate_limited",
                      "retry_after_s": max(1, round(left)) if left > 0 else 10}
     _LAST_START[project_key] = now
-    task = asyncio.create_task(_heads(cfg, repo))
+    task = asyncio.create_task(_heads(cfg, repo, capability))
     _RUNNING[project_key] = task
     task.add_done_callback(lambda done: _finished(project_key, done))
     await asyncio.wait({task}, timeout=CHECK_WAIT_S)

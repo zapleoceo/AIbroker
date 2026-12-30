@@ -306,19 +306,21 @@ class AgentLoginSessionRow(Base):
     __table_args__ = (Index("ix_agent_login_sessions_account", "provider", "account_id", "state"),)
 
 
+_CLAUDE_EXECUTOR_RUN = "executor_project_key IS NOT NULL AND outcome IS NULL AND capability = 'agent:claude'"
+
+
 class AgentRunRow(Base):
     """Agent-run side record (migration 017): one row per `agent:*` deep_jobs row.
 
     The queue row owns status/result/retention; this row owns what only an
     agent run has (see docs/agent-runs.md)."""
     __tablename__ = "agent_runs"
-    __table_args__ = (     # migrations 017 and 036
+    __table_args__ = (     # migrations 017 and 046
         Index("ux_agent_runs_idem", "project_id", "idempotency_key", unique=True,
               postgresql_where=text("idempotency_key IS NOT NULL"),
               sqlite_where=text("idempotency_key IS NOT NULL")),
-        Index("ux_agent_runs_executor_project", "executor_project_key", unique=True,
-              postgresql_where=text("executor_project_key IS NOT NULL AND outcome IS NULL"),
-              sqlite_where=text("executor_project_key IS NOT NULL AND outcome IS NULL")),
+        Index("ux_agent_runs_claude_executor_project", "executor_project_key", unique=True,
+              postgresql_where=text(_CLAUDE_EXECUTOR_RUN), sqlite_where=text(_CLAUDE_EXECUTOR_RUN)),
     )
 
     run_id: Mapped[int] = mapped_column(

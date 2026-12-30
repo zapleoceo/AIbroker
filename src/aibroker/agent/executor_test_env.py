@@ -1,4 +1,4 @@
-"""Test packages of an executor project, installed by the worker before the run (the sandbox has no network).
+"""Test packages of an executor project, installed by the worker before the run (the sandbox writes only in the run workspace).
 
 Ready wheels are only unpacked, nothing of them is started here (SOURCE_ONLY is the exception): their code first runs inside the sandbox
 (docs/agent-runs.md, "Tests in a Codex run"). One directory per set of requirements, so a run installs only
@@ -13,7 +13,7 @@ import re
 import shutil
 import sys
 import tomllib
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
 
@@ -45,6 +45,9 @@ selector_events.BaseSelectorEventLoop._write_to_self = _write_to_self
 SKIP_DIRS = {"node_modules", "tests", "docs"}
 # A plain name with versions, extras and a marker: no option, path or URL gets through to pip.
 _REQUIREMENT = re.compile(r"[A-Za-z0-9][\w.-]*\s*(\[[\w.,\s-]*\])?\s*([<>=!~][^@/\\]*)?(;[^@/\\]*)?\Z")
+
+
+_INSTALLING: dict[str, asyncio.Lock] = {}      # two runs of one project may need the same new set
 
 
 def _files(root: Path, depth: int = 0) -> Iterator[Path]:
@@ -127,24 +130,26 @@ async def _install(target: Path, wanted: list[str], pins: list[str]) -> None:
     (target / "ready").touch()
 
 
-async def prepare(workspace: Path, root: Path = ENV_ROOT) -> Path | None:
-    """The interpreter that has the project's packages. None: no Python project, or they could not be installed.
-    A project has one run at a time, so its older sets of packages can go."""
+async def prepare(workspace: Path, name: str, root: Path = ENV_ROOT, *,
+                  alone: Callable[[], bool] = lambda: True) -> Path | None:
+    """The interpreter that has the packages of project `name`. None: no Python project, or they could not be
+    installed. Older sets go when `alone`: another run of the project may still use one."""
     try:
         wanted, pins = await asyncio.to_thread(read_requirements, workspace)
         if not wanted or not root.is_dir():
             return None
         digest = hashlib.sha256("\n".join([sys.version, LOOP_FIX, *wanted, "", *pins]).encode()).hexdigest()[:16]
-        project = root / workspace.name
+        project = root / name
         target = project / digest
-        if not (target / "ready").is_file():
-            await _install(target, wanted, pins)
+        async with _INSTALLING.setdefault(name, asyncio.Lock()):
+            if not (target / "ready").is_file():
+                await _install(target, wanted, pins)
             for old in project.iterdir():
-                if old != target:
+                if old != target and alone():
                     await asyncio.to_thread(shutil.rmtree, old, ignore_errors=True)
         return target / "venv/bin/python"
     except (OSError, ValueError, TypeError, AttributeError, RuntimeError) as exc:
-        log.warning("test packages of %s were not installed: %s", workspace.name, exc)
+        log.warning("test packages of %s were not installed: %s", name, exc)
         return None
 
 
@@ -154,4 +159,5 @@ def guidance(python: Path | None) -> str:
            "The packages of this project are not installed here: name the tests that only CI can run.")
     return (f"\n\nTests on this server. {how} There is no Postgres here: a skipped test is checked only by CI, say so. "
             "Put the command and the passed, failed and skipped counts in your report and the Office card. "
-            "Keep raw test logs in $TMPDIR or /tmp, not in the repository (no docs/evidence/.../pytest.txt).")
+            "Keep raw test logs and other temporary files in $TMP, not in the repository (no docs/evidence/.../pytest.txt) "
+            "and not in /tmp: it is 64 MB for all runs together.")

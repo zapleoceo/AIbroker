@@ -58,6 +58,10 @@ DOCUMENT_CATALOGS = {
 }
 
 
+# A key that the monitor has marked dead serves nothing, so its refusal says nothing about the catalog.
+USABLE = (ApiKeyRow.is_active.is_(True), ApiKeyRow.is_alive.is_(True))
+
+
 async def account_ids(client: httpx.AsyncClient, provider: str, encrypted: str,
                       account_id: str | None = None) -> set[str]:
     spec = code_provider(provider)
@@ -141,7 +145,7 @@ async def account_catalogs(db: AsyncSession, connected: list[str],
                     entry["status"] = "document_only"
                     continue
                 keys = await db.execute(select(ApiKeyRow.token_encrypted, ApiKeyRow.account_id).where(
-                    ApiKeyRow.provider == provider, ApiKeyRow.is_active.is_(True)))
+                    ApiKeyRow.provider == provider, *USABLE))
                 common = None
                 async with asyncio.timeout(30):
                     for encrypted, account in keys:
@@ -234,7 +238,7 @@ async def refresh_openrouter(db: AsyncSession, now: datetime, receipt: dict[str,
             pins = free_pins(payload, now.date())
             eligible = set(pins)
             keys = list(await db.scalars(select(ApiKeyRow).where(
-                ApiKeyRow.provider == "openrouter", ApiKeyRow.is_active.is_(True)
+                ApiKeyRow.provider == "openrouter", *USABLE
             ).order_by(ApiKeyRow.id)))
             keys = [k for k in keys if scope_for("chat:code") in (k.scopes or [])]
             check_entitlements = bool(keys) and all(k.tier != "paid" for k in keys)

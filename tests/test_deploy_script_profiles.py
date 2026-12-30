@@ -398,7 +398,8 @@ def test_the_whole_suite_follows_every_merge_and_holds_a_manual_recovery():
     full, deploy = flows["full-tests"], flows["deploy"]["jobs"]
     assert full["run-name"] == "Full tests of master"  # auto-release finds the run by this title
     assert full[True]["push"] == {"branches": ["master"]}  # YAML 1.1 reads the key `on` as true
-    assert "concurrency" not in full, "a cancelled run would hide which merge broke master"
+    assert full["concurrency"] == {"group": "full-tests-${{ github.event_name == 'push' && 'master' "
+                                            "|| github.run_id }}"}, "one run goes, the newest waits"
     assert {"test", "integration"} <= set(full["jobs"])
     assert deploy["full"]["uses"] == "./.github/workflows/full-tests.yml"
     assert "needs.full.result == 'success'" in deploy["deploy"]["if"]
@@ -493,6 +494,18 @@ def test_the_same_commit_can_be_deployed_again(tmp_path):
     assert server.head() == server.gated
 
 
+@needs_bash
+@needs_git
+def test_the_shared_cache_cleanup_runs_before_the_build_and_never_stops_the_deploy(tmp_path):
+    server = _Server(tmp_path)
+    cleanup = tmp_path / "cleanup.sh"
+    cleanup.write_bytes(b'echo "cleanup lock=$BROKER_LOCK" >> "$STUB_LOG"\nexit 1\n')
+    proc = server.deploy(server.gated, SHARED_CLEANUP=cleanup.as_posix())
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    log = server.log.read_text()
+    assert 0 <= log.index("cleanup lock=/none/none") < log.index("compose build")
+
+
 # --- a failed deploy puts the previous version back
 
 
@@ -579,7 +592,7 @@ def test_anything_but_a_full_commit_id_is_refused_before_any_work(tmp_path, comm
 
 SCHEMA_FILE = "infra/sql/required-schema.txt"
 COLUMN = "worker_deaths executor_project_key model_discovery_at model_discovery quota_reading"  # all of them
-INDEX = "ux_agent_runs_executor_project"
+INDEX = "ux_agent_runs_claude_executor_project"
 FUNCTION = "public.agent_run_may_start(bigint,text)"
 TABLES = "public.deep_jobs public.agent_runs public.agent_login_status"
 
@@ -609,7 +622,9 @@ def test_a_missing_migration_stops_the_deploy_before_any_change(tmp_path, env):
     assert log and all(ln.startswith("docker exec aibroker-postgres psql ") for ln in log), log
     assert "deployed-sha:" not in proc.stdout
     if "STUB_DB_FAIL" not in env:                         # the operator gets the exact command
-        assert f"{target}:infra/sql/migrations/036_agent_runs_executor_project.sql" in proc.stdout
+        wanted = ("046_agent_runs_claude_executor_project.sql" if COLUMN in env["STUB_DB_HAS"]
+                  else "036_agent_runs_executor_project.sql")
+        assert f"{target}:infra/sql/migrations/{wanted}" in proc.stdout
     else:                                                 # e.g. a new server: how to start it
         assert "docker compose up -d --wait postgres" in proc.stdout
 
@@ -627,7 +642,7 @@ def test_an_invalid_index_is_dropped_before_the_migration_is_applied(tmp_path, i
     drop = f"DROP INDEX CONCURRENTLY IF EXISTS {INDEX};"
     assert (drop in proc.stdout) is invalid
     if invalid:
-        assert proc.stdout.index(drop) < proc.stdout.index("036_agent_runs_executor_project.sql |")
+        assert proc.stdout.index(drop) < proc.stdout.index("046_agent_runs_claude_executor_project.sql |")
     assert "DROP" not in server.log.read_text()          # printed for the operator, never run
 
 
@@ -790,9 +805,9 @@ def test_the_schema_file_names_real_migrations_and_objects():
         assert item and table in body and item in body
 
 
-def _trigger_step_script() -> str:
+def _step_script(name: str) -> str:
     text = (ROOT / ".github" / "workflows" / "deploy.yml").read_text(encoding="utf-8")
-    step = text.split("      - name: Trigger restricted deploy\n", 1)[1]
+    step = text.split(f"      - name: {name}\n", 1)[1]
     step = step.split("\n      - name:", 1)[0]
     assert "shell: bash" in step
     block = step.split("        run: |\n", 1)[1]
@@ -816,8 +831,21 @@ def test_workflow_sends_the_gated_commit_and_requires_confirmation(
     _stub(bindir, "ssh",
           f'#!/bin/bash\necho "${{@: -1}}" > sent.txt\necho "{said}"\nexit {ssh_exit}\n')
     env = {**os.environ, "PATH": str(bindir) + os.pathsep + os.environ["PATH"],
-           "GITHUB_SHA": sha, "HOST": "host.test", "PORT": "1"}
-    proc = subprocess.run([shutil.which("bash"), "-c", _trigger_step_script()], cwd=tmp_path,
+           "GITHUB_SHA": sha, "HOST": "host.test", "PORT": "1", "GITHUB_OUTPUT": "output.txt"}
+    proc = subprocess.run([shutil.which("bash"), "-c", _step_script("Trigger restricted deploy")], cwd=tmp_path,
                           env=env, capture_output=True, text=True, timeout=60, check=False)
     assert (proc.returncode == 0) is passes, proc.stdout + proc.stderr
     assert (tmp_path / "sent.txt").read_text().strip() == sha
+    assert (tmp_path / "output.txt").read_text() == f"code={ssh_exit}\n"
+
+
+@needs_bash
+@pytest.mark.parametrize(("code", "outside"), [
+    ("15", True), ("16", True), ("18", True), ("255", True), ("", True), ("0", False), ("11", False), ("17", False)])
+def test_workflow_asks_to_revert_only_a_broken_change(tmp_path, code, outside):
+    env = {**os.environ, "GITHUB_SHA": "a" * 40, "CODE": code,
+           "GITHUB_OUTPUT": "output.txt", "GITHUB_STEP_SUMMARY": "summary.txt"}
+    subprocess.run([shutil.which("bash"), "-c", _step_script("Name the change to revert")], cwd=tmp_path,
+                   env=env, capture_output=True, timeout=60, check=True)
+    assert ("git revert" not in (tmp_path / "summary.txt").read_text(encoding="utf-8")) is outside
+    assert (tmp_path / "output.txt").read_text(encoding="utf-8").startswith("outside=" if outside else "returned=")

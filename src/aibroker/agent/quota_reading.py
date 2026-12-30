@@ -49,13 +49,16 @@ def stored_reading(row: AgentLoginStatusRow) -> QuotaReading | None:
     return QuotaReading(measured_at, raw["windows"], subject if isinstance(subject, str) else None)
 
 
+def last_reading(row: AgentLoginStatusRow) -> QuotaReading | None:
+    """The last measurement of the current sign-in, however old: its reader has `measured_at`."""
+    reading = stored_reading(row)
+    return None if reading is None or reading.measured_at < row.changed_at else reading
+
+
 def current_reading(row: AgentLoginStatusRow, now: datetime) -> QuotaReading | None:
     """The stored measurement while it is recent and belongs to the current sign-in."""
-    reading = stored_reading(row)
-    if (reading is None or reading.measured_at < row.changed_at
-            or now - reading.measured_at > QUOTA_STALE_AFTER):
-        return None
-    return reading
+    reading = last_reading(row)
+    return None if reading is None or now - reading.measured_at > QUOTA_STALE_AFTER else reading
 
 
 async def store_box_reading(provider: str, account_id: str, reply: dict[str, Any]) -> bool:
@@ -83,31 +86,34 @@ async def store_box_reading(provider: str, account_id: str, reply: dict[str, Any
         return True
 
 
-async def refresh_quota(provider: str, account_id: str) -> None:
+async def refresh_quota(provider: str, account_id: str) -> bool:
     """Measure when the last measurement is older than QUOTA_REFRESH. A CLI that gives no answer
-    changes nothing: the old measurement ages out by itself."""
+    changes nothing: the old measurement ages out by itself.
+    -> False when somebody else holds the login lock: nothing was looked at, ask again soon."""
     # The keys of model discovery: Codex may rotate its credentials during any backend call.
     key = (("__codex_auth__", "refresh") if provider == "codex-sub" else
            ("__model_discovery__", f"{provider}:{account_id}"))
     async with session_lock(*key) as lease:
-        if lease is None or await login_pending(PROVIDERS[provider]):
-            return
+        if lease is None:
+            return False
+        if await login_pending(PROVIDERS[provider]):
+            return True
         now = _now()
         async with get_session() as db:
             login = await db.get(AgentLoginStatusRow, (provider, account_id))
             if login is None or not login.logged_in:
-                return
+                return True
             last = stored_reading(login)
             if last is not None and now - last.measured_at < QUOTA_REFRESH:
-                return
+                return True
             identity = (login.changed_at, login.email)
         subject = read_subject(provider)
         windows = await probe_quota(provider)
         if windows is None:
             log.warning("no quota measurement for %s/%s", provider, account_id)
-            return
+            return True
         if lease.lost.is_set():
-            return
+            return True
         if read_subject(provider) != subject:  # signed in anew: whose windows are these?
             subject = None
         async with get_session() as db:
@@ -117,3 +123,4 @@ async def refresh_quota(provider: str, account_id: str) -> None:
                     and identity == (login.changed_at, login.email)):
                 login.quota_reading = {"measured_at": now.isoformat(), "windows": windows,
                                        **({"subject": subject} if subject else {})}
+    return True

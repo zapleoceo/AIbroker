@@ -9,8 +9,9 @@ decision, 2026-12-29).
   runs `docs` and `quality`. A ready one also runs `affected`, the tests of its change, on every
   push and when it leaves the draft state. A new revision supersedes the earlier checks of the PR.
 - **After the merge**, `.github/workflows/full-tests.yml`, title `Full tests of master`: the jobs
-  `test` and `integration` on the merge commit, at the same time as the deploy. Every merge has its
-  own run and none is cancelled, so a red run names its merge. The run summary holds the revert
+  `test` and `integration` on the merge commit, at the same time as the deploy. One run
+  goes at a time and only the newest merge waits: it replaces an older one that has not started and covers
+  its change, so a red run may come from any merge since the previous run. A run that goes is never cancelled. The run summary holds the revert
   command, the owner gets a short Telegram message in Russian without commands. Production keeps the new version until that merge is reverted.
 
 1. **`docs` job** — any file under `src/`, `infra/`, `services/`, or
@@ -401,6 +402,8 @@ read as 0. `infra/sql/init.sql` mirrors the DDL of 019 only (the backfill is dat
 
 Migration 036 (`036_agent_runs_executor_project.sql`) adds the nullable `agent_runs.executor_project_key VARCHAR(63)` and the partial unique index `ux_agent_runs_executor_project` (`WHERE executor_project_key IS NOT NULL AND outcome IS NULL`) that lets the database allow only one unfinished agent-executor run per project. The ORM selects every `agent_runs` column, so it MUST be applied BEFORE this code is deployed. Run it with `psql -v ON_ERROR_STOP=1 -f` and NOT inside a transaction (`psql -1`): the index is built `CONCURRENTLY`, which cannot run in a transaction. Post-check that the index is valid (`indisvalid = t`); if a failed build left it invalid, `DROP INDEX CONCURRENTLY IF EXISTS ux_agent_runs_executor_project;` and re-run. The column add is metadata-only, and all existing rows are NULL, so the index build is tiny. `infra/sql/init.sql` mirrors it. Once `infra/install-deploy.sh` has installed the script that brings the gate, a deploy stops with exit 16 while the column or the valid index is missing (see [schema gate](#schema-gate)). Until then the server runs the old script, which checks nothing: the first release of this code depends on the operator alone. Migration 036 is independent of migration 035 of PR #214 (`035_deep_jobs_worker_deaths.sql`, a different table) and applies on top of it.
 
+Migrations 046 (`046_agent_runs_claude_executor_project.sql`) and 047 (`047_drop_agent_runs_executor_project.sql`) let several Codex runs of one project go at once. 046 adds `ux_agent_runs_claude_executor_project`, the same rule as 036 for `agent:claude` only: apply it BEFORE the merge, the deploy stops without it. 047 drops the index of 036: apply it right AFTER the deploy, until then a second Codex run of a project is refused with 409. Both run with `psql -v ON_ERROR_STOP=1`, not in a transaction (`CONCURRENTLY`), change no row and may be repeated. Runs that go or wait for quota during the switch keep their directory. To go back, let the runs end, apply 036 again and deploy the older commit: its schema check asks for that index.
+
 Migration 018 (agent session leases) adds `agent_session_leases`. Apply it BEFORE deploying
 code that takes session leases (the agent worker lane); the agent worker itself connects only
 through pgbouncer, so it needs no direct Postgres access for this. The owner checklist is in
@@ -754,7 +757,8 @@ relaxation is required.
 | `agent-opencode` | 2 | 1280m | 384 | 384m (`/scratch`, all tasks) |
 
 `AGENT_CONCURRENCY_CODEX` (`.env`; code default and compose default `1`, production plan `7`)
-sets parallel Codex runs per container. The Codex limits above are sized for 7 (measured 2026-10-14 at 4 parallel: peak 174% CPU,
+sets parallel Codex runs per container. The Codex container has `cpu_shares: 256` (default 1024): on a busy host
+the API, the databases and Office get the processor first, on an idle one Codex may still take 3 cores. The Codex limits above are sized for 7 (measured 2026-10-14 at 4 parallel: peak 174% CPU,
 665 MiB, 184 pids, i.e. ~0.45 core and ~46 pids per run on average; CPU is the limit, so 3 of the
 host's 4 cores go to Codex and ~1 stays for api/postgres/neighbours. Earlier, one run peaked at about
 +140 MiB RSS over a 187 MiB idle worker, about 50 pids, about one core; the host has 4 vCPU and
@@ -900,6 +904,11 @@ Exit codes (existing 11 and 12 are unchanged):
 | 17 | compose gate: the target's compose files do not work with the server's `.env` (a required variable or a file is missing), or `COMPOSE_FILE` names a file the gate cannot read; the message says which and why |
 | 18 | the agent workers were not updated: no confirmed zero of executor runs. The other services are new. Re-run the job |
 
+Codes 15, 16, 18, a lost connection (255) and a job that never reached the server are not the fault of the
+change. For them the job runs a step titled `Правка ни при чём: <reason>`, and auto-release repeats the deploy every
+15 minutes and returns the card after 2 hours instead of reverting the merge. Every other code counts as a broken
+change. The Telegram alert about such a stop goes out once.
+
 Out-of-order deploys, and manual re-runs of an old workflow run, cannot roll the
 server back: they fail red and the `notify-failure` alert fires. Re-deploying the
 same commit is allowed. A re-run of a run created before this change sends no commit
@@ -926,6 +935,12 @@ forward. Moving the server backwards is a deliberate manual action on the server
 the automated deploy never does it. If someone runs `git pull` or commits by hand in
 the server checkout, deploys of older or diverged commits are refused (exit 14) until
 the deployed commit contains that HEAD. Do not leave hand-made commits in the checkout.
+
+### Build cache cleanup
+
+Before the build the script runs `/var/www/vera3/infra/deploy_cleanup.sh`, the shared cleanup of this machine. With less
+than 15 GB free it deletes unused build cache older than 2 hours, with less than 9 GB also older than 20 minutes, and
+keeps 4 GB. While Vera is being deployed it deletes nothing. A failed cleanup does not stop the deploy.
 
 ### Return of the previous version
 
@@ -1427,10 +1442,10 @@ Obsolete `SIGNUP_*` variables (settings of the removed public registration) may 
 | `AGENT_SUBSCRIPTION_TOOLS_ATTESTED_MODELS` | api (JSON list, default `["claude-sub/claude-sonnet-5-5"]`): canary routes with a recorded live client-tool round-trip; the catalog shows `supports_tools: true` for them to the canary projects. Add an id only with the job id of its live round-trip |
 | `AGENT_TOOL_REQUIRED_REMINDERS` | follow-up turns per run that tell the model to call the required client tool after it finished with plain text (default 1, range 0..3) |
 | `AGENT_EXECUTOR_REPOS` | api and agent workers (JSON `{"<project_key>": {"url", "credential", "branch", "project_ids"}}`, default empty = profile off; compose must not use a `{}` default, its brace corrupts a set value): one repo per project key; `url` is `git@github.com:owner/repo.git` (SSH; an SSH url needs a `credential`); `project_ids` (required list of broker project ids, may be `[]` = nobody; remove an id to revoke that binding) binds the repo to the projects that may submit it; an entry without it, or any other malformed value, turns the whole profile off |
-| `AGENT_EXECUTOR_WORKSPACE_ROOT` | agent workers (default `/var/lib/aibroker/executor-workspaces`): parent of one persistent directory per project key and of `.git-store/` (the git directories, never visible to the agent); one volume per worker container, owned by uid 10001 |
+| `AGENT_EXECUTOR_WORKSPACE_ROOT` | agent workers (default `/var/lib/aibroker/executor-workspaces`): parent of the persistent directories of each project key (`<key>`, and `<key>.2` ... for Codex runs side by side) and of `.git-store/` (the git directories, never visible to the agent); one volume per worker container, owned by uid 10001 |
 | `AGENT_EXECUTOR_CREDENTIALS_DIR` | agent workers (default `/run/secrets/aibroker-executor`): directory of named 0400/0600 deploy-key files `<credential>` (one write key per repo) plus a pinned `known_hosts`; never a token, never an env value |
 | `AGENT_EXECUTOR_ALLOWED_TOOLS` | api, read at submit and stored in the run (default `Read(**),Glob(**),Grep(**),Edit(**),Write(**)`): the fixed tool list of every claude run in the profile (`agent:claude` is off there today); one refused entry empties it |
-| `AGENT_EXECUTOR_SLOTS` | api (default `1`, range 0-16, `0` = profile off): the profile's own concurrent-run budget, separate from ephemeral runs |
+| `AGENT_EXECUTOR_SLOTS` | api (default `1`, range 0-16, `0` = profile off): the profile's own concurrent-run budget per capability, separate from ephemeral runs; several Codex runs may be in one project |
 | `AGENT_EXECUTOR_GIT_TIMEOUT_S` | agent workers (default 300, range 10-1800): timeout of each git call in the workspace sync and in the publish push (`workspace.published`) |
 | `AGENT_EXECUTOR_MIN_FREE_MB` | executor worker (default 4096, `0` = no check): free disk an agent-executor run or workspace check needs before it fetches; half of it must stay free while the run works, otherwise `workspace_disk_full` |
 | `AGENT_EXECUTOR_MAX_WORKSPACE_MB` | executor worker (default 2048): most one executor workspace may hold; over it the run ends `workspace_too_large` and publishes nothing |

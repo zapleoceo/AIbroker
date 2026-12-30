@@ -13,7 +13,7 @@ from aibroker.agent.account_choices import ACCOUNT_CHOICES, CAPABILITY_PROVIDER
 from aibroker.agent.accounts import ConfirmedLimit, confirmed_limits
 from aibroker.agent.executor_profile import CLAUDE_EXECUTOR_ACCOUNT, ExecutorProfileConfig
 from aibroker.agent.login_status import STALE_AFTER
-from aibroker.agent.quota_reading import QuotaReading, current_reading
+from aibroker.agent.quota_reading import QuotaReading, last_reading
 from aibroker.agent.quota_recovery import Window, limit_window
 from aibroker.agent.subscription_identity import account_fingerprint
 from aibroker.db import get_session
@@ -142,7 +142,7 @@ async def executor_account(cfg: ExecutorProfileConfig, capability: str, project_
         if row is None or not row.logged_in or now - row.checked_at > STALE_AFTER:
             return ExecutorAccount(account_id, None, [], "login_unconfirmed")
         plan, since = public_plan(row.plan), row.changed_at
-        reading = current_reading(row, now)
+        reading = last_reading(row)      # an old one goes with its `measured_at`: the reader judges
         measured = measured_windows(reading, now)
         if capability != "agent:claude":   # Codex's limit message never says which window it is
             return _account(account_id, plan, measured, reading)

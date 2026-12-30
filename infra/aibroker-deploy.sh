@@ -306,6 +306,12 @@ if [ -z "$PREVIOUS" ]; then echo "no previous version to return to if this deplo
 git reset --hard --quiet "$TARGET"
 git log --oneline -1
 
+# The build cache is shared by every project of this machine, and Vera's script cleans it when space is short.
+# It would take our own deploy lock, which this script already holds, so it gets a path that does not exist.
+echo "--- build cache cleanup ---"
+BROKER_LOCK=/none/none bash "${SHARED_CLEANUP:-/var/www/vera3/infra/deploy_cleanup.sh}" </dev/null ||
+    echo "the build cache was not cleaned"
+
 echo "--- compose build ---"
 docker compose build --quiet
 # All services of the agent profile share this image. Build it once, after its API

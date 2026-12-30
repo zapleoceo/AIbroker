@@ -271,6 +271,7 @@ files the API already reports as expired, so poll responses do not change; it is
 Migration `infra/sql/migrations/017_agent_runs.sql`, mirrored in `infra/sql/init.sql`.
 Migration `infra/sql/migrations/018_agent_session_leases.sql` adds `agent_session_leases`.
 Migration `infra/sql/migrations/036_agent_runs_executor_project.sql` adds `agent_runs.executor_project_key` and the partial unique index `ux_agent_runs_executor_project` (see [Profile agent-executor](#profile-agent-executor)).
+Migrations `046_agent_runs_claude_executor_project.sql` and `047_drop_agent_runs_executor_project.sql` replace that index by `ux_agent_runs_claude_executor_project`, for `agent:claude` only.
 The LLM dispatcher (`services/job_queue.py`) never claims or stale-requeues `agent:%` rows;
 they belong to the dedicated worker lane (C2).
 
@@ -291,7 +292,9 @@ row to `done` / `error`), `cancel_run`. Errors: `RunRejected` (400), `RunConflic
 Handlers: `agent_run_submit`, `agent_run_get`, `agent_run_events`, `agent_run_cancel`, `agent_executor_capacity`.
 `AgentRunRequest`: `capability`, `prompt`, `task_id`, `account_id` (required), optional
 `session_id` (resume), `idempotency_key`, `wall_timeout_s` (10-7200, default 1800),
-`idle_timeout_s` (5-1800, default 300), `allowed_tools` (<=32 printable entries).
+`idle_timeout_s` (5-1800, default 300), `effort` (`low|medium|high|xhigh|max`, reasoning depth:
+`claude --effort` or the Codex override `model_reasoning_effort`; omitted = the default of the CLI and
+model, 422 for `agent:opencode`), `allowed_tools` (<=32 printable entries).
 Status: `pending|running|completed|failed|cancelled|timed_out`. Events items are
 `AgentEventOut` (`seq`, `ts`, `type`, `payload`).
 
@@ -405,6 +408,11 @@ The OpenCode adapter `OpenCodeCLI` (`aibroker.agent.opencode_cli`, capability `a
   with the LLM dispatcher, whose claim and stale-requeue SQL exclude `agent:%`.
 - **Refresh proof** (`codex_refresh_proof.PROOF`, a `RefreshProof`: `record`, `covers`, `clear`; single Codex worker only - it is process memory). When a gated run releases the lease on its first model event and the login's `last_refresh` (`CodexCLI.last_refresh`, read once per decision; `refresh_due` decides) did not change during the call, the timestamp is recorded. For `AGENT_CODEX_REFRESH_PROOF_S` (default 1800 s, 0 disables) new runs with the same timestamp skip the gate, but never once it is older than `AGENT_CODEX_REFRESH_PROOF_MAX_AGE_S` (6.5 days): near Codex's own ~8-day interval (UNVERIFIED) every start-up is gated again. Reason: for days between 4 and 8 days every start-up was serialised (prod 2026-10-21: last_refresh 142 h, one run in five waited ~96 s, a 120 s client timed out).
   RESIDUAL RISK: runs that skip the gate hold no lease, so a refresh they trigger - in particular a 401-triggered one, which no timestamp predicts - is not serialised with other runs. The time-based refresh stays under the lease while max_age + window is below Codex's interval.
+- A CLI killed from outside (SIGKILL, also by the kernel when memory runs out, or SIGTERM) without a result of
+  its own ends as `run.failed cli_killed`, not `cli_error` (`parsers.exit_failure`). The Broker does not run it
+  again. The Office may give the card to a new run a few times, with a pause. It is not `worker_lost`, which the
+  Office resumes at once: a task that used up the memory would do it again. An error the CLI reported itself, a
+  quota message and a crash of the CLI keep their classes.
 - `fail_stale_agent_runs`: a `running` run past `started_at + wall_timeout + 300 s` becomes `run.failed worker_lost`, but only when no executor holds a live ownership lease on that attempt: the sweep takes the lease first (atomically) and writes the terminal event while holding it. A live lease leaves the run untouched; a run with no lease row is ended by the deadline as before.
   It is **never re-run** (a CLI run has side effects).
   The scan selects only `id`, `started_at` and `request->wall_timeout_s`, never whole rows.
@@ -419,6 +427,16 @@ The OpenCode adapter `OpenCodeCLI` (`aibroker.agent.opencode_cli`, capability `a
   When the drain time runs out, the run tasks are cancelled and NOTHING terminal is written. The lease (TTL 120 s) expires only after the old container is gone, so the run is failed about 5 minutes after SIGTERM (the last heartbeat plus the TTL, then the next sweep). A run is never put back into the queue for the CLI. Keep `AGENT_DRAIN_S` below the `stop_grace_period` of 200 s that compose gives the three worker services.
 - **Abandoned runs.** `fail_abandoned_runs` (part of the stale-run sweep, every housekeeping tick, any worker) fails as `run.failed worker_lost` only `running` runs whose ownership lease has expired (`expired_owner_leases`); it takes that lease over atomically and writes the terminal event while holding it, and account strings play no part. A run with no lease row is left to the old deadline reaper (`fail_stale_agent_runs`).
   Both sweeps use `reap_attempt_session` to acquire the lease generation and lock the current attempt in the transaction that records `worker_lost`. A replacement attempt or live holder keeps running. If the event write fails, the lease takeover rolls back and the next sweep can retry.
+- Optional shared admission: set AGENT_POOL_SLOTS equally on the API and all agent workers
+  sharing a PostgreSQL database. Zero (default) preserves independent lanes. Drain before changing
+  the value and restart all claimants together. Mixed versions or settings cannot enforce a shared cap.
+  Each claim locks the shared row (empty account and session IDs) in agent_session_leases
+  until commit or rollback. After locking it, the worker counts running Codex, Claude and
+  OpenCode jobs at READ COMMITTED. A job consumes one slot regardless of Office leases or executor
+  reservations. Pending quota waits occupy no running slot. LLM jobs stay outside the pool.
+  The existing interactive reserve applies at both levels, capped separately at capacity minus one.
+  Lane and shared limits intersect. No running work is preempted. This is a concurrency ceiling,
+  not a CPU, RAM or subscription usage estimator.
 - Reserved interactive slots: `claim_for_lane(capability, free, concurrency)` first claims up to
   `free - reserve` runs of any priority, then the remaining slots interactive-only, where
   `reserve = effective_interactive_reserve(AGENT_INTERACTIVE_RESERVE, concurrency)` (= `min(reserve,
@@ -1087,24 +1105,41 @@ only affects log labels):
 there is **no `-a` flag on `codex exec`** (so the approval policy is a constant `-c` override) and
 `resume` has no `--sandbox`/`-C` (so the sandbox is a `-c` override for fresh and resumed runs alike).
 Never `--dangerously-bypass-approvals-and-sandbox`, `--yolo`, `--full-auto`, a wider sandbox or a
-`network_access` override (network stays off); `--ignore-user-config` means `CODEX_HOME/config.toml` is
+`network_access` override; `--ignore-user-config` means `CODEX_HOME/config.toml` is
 not read at all (auth still uses `CODEX_HOME`), so the forced login method travels as `-c`.
 Resume uses ONLY the exact thread id from `thread.started` and it must be a UUID (the CLI would also
 resolve a thread *name*); never `--last`. The sandbox, resume-with-overrides and sandbox-inside-a-
 locked-down-container behaviour are unverified until the first supervised run (if the sandbox cannot
 start, the run fails; nothing bypasses it).
 
+- <a id="codex-executor-access"></a>**Executor runs: Office and network.** A run on an executor project
+  (`AgentRunSpec.executor_project`) gets two more `-c` values; every other Codex run stays without them.
+  `permissions.broker.network={enabled=true}` opens outbound network for its commands (the owner's decision
+  of 2026-12-29: the server developer works without restrictions). The files denied to a run stay denied:
+  the ChatGPT login, `/proc`, deploy keys, the worker socket. The commands can also reach `pgbouncer:6432`
+  (a password is still needed; the run does not get it) and the host's metadata address.
+  `apps={"<app id>"={tools={"task_get"={approval_mode="approve"},…}}}` lets the reading tools of the Office
+  (Vera room) run: under `approval_policy="never"` Codex rejects an app tool that is not marked read-only
+  with "MCP tool call requires approval, but approval policy is never". The Office sees calls of these
+  apps as DOT, so writing tools and `event_get` stay rejected. The list is `OFFICE_READ_TOOLS`; the app ids
+  are `OFFICE_APPS`: two "Vera room" apps and the Vera hub, which shows the same tools as `vera__room__<name>`.
+  The other tools of the hub stay rejected.
+  `hello` is in the list because the Office answers a reading call only with the `instance` it hands out;
+  each such run leaves a session record of `dot` in the Office. After the Office is connected again in ChatGPT its id may change: look it up as
+  `connector_id` in `$CODEX_HOME/cache/codex_apps_tools/*.json`.
+- **No shell snapshot.** Every run gets `-c features.shell_snapshot=false`. With it on, Codex puts
+  `. $CODEX_HOME/shell_snapshots/<id>.sh` before each `sh -lc` command; the run may not read `CODEX_HOME`, and
+  `dash` then ends with exit code 2 and no output before the command itself (run 703783).
 - **No per-tool allow-list.** `allowed_tools` must be empty for `agent:codex` (422 at submit, `ValueError`
   in the argv builder): Codex is confined by the workspace-write sandbox and the workspace as cwd.
   Image attachments become `--image=<file>` flags plus a path listing in the prompt (`build_codex_prompt`; headless `$imagegen`
   is unverified).
-- <a id="tests-in-a-codex-run"></a>**Tests in a Codex run.** Only the run workspace is writable in the sandbox and there
-  is no network. So the worker installs the project's packages before it starts Codex
+- <a id="tests-in-a-codex-run"></a>**Tests in a Codex run.** Only the run workspace is writable in the sandbox. The worker installs the project's packages before it starts Codex
   (`agent/executor_test_env.py`): everything the `pyproject.toml` files of the workspace ask for, in the versions
   that `uv.lock` and the `*constraints*.txt` files pin, plus `pytest`, `pytest-asyncio` and `aiosqlite`. They go to
   `/opt/aibroker-test-envs/<project>/<digest>` in the volume `agent_codex_test_envs`. The first run after a change of
   the requirements takes about 40 s longer (at most 10 minutes), later runs start at once, and a deploy keeps them.
-  A project takes about 0.5 GB; older sets are removed. Only wheels are accepted and nothing of them is started in
+  A project takes about 0.5 GB; older sets are removed once no other run of the project may use them. Only wheels are accepted and nothing of them is started in
   the worker, except `pyaes`, which is published as source only. Each set also holds `aibroker_loop_fix`: the sandbox
   refuses `send()`, without which asyncio never notices a result from another thread and aiosqlite tests hang.
   The prompt names the interpreter to use (`<...>/venv/bin/python -m pytest`). A project without `pyproject.toml`,
@@ -1113,7 +1148,10 @@ start, the run fails; nothing bypasses it).
   There is no Postgres: skipped tests are checked only by CI. The prompt asks for the counts in the report and the
   Office card, and for raw logs outside the repository. The result is advice; CI decides. The Claude executor has no
   shell; its tests are [quick checks](quick-checks.md), off by default.
-- **Environment** (`codex_env`): `PATH, HOME, CODEX_HOME, LANG, TMPDIR` only. The billing guard refuses a
+- **Environment** (`codex_env`): `PATH, HOME, CODEX_HOME, LANG, TMPDIR` only. A run also gets `TEMP` and `TMP`,
+  its own `.agent-home/tmp` on disk (Python and Node put temporary files there). `/tmp` is a 64 MB tmpfs shared by
+  all runs of the worker: on 2026-12-29 pytest filled it, and then no Codex sandbox could start. `TMPDIR` is
+  not used for this: Codex mounts that directory by itself and the AppArmor profile refuses the mount. The billing guard refuses a
   run if `OPENAI_*`, `CODEX_API_KEY` or `CODEX_ACCESS_TOKEN` exist in the worker environment
   (`CODEX_HOME` is legitimate).
 - **Billing probe.** `CodexCLI.billing_mode` reports a subscription only if BOTH `codex login -c ... status`
@@ -1432,9 +1470,14 @@ also while agent-git restarts or another run holds the project.
   `base_sha` alone, or one that fails `continued_branch` (not `office/<project_key>/run-<run_id>` of this
   project, the default branch, or a `base_sha` that is not a full commit id); with the Claude executor on also `agent:claude`
   with any other project than its own, and `agent:claude` with another `account_id` than `claude-2`.
-- 409 `project_workspace_busy`: an unfinished agent-executor run of any capability holds the
-  project. The database enforces this: `ux_agent_runs_executor_project` (migration 036) is a unique
-  index on `agent_runs.executor_project_key` WHERE `outcome IS NULL`, and a violation in
+- 409 `project_workspace_busy`, `agent:claude` only: an unfinished Claude run holds the project. Several
+  Codex runs of one project go at once (`parallel_runs`), up to `AGENT_EXECUTOR_SLOTS`. The slots are
+  counted in the transaction that inserts the run, one submit after another
+  (`_lock_dedup` takes the rows of all executor projects), and a full profile answers 409
+  `project_workspace_busy: no free agent-executor slot` (`ExecutorSlotsFull`, for both capabilities). Which changes may
+  go together is the caller's decision (Vera Office does not start two cards that name the same files).
+  The database enforces the Claude rule: `ux_agent_runs_claude_executor_project` (migration 046) is a unique
+  index on `agent_runs.executor_project_key` WHERE `outcome IS NULL` for `agent:claude`, and a violation in
   `create_run` raises `ExecutorProjectBusy` (a `RunConflict`). The pre-check in the submit route
   (`project_key_in_flight`) is only a fast path; the index is what closes the race of two concurrent
   submits. A retry with the same `idempotency_key` from the same project still dedupes to the
@@ -1452,6 +1495,14 @@ stored request says. Only the ephemeral path still uses the request's `allowed_t
 `/var/lib/aibroker/executor-workspaces/<project_key>`): one directory per project, kept after the
 run, mode 0700. Each run starts from `origin/<branch>`: the directory is emptied and filled again, so
 leftovers of earlier runs are discarded.
+
+*Runs side by side (Codex).* The first run of a project has `<project_key>`, the ones beside it
+`<project_key>.2`, `<project_key>.3` and so on, each with a git store, lock, run note and trash of its own
+(`.git-store/<project_key>.2.git`). `free_slot` gives a run the lowest directory that no run of the worker
+holds and no unfinished run left its files in; a run that waited for quota gets its own directory again. The
+sandbox denies a run the directories of the others. A store per directory was chosen over one shared store: a
+fetch, a rebuild or a prune of one run then cannot touch the branches or the index of another. It costs the
+size of a store and a checkout per extra run (for muai about 70 MB and 100 MB). Directories stay for later runs.
 
 The git directory is NOT in the workspace. It is the bare store
 `AGENT_EXECUTOR_WORKSPACE_ROOT/.git-store/<project_key>.git` (`project_git_dir`), kept between runs so
@@ -1636,8 +1687,8 @@ stored. It is not terminal and carries no URL, credential or git output. `messag
 
 Failures before the CLI starts end the run with `run.failed` and
 `error_class`:
-- `workspace_busy`: the in-process guard (`_BUSY`) already holds the project. It stays in the
-  worker as defense in depth behind the database index and the submit pre-check.
+- `workspace_busy`: the in-process guard (`_BUSY`) already holds the directory: a second Claude run of the
+  project. It stays in the worker as defense in depth behind the database index and the submit pre-check.
 - `workspace_not_allowed`: the broker project was removed from the key's repo `project_ids` after submit. The
   worker checks the pair again (`ExecutorProfileConfig.repo_for`), so the run fails before the CLI starts. It is
   also `workspace_not_allowed` when the stored `base_branch` or `base_sha` do not pass `continued_branch`.
@@ -1665,7 +1716,7 @@ branch or commit and fails the run with `workspace_sync_failed` before the CLI s
 - `in_flight`: unfinished executor runs of this capability. A run waiting on quota still holds
   its slot and is counted in `waiting_quota` as well. `free` = `slots - in_flight` (0 when off).
 - `agent:claude` reads `enabled: false`, `free: 0` while the Claude executor is off or not ready (`claude_executor_ready`).
-- `projects`: the caller project's keys (`keys_of`) that no unfinished executor run of any capability holds.
+- `projects`: the caller project's keys (`keys_of`). For `agent:claude` without those an unfinished Claude run holds.
 - Needs `llm:agent`, and the caller's project in some repo's `project_ids` (else 403).
 - `account`: the subscription login behind this capability (`executor_account`), or null when the executor
   is off for the capability, serves no repo of the caller's project, or has no single login
@@ -1683,8 +1734,9 @@ branch or commit and fails the run with `workspace_sync_failed` before the CLI s
   - `account_fingerprint`: 16 hex characters, the same for two logins of one real subscription (and for two members of one ChatGPT workspace). Absent when unknown, never null. It changes if `TOKEN_SECRET` is rotated. See [subscription-logins.md](subscription-logins.md#which-subscription-a-login-is).
   - `quota_windows` holds the account windows, `5h` and `week`, that the worker measured itself
     ([subscription-logins.md](subscription-logins.md#quota-measurement)), or that a limit message proved.
-    A measurement is left out when it is older than `QUOTA_STALE_AFTER` (1 h), was taken before the
-    current login (`current_reading`), or its window has already reset (`measured_windows`).
+    A measurement is left out when it was taken before the current login (`last_reading`) or its window
+    has already reset (`measured_windows`). Its age is no reason: `measured_at` says it, and the reader decides
+    (until 2026-12-30 one older than 1 h was left out, and Office took a late measurement for an unknown limit).
   - A window the provider says the login does not have is sent as
     `{window, not_applicable: true, measured_at}` (`AbsentWindow`
     in `agent/executor_account.py`), without `percent_used` and `resets_at`, and only
@@ -1721,7 +1773,7 @@ the CLI login works. The route is `agent_executor_workspace_check`.
   logged, stored or passed to the worker.
 - *Refusals before the worker is asked*, in the order of submit: 401, 403 (scope or project gate), 503
   (Codex route or profile off, Claude executor off), 403 / 422 (binding / unknown key), 409
-  `project_workspace_busy` while the project has an unfinished run. Submit's policy on model and account
+  `project_workspace_busy` while the project has an unfinished Claude run (`agent:claude` only). Submit's policy on model and account
   does not apply: the request names neither.
 - *From the worker:* 403 (not bound in its config), 409 (a run took the project meanwhile), 429 with
   `Retry-After` (one check per project key at a time and per 10 s, `CHECK_EVERY_S`), 502
@@ -1731,9 +1783,9 @@ the CLI login works. The route is `agent_executor_workspace_check`.
   timeout of 50 s. After a 504 the fetch goes on in the worker, each git call bounded by
   `AGENT_EXECUTOR_GIT_TIMEOUT_S`, so the first check of a large repo can end in 504 and a later one
   succeeds. `stop_checks` ends it when the worker shuts down.
-- *With runs.* Check and sync take turns on one lock per project (`store_lock`). A run submitted during
-  a check waits for it and does not fail. A check never starts while a run holds the project
-  (`workspace_in_use`).
+- *With runs.* Check and sync take turns on one lock per directory (`store_lock`). A run submitted during
+  a check waits for it and does not fail. A check uses the store of the directory the next run would get
+  (`free_slot`), never one that a run holds (`workspace_in_use`), also when that run has just opened.
 
 **Code map.** `agent/executor_profile.py`: `ExecutorProfileRefused`, `ExecutorRepo`,
 `ExecutorProfileConfig` (`repo_for`, `keys_of`), `executor_profile_config`, `parse_repos`, `parse_tools`,
@@ -1744,14 +1796,14 @@ base in the run note). `agent/run_workspace.py`: `RunWorkspace`,
 `ExecutorCapacity`, `project_key_in_flight`, `executor_capacity`. `agent/executor_account.py`:
 `ExecutorAccount`, `QuotaWindow`, `executor_account`, `executor_account_id`, `public_plan`,
 `spent_windows`, `measured_windows`, `newest_windows`, `QuotaUnknown`. `agent/subscription_identity.py`: `read_subject`, `account_fingerprint`. `agent/quota_reading.py`:
-`QuotaReading`, `QUOTA_REFRESH`, `QUOTA_STALE_AFTER`, `stored_reading`, `current_reading`, `refresh_quota`.
+`QuotaReading`, `QUOTA_REFRESH`, `QUOTA_STALE_AFTER`, `stored_reading`, `last_reading`, `current_reading`, `refresh_quota` (retried by `QuotaClock` in `agent/login_worker.py`).
 `agent/quota_recovery.py`: `limit_window`, `one_model_limit`, `Readings`, `current_readings`, `RECOVERED_BELOW_PERCENT`, `CLOCK_SLACK`.
 `agent/quota_wait.py`: `Backoff`, `Refusal`, `PoolLimit`, `fold` (refusals -> state), `account_check`, `pool_limit`, `postpone_waiting`, `wake_if_lifted`, `note_answer`, `proves_quota`, `refuses_account`, `backup_at`, `estimate_text`, `BACKUP_DELAY`, `IN_FLIGHT_DELAY`, `CHECK_LEASE_S` (one check per refused account and lane; see [Quota exhaustion = wait](#quota-exhaustion--wait)).
 `Readings.exhausted_until` and `accounts.exhausted_until` (2026-12-24) only report the reset of a pool that is out of quota (`queue_quota`); pauses are unchanged, see [api.md](api.md).
 `agent/quota_probe.py`: `QUOTA_TIMEOUT_S`, `probe_quota`, `parse_codex_limits`, `parse_claude_usage`.
 `agent/accounts.py`: `ConfirmedLimit`, `confirmed_limits` (read by `reported_pause` too),
 `ADOPTED_CLI`. `agent/runs.py`:
-`ExecutorProjectBusy` (raised by `create_run` on the migration 036 index violation). `agent/events.py`:
+`ExecutorProjectBusy` (raised by `create_run` on the migration 046 index violation). `agent/events.py`:
 `WorkspaceReady`, `WorkspacePublished`. `agent/executor_publish.py`: `publish_project_changes`,
 `run_branch`, `commit_message`, `refused_change`, `link_leaves_project`, `PublishedBranch`, `AUTHOR_NAME`, `AUTHOR_EMAIL`. `agent/run_workspace.py`:
 `publish_run_workspace` (the worker's publish step). `agent/rpc.py`: `listen_private`, `close_private`, `json_reply` (the private
@@ -1778,7 +1830,7 @@ With the file in use, the profile is still off while `AGENT_EXECUTOR_REPOS` is e
 - (d) A volume for `AGENT_EXECUTOR_WORKSPACE_ROOT` per worker container (compose has it for Codex). A
   new volume takes its owner from the image directory (uid 10001). One created before that directory
   existed in the image belongs to root: check it, every run fails with `workspace_sync_failed` there.
-- (e) Apply migration 036 (`infra/sql/migrations/036_agent_runs_executor_project.sql`) before
+- (e) Apply migrations 036 and 046 (`infra/sql/migrations/`) before
   deploying this code. See [deploy-ops.md](deploy-ops.md#schema-migrations).
 - (f) Whether Bash or an agent-side `git push` should ever be in the profile. Not today: the worker
   pushes the run branch itself, and the CLI keeps the fixed tool list.
@@ -1966,8 +2018,8 @@ worker, `uses_agent_git`), compose does not wire it yet: agent-git would need th
 `/var/lib/aibroker/run-workspaces/codex` and the Codex project's key, the Codex worker the agent-git worker socket and an empty key directory.
 Publish or save unpublished branches of the old store first.
 
-*Both CLIs on one project.* Only the Claude project, each with its own container, store and key. `ux_agent_runs_executor_project` allows
-one unfinished run per project, whichever CLI it is.
+*Both CLIs on one project.* Only the Claude project, each with its own container, store and key. A Claude
+run and Codex runs of that project may go at the same time.
 **Readiness.** Not verified against a real CLI or GitHub. Only tested on a local bare repo
 (`tests/test_agent_executor_profile.py`, `tests/test_agent_git_service.py`), including the publish step; a real push to GitHub is not verified.
 

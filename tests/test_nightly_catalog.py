@@ -165,6 +165,30 @@ async def test_account_source_failure_keeps_last_confirmation(writable_audit_log
     assert (await catalog.status())["last_success"] == receipt["at"]
 
 
+async def test_dead_key_does_not_spoil_the_catalog(writable_audit_log, monkeypatch):
+    from aibroker.crypto import encrypt
+
+    async with get_session() as db:
+        db.add(ApiKeyRow(provider="groq", label="live", token_encrypted=encrypt("live")))
+        db.add(ApiKeyRow(provider="groq", label="dead", token_encrypted=encrypt("dead"), is_alive=False))
+
+    async def get(client, url, headers):
+        assert "live" in str(headers)
+        return httpx.Response(200, json={"data": [{"id": "test/model"}]}, request=httpx.Request("GET", url))
+
+    monkeypatch.setattr(httpx.AsyncClient, "get", get)
+    receipt = await catalog.run(manual=True)
+    assert receipt["status"] == "partial"
+    assert receipt["account_catalogs"]["groq"]["confirmed"]["ids"] == ["test/model"]
+    async with get_session() as db:
+        for key in await db.scalars(select(ApiKeyRow)):
+            key.is_alive = False
+    # Without a live key nothing is confirmed anew.
+    async with get_session() as db:
+        entry = (await catalog.account_catalogs(db, ["groq"], receipt["account_catalogs"]))["groq"]
+    assert (entry["status"], entry["confirmed"]["ids"]) == ("warning", ["test/model"])
+
+
 def test_kimi_id_from_opencode_go_only():
     from aibroker.agent.opencode_runner import read_models
 

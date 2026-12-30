@@ -13,7 +13,7 @@ from fastapi import Response
 from pydantic import ValidationError
 from sqlalchemy import select
 
-from aibroker.agent import worker
+from aibroker.agent import policy, worker
 from aibroker.agent.runs import create_run
 from aibroker.db import get_session
 from aibroker.db.models import DeepJobRow
@@ -88,6 +88,8 @@ def test_priority_is_not_part_of_the_payload_hash():
 ])
 async def test_subscription_submit_passes_priority_to_create_run(monkeypatch, body_extra, expected):
     create = AsyncMock(return_value=(42, True))
+    # A previous pytest.main run may have imported proxy inside the agent allowlist fixture.
+    monkeypatch.setattr(proxy, "policy_for", policy.policy_for)
     monkeypatch.setattr(proxy, "create_run", create)
     monkeypatch.setattr(proxy, "admit_request", AsyncMock())
     monkeypatch.setattr(proxy, "project_allowed", lambda _id: True)

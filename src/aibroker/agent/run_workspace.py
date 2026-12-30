@@ -6,8 +6,11 @@ import asyncio
 import logging
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
+from itertools import count
 from pathlib import Path
 from typing import Any
+
+from sqlalchemy import select
 
 from aibroker.agent import events as ev
 from aibroker.agent.executor_disk import free_space_problem
@@ -17,6 +20,7 @@ from aibroker.agent.executor_profile import (
     ExecutorRepo,
     continued_branch,
     executor_profile_config,
+    parallel_runs,
     project_workspace_path,
     uses_agent_git,
 )
@@ -49,23 +53,57 @@ from aibroker.agent.executor_repo import (
 from aibroker.agent.git_client import WorkspaceInTheWay, base_kept, publish_run, sync_run
 from aibroker.agent.redact import redact
 from aibroker.agent.workspace import cleanup_workspace, create_workspace
+from aibroker.db import get_session
+from aibroker.db.models import AgentRunRow
 
 log = logging.getLogger(__name__)
 
-# One run per project directory in this worker process; submit already refuses a second
-# in-flight run for the same project key, this is the last line if that check is raced.
-_BUSY: set[str] = set()
+# Directory name (<project_key> or <project_key>.<slot>) -> the run of this worker process that holds it.
+_BUSY: dict[str, int] = {}
 # Held while a git store is fetched or replaced: a workspace check and a run's sync take turns.
 _STORE_LOCKS: dict[str, asyncio.Lock] = {}
 
 
-def workspace_in_use(project_key: str) -> bool:
-    """A run in this worker process holds the project (from before its sync until after its publish)."""
-    return project_key in _BUSY
+def workspace_in_use(name: str) -> bool:
+    """A run in this worker process holds the directory (from before its sync until after its publish)."""
+    return name in _BUSY
 
 
-def store_lock(project_key: str) -> asyncio.Lock:
-    return _STORE_LOCKS.setdefault(project_key, asyncio.Lock())
+def holds_workspace(run_id: int) -> bool:
+    return run_id in _BUSY.values()
+
+
+def runs_of(project_key: str) -> int:
+    """How many runs of this worker process hold a directory of the project."""
+    return sum(name.partition(".")[0] == project_key for name in _BUSY)
+
+
+def store_lock(name: str) -> asyncio.Lock:
+    return _STORE_LOCKS.setdefault(name, asyncio.Lock())
+
+
+async def free_slot(capability: str, project_key: str, run_id: int | None = None,
+                    cfg: ExecutorProfileConfig | None = None) -> int:
+    """The number of the project directory for a run. A run that started before gets its own again: its files
+    may be in it. Another one gets the lowest that no run holds here and no unfinished run left its files in
+    (parked for quota). The caller must open it without awaiting anything in between."""
+    if not parallel_runs(capability):
+        return 1
+    cfg = cfg or executor_profile_config()
+    async with get_session() as s:
+        used = {path: owner for owner, path in (await s.execute(
+            select(AgentRunRow.run_id, AgentRunRow.workspace).where(
+                AgentRunRow.executor_project_key == project_key, AgentRunRow.capability == capability,
+                AgentRunRow.outcome.is_(None), AgentRunRow.workspace.is_not(None)))).all()}
+    def path(slot: int) -> Path:
+        return project_workspace_path(cfg.workspace_root, project_key, slot)
+
+    own = next((p for p, owner in used.items() if owner == run_id), None)
+    if own is not None:
+        slot = int(own.rpartition(".")[2]) if Path(own).name != project_key else 1
+        if str(path(slot)) == own:       # not so after a change of the workspace root
+            return slot
+    return next(n for n in count(1) if path(n).name not in _BUSY and str(path(n)) not in used)
 
 
 @dataclass
@@ -80,9 +118,13 @@ class RunWorkspace:
     def ephemeral(self) -> bool:
         return self.project_key is None
 
+    @property
+    def name(self) -> str:
+        return Path(self.path).name
+
 
 def open_run_workspace(root: str, run_id: int, project_key: str | None,
-                       cfg: ExecutorProfileConfig | None = None) -> RunWorkspace:
+                       cfg: ExecutorProfileConfig | None = None, slot: int = 1) -> RunWorkspace:
     """Never raises for a busy project: `prepare_run_workspace` turns that into run.failed.
     `project_key` is agent_runs.executor_project_key (None = an ephemeral run). The stored request also
     names it, but the workers' database role may rewrite requests and cannot write that column."""
@@ -90,11 +132,11 @@ def open_run_workspace(root: str, run_id: int, project_key: str | None,
         return RunWorkspace(path=create_workspace(root, run_id))
     cfg = cfg or executor_profile_config()
     key = project_key
-    path = str(project_workspace_path(cfg.workspace_root, key))
-    if key in _BUSY:
-        return RunWorkspace(path=path, project_key=key, run_id=run_id)
-    _BUSY.add(key)
-    return RunWorkspace(path=path, project_key=key, held=True, run_id=run_id)
+    path = project_workspace_path(cfg.workspace_root, key, slot)
+    held = path.name not in _BUSY
+    if held:
+        _BUSY[path.name] = run_id
+    return RunWorkspace(path=str(path), project_key=key, held=held, run_id=run_id)
 
 
 async def _sync_for_run(ws: RunWorkspace, repo: ExecutorRepo,
@@ -179,7 +221,7 @@ async def prepare_run_workspace(ws: RunWorkspace, cfg: ExecutorProfileConfig | N
         return ev.RunFailed(error_class="workspace_not_allowed", message=str(exc))
     ws.via_agent_git = uses_agent_git(capability)
     try:
-        async with store_lock(repo.project_key):       # a running workspace check ends first
+        async with store_lock(ws.name):       # a running workspace check ends first
             if kept is not None:
                 if await _still_there(ws, kept.head_sha, cfg):
                     return kept
@@ -307,5 +349,5 @@ def close_run_workspace(ws: RunWorkspace) -> None:
     if ws.ephemeral:
         cleanup_workspace(ws.path)
     elif ws.held:
-        _BUSY.discard(ws.project_key or "")
+        _BUSY.pop(ws.name, None)
         ws.held = False

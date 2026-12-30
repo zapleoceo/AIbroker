@@ -118,6 +118,7 @@ class Settings(BaseSettings):
     # Agent runs (docs/agent-runs.md): a dedicated, owner-only worker lane. OFF by default;
     # enable on exactly the process/container that has the CLIs and subscription logins.
     AGENT_WORKER_ENABLED: bool = False
+    AGENT_POOL_SLOTS: int = Field(0, ge=0)  # opt-in across all subscription workers on this DB
     AGENT_CONCURRENCY_CODEX: int = 1       # per capability, independent of LLM jobs
     AGENT_CONCURRENCY_CLAUDE: int = 1
     AGENT_CONCURRENCY_OPENCODE: int = Field(3, ge=1, le=3)     # RUNS_MAX of agent/opencode_box.py

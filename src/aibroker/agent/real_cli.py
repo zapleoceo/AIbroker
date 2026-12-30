@@ -74,6 +74,8 @@ def build_claude_argv(run: AgentRunSpec, binary: str = "claude",
     argv += [f"--tools={','.join(tool_names(tools))}"] if tools else ["--tools", ""]
     if run.model:
         argv.append(f"--model={run.model}")
+    if run.effort:
+        argv.append(f"--effort={run.effort}")
     if run.session_id:
         argv.append(f"--resume={run.session_id}")
     if tools:

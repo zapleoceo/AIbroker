@@ -7,6 +7,7 @@ import json
 import os
 import re
 import sys
+import tomllib
 from pathlib import Path
 
 import pytest
@@ -18,6 +19,8 @@ from aibroker.agent.adapter import AgentRunSpec, AuthAttestation
 from aibroker.agent.billing import forbidden_env_present
 from aibroker.agent.codex_cli import (
     CONFIG_OVERRIDES,
+    OFFICE_APPS,
+    OFFICE_READ_TOOLS,
     CodexCLI,
     build_codex_argv,
     build_codex_prompt,
@@ -27,7 +30,7 @@ from aibroker.agent.codex_cli import (
 from aibroker.agent.constants import AGENT_SCOPE
 from aibroker.agent.executor import ExecConfig, execute_run
 from aibroker.agent.fake import FakeAgentCLI
-from aibroker.agent.parsers import CodexParser, parse_codex_login_status
+from aibroker.agent.parsers import ClaudeParser, CodexParser, parse_codex_login_status
 from aibroker.agent.registry import clear_adapters, register_adapter
 from aibroker.agent.runs import list_events
 from aibroker.auth import generate_project_key, hash_project_key
@@ -84,6 +87,12 @@ def test_fresh_argv_shape_overrides_and_stdin_prompt():
         assert flag in argv
 
 
+@pytest.mark.parametrize("effort", [None, "low", "max"])
+def test_argv_carries_the_chosen_effort(effort):
+    found = [a for a in _argv(_spec(effort=effort)) if a.startswith("model_reasoning_effort")]
+    assert found == ([f'model_reasoning_effort="{effort}"'] if effort else [])
+
+
 @pytest.mark.parametrize("session", [None, UUID])
 @pytest.mark.parametrize("model", [None, "gpt-5.1-codex"])
 @pytest.mark.parametrize("attach", [[], ["inputs/a.png"]])
@@ -96,6 +105,69 @@ def test_argv_never_bypasses_the_sandbox_or_approvals(session, model, attach):
     assert "-a" not in argv and "--ask-for-approval" not in argv       # no such flag on `exec`
     assert (f"--model={model}" in argv) == bool(model)                 # exact id, never substituted
     assert argv[-1] == "-" and argv[-2] == "--ignore-rules"            # prompt = stdin
+
+
+# --- executor runs: the Office and the network --------------------------------------------------------
+
+
+def _config(argv: list[str]) -> dict:
+    return tomllib.loads("\n".join(argv[i + 1] for i, a in enumerate(argv) if a == "-c"))
+
+
+@pytest.mark.parametrize("session", [None, UUID])
+def test_an_executor_run_reads_the_office_and_has_network(session):
+    config = _config(_argv(_spec(session_id=session, executor_project=True)))
+    assert config["permissions"]["broker"]["network"] == {"enabled": True}
+    assert config["approval_policy"] == "never" and config["sandbox_mode"] == "workspace-write"
+    assert set(config["apps"]) == set(OFFICE_APPS)
+    for app_id, office in config["apps"].items():
+        prefix = OFFICE_APPS[app_id]
+        assert set(office) == {"tools"}                            # no approval for the whole app
+        assert office["tools"] == {
+            prefix + name: {"approval_mode": "approve"} for name in OFFICE_READ_TOOLS}
+
+
+def test_the_office_opens_no_tool_that_writes_in_the_name_of_dot():
+    for name in ("post", "task_update", "task_finish", "room_whatsapp", "room_task_outgoing",
+                 "room_task_state", "room_task_qa_verdict", "ask_owner", "event_get"):
+        assert name not in OFFICE_READ_TOOLS
+
+
+def test_an_ordinary_run_has_neither():
+    config = _config(_argv(_spec()))
+    assert "apps" not in config and "network" not in config["permissions"]["broker"]
+
+
+async def test_the_self_test_checks_the_same_profile_as_the_run(tmp_path):
+    seen: list[list[str]] = []
+
+    async def probe(argv, env, cwd):
+        seen.append(argv)
+        return 0, ""
+
+    cli = CodexCLI(env={"PATH": "/bin", "CODEX_HOME": "/home/app/codex-state"}, sandbox_probe=probe)
+    spec = _spec(workspace=tmp_path.as_posix(), executor_project=True)
+    assert await cli.preflight_async(spec) is None
+    assert _config(seen[0])["permissions"] == _config(cli.build_argv(spec))["permissions"]
+
+
+@pytest.mark.parametrize("extra", [{}, {"no_shell": True}, {"executor_project": True}, {"session_id": UUID}])
+def test_no_run_reads_a_shell_snapshot_from_the_closed_codex_home(extra):
+    assert "features.shell_snapshot=false" in _argv(_spec(**extra))
+
+
+@pytest.mark.parametrize("parser", [CodexParser, ClaudeParser])
+@pytest.mark.parametrize(("code", "stderr", "error_class"), [
+    (-9, "", "cli_killed"), (-15, "some warning", "cli_killed"), (-9, "You've hit your usage limit", "quota_exhausted"),
+    (-11, "", "cli_error"), (1, "", "cli_error")])
+def test_a_cli_killed_from_outside_has_its_own_class(parser, code, stderr, error_class):
+    assert parser().finish(code, stderr).error_class == error_class
+
+
+def test_an_error_of_codex_itself_stays_when_it_is_killed():
+    parser = CodexParser()
+    parser.error = "stream error"
+    assert parser.finish(-9).error_class == "cli_error"
 
 
 def test_resume_uses_the_exact_thread_id_only():

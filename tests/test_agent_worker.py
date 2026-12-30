@@ -434,6 +434,51 @@ async def _pending(pid, cap, task):
     return rid
 
 
+async def test_shared_pool_counts_each_running_job_once_and_keeps_interactive_room(monkeypatch):
+    monkeypatch.setattr(get_settings(), "AGENT_POOL_SLOTS", 3)
+    monkeypatch.setattr(get_settings(), "AGENT_INTERACTIVE_RESERVE", 1)
+    pid = await _project()
+    async with get_session() as s:
+        s.add(DeepJobRow(id=987012, project_id=pid, capability="chat:fast", status="running",
+                         request={"messages": []}))
+    await _run(pid, cap="agent:claude", task="running")
+    batch = [await _pending(pid, "agent:codex", f"batch{i}") for i in range(3)]
+    assert len(await worker.claim_for_lane("agent:codex", 3, 3)) == 1
+    assert await worker.claim_agent_runs("agent:codex", 3) == []
+    urgent = await _pending(pid, "agent:opencode", "urgent")
+    async with get_session() as s:
+        await s.execute(update(DeepJobRow).where(DeepJobRow.id == urgent).values(priority=0))
+    assert await worker.claim_agent_runs("agent:opencode", 1) == [urgent]
+    assert await worker.claim_agent_runs("agent:codex", 3, interactive_only=True) == []
+    await worker._unclaim([urgent])
+    assert await worker.claim_agent_runs("agent:opencode", 1) == [urgent]
+    assert sum([(await _row(i))[1].status == "pending" for i in batch]) == 2
+
+
+async def test_shared_single_slot_reopens_after_release(monkeypatch):
+    monkeypatch.setattr(get_settings(), "AGENT_POOL_SLOTS", 1)
+    pid = await _project()
+    a = await _pending(pid, "agent:codex", "a")
+    b = await _pending(pid, "agent:claude", "b")
+    assert await worker.claim_agent_runs("agent:codex", 1) == [a]
+    assert await worker.claim_agent_runs("agent:claude", 1) == []
+    await worker._unclaim([a])
+    assert await worker.claim_agent_runs("agent:claude", 1) == [b]
+
+
+async def test_shared_slot_serializes_postgres_claims(monkeypatch):
+    async with get_session() as s:
+        if s.get_bind().dialect.name != "postgresql":
+            pytest.skip("concurrent claims require PostgreSQL")
+    monkeypatch.setattr(get_settings(), "AGENT_POOL_SLOTS", 1)
+    pid = await _project()
+    caps = ("agent:codex", "agent:claude", "agent:opencode")
+    for cap in caps:
+        await _pending(pid, cap, cap)
+    results = await asyncio.gather(*(worker.claim_agent_runs(cap, 1) for cap in caps))
+    assert sum(map(len, results)) == 1
+
+
 async def test_claim_respects_per_capability_concurrency_and_lane(monkeypatch):
     monkeypatch.setattr(worker, "get_settings", lambda: _settings())
     pid = await _project()

@@ -13,7 +13,7 @@ from functools import partial
 from pathlib import Path
 from typing import Any
 
-from sqlalchemy import select, update
+from sqlalchemy import func, select, update
 
 from aibroker.agent import events as ev
 from aibroker.agent.claude_executor import (
@@ -21,7 +21,7 @@ from aibroker.agent.claude_executor import (
     fail_reserved_runs,
     is_claude_executor_worker,
 )
-from aibroker.agent.constants import AGENT_CAPABILITIES
+from aibroker.agent.constants import AGENT_CAPABILITIES, SUBSCRIPTION_CAPABILITIES
 from aibroker.agent.deploy_gate import deploy_waiting, executor_runs_among
 from aibroker.agent.executor import ExecConfig, exec_config_from_settings, execute_run
 from aibroker.agent.executor_profile import (
@@ -30,11 +30,11 @@ from aibroker.agent.executor_profile import (
     uses_agent_git,
 )
 from aibroker.agent.git_client import confirm_push
-from aibroker.agent.lock import expired_owner_leases, owner_key
+from aibroker.agent.lock import expired_owner_leases, lock_pool_admission, owner_key
 from aibroker.agent.login_gate import login_pending
 from aibroker.agent.quota_wait import estimate_text
 from aibroker.agent.real_cli import register_real_adapters
-from aibroker.agent.run_workspace import confirm_lost_publish, workspace_in_use
+from aibroker.agent.run_workspace import confirm_lost_publish, holds_workspace
 from aibroker.agent.runs import RunConflict, append_event
 from aibroker.config import get_settings
 from aibroker.db import get_session
@@ -132,6 +132,20 @@ async def claim_agent_runs(capability: str, limit: int, *,
         stmt = stmt.where(DeepJobRow.id.in_(
             select(AgentRunRow.run_id).where(AgentRunRow.executor_project_key.is_(None))))
     async with get_session() as s:
+        settings = get_settings()
+        if pool := getattr(settings, "AGENT_POOL_SLOTS", 0):
+            # One admission transaction across Claude, Codex and the API's OpenCode lanes.
+            # READ COMMITTED: count in a separate statement after the previous claim commits.
+            await lock_pool_admission(s)
+            used = await s.scalar(select(func.count()).select_from(DeepJobRow).where(
+                DeepJobRow.capability.in_(SUBSCRIPTION_CAPABILITIES), DeepJobRow.status == "running"))
+            free = pool - used
+            if free <= 0:
+                return []
+            batch_room = free - effective_interactive_reserve(settings.AGENT_INTERACTIVE_RESERVE, pool)
+            if not interactive_only and batch_room <= 0:
+                stmt = stmt.where(DeepJobRow.priority == PRIORITY_INTERACTIVE)
+            limit = min(limit, free if interactive_only or batch_room <= 0 else batch_room)
         rows = (await s.execute(
             stmt.order_by(DeepJobRow.priority, DeepJobRow.created_at).limit(limit).with_for_update(skip_locked=True)
         )).scalars().all()
@@ -258,7 +272,7 @@ async def _settle_lost_publish(account_id: str, key: str, run_id: int) -> bool:
         return _now() - last.ts > timedelta(seconds=LOST_PUBLISH_WAIT_S)
     # This process lost the lease but may still be ending its own push: an answer now could say "not
     # there" and the branch would appear a moment later.
-    if not workspace_in_use(str(last.payload.get("project_key"))) and run_id not in _CONFIRMING:
+    if not holds_workspace(run_id) and run_id not in _CONFIRMING:
         task = asyncio.create_task(_record_lost_publish(last.payload, run, account_id, key))
         _CONFIRMING[run_id] = task
         task.add_done_callback(partial(_confirmed, run_id))

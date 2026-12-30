@@ -354,7 +354,7 @@ async def _check(value: dict[str, Any]) -> CheckReply:
         raise ValueError("invalid workspace check")
     if _keeps_key_from(capability, key):
         return 403, {"error": f"agent-git serves {key} to Claude only"}
-    if await project_key_in_flight(key):
+    if await project_key_in_flight(key, capability):
         return 409, {"error": f"project_workspace_busy: a run holds {key}"}
     return await check_workspace(capability, project_id, key)
 

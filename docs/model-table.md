@@ -229,7 +229,7 @@ current queue versions and available subscription listing timestamps. The catalo
 covers stored routing facts. The queue versions identify the database configurations in use.
 
 OpenRouter's public list supplies dated retirement, text modalities, context and pricing.
-A new free text endpoint is available for explicit selection when every active key scoped for
+A new free text endpoint is available for explicit selection when every active and live key scoped for
 that lane is free-tier and confirms the same free endpoint through OpenRouter's official
 account-filtered list. Otherwise it enters the table disabled for management review. A missing ID alone does not establish retirement. A catalog-managed model
 explicitly expired or no longer meeting free-text criteria loses verification. Owner-managed
@@ -243,7 +243,7 @@ Keep the audit rows and migration during code rollback. Review affected IDs in t
 model management before enabling any previously disabled endpoint.
 
 The monitor also reads per-key model listings for OpenAI, Groq, DeepSeek, Mistral, Cerebras,
-SambaNova, NVIDIA, Z.AI, Anthropic, Gemini, Cohere and ElevenLabs at fixed provider URLs. The receipt records the intersection of active keys' listings and its observation time.
+SambaNova, NVIDIA, Z.AI, Anthropic, Gemini, Cohere and ElevenLabs at fixed provider URLs. The receipt records the intersection of the listings of active and live keys and its observation time. A key that the monitor has marked dead is skipped.
 A failed or incomplete read keeps the last confirmation and triggers a retry. Model IDs alone
 supply insufficient price and compatibility evidence for activating a new route.
 

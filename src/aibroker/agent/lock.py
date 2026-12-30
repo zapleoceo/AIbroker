@@ -82,6 +82,19 @@ def _clock(session: AsyncSession, ttl_s: float) -> tuple[str, str, str, dict[str
              "past": now - timedelta(seconds=_RELEASED_S)})
 
 
+async def lock_pool_admission(session: AsyncSession) -> None:
+    """Serialize shared-slot claims until the caller commits or rolls back."""
+    # An empty session id is never a CLI session or an internal run ownership key.
+    await session.execute(text(
+        "INSERT INTO agent_session_leases "
+        "(account_id, session_id, run_id, lease_until, heartbeat_at, fence) "
+        "VALUES ('', '', 0, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP, 0) "
+        "ON CONFLICT (account_id, session_id) DO NOTHING"))
+    (await session.execute(select(AgentSessionLeaseRow.fence).where(
+        AgentSessionLeaseRow.account_id == "", AgentSessionLeaseRow.session_id == ""
+    ).with_for_update())).scalar_one()
+
+
 async def acquire_lease(account_id: str, session_id: str, run_id: int,
                         ttl_s: float = DEFAULT_TTL_S) -> Lease | None:
     """Take the lease if the session is free or its lease expired -> the Lease (with its new

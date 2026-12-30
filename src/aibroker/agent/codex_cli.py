@@ -7,7 +7,7 @@ worker lane starts (register_real_adapters).
 
 Safety, by construction (mirrors ClaudeCLI):
 - Codex has no per-tool allow-list: it is confined by `sandbox_mode="workspace-write"` (writes only
-  in the run workspace, network off - no network_access override) and `approval_policy="never"`;
+  in the run workspace, network only for executor runs) and `approval_policy="never"`;
   `allowed_tools` must be empty. There is NO `-a` flag on `codex exec` in 0.162.1, so the policy is
   a `-c` override. Never `--dangerously-bypass-approvals-and-sandbox`, never a wider sandbox;
 - `--ignore-user-config` (nothing in CODEX_HOME/config.toml is read - auth still uses CODEX_HOME)
@@ -40,12 +40,26 @@ from aibroker.agent.real_cli import Probe, SubprocessCLI
 
 CODEX_ENV_KEYS = ("PATH", "HOME", "CODEX_HOME", "LANG", "TMPDIR")
 UUID_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\Z")
-# Constant overrides - never built from caller input.
+# Constant overrides - never built from caller input. The one other override, the reasoning effort,
+# is a closed list (adapter.Effort).
 CONFIG_OVERRIDES = (
     'sandbox_mode="workspace-write"', 'approval_policy="never"',
     'forced_login_method="chatgpt"', 'cli_auth_credentials_store="file"',
+    # Codex starts every `sh -lc` command with `. $CODEX_HOME/shell_snapshots/<id>.sh`. The run may not read
+    # CODEX_HOME, and in dash a failed `.` ends the shell: exit code 2, no output, the command never runs.
+    "features.shell_snapshot=false",
 )
 PERMISSION_PROFILE = "broker"
+# The Office (Vera room) as this ChatGPT login has it connected: app ids of `codex_apps_tools`. The
+# Office sees every call of these apps as DOT, so a run gets the reading tools only: with the rest it
+# could message people and approve outgoing mail in DOT's name. event_get reads personal mail.
+# The value is the prefix of the tool names: the Vera hub shows the same tools as `vera__room__...`.
+OFFICE_APPS = {"asdk_app_6b2a5e8e5c188191a2f89e10e810ee0b": "",
+               "asdk_app_6ac7ded8497c819188ed593360c9b907": "",
+               "asdk_app_6b2a5804d8188191a716da3e77a54a3c": "vera__room__"}
+# `hello` is the entry: without its `instance` the Office answers no reading call. It writes one session record.
+OFFICE_READ_TOOLS = ("hello", "task_get", "task_list", "room_tasks", "room_task_history",
+                     "room_task_changes", "room_task_questions", "room_history", "room_message_get")
 # `--disable` features for a no_shell run (codex-cli 0.162.1 `codex features list`; all eight
 # still listed in 0.167.1, re-checked 2026-11-12). Verified live
 # 2026-10-16: with these off, "Run: id" is answered "command execution is disabled" and the JSON
@@ -83,7 +97,18 @@ def executor_private_dirs() -> list[str]:
     return [d.rstrip("/") for d in (*own, *keys_and_repos)]
 
 
-def permission_overrides(codex_home: str | None, workspace: str | None) -> list[str]:
+def office_read_override() -> str:
+    """`-c` value that lets the Office reading tools run without a prompt. Under `approval_policy=never`
+    Codex rejects every app tool that is not marked read-only, and the Office marks none."""
+    apps = []
+    for app, prefix in OFFICE_APPS.items():
+        tools = ",".join(f'"{prefix}{name}"={{approval_mode="approve"}}' for name in OFFICE_READ_TOOLS)
+        apps.append(f'"{app}"={{tools={{{tools}}}}}')
+    return "apps={" + ",".join(apps) + "}"
+
+
+def permission_overrides(codex_home: str | None, workspace: str | None, *,
+                         network: bool = False) -> list[str]:
     """`-c` values for the READ-isolation profile (Codex permission profiles, 0.162.1): the profile
     extends `:workspace` (writes only in the workspace) and DENIES reads+writes of CODEX_HOME (the
     ChatGPT auth.json) and /proc (other processes' environ) to every command the model runs. The CLI
@@ -95,6 +120,7 @@ def permission_overrides(codex_home: str | None, workspace: str | None) -> list[
     is denied too and only the run's own `workspace` is opened again (the most specific path wins).
     `executor_private_dirs` are denied to EVERY run: neither a write deploy key nor the worker's
     socket may reach a prompt.
+    `network` opens outbound access for the commands (executor runs); without it even DNS fails.
     ValueError for an unusable CODEX_HOME or workspace."""
     if not codex_home or not _ABS_PATH.match(codex_home) or ".." in codex_home.split("/"):
         raise ValueError("CODEX_HOME must be an absolute plain path to build the read-deny profile")
@@ -106,8 +132,9 @@ def permission_overrides(codex_home: str | None, workspace: str | None) -> list[
     rules = dict.fromkeys([codex_home.rstrip("/"), "/proc", *executor_private_dirs(), root], "deny")
     rules[own] = "write"
     deny = "{" + ",".join(f'"{path}"="{access}"' for path, access in rules.items()) + "}"
+    net = ",network={enabled=true}" if network else ""
     return [f'default_permissions="{PERMISSION_PROFILE}"',
-            f'permissions={{{PERMISSION_PROFILE}={{extends=":workspace",filesystem={deny}}}}}']
+            f'permissions={{{PERMISSION_PROFILE}={{extends=":workspace",filesystem={deny}{net}}}}}']
 _LOGIN_OVERRIDES = ('forced_login_method="chatgpt"', 'cli_auth_credentials_store="file"')
 SUBSCRIPTION_PROVIDER = "openai-chatgpt-subscription"
 
@@ -212,8 +239,12 @@ def build_codex_argv(run: AgentRunSpec, binary: str = "codex",
     argv.append("--json")
     if run.model:
         argv.append(f"--model={run.model}")
-    for override in (*CONFIG_OVERRIDES, *permission_overrides(codex_home, run.workspace)):
+    effort = (f'model_reasoning_effort="{run.effort}"',) if run.effort else ()
+    for override in (*CONFIG_OVERRIDES, *effort,
+                     *permission_overrides(codex_home, run.workspace, network=run.executor_project)):
         argv += ["-c", override]
+    if run.executor_project:
+        argv += ["-c", office_read_override()]
     if run.no_shell:
         argv += [f"--disable={feature}" for feature in NO_SHELL_FEATURES]
     argv += ["--skip-git-repo-check", "--ignore-user-config", "--ignore-rules", "-"]
@@ -309,10 +340,14 @@ class CodexCLI(SubprocessCLI):
 
     def process_env(self, run: AgentRunSpec) -> dict[str, str]:
         """HOME is a fresh EMPTY directory inside the run workspace - never the Claude state dir and
-        never CODEX_HOME (auth stays reachable only through CODEX_HOME itself)."""
+        never CODEX_HOME (auth stays reachable only through CODEX_HOME itself).
+        Temporary files go there too: /tmp is one small tmpfs for all runs, and when it is full no sandbox
+        starts. Not TMPDIR: Codex mounts that directory by itself, which the AppArmor profile refuses."""
         home = Path(run.workspace) / AGENT_HOME_DIR
-        home.mkdir(mode=0o700, exist_ok=True)
-        return {**self._env, "HOME": str(home)}
+        tmp = home / "tmp"
+        for directory in (home, tmp):
+            directory.mkdir(mode=0o700, exist_ok=True)
+        return {**self._env, "HOME": str(home), "TEMP": str(tmp), "TMP": str(tmp)}
 
     async def preflight_async(self, run: AgentRunSpec) -> tuple[str, str] | None:
         """Sandbox self-test before EVERY run (`codex sandbox -P broker -c ... true` executes `true`
@@ -321,7 +356,8 @@ class CodexCLI(SubprocessCLI):
         seccomp, ...) the run fails closed as `sandbox_unavailable` - there is no retry without it."""
         try:
             argv = [self.binary, "sandbox", "-P", PERMISSION_PROFILE,
-                    *(a for o in permission_overrides(self._env.get("CODEX_HOME"), run.workspace)
+                    *(a for o in permission_overrides(self._env.get("CODEX_HOME"), run.workspace,
+                                                      network=run.executor_project)
                       for a in ("-c", o)),
                     "true"]
             rc, text = await self._sandbox_probe(argv, self.process_env(run), run.workspace)
