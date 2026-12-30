@@ -271,7 +271,9 @@ files the API already reports as expired, so poll responses do not change; it is
 Migration `infra/sql/migrations/017_agent_runs.sql`, mirrored in `infra/sql/init.sql`.
 Migration `infra/sql/migrations/018_agent_session_leases.sql` adds `agent_session_leases`.
 Migration `infra/sql/migrations/036_agent_runs_executor_project.sql` adds `agent_runs.executor_project_key` and the partial unique index `ux_agent_runs_executor_project` (see [Profile agent-executor](#profile-agent-executor)).
-Migrations `046_agent_runs_claude_executor_project.sql` and `047_drop_agent_runs_executor_project.sql` replace that index by `ux_agent_runs_claude_executor_project`, for `agent:claude` only.
+Migrations 046 and 047 replaced that index with a Claude-only unique index.
+[Migration 048](../infra/sql/migrations/048_drop_claude_executor_project.sql) removes that index for slot-aware Claude workers; see
+[Claude executor deployment](claude-executor-parity.md).
 The LLM dispatcher (`services/job_queue.py`) never claims or stale-requeues `agent:%` rows;
 they belong to the dedicated worker lane (C2).
 
@@ -1469,22 +1471,19 @@ also while agent-git restarts or another run holds the project.
   `project_key`, `publish_message`, `base_branch` or `base_sha` with the ephemeral profile; `base_branch` or
   `base_sha` alone, or one that fails `continued_branch` (not `office/<project_key>/run-<run_id>` of this
   project, the default branch, or a `base_sha` that is not a full commit id); with the Claude executor on also `agent:claude`
-  with any other project than its own, and `agent:claude` with another `account_id` than `claude-2`.
-- 409 `project_workspace_busy`, `agent:claude` only: an unfinished Claude run holds the project. Several
-  Codex runs of one project go at once (`parallel_runs`), up to `AGENT_EXECUTOR_SLOTS`. The slots are
-  counted in the transaction that inserts the run, one submit after another
-  (`_lock_dedup` takes the rows of all executor projects), and a full profile answers 409
-  `project_workspace_busy: no free agent-executor slot` (`ExecutorSlotsFull`, for both capabilities). Which changes may
-  go together is the caller's decision (Vera Office does not start two cards that name the same files).
-  The database enforces the Claude rule: `ux_agent_runs_claude_executor_project` (migration 046) is a unique
-  index on `agent_runs.executor_project_key` WHERE `outcome IS NULL` for `agent:claude`, and a violation in
-  `create_run` raises `ExecutorProjectBusy` (a `RunConflict`). The pre-check in the submit route
-  (`project_key_in_flight`) is only a fast path; the index is what closes the race of two concurrent
-  submits. A retry with the same `idempotency_key` from the same project still dedupes to the
-  existing run instead of 409.
+  with a different project in legacy named-project mode, and `agent:claude` with another `account_id` than `claude-2`.
+- 409 `project_workspace_busy`: the legacy named-project Claude mode refuses an occupied
+  project in the submit pre-check. In all-repository (`*`) mode both Claude and local-git
+  Codex use separate workspace slots, up to `AGENT_EXECUTOR_SLOTS` per capability.
+  Slots are counted in the insert transaction (`_lock_dedup` locks all executor project rows).
+  A full profile answers `project_workspace_busy: no free agent-executor slot` (`ExecutorSlotsFull`).
+  Migration 048 removes the Claude per-project unique index. Idempotency remains unique;
+  retries with the same key return the existing run. Callers must avoid conflicting file edits.
+
 
 **Tools.** The list is fixed by the server: `AGENT_EXECUTOR_ALLOWED_TOOLS`, default
-`Read(**),Glob(**),Grep(**),Edit(**),Write(**)` (scope `**`, no Bash). The caller cannot choose
+`Read(**),Glob(**),Grep(**),Edit(**),Write(**)` in base settings. The Claude overlay adds
+`Bash(*)` for executor runs; see [shell permissions and deployment](claude-executor-parity.md). The caller cannot choose
 it. A refused entry (see `tool_problem`) disables the whole list: the run gets no tools, never a
 partial list. Codex gets no list; it stays sandboxed to the workspace as on the ephemeral path.
 The executor applies this list again at run start (`profile_tools` in `agent/executor_profile.py`):
@@ -1803,7 +1802,7 @@ base in the run note). `agent/run_workspace.py`: `RunWorkspace`,
 `agent/quota_probe.py`: `QUOTA_TIMEOUT_S`, `probe_quota`, `parse_codex_limits`, `parse_claude_usage`.
 `agent/accounts.py`: `ConfirmedLimit`, `confirmed_limits` (read by `reported_pause` too),
 `ADOPTED_CLI`. `agent/runs.py`:
-`ExecutorProjectBusy` (raised by `create_run` on the migration 046 index violation). `agent/events.py`:
+`ExecutorProjectBusy` (compatibility response while the old migration 046 index remains installed). `agent/events.py`:
 `WorkspaceReady`, `WorkspacePublished`. `agent/executor_publish.py`: `publish_project_changes`,
 `run_branch`, `commit_message`, `refused_change`, `link_leaves_project`, `PublishedBranch`, `AUTHOR_NAME`, `AUTHOR_EMAIL`. `agent/run_workspace.py`:
 `publish_run_workspace` (the worker's publish step). `agent/rpc.py`: `listen_private`, `close_private`, `json_reply` (the private
@@ -1837,7 +1836,12 @@ With the file in use, the profile is still off while `AGENT_EXECUTOR_REPOS` is e
 - (g) Deploy key write access on each repo (the publish push needs it, not only the sync), and the
   `AGENT_EXECUTOR_CREDENTIALS_HOST_DIR` secrets directory on the server (see [deploy-ops.md](deploy-ops.md)).
 
-**Claude executor.** Off by default. The owner decided on 2026-12-22: login `claude-2` serves only the executor, its first
+**Claude executor.** The current overlay defaults to all configured repositories and five slots; see
+[Claude executor parity and deployment](claude-executor-parity.md). The description below records the
+legacy named-project mode and its original rollout. The new guide supersedes its resource limits,
+file-only tools, single-workspace restriction and Compose defaults.
+
+**Legacy named-project rollout.** Off by default without the overlay. The owner decided on 2026-12-22: login `claude-2` serves only the executor, its first
 project is `muai`, and Codex starts with another project. Claude Code has no OS sandbox here and runs with the worker's
 uid, so the container is the boundary: it holds the files of ONE project, no deploy key and no git store.
 

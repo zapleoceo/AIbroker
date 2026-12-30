@@ -39,7 +39,7 @@ def _unfinished_executor_runs() -> Any:
 
 
 def _parallel() -> list[str]:
-    return [c for c in EXECUTOR_CAPABILITIES if parallel_runs(c)]
+    return [c for c in EXECUTOR_CAPABILITIES | {"agent:claude"} if parallel_runs(c)]
 
 
 async def project_key_in_flight(project_key: str, capability: str, *, project_id: int | None = None,

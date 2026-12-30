@@ -306,7 +306,6 @@ class AgentLoginSessionRow(Base):
     __table_args__ = (Index("ix_agent_login_sessions_account", "provider", "account_id", "state"),)
 
 
-_CLAUDE_EXECUTOR_RUN = "executor_project_key IS NOT NULL AND outcome IS NULL AND capability = 'agent:claude'"
 
 
 class AgentRunRow(Base):
@@ -315,12 +314,10 @@ class AgentRunRow(Base):
     The queue row owns status/result/retention; this row owns what only an
     agent run has (see docs/agent-runs.md)."""
     __tablename__ = "agent_runs"
-    __table_args__ = (     # migrations 017 and 046
+    __table_args__ = (     # migrations 017 and 048
         Index("ux_agent_runs_idem", "project_id", "idempotency_key", unique=True,
               postgresql_where=text("idempotency_key IS NOT NULL"),
               sqlite_where=text("idempotency_key IS NOT NULL")),
-        Index("ux_agent_runs_claude_executor_project", "executor_project_key", unique=True,
-              postgresql_where=text(_CLAUDE_EXECUTOR_RUN), sqlite_where=text(_CLAUDE_EXECUTOR_RUN)),
     )
 
     run_id: Mapped[int] = mapped_column(
@@ -352,8 +349,7 @@ class AgentRunRow(Base):
     usage_turns: Mapped[int | None] = mapped_column(Integer)
     cost_usd: Mapped[float | None] = mapped_column(Float)
     quota_waits: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
-    # Profile agent-executor (migration 036): unique among unfinished runs, so two concurrent
-    # submits for one project cannot both be queued.
+    # Profile agent-executor (migration 048): parallel runs get separate workspace slots.
     executor_project_key: Mapped[str | None] = mapped_column(String(63))
 
 

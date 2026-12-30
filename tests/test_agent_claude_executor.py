@@ -89,10 +89,10 @@ async def _project() -> tuple[dict[str, str], int]:
     return {"X-Project-Key": plain}, pid
 
 
-async def _queued(pid: int, account: str, key: str | None = None, status: str = "pending") -> int:
+async def _queued(pid: int, account: str, key: str | None = None, status: str = "pending", suffix: str = "") -> int:
     rid, created = await create_run(
         project=SimpleNamespace(id=pid, total_request_cap=None), capability="agent:claude",
-        prompt=f"{account} {key} {status}", task_id="T", account_id=account, session_id=None,
+        prompt=f"{account} {key} {status} {suffix}", task_id="T", account_id=account, session_id=None,
         idempotency_key=None, wall_timeout_s=30, idle_timeout_s=30, allowed_tools=[], executor_project_key=key)
     assert created            # an identical unfinished run would be returned instead of a second one
     async with get_session() as s:
@@ -311,7 +311,7 @@ def test_each_missing_boundary_closes_the_container(isolated, claude2, monkeypat
             "muai": {"url": "file:///o/muai.git", "project_ids": []},
             "aibroker": {"url": "file:///o/a.git", "project_ids": [7]}}))
     elif fault == "tools":
-        monkeypatch.setattr(claude2, "AGENT_EXECUTOR_ALLOWED_TOOLS", "Read(**),Bash(*)")
+        monkeypatch.setattr(claude2, "AGENT_EXECUTOR_ALLOWED_TOOLS", "Read(**),Unknown(*)")
     else:
         monkeypatch.setattr(claude2, "AGENT_WORKER_CAPABILITIES", "agent:claude,agent:codex")
     assert text in claude_executor.container_problem()
@@ -411,7 +411,7 @@ def test_the_claude_file_weakens_nothing_and_cannot_be_half_enabled():
     assert "AGENT_EXECUTOR_CREDENTIALS_DIR" not in second["environment"]
     for service in CLAUDE_FILE["services"].values():
         assert service["environment"]["AGENT_EXECUTOR_CLAUDE_PROJECT"].startswith(
-            "${AGENT_EXECUTOR_CLAUDE_PROJECT:?")
+            "${AGENT_EXECUTOR_CLAUDE_PROJECT:-*")
     assert not re.search(r"\$\{\w+:-[^}$]*\{", CLAUDE_TEXT)
 
 
@@ -436,3 +436,117 @@ def test_the_base_image_owns_the_private_socket_directories(path):
     assert dockerfile.count(path) == 2                                     # made, and set to 0700
     assert "/run/aibroker-agent-git \\\n" in dockerfile.replace("\r\n", "\n")
     assert os.path.basename(path) in ("worker", "api")
+
+
+def test_all_repositories_are_available_to_the_claude_executor(switched_on, monkeypatch):
+    monkeypatch.setattr(switched_on, "AGENT_EXECUTOR_CLAUDE_PROJECT", "*")
+    cfg = executor_profile_config()
+    for key in cfg.repos:
+        assert check_executor_submit(cfg, 7, "agent:claude", key, []) == list(cfg.allowed_tools)
+        assert reserved_run_problem("claude-2", key) is None
+        assert reserved_run_problem("owner", key) is not None
+    assert reserved_run_problem("claude-2", None) is not None
+    assert reserved_run_problem("owner", None) is None
+    with pytest.raises(ExecutorProfileRefused, match="not allowed"):
+        check_executor_submit(cfg, 8, "agent:claude", "muai", [])
+
+
+def test_executor_shell_is_server_configured_and_reaches_the_cli(switched_on, monkeypatch):
+    from aibroker.agent.adapter import AgentRunSpec
+    from aibroker.agent.real_cli import build_claude_argv
+    from aibroker.agent.tools import tool_problem
+
+    monkeypatch.setattr(switched_on, "AGENT_EXECUTOR_ALLOWED_TOOLS", "Read(**),Bash(*)")
+    assert executor_profile_config().allowed_tools == ("Read(**)", "Bash(*)")
+    spec = AgentRunSpec(1, "agent:claude", "p", "/w", "claude-2",
+                        allowed_tools=["Read(**)", "Bash(*)"], executor_project=True)
+    argv = build_claude_argv(spec)
+    assert "--tools=Read,Bash" in argv
+    assert "--allowedTools=Read(**),Bash(*)" in argv
+    assert not any("skip-permissions" in arg for arg in argv)
+    assert tool_problem("Bash(*)") is not None
+    assert tool_problem("Bash(*)", executor=True) is None
+    assert tool_problem("Bash(echo *)", executor=True) is not None
+    from dataclasses import replace
+    spec = replace(spec, executor_project=False)
+    with pytest.raises(ValueError, match="allow-list"):
+        build_claude_argv(spec)
+
+
+def test_all_project_container_accepts_slots_but_never_keys_or_stores(isolated, claude2, monkeypatch):
+    monkeypatch.setattr(claude2, "AGENT_EXECUTOR_CLAUDE_PROJECT", "*")
+    root = isolated / "exec"
+    for key in ("muai", "muai.2", "aibroker", "aibroker.3"):
+        (root / key).mkdir()
+    own = root / ".git-store"
+    own.mkdir()
+    (own / "muai.2.run").write_text("1 a")
+    (own / "aibroker.3.unsaved-1").mkdir()
+    assert claude_executor.container_problem() is None
+    (own / "muai.2.git").mkdir()
+    assert "holds more" in claude_executor.container_problem()
+
+
+async def test_five_claude_workspaces_are_distinct_and_occupied_slots_are_kept(switched_on, monkeypatch):
+    from aibroker.agent import run_workspace
+    from aibroker.agent.executor_capacity import executor_capacity
+
+    monkeypatch.setattr(switched_on, "AGENT_EXECUTOR_CLAUDE_PROJECT", "*")
+    monkeypatch.setattr(switched_on, "AGENT_EXECUTOR_SLOTS", 5)
+    monkeypatch.setattr(run_workspace, "_BUSY", {})
+    _, pid = await _project()
+    workspaces = []
+    try:
+        for i in range(5):
+            rid = await _queued(pid, "claude-2", "muai", status="running", suffix=str(i))
+            slot = await run_workspace.free_slot("agent:claude", "muai", rid)
+            ws = run_workspace.open_run_workspace("/unused", rid, "muai", slot=slot)
+            workspaces.append(ws)
+            async with get_session() as s:
+                (await s.get(AgentRunRow, rid)).workspace = ws.path
+        assert len({ws.path for ws in workspaces}) == 5
+        cap = await executor_capacity(executor_profile_config(), "agent:claude", pid)
+        assert (cap.in_flight, cap.free, cap.projects) == (5, 0, ["aibroker", "muai"])
+        run_workspace.close_run_workspace(workspaces[1])
+        assert await run_workspace.free_slot("agent:claude", "muai") == 6
+        assert await run_workspace.free_slot("agent:claude", "muai", workspaces[1].run_id) == 2
+    finally:
+        for ws in workspaces:
+            run_workspace.close_run_workspace(ws)
+
+
+async def test_agent_git_uses_each_runs_validated_slot(switched_on, monkeypatch):
+    from aibroker.agent import git_service
+
+    monkeypatch.setattr(switched_on, "AGENT_EXECUTOR_CLAUDE_PROJECT", "*")
+    _, pid = await _project()
+    rid = await _queued(pid, "claude-2", "aibroker", status="running")
+    async with get_session() as s:
+        (await s.get(AgentRunRow, rid)).workspace = "/worker/aibroker.3"
+    run = await git_service._running(rid)
+    assert run.slot == 3
+    assert run.staging.name == run.shared.name == "aibroker.3"
+    for invalid in ("muai.3", "aibroker.0", "aibroker.03", "aibroker.other"):
+        async with get_session() as s:
+            (await s.get(AgentRunRow, rid)).workspace = "/worker/" + invalid
+        with pytest.raises(git_service._Refused, match="slot"):
+            await git_service._running(rid)
+
+
+def test_all_projects_need_usable_keys_before_readiness(switched_on, monkeypatch):
+    from aibroker.agent import git_service
+
+    monkeypatch.setattr(switched_on, "AGENT_EXECUTOR_CLAUDE_PROJECT", "*")
+    assert not git_service._claude_projects_ready(["muai"])
+    assert git_service._claude_projects_ready(["muai", "aibroker"])
+    assert not git_service._keeps_key_from("agent:codex", "muai")
+
+
+def test_claude_executor_has_codex_resources_and_five_slots():
+    worker = BASE["services"]["agent-worker-claude2"]
+    codex = BASE["services"]["agent-worker-codex"]
+    assert (worker["cpus"], worker["mem_limit"]) == (codex["cpus"], codex["mem_limit"]) == (3, "3g")
+    env = CLAUDE_FILE["services"]["agent-worker-claude2"]["environment"]
+    assert env["AGENT_EXECUTOR_SLOTS"] == "${AGENT_EXECUTOR_SLOTS:-5}"
+    assert env["AGENT_CONCURRENCY_CLAUDE"] == "${AGENT_CONCURRENCY_CLAUDE:-5}"
+    assert "Bash(*)" in env["AGENT_EXECUTOR_ALLOWED_TOOLS"]

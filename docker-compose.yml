@@ -362,8 +362,8 @@ services:
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]
     # NEEDS OWNER OK before first start: resource limits (security-sensitive container limits).
-    cpus: 1
-    mem_limit: 1g
+    cpus: 3
+    mem_limit: 3g
     pids_limit: 256
     # SIGTERM -> the worker stops claiming and drains its runs (AGENT_DRAIN_S) before the kill
     stop_grace_period: 200s

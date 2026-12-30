@@ -11,7 +11,8 @@
 # <column|index|unique_index|function> <table.column|table.index name|schema.function(argument,types)> <migration file>
 column deep_jobs.worker_deaths 035_deep_jobs_worker_deaths.sql
 column agent_runs.executor_project_key 036_agent_runs_executor_project.sql
-unique_index agent_runs.ux_agent_runs_claude_executor_project 046_agent_runs_claude_executor_project.sql
+# 048 removes the per-project Claude index; idempotency remains unique.
+unique_index agent_runs.ux_agent_runs_idem 017_agent_runs.sql
 column agent_login_status.model_discovery_at 041_subscription_discovery.sql
 column agent_login_status.model_discovery 041_subscription_discovery.sql
 column agent_login_status.quota_reading 043_subscription_quota.sql

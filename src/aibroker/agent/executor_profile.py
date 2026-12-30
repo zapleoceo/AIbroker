@@ -21,9 +21,8 @@ log = logging.getLogger(__name__)
 
 PROFILE_EPHEMERAL = "ephemeral"
 PROFILE_EXECUTOR = "agent-executor"
-# What may serve any bound project: only Codex, whose sandbox denies the deploy keys, the git stores and
-# the other workspaces to the run. Claude Code has no such boundary, so it gets one project in a
-# container of its own, without keys or stores (AGENT_EXECUTOR_CLAUDE_PROJECT, agent/claude_executor.py).
+# Claude is enabled separately by AGENT_EXECUTOR_CLAUDE_PROJECT; * serves every bound repo.
+# Its container has no deploy keys or git stores (agent/claude_executor.py).
 EXECUTOR_CAPABILITIES = frozenset({"agent:codex"})
 CLAUDE_EXECUTOR_ACCOUNT = "claude-2"      # the login of that container (owner decision 22.12)
 PROJECT_KEY_PATTERN = r"^[a-z0-9][a-z0-9_-]{0,62}$"
@@ -105,16 +104,15 @@ class ExecutorProfileConfig:
 
     def allows(self, capability: str) -> bool:
         return capability in EXECUTOR_CAPABILITIES or (
-            capability == "agent:claude" and self.claude_project in self.repos)
+            capability == "agent:claude" and (self.claude_project == "*" or self.claude_project in self.repos))
 
     def enabled_for(self, capability: str) -> bool:
         return self.enabled and self.allows(capability)
 
     def serves(self, capability: str, project_key: str) -> bool:
-        """Claude gets its one project and no other. Codex may serve that project too (owner decision
-        29.12): its sandbox denies the deploy keys and the other workspaces."""
+        """Claude serves all configured repos with *, or its legacy named project."""
         if capability == "agent:claude":
-            return bool(self.claude_project) and project_key == self.claude_project
+            return self.claude_project == "*" or (bool(self.claude_project) and project_key == self.claude_project)
         return True
 
     def repo_for(self, project_id: int, project_key: str | None) -> ExecutorRepo | None:
@@ -161,7 +159,7 @@ def parse_repos(raw: str, *, allow_file_remotes: bool = False) -> dict[str, Exec
 def parse_tools(raw: str) -> tuple[str, ...]:
     """The fixed tool list; one refused entry disables all of it (never a partial list)."""
     tools = tuple(t.strip() for t in raw.split(",") if t.strip())
-    bad = [t for t in tools if tool_problem(t)]
+    bad = [t for t in tools if tool_problem(t, executor=True)]
     if bad:
         log.error("AGENT_EXECUTOR_ALLOWED_TOOLS has refused entries %s: no tools", bad)
         return ()
@@ -169,7 +167,7 @@ def parse_tools(raw: str) -> tuple[str, ...]:
 
 
 def claude_executor_project() -> str:
-    """The project key of the Claude executor; empty = the feature is off."""
+    """Claude executor selector: * for every bound repo, a project key, or empty for off."""
     return get_settings().AGENT_EXECUTOR_CLAUDE_PROJECT.strip()
 
 
@@ -181,7 +179,8 @@ def reserved_accounts() -> frozenset[str]:
 def reserved_run_problem(account_id: str, project_key: str | None) -> str | None:
     """Why an agent:claude run may not run on this login. The login and the project belong together."""
     project = claude_executor_project()
-    if not project or (account_id == CLAUDE_EXECUTOR_ACCOUNT) == (project_key == project):
+    executor_run = project_key is not None if project == "*" else project_key == project
+    if not project or (account_id == CLAUDE_EXECUTOR_ACCOUNT) == executor_run:
         return None
     return (f"account {CLAUDE_EXECUTOR_ACCOUNT} is reserved for agent-executor runs of {project} "
             "(AGENT_EXECUTOR_CLAUDE_PROJECT)")
@@ -205,9 +204,9 @@ def uses_agent_git(capability: str) -> bool:
 
 
 def parallel_runs(capability: str) -> bool:
-    """Several runs of one project at once, each in a directory and git store of its own (run_workspace.py).
-    Not Claude: its container may hold one project directory. Not through agent-git: one staging tree there."""
-    return capability in EXECUTOR_CAPABILITIES and not uses_agent_git(capability)
+    """Slot-aware paths: Claude in all-repo mode, or Codex with local git."""
+    return (capability == "agent:claude" and claude_executor_project() == "*") or (
+        capability in EXECUTOR_CAPABILITIES and not uses_agent_git(capability))
 
 
 def executor_profile_config() -> ExecutorProfileConfig:

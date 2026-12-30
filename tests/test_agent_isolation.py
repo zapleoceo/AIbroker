@@ -114,6 +114,8 @@ def test_all_workers_share_the_same_hardening(name):
     assert "DIRECT_DATABASE_URL" not in svc and "@pgbouncer:6432/" in svc
     limits = ("cpus: 3", r"cpu_shares: 256\s+#.*", "mem_limit: 3g", "pids_limit: 768") if name == "agent-worker-codex" else (
         "cpus: 1", "mem_limit: 1g", "pids_limit: 256")
+    if name == "agent-worker-claude2":
+        limits = ("cpus: 3", "mem_limit: 3g", "pids_limit: 256")
     for line in limits:      # codex is sized for 7 parallel runs (AGENT_CONCURRENCY_CODEX)
         assert re.search(rf"^    {line}$", svc, re.M), (name, line)
 

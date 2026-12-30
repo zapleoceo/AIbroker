@@ -1,20 +1,18 @@
 # Turns the Claude executor on (docs/agent-runs.md, "Claude executor"). Used on top of the other files:
 #   COMPOSE_FILE=docker-compose.yml:docker-compose.executor.yml:docker-compose.executor-claude.yml
 #
-# Login claude-2 then runs agent-executor runs of ONE project and nothing else; ordinary Claude runs use
-# `owner`. Its container gets that project's workspace only. Deploy keys and git stores are in agent-git.
-# AGENT_EXECUTOR_CLAUDE_PROJECT has no default on purpose: with this file and an empty value claude-2 would
-# take ordinary runs next to the project's files, so compose refuses instead. Rollback = remove this file from
-# COMPOSE_FILE, not an empty value.
+# Login claude-2 serves all bound repositories by default (*), ordinary Claude runs use owner.
+# Deploy keys and git stores stay in agent-git. A named project retains the legacy restricted mode.
+# Rollback: drain runs before selecting a named project or removing this overlay.
 # AGENT_DATABASE_URL has no default here either: the fallback of the base file is the database superuser. Both
 # containers also check at run time that they are connected as aibroker_agent (agent/db_role.py).
 services:
   api:
     environment:
       AGENT_EXECUTOR_REPOS: ${AGENT_EXECUTOR_REPOS:-}   # empty = off; a {} default breaks a set value
-      AGENT_EXECUTOR_SLOTS: ${AGENT_EXECUTOR_SLOTS:-1}
-      AGENT_EXECUTOR_ALLOWED_TOOLS: ${AGENT_EXECUTOR_ALLOWED_TOOLS:-Read(**),Glob(**),Grep(**),Edit(**),Write(**)}
-      AGENT_EXECUTOR_CLAUDE_PROJECT: ${AGENT_EXECUTOR_CLAUDE_PROJECT:?set the one project key of the Claude executor}
+      AGENT_EXECUTOR_SLOTS: ${AGENT_EXECUTOR_SLOTS:-5}
+      AGENT_EXECUTOR_ALLOWED_TOOLS: ${AGENT_EXECUTOR_ALLOWED_TOOLS:-Read(**),Glob(**),Grep(**),Edit(**),Write(**),Bash(*)}
+      AGENT_EXECUTOR_CLAUDE_PROJECT: ${AGENT_EXECUTOR_CLAUDE_PROJECT:-*}
     volumes:
       # health and workspace-check only; the API gets no deploy key and cannot sync or push
       - agent_git_api:/run/aibroker-agent-git/api
@@ -22,29 +20,30 @@ services:
   # The other workers only need to know that claude-2 is reserved.
   agent-worker:
     environment:
-      AGENT_EXECUTOR_CLAUDE_PROJECT: ${AGENT_EXECUTOR_CLAUDE_PROJECT:?set the one project key of the Claude executor}
+      AGENT_EXECUTOR_CLAUDE_PROJECT: ${AGENT_EXECUTOR_CLAUDE_PROJECT:-*}
 
   agent-worker-codex:
     environment:
-      AGENT_EXECUTOR_CLAUDE_PROJECT: ${AGENT_EXECUTOR_CLAUDE_PROJECT:?set the one project key of the Claude executor}
+      AGENT_EXECUTOR_CLAUDE_PROJECT: ${AGENT_EXECUTOR_CLAUDE_PROJECT:-*}
 
   agent-worker-claude2:
     environment:
       DATABASE_URL: ${AGENT_DATABASE_URL:?run infra/agent-db-role/apply.sh first}
       AGENT_EXECUTOR_REPOS: ${AGENT_EXECUTOR_REPOS:-}   # empty = off; a {} default breaks a set value
-      AGENT_EXECUTOR_SLOTS: ${AGENT_EXECUTOR_SLOTS:-1}
-      AGENT_EXECUTOR_ALLOWED_TOOLS: ${AGENT_EXECUTOR_ALLOWED_TOOLS:-Read(**),Glob(**),Grep(**),Edit(**),Write(**)}
-      AGENT_EXECUTOR_CLAUDE_PROJECT: ${AGENT_EXECUTOR_CLAUDE_PROJECT:?set the one project key of the Claude executor}
+      AGENT_EXECUTOR_SLOTS: ${AGENT_EXECUTOR_SLOTS:-5}
+      AGENT_EXECUTOR_ALLOWED_TOOLS: ${AGENT_EXECUTOR_ALLOWED_TOOLS:-Read(**),Glob(**),Grep(**),Edit(**),Write(**),Bash(*)}
+      AGENT_EXECUTOR_CLAUDE_PROJECT: ${AGENT_EXECUTOR_CLAUDE_PROJECT:-*}
+      AGENT_CONCURRENCY_CLAUDE: ${AGENT_CONCURRENCY_CLAUDE:-5}
       AGENT_EXECUTOR_WORKSPACE_ROOT: /var/lib/aibroker/executor-workspaces
       AGENT_EXECUTOR_GIT_TIMEOUT_S: ${AGENT_EXECUTOR_GIT_TIMEOUT_S:-300}
       AGENT_EXECUTOR_MIN_FREE_MB: ${AGENT_EXECUTOR_MIN_FREE_MB:-4096}
       AGENT_EXECUTOR_MAX_WORKSPACE_MB: ${AGENT_EXECUTOR_MAX_WORKSPACE_MB:-2048}
     volumes:
-      # the workspace of the one project; no deploy key and no git store may ever be mounted here
+      # Workspaces of the bound projects; deploy keys and git stores remain in agent-git.
       - agent_claude2_executor:/var/lib/aibroker/executor-workspaces
       - agent_git_worker:/run/aibroker-agent-git/worker
 
-  # The only container with the Claude project's deploy key and git store. No CLI login, no prompt, no port.
+  # The container with the configured repositories' deploy keys and git stores. No CLI login, no prompt, no port.
   agent-git:
     profiles: ["agent"]
     build:
@@ -70,8 +69,8 @@ services:
       LOG_LEVEL: ${LOG_LEVEL:-INFO}
       HOME: /tmp                                # not the CLI state directory of the image
       AGENT_EXECUTOR_REPOS: ${AGENT_EXECUTOR_REPOS:-}   # empty = off; a {} default breaks a set value
-      AGENT_EXECUTOR_SLOTS: ${AGENT_EXECUTOR_SLOTS:-1}
-      AGENT_EXECUTOR_CLAUDE_PROJECT: ${AGENT_EXECUTOR_CLAUDE_PROJECT:?set the one project key of the Claude executor}
+      AGENT_EXECUTOR_SLOTS: ${AGENT_EXECUTOR_SLOTS:-5}
+      AGENT_EXECUTOR_CLAUDE_PROJECT: ${AGENT_EXECUTOR_CLAUDE_PROJECT:-*}
       AGENT_EXECUTOR_WORKSPACE_ROOT: /var/lib/aibroker/git-stores
       AGENT_EXECUTOR_CREDENTIALS_DIR: /run/secrets/aibroker-executor
       AGENT_EXECUTOR_GIT_TIMEOUT_S: ${AGENT_EXECUTOR_GIT_TIMEOUT_S:-300}
@@ -82,8 +81,8 @@ services:
       - agent_claude2_executor:/var/lib/aibroker/run-workspaces/claude
       - agent_git_worker:/run/aibroker-agent-git/worker
       - agent_git_api:/run/aibroker-agent-git/api
-      # deploy keys <credential> (0400, uid 10001) + pinned known_hosts. A directory of its own: the Codex
-      # worker must not see the key of the Claude project.
+      # Deploy keys <credential> (0400, uid 10001) for every bound repo + pinned known_hosts.
+      # Provision this directory before enabling the multi-project executor.
       - ${AGENT_GIT_CREDENTIALS_HOST_DIR:-/var/www/aibroker-secrets/agent-git}:/run/secrets/aibroker-executor:ro
     tmpfs:
       - /tmp:size=64m,uid=10001,gid=10001,mode=1777
@@ -119,7 +118,7 @@ services:
     logging: {driver: json-file, options: {max-size: 10m, max-file: 3}}
 
 volumes:
-  # Workspace of the Claude executor project, shared by agent-worker-claude2 and agent-git.
+  # Workspaces of the Claude executor, shared by agent-worker-claude2 and agent-git.
   agent_claude2_executor:
     driver: local
   # Git stores; agent-git only. An unpublished run branch exists only here: do not delete it blindly.

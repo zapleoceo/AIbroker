@@ -65,7 +65,7 @@ def build_claude_argv(run: AgentRunSpec, binary: str = "claude",
     """`claude -p --output-format stream-json --verbose` with validated, `=`-joined options.
     ValueError when a requested tool is not acceptable."""
     tools = list(run.allowed_tools)
-    validate_tools(tools)
+    validate_tools(tools, executor=run.executor_project)
     if run.attachments and ATTACHMENT_READ not in tools:
         tools.append(ATTACHMENT_READ)   # scoped: the CLI may open ONLY the attached files
     argv = [binary, "-p", "--output-format", "stream-json", "--verbose",

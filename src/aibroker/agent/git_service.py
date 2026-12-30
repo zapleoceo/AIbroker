@@ -97,6 +97,7 @@ class _Run:
     repo: ExecutorRepo
     cfg: ExecutorProfileConfig
     base: ContinuedBranch | None = None
+    slot: int = 1
 
     @property
     def target(self) -> str:
@@ -106,13 +107,13 @@ class _Run:
     @property
     def staging(self) -> Path:
         """Here git works, on the volume of the stores; it exists only during a call."""
-        return project_workspace_path(self.cfg.workspace_root, self.repo.project_key)
+        return project_workspace_path(self.cfg.workspace_root, self.repo.project_key, self.slot)
 
     @property
     def shared(self) -> Path:
         """The agent's workspace, on the volume of its worker."""
         return project_workspace_path(str(RUN_WORKSPACES / self.capability.removeprefix("agent:")),
-                                      self.repo.project_key)
+                                      self.repo.project_key, self.slot)
 
     @property
     def limit_bytes(self) -> int:
@@ -147,8 +148,16 @@ async def _running(run_id: int) -> _Run:
         base = continued_branch(request, repo)
     except ValueError as exc:
         raise _Refused(str(exc)) from exc
+    slot = 1
+    if run.workspace is not None:
+        name = Path(run.workspace).name
+        if name != repo.project_key:
+            suffix = name.removeprefix(repo.project_key + ".")
+            if not suffix.isdigit() or int(suffix) < 2 or name != f"{repo.project_key}.{int(suffix)}":
+                raise _Refused("the run has an invalid workspace slot")
+            slot = int(suffix)
     return _Run(run_id=run_id, project_id=run.project_id, capability=run.capability,
-                message=request.get("publish_message"), repo=repo, cfg=cfg, base=base)
+                message=request.get("publish_message"), repo=repo, cfg=cfg, base=base, slot=slot)
 
 
 async def _event(run_id: int, event_type: str) -> dict[str, Any] | None:
@@ -359,6 +368,14 @@ async def _check(value: dict[str, Any]) -> CheckReply:
     return await check_workspace(capability, project_id, key)
 
 
+def _claude_projects_ready(served: list[str]) -> bool:
+    cfg = executor_profile_config()
+    if cfg.claude_project == "*":
+        required = {key for key, repo in cfg.repos.items() if repo.project_ids}
+        return bool(required) and required.issubset(served)
+    return cfg.claude_project in served
+
+
 async def respond(method: str, path: str, body: bytes, *, for_workers: bool) -> bytes:
     """One request. The API's socket (`for_workers` False) gets health and the workspace check only."""
     name = path.removeprefix("/internal/v1/")
@@ -369,12 +386,12 @@ async def respond(method: str, path: str, body: bytes, *, for_workers: bool) -> 
         served = served_projects()
         seen = time.monotonic() - _CLAUDE_SEEN["at"] < READY_FOR_S
         return json_reply(200, {"projects": served, "claude_ready":
-                                seen and executor_profile_config().claude_project in served})
+                                seen and _claude_projects_ready(served)})
     if (method, name) == ("POST", "workspace-check"):
         return json_reply(*await _check(value))
     if for_workers and (method, name) == ("POST", "ready"):
         key = value.get("project_key")
-        if not key or key != executor_profile_config().claude_project or key not in served_projects():
+        if not key or key != executor_profile_config().claude_project or not _claude_projects_ready(served_projects()):
             return json_reply(503, {"error": "agent-git does not serve the Claude executor project"})
         if (problem := await database_role_problem()) is not None:
             return json_reply(503, {"error": f"agent-git: {problem}"})
