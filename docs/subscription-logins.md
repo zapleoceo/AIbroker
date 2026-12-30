@@ -348,8 +348,8 @@ After the deploy the value appears with the first new measurement, up to about 1
 
 
 The worker's `refresh_worker_models` runs alongside its login check and attempts discovery
-at most once every 12 hours per login. It is on by default; `AGENT_CODEX_DISCOVERY_ENABLED`,
-`AGENT_CLAUDE_DISCOVERY_ENABLED` or `AGENT_CLAUDE2_DISCOVERY_ENABLED` set to `false` turns it off for the matching
+at most once every 12 hours per login. Set `AGENT_CODEX_DISCOVERY_ENABLED`,
+`AGENT_CLAUDE_DISCOVERY_ENABLED`, or `AGENT_CLAUDE2_DISCOVERY_ENABLED` for the matching
 Compose worker. They map to `AGENT_SUBSCRIPTION_DISCOVERY_ENABLED` inside that worker.
 Apply [migration 041](../infra/sql/migrations/041_subscription_discovery.sql) before the upgrade.
 

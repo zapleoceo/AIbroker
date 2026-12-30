@@ -12,7 +12,6 @@ from aibroker.agent.attachments import MAX_FILES, NAME_PATTERN, validate_attachm
 from aibroker.agent.codex_cli import UUID_RE
 from aibroker.agent.constants import (
     AGENT_SCOPE,
-    DEFAULT_DEADLINE_S,
     OPENCODE_CAPABILITY,
     AgentProjectNotAllowed,
     project_allowed,
@@ -76,7 +75,7 @@ class AgentRunRequest(BaseModel):
                                   "paid continuation OFF")
     accept_paid_continuation_risk: bool = Field(
         False, description="manual runs only: accept that extra usage may be enabled")
-    deadline_s: int = Field(DEFAULT_DEADLINE_S, ge=60, le=604800,
+    deadline_s: int = Field(21600, ge=60, le=604800,
                             description="overall limit incl. quota waits; then run.timed_out")
     attachments: list[AttachmentIn] = Field(default_factory=list, max_length=MAX_FILES,
                                             description="real input files (images)")
@@ -264,6 +263,7 @@ async def agent_run_submit(
             executor_project_key=body.project_key if allowed_tools is not None else None,
             publish_message=body.publish_message if allowed_tools is not None else None,
             base_branch=body.base_branch, base_sha=body.base_sha, effort=body.effort,
+            executor=executor_profile_config() if allowed_tools is not None else None,
         )
     except RunRejected as e:
         raise HTTPException(400, str(e)) from e

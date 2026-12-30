@@ -103,6 +103,7 @@ def profile(monkeypatch, tmp_path, upstream):
     # no project bound yet (profile off); _project() binds each new project to every repo
     monkeypatch.setattr(s, "AGENT_EXECUTOR_REPOS", json.dumps(
         {"vera3": {"url": upstream[0], "project_ids": []}}))
+    monkeypatch.setattr(s, "AGENT_EXECUTOR_SLOTS", 1)
     monkeypatch.setattr(s, "AGENT_EXECUTOR_GIT_TIMEOUT_S", 60.0)
     monkeypatch.setattr(s, "AGENT_EXECUTOR_MIN_FREE_MB", 0)
     monkeypatch.setattr(s, "AGENT_SUBSCRIPTION_CODEX_ENABLED", True)
@@ -1186,7 +1187,10 @@ async def test_api_submit_and_capacity(profile):
         assert again.status_code == 202 and again.json()["run_id"] == first.json()["run_id"]
         other = await c.post("/v1/agent/runs", json=body | {"idempotency_key": "office:2", "prompt": "q"},
                              headers=headers)
-        # the lane is busy: the run waits in the queue instead of a refusal
+        assert other.status_code == 409 and "no free agent-executor slot" in other.text
+        profile.AGENT_EXECUTOR_SLOTS = 2
+        other = await c.post("/v1/agent/runs", json=body | {"idempotency_key": "office:2", "prompt": "q"},
+                             headers=headers)
         assert other.status_code == 202 and other.json()["run_id"] != first.json()["run_id"]
         tools = await c.post("/v1/agent/runs", json=body | {"allowed_tools": ["Read(a)"]},
                              headers=headers)

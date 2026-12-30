@@ -313,6 +313,7 @@ async def role(db, monkeypatch):
 
     monkeypatch.setattr(project_access, "_snapshot", None)
     monkeypatch.setattr(get_settings(), "AGENT_ACCOUNT_ID", "owner")
+    monkeypatch.setattr(get_settings(), "AGENT_FILES_IN_TABLE", True)
     clear_adapters()
     try:
         await _script(migration)                                # before the role exists
@@ -749,7 +750,8 @@ async def test_the_housekeeping_sweeps(role):
         assert await acquire_lease("owner", owner_key(orphan, now), orphan, ttl_s=-5)
         assert not await _cancel_flag(orphan)
         assert await worker.fail_stale_agent_runs() == 2
-        assert await worker.expire_overdue_waiting() == 2
+        assert await worker.expire_overdue_waiting() == 1
+        assert await worker.fail_unclaimed_runs() == 1
     for rid in (orphan, overrun, overdue, unclaimed):
         assert (await _job(rid))[0].status == "error", rid
 

@@ -51,7 +51,7 @@ _PID = [19300]
 def switched_on(monkeypatch, tmp_path):
     s = get_settings()
     for name, value in {
-            "AGENT_EXECUTOR_ALLOW_FILE_REMOTES": True,
+            "AGENT_EXECUTOR_ALLOW_FILE_REMOTES": True, "AGENT_EXECUTOR_SLOTS": 1,
             "AGENT_EXECUTOR_CLAUDE_PROJECT": "muai", "AGENT_SUBSCRIPTION_CODEX_ENABLED": True,
             "AGENT_EXECUTOR_WORKSPACE_ROOT": str(tmp_path / "exec"),
             "AGENT_EXECUTOR_CREDENTIALS_DIR": str(tmp_path / "keys"),
@@ -485,7 +485,7 @@ async def test_five_claude_workspaces_are_distinct_and_occupied_slots_are_kept(s
     from aibroker.agent.executor_capacity import executor_capacity
 
     monkeypatch.setattr(switched_on, "AGENT_EXECUTOR_CLAUDE_PROJECT", "*")
-    monkeypatch.setattr(switched_on, "AGENT_CONCURRENCY_CLAUDE", 5)
+    monkeypatch.setattr(switched_on, "AGENT_EXECUTOR_SLOTS", 5)
     monkeypatch.setattr(run_workspace, "_BUSY", {})
     _, pid = await _project()
     workspaces = []
@@ -542,10 +542,5 @@ def test_claude_executor_has_the_limits_of_the_codex_worker_and_five_slots():
         assert worker[limit] == codex[limit], limit
     assert (worker["cpus"], worker["mem_limit"]) == (1, "3g")
     env = CLAUDE_FILE["services"]["agent-worker-claude2"]["environment"]
-    assert not [k for file in (CLAUDE_FILE, BASE) for svc in file["services"].values()
-                for k in svc.get("environment", {}) if k == "AGENT_EXECUTOR_SLOTS"]
+    assert env["AGENT_EXECUTOR_SLOTS"] == "${AGENT_EXECUTOR_SLOTS:-5}"
     assert env["AGENT_CONCURRENCY_CLAUDE"] == "${AGENT_CONCURRENCY_CLAUDE:-5}"
-    # the api reports the load of the lanes, so it has the numbers of the workers
-    assert CLAUDE_FILE["services"]["api"]["environment"]["AGENT_CONCURRENCY_CLAUDE"] == env["AGENT_CONCURRENCY_CLAUDE"]
-    assert (BASE["services"]["api"]["environment"]["AGENT_CONCURRENCY_CODEX"]
-            == codex["environment"]["AGENT_CONCURRENCY_CODEX"])

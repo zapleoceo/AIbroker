@@ -1,5 +1,5 @@
 """Does a file hold something that looks like a key, a token or a password. Used before files leave the
-executor: the proposal patch (executor_publish.py)."""
+executor: the quick checks copy (checks_snapshot.py) and the proposal patch (executor_publish.py)."""
 from __future__ import annotations
 
 import re

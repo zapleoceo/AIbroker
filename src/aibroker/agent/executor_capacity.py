@@ -1,5 +1,5 @@
-"""Read-only load of the agent-executor profile: the concurrency of its worker lane and
-the executor runs in it, so Office can decline an offer instead of queueing behind the broker."""
+"""Read-only load of the agent-executor profile: its own slot budget, separate from the
+ephemeral runs, so Office can decline an offer instead of queueing behind the broker."""
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass
@@ -13,7 +13,6 @@ from aibroker.agent.executor_profile import (
     ExecutorProfileConfig,
     parallel_runs,
 )
-from aibroker.agent.worker import concurrency_for
 from aibroker.db import get_session
 from aibroker.db.models import AgentRunRow
 
@@ -64,12 +63,11 @@ async def project_key_in_flight(project_key: str, capability: str, *, project_id
 
 async def executor_capacity(cfg: ExecutorProfileConfig, capability: str,
                             project_id: int) -> ExecutorCapacity:
-    """`slots` = AGENT_CONCURRENCY_* of the lane, `free` = slots minus unfinished executor runs of this capability (a run parked
+    """`free` = profile slots minus unfinished executor runs of this capability (a run parked
     in waiting_quota still holds its slot and is counted in `waiting_quota` too). `projects`
     lists the keys bound to THIS project that can take one more run (`project_key_in_flight`).
     A capability the profile does not allow reads enabled=false, free=0."""
     enabled = cfg.enabled_for(capability)
-    slots = concurrency_for(capability)
     async with get_session() as s:
         every = (await s.execute(_unfinished_executor_runs())).all()
     rows = [r for r in every if r[0] == capability]
@@ -77,8 +75,8 @@ async def executor_capacity(cfg: ExecutorProfileConfig, capability: str,
     waiting = sum(1 for r in rows if (r[1] or 0) > 0)
     busy_projects = set() if parallel_runs(capability) else {r[2] for r in every if r[0] not in _parallel()}
     return ExecutorCapacity(
-        profile=PROFILE_EXECUTOR, capability=capability, enabled=enabled, slots=slots,
+        profile=PROFILE_EXECUTOR, capability=capability, enabled=enabled, slots=cfg.slots,
         in_flight=in_flight, waiting_quota=waiting,
-        free=max(0, slots - in_flight) if enabled else 0,
+        free=max(0, cfg.slots - in_flight) if enabled else 0,
         projects=[k for k in cfg.keys_of(project_id)
                   if k not in busy_projects and (not enabled or cfg.serves(capability, k))])

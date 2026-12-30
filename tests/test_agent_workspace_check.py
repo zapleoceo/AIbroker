@@ -43,6 +43,7 @@ def profile(monkeypatch, tmp_path):
     monkeypatch.setattr(s, "AGENT_EXECUTOR_REPOS", json.dumps(
         {"vera3": {"url": (tmp_path / "o" / "up.git").as_uri(), "project_ids": [7]},
          "sim": {"url": (tmp_path / "o" / "sim.git").as_uri(), "project_ids": [9]}}))
+    monkeypatch.setattr(s, "AGENT_EXECUTOR_SLOTS", 1)
     monkeypatch.setattr(s, "AGENT_EXECUTOR_GIT_TIMEOUT_S", 60.0)
     monkeypatch.setattr(s, "AGENT_EXECUTOR_MIN_FREE_MB", 0)
     monkeypatch.setattr(s, "AGENT_SUBSCRIPTION_CODEX_ENABLED", True)

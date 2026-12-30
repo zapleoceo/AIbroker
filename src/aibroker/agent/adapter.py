@@ -6,6 +6,7 @@ from dataclasses import dataclass, field
 from typing import Any, Literal, Protocol
 
 from aibroker.agent.events import (
+    CheckFinished,
     FileChanged,
     FileRef,
     MessageDelta,
@@ -22,7 +23,7 @@ from aibroker.agent.lock import Lease
 
 BillingMode = Literal["subscription", "api", "unknown"]
 StreamEvent = (SessionAssigned | ModelRerouted | ModelObserved | MessageDelta | ToolCall | ToolResult
-               | FileChanged | Usage | RunCompleted | RunFailed)
+               | FileChanged | Usage | CheckFinished | RunCompleted | RunFailed)
 
 
 # The levels both CLIs accept (`claude --effort`, Codex `model_reasoning_effort`; checked 2026-12-29).
@@ -51,6 +52,8 @@ class AgentRunSpec:
     confirm_video_model: bool = False
     # A run on an executor project: Codex may read the Office and its commands have network.
     executor_project: bool = False
+    # Set = the run gets the run_checks tool (docs/quick-checks.md); the commit its workspace started from.
+    checks_base_sha: str | None = None
 
 
 @dataclass(frozen=True)

@@ -174,7 +174,8 @@ async def test_api_json_is_identical_before_and_after_for_expired_and_live_files
 async def test_deep_job_files_rows_are_reported_but_never_changed():
     key, rid = await _legacy_run([])
     async with get_session() as s:
-        stored = await store_files(s, rid, [_file("t.png", PNG, expires=timedelta(hours=-2)).model_dump()])
+        stored = await store_files(s, rid, [_file("t.png", PNG, expires=timedelta(hours=-2)).model_dump()],
+                                   enabled=True)
         job = await s.get(DeepJobRow, rid)
         job.result_meta = {"files": stored}
     cols = (DeepJobFileRow.job_id, DeepJobFileRow.idx, DeepJobFileRow.data, DeepJobFileRow.size)

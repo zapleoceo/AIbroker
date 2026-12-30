@@ -595,7 +595,7 @@ async def test_stale_scan_reads_only_the_deadline_columns_and_defaults_the_timeo
     assert scan and not any("deep_jobs.request" in sl or "result_meta" in sl for sl in select_lists)
 
 
-def _worker_loop_env(stack, claim, guarded, stale, expire):
+def _worker_loop_env(stack, claim, guarded, stale, expire, unclaimed):
     for name, repl in (
             ("worker_capabilities", lambda: ("agent:codex",)),
             ("worker_image_problem", lambda **_: None),
@@ -605,7 +605,8 @@ def _worker_loop_env(stack, claim, guarded, stale, expire):
             ("get_settings", lambda: SimpleNamespace(AGENT_ACCOUNT_ID="a",
                                                          AGENT_INTERACTIVE_RESERVE=1)),
             ("claim_agent_runs", claim), ("_guarded", guarded),
-            ("fail_stale_agent_runs", stale), ("expire_overdue_waiting", expire)):
+            ("fail_stale_agent_runs", stale), ("expire_overdue_waiting", expire),
+            ("fail_unclaimed_runs", unclaimed)):
         stack.enter_context(patch.object(worker, name, repl))
 
 
@@ -623,7 +624,7 @@ async def _run_worker_loop(*, cadence=None):
         await release.wait()
         release.clear()
 
-    sweeps = [AsyncMock(return_value=0) for _ in range(2)]
+    sweeps = [AsyncMock(return_value=0) for _ in range(3)]
     with ExitStack() as stack:
         _worker_loop_env(stack, claim, guarded, *sweeps)
         if cadence is not None:
@@ -643,8 +644,8 @@ async def test_worker_loop_refills_a_finished_runs_slot_at_once_and_sweeps_once_
     first, claims, sweeps = await _run_worker_loop()
     assert first == [1]
     assert len(claims) >= 2, "a finished run waited for the next 1 s tick"
-    # two claim ticks, ONE housekeeping pass (startup): both sweeps share the cadence
-    assert [m.await_count for m in sweeps] == [1, 1]
+    # two claim ticks, ONE housekeeping pass (startup): the three sweeps share the cadence
+    assert [m.await_count for m in sweeps] == [1, 1, 1]
 
 
 async def test_worker_loop_housekeeping_runs_every_tick_when_the_cadence_is_zero():
@@ -1173,5 +1174,5 @@ async def test_unconfirmed_push_waits_past_the_old_attempt_cap_until_the_deadlin
         await asyncio.gather(*worker._CONFIRMING.values())
     async with get_session() as s:
         job = await s.get(DeepJobRow, rid)
-        job.created_at = worker._now() - timedelta(seconds=worker.DEFAULT_DEADLINE_S + 1)
+        job.created_at = worker._now() - timedelta(seconds=21601)
     assert await worker._settle_lost_publish(run.account_id, key, rid) is True

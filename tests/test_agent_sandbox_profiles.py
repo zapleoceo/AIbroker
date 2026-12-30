@@ -26,7 +26,6 @@ from aibroker.agent.constants import AGENT_SCOPE
 from aibroker.agent.executor import ExecConfig, execute_run
 from aibroker.agent.fake import FakeAgentCLI
 from aibroker.agent.images import GENERATED_DIR, export_generated_pngs, snapshot_generated_paths
-from aibroker.agent.job_files import live_files
 from aibroker.agent.real_cli import SubprocessCLI
 from aibroker.agent.registry import clear_adapters, register_adapter
 from aibroker.agent.runs import append_event, create_run, list_events
@@ -539,11 +538,10 @@ async def test_codex_image_export_isolated_per_thread(tmp_path, monkeypatch, ser
         await asyncio.sleep(0.01)
     task2 = asyncio.create_task(execute_run(second, cfg))
     assert await asyncio.wait_for(asyncio.gather(task1, task2), 10) == ["completed", "completed"]
-    for rid in (first, second):
-        async with get_session() as s:
-            job = await s.get(DeepJobRow, rid)
-        files = await live_files(rid, job.result_meta["files"])
-        assert [base64.b64decode(f["content_b64"]) for f in files] == [pngs[rid]], rid
+    async with get_session() as s:
+        for rid in (first, second):
+            files = (await s.get(DeepJobRow, rid)).result_meta["files"]
+            assert [base64.b64decode(f["content_b64"]) for f in files] == [pngs[rid]], rid
 
 
 async def test_codex_resume_same_session_still_exclusive(tmp_path, serialized_db):

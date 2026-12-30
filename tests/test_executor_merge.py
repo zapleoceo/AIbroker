@@ -211,7 +211,7 @@ async def test_worker_requests_resolution_before_announcing_a_push(monkeypatch, 
     from sqlalchemy import insert
 
     from aibroker.agent import events as ev
-    from aibroker.agent import executor
+    from aibroker.agent import executor, runs
     from aibroker.agent.fake import FakeAgentCLI
     from aibroker.agent.run_workspace import RunWorkspace
     from aibroker.agent.runs import create_run, list_events
@@ -240,6 +240,7 @@ async def test_worker_requests_resolution_before_announcing_a_push(monkeypatch, 
     monkeypatch.setattr(executor, "note_finished_run", Mock())
     monkeypatch.setattr(executor, "executor_profile_config", lambda: None)
     monkeypatch.setattr(executor, "workspace_problem", lambda *args: None)
+    monkeypatch.setattr(runs, "get_settings", lambda: SimpleNamespace(AGENT_FILES_IN_TABLE=False))
     failure = ev.RunFailed(error_class="adapter_error", message="resolution failed")
     stream = AsyncMock(side_effect=[
         (ev.RunCompleted(final_text="first turn"), []),
