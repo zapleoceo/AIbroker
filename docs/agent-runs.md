@@ -259,7 +259,7 @@ client-visible request id `job-<id>` are reused - plus:
 |---|---|---|
 | `agent_runs` | `AgentRunRow` | `task_id`, `account_id`, `session_id` (set from the first `session.assigned`), `resume_session_id`, `idempotency_key`, `executor_project_key` (agent-executor only), `workspace`, `cancel_requested`, `last_event_at`, `last_seq`, `outcome` |
 | `agent_run_events` | `AgentRunEventRow` | `(run_id, seq)`, `ts`, `type`, `payload` (JSONB); cascade-deleted with the job |
-| `deep_job_files` | `DeepJobFileRow` | `(job_id, idx)`, `sha256`, `mime`, `size`, `expires_at`, `data` (raw bytes, STORAGE EXTERNAL); cascade-deleted with the job; written only when `AGENT_FILES_IN_TABLE` is on (migration 025) |
+| `deep_job_files` | `DeepJobFileRow` | `(job_id, idx)`, `sha256`, `mime`, `size`, `expires_at`, `data` (raw bytes, STORAGE EXTERNAL); cascade-deleted with the job; images, and any file over 384 KB (migration 025) |
 | `agent_session_leases` | `AgentSessionLeaseRow` | PK `(account_id, session_id)`; `run_id` (current holder), `lease_until`, `heartbeat_at`, `fence` (fencing token, +1 per acquisition; expired in place on release, never deleted) |
 
 Expired inline file bytes can be cleared by hand with `python -m aibroker.scripts.clear_expired_files` (dry-run by
@@ -332,7 +332,6 @@ A 500,000-character final report is returned in full.
 | `workspace.ready` | `WorkspaceReady` | project_key, head_sha, branch, fresh_clone (agent-executor only, after `run.started`) |
 | `workspace.publishing` | `WorkspacePublishing` | project_key, branch, base_sha, head_sha, files (agent-executor only, right before the push; not a result) |
 | `workspace.published` | `WorkspacePublished` | project_key, branch, base_sha, head_sha, files, error_class, message, lint (agent-executor only, after the CLI's completion, before the terminal event) |
-| `check.finished` | `CheckFinished` | base_sha, snapshot_sha256, profile, paths, outcome (finished, timed_out, failed, refused), started_at, finished_at, exit_code, peak_memory_bytes, cpu_seconds, reason (agent-executor with quick checks on only; see [quick-checks.md](quick-checks.md)) |
 | `session.assigned` | `SessionAssigned` | session_id (first one wins) |
 | `message.delta` | `MessageDelta` | text |
 | `office.update` | `OfficeUpdate` | update, a proposal scoped to this executor run |
@@ -425,7 +424,7 @@ The OpenCode adapter `OpenCodeCLI` (`aibroker.agent.opencode_cli`, capability `a
   `lock.lease_live()`). Queued runs stay `pending` with no events and no retry count. A claim that
   committed just before the lease appeared is undone (`_unclaim`).
 - **Deploy hold.** While a deploy waits to replace the workers (lease `__deploy__` / `executor-runs`),
-  `claim_agent_runs` takes no executor run and `fail_unclaimed_runs` fails nothing; other runs go on. See
+  `claim_agent_runs` takes no executor run; other runs go on. See
   [deploy-ops](deploy-ops.md), "Executor runs finish first".
 - **Shutdown drain (agent-worker containers).** On SIGTERM (every deploy that rebuilds code) the worker stops claiming and lets runs in flight finish for up to `AGENT_DRAIN_S` (default 180 s; `_drain`). Every execution of a claimed run holds an ownership lease in `agent_session_leases` (`run_ownership`, key from `owner_key`: run id + attempt start), renewed by heartbeat; a clean end deletes it (`delete_lease`). If the lease cannot be assumed ours, the CLI is stopped and nothing is written.
   When the drain time runs out, the run tasks are cancelled and NOTHING terminal is written. The lease (TTL 120 s) expires only after the old container is gone, so the run is failed about 5 minutes after SIGTERM (the last heartbeat plus the TTL, then the next sweep). A run is never put back into the queue for the CLI. Keep `AGENT_DRAIN_S` below the `stop_grace_period` of 200 s that compose gives the three worker services.
@@ -452,7 +451,7 @@ The OpenCode adapter `OpenCodeCLI` (`aibroker.agent.opencode_cli`, capability `a
   `PRIORITY_BATCH`, `INTERACTIVE_WORKFLOW_LABEL`; wire name from `priority_name`).
 - Loop cadence: the claim runs every tick (1 s, or at once on a wake-up); every finished run
   task sets the wake event, so its slot is refilled immediately. The housekeeping sweeps
-  (`fail_stale_agent_runs`, `expire_overdue_waiting`, `fail_unclaimed_runs`) run on startup and
+  (`fail_stale_agent_runs`, `expire_overdue_waiting`) run on startup and
   then at most every `HOUSEKEEPING_EVERY_S` (30 s). `expire_overdue_waiting` also reads only
   `request->deadline_s`.
 - `append_event` reads the queue row only for events that touch it: `message.delta`, `tool.*`
@@ -512,15 +511,15 @@ The OpenCode adapter `OpenCodeCLI` (`aibroker.agent.opencode_cli`, capability `a
 6. **Files**: paths from `file.changed` and `run.completed.files` go through `collect_files` (each path is checked by `workspace.safe_file`, which `images.collect_out_images` reuses):
    regular, non-symlink files inside the workspace only; per-file cap
    (`AGENT_FILE_MAX_BYTES`), total cap, count cap; over-cap/unsafe entries are listed with
-   `skipped` and no content. Content is served until `expires_at` (`AGENT_FILES_TTL_S`),
+   `skipped` and no content (20 MiB per file and in total). Content is served until `expires_at` (`AGENT_FILES_TTL_S`, 7 days),
    then the API returns `expired: true` and no content.
-   Storage: with `AGENT_FILES_IN_TABLE` (default off) the bytes of png/jpeg/webp/gif files go
+   Storage: the bytes of png/jpeg/webp/gif files, and of any file over 384 KB (`INLINE_MAX_B64`), go
    to `deep_job_files` (`job_files.store_files`, same transaction as the result; `result_meta.files[i]` keeps
-   the metadata, `content_b64: null` and `content_ref: i`); other files, non-canonical base64 and every
-   job written with the flag off keep `content_b64` inline. Readers (`job_files.live_files` for both
+   the metadata, `content_b64: null` and `content_ref: i`); smaller other files, non-canonical base64 and
+   jobs from before 2026-12-31 keep `content_b64` inline. Readers (`job_files.live_files` for both
    `GET /v1/agent/runs/{id}` and `GET /v1/jobs/{id}`, `live_files_inline` for the synchronous inline-only
    view) return the same JSON in both formats: `content_b64` is encoded on read, `content_ref` is never
-   exposed. Rollout/rollback: [deploy-ops.md](deploy-ops.md#agent-file-bytes-in-a-table-migration-025-2026-10-22).
+   exposed. History: [deploy-ops.md](deploy-ops.md#agent-file-bytes-in-a-table-migration-025-2026-10-22).
    Absolute paths are normalised first: inside the workspace they become relative, outside it
    they are dropped (debug log, no `skipped` entry); `../` and symlinks stay rejected.
    After the Codex image export, `collect_out_images` (`images.py`, run for every adapter) lists
@@ -647,7 +646,7 @@ billing guard re-checks every attempt) and resumes this run's own session; usage
 across attempts. Never an API/OpenRouter fallback, never another account (the only move of a
 queued run to another account or provider is [Quota failover](#quota-failover), when enabled).
 
-The wait is bounded by the request's overall `deadline_s` (default 6 h, counted from creation):
+The wait is bounded by the request's overall `deadline_s` (default 7 days, counted from creation):
 a `not_before` past it, an `execute_run` after it, or `expire_overdue_waiting` (worker tick)
 for a run still parked ends `run.failed` with `error_class=quota_exhausted` and a message that keeps the CLI's
 wording and the reset time, e.g. `You've hit your weekly limit ... (reset 2026-10-15T20:00:00+00:00 is past
@@ -668,7 +667,7 @@ uses the shared check (when the whole account is refused, see above) or the run'
 
 ## Quota failover
 
-Setting `AGENT_QUOTA_FAILOVER` (JSON, default `"{}"` = off; see [deploy-ops.md](deploy-ops.md#quota-failover-agent_quota_failover)).
+Setting `AGENT_QUOTA_FAILOVER` (JSON, default: every project moves `codex-sub` to `claude-sub/claude-sonnet-5-5`; `{}` = off; see [deploy-ops.md](deploy-ops.md#quota-failover-agent_quota_failover)).
 A queued `/v1/jobs` subscription run whose account is out of quota moves to the other subscription
 provider (`codex-sub` <-> `claude-sub`) when an account there has quota now. Owner rule: whoever has
 quota takes the job. Implemented in `aibroker.agent.failover`.
@@ -696,7 +695,8 @@ Only `pending` runs move. A `running` run keeps its route.
   route is enabled, the codex billing gate passes, client tools and image input are accepted there,
   and a `no_shell` job only moves to Codex (the only adapter that runs without command tools);
 - the project's agent policy allows the target model with the picked account (`project_allowed`, `policy_for`);
-- an account of the target provider is free now: listed by the policy, not excluded, no quota or
+- an account of the target provider is free now: listed by the policy, not excluded, paid continuation
+  confirmed off for that login (`paid_continuation_flag`; its worker would end the run otherwise), no quota or
   account-down pause, and PROVEN able to serve: its worker reports the login OK; with login probes
   off (`AGENT_LOGIN_ENABLED=false`), a run of that capability must have completed on that account
   within `POOL_PROOF_WINDOW` (6 h). Otherwise it is not a target (logged). The least-loaded one is picked.
@@ -905,13 +905,9 @@ email, no token): `ClaudeCLI` reads only `authMethod` / `apiProvider` from the p
   every account (dev / tests only): a worker that claims `agent:claude` **refuses to start** with it
   empty (`worker_image_problem`: "AGENT_ACCOUNT_ID is not set"), so no Claude login serves another
   account's runs. Both compose workers set it.
-- **Unclaimed runs:** a never-started run (no events, no quota wait) still `pending` after
-  `AGENT_PENDING_MAX_S` (default 1800 s, 0 = off) is failed by the worker loop (`fail_unclaimed_runs`) with
-  `run.failed` `error_class: account_unavailable`, "no worker claimed this run for account X", but only
-  when no worker is alive for that account and capability: it has no `running` run and no run that started, finished or logged an event
-  within the window, so a run queued behind a long run is never reaped. The failure is atomic with a
-  still-`pending` check (the queue row is locked `FOR UPDATE SKIP LOCKED`, as in the claim). Quota-parked
-  runs and runs waiting for a client tool are never touched.
+- **Unclaimed runs:** a queued run that no worker claims waits until its own `created_at + deadline_s` and then
+  ends `run.timed_out` (`limit: deadline`) in `expire_overdue_waiting`, whichever worker sweeps first. There is no
+  separate limit for waiting in the queue. The write is atomic with a still-`pending` check.
 - **Separate billing confirmation:** `agent-worker-claude2` reads `AGENT_CLAUDE2_PAID_CONTINUATION_VERIFIED_OFF`
   from the compose `.env` (default false); the container still sees the standard name
   `AGENT_PAID_CONTINUATION_VERIFIED_OFF`. The owner's confirmation for the first account never covers
@@ -1159,9 +1155,9 @@ start, the run fails; nothing bypasses it).
   the reason (`test packages of <project> were not installed`).
   There is no Postgres: skipped tests are checked only by CI. The prompt asks for the counts in the report and the
   Office card, and for raw logs outside the repository. The result is advice; CI decides. The Claude executor has no
-  shell; its tests are [quick checks](quick-checks.md), off by default.
+  shell; its tests are left to CI.
 - **Environment** (`codex_env`): `PATH, HOME, CODEX_HOME, LANG, TMPDIR` only. A run also gets `TEMP` and `TMP`,
-  its own `.agent-home/tmp` on disk (Python and Node put temporary files there). `/tmp` is a 64 MB tmpfs shared by
+  its own `.agent-home/tmp` on disk (Python and Node put temporary files there). `/tmp` is a 1 GB tmpfs shared by
   all runs of the worker: on 2026-12-29 pytest filled it, and then no Codex sandbox could start. `TMPDIR` is
   not used for this: Codex mounts that directory by itself and the AppArmor profile refuses the mount. The billing guard refuses a
   run if `OPENAI_*`, `CODEX_API_KEY` or `CODEX_ACCESS_TOKEN` exist in the worker environment
@@ -1421,11 +1417,11 @@ Codex runs execute in parallel up to `AGENT_CONCURRENCY_CODEX` per worker; only 
 CLI session is exclusive (per-session lease on account_id + session id). Generated images stay
 isolated because export reads only the run's own thread UUID directory (`images.py`), against a
 per-thread baseline. Each image is at most
-`AGENT_IMAGE_MAX_BYTES` (8 MiB since 2026-10-16; Codex PNGs run 1.7-2.1 MB, the old 2 MiB dropped some; passed to agent-worker-codex in compose) each - a larger image is listed in `files` with `skipped: "too_large"` and its `size`, no content and `AGENT_IMAGES_MAX_COUNT` (4), fully decodable by Pillow as PNG,
+`AGENT_IMAGE_MAX_BYTES` (20 MiB; passed to agent-worker-codex in compose) each - a larger image is listed in `files` with `skipped: "too_large"` and its `size`, no content and `AGENT_IMAGES_MAX_COUNT` (4), fully decodable by Pillow as PNG,
 de-duplicated by content. Each is returned by the API as a normal run file under `out/` with `sha256`,
 `width`, `height` and the content, subject to the usual TTL. `run.completed` events contain only file
-metadata; PNG bytes remain in `deep_jobs.result_meta` until the normal 7-day job purge, even though
-the API hides them after the 1-hour file TTL. A failing export never fails the run.
+metadata; PNG bytes stay in `deep_job_files` until the 7-day job purge;
+the API serves them for 7 days (`AGENT_FILES_TTL_S`). A failing export never fails the run.
 The copy into `out/` goes through `_write_out_file`, which never writes through a link the run left in its
 workspace. The workspace is opened once without following links; `out/` is created and opened relative to that
 descriptor, and the file relative to the `out/` descriptor, so swapping either directory for a link after the
@@ -1486,7 +1482,7 @@ uses the current head of the branch if someone reviewed and pushed to it.
 `idempotency_key` that already has a run (`idempotency_key_used`) skips the readiness 503 and the 409 below: it gets that run
 also while agent-git restarts or another run holds the project.
 - 503: `agent:claude` while the Claude executor is off or not ready (see Claude executor below), or the profile disabled (`AGENT_EXECUTOR_REPOS` empty or malformed, including a repo without a
-  `project_ids` or with a non-positive or non-integer id, or no repo bound to any broker project, i.e. all `project_ids` empty, or `AGENT_EXECUTOR_SLOTS=0`).
+  `project_ids` or with a non-positive or non-integer id, or no repo bound to any broker project, i.e. all `project_ids` empty).
 - 403: the broker project is in no repo's `project_ids`, or the `project_key`'s repo does not list it
   (`this project is not bound to that project_key`).
 - 422: unknown `project_key`; non-empty `allowed_tools` (the profile's list is used instead);
@@ -1496,9 +1492,8 @@ also while agent-git restarts or another run holds the project.
   with a different project in legacy named-project mode, and `agent:claude` with another `account_id` than `claude-2`.
 - 409 `project_workspace_busy`: the legacy named-project Claude mode refuses an occupied
   project in the submit pre-check. In all-repository (`*`) mode both Claude and local-git
-  Codex use separate workspace slots, up to `AGENT_EXECUTOR_SLOTS` per capability.
-  Slots are counted in the insert transaction (`_lock_dedup` locks all executor project rows).
-  A full profile answers `project_workspace_busy: no free agent-executor slot` (`ExecutorSlotsFull`).
+  Codex use separate workspace directories, and a submit above the concurrency of the lane
+  (`AGENT_CONCURRENCY_*`) is accepted and waits in the queue.
   Migration 048 removes the Claude per-project unique index. Idempotency remains unique;
   retries with the same key return the existing run. Callers must avoid conflicting file edits.
 
@@ -1509,7 +1504,7 @@ it. A refused entry (see `tool_problem`) disables the whole list: the run gets n
 partial list. Codex gets no list; it stays sandboxed to the workspace as on the ephemeral path.
 The executor applies this list again at run start (`profile_tools` in `agent/executor_profile.py`):
 a non-ephemeral run gets it for `agent:claude` (off today) and none for `agent:codex`, whatever the
-stored request says. Only the ephemeral path still uses the request's `allowed_tools`. With `AGENT_QUICK_CHECKS_ENABLED` on, a Claude run also gets the `run_checks` tool, described in [quick-checks.md](quick-checks.md). With that setting on, the run's idle timeout is at least 180 s (`CALL_LIMIT_S`), because the CLI is silent while a check runs.
+stored request says. Only the ephemeral path still uses the request's `allowed_tools`.
 
 **Workspace.** `AGENT_EXECUTOR_WORKSPACE_ROOT/<project_key>` (default
 `/var/lib/aibroker/executor-workspaces/<project_key>`): one directory per project, kept after the
@@ -1695,7 +1690,7 @@ directory, the executor workspaces and the worker's own RPC socket directory (`e
 profile); an executor run gets only its own project directory back. Left out are paths that do not exist and, while the
 profile is off, the empty mount point in the image. A path that is mounted, holds anything or cannot be
 listed is denied whatever the settings say.
-`AGENT_EXECUTOR_GIT_TIMEOUT_S` bounds each git call. The same key is used by the sync and by the
+`AGENT_EXECUTOR_GIT_TIMEOUT_S` (default 1800) bounds each git call. The same key is used by the sync and by the
 publish push; the worker image (`infra/agent-worker/Dockerfile`) installs `git` and `openssh-client` for both.
 
 **Events.** `workspace.ready` (`WorkspaceReady`: `project_key`, `repo`, `head_sha`, `branch`,
@@ -1736,7 +1731,8 @@ branch or commit and fails the run with `workspace_sync_failed` before the CLI s
 
 **Capacity.** `GET /v1/agent/executor/capacity?capability=agent:claude|agent:codex` returns
 `ExecutorCapacity`: `{profile, capability, enabled, slots, in_flight, waiting_quota, free, projects}`, plus `account`.
-- `slots` = `AGENT_EXECUTOR_SLOTS` (default 1), the profile's own budget.
+- `slots` = `AGENT_CONCURRENCY_CODEX` / `AGENT_CONCURRENCY_CLAUDE`, the concurrency of the worker lane (compose passes the
+  same value to `api`).
 - `in_flight`: unfinished executor runs of this capability. A run waiting on quota still holds
   its slot and is counted in `waiting_quota` as well. `free` = `slots - in_flight` (0 when off).
 - `agent:claude` reads `enabled: false`, `free: 0` while the Claude executor is off or not ready (`claude_executor_ready`).
@@ -1841,7 +1837,7 @@ with `COMPOSE_FILE=docker-compose.yml:docker-compose.executor.yml` in the server
 call in the checkout reads (the deploy script too), then recreates `api` and `agent-worker-codex`. Removing the line and
 recreating both turns it off; the volume stays. `AGENT_EXECUTOR_REPOS` in `.env` without that line has no effect.
 With the file in use, the profile is still off while `AGENT_EXECUTOR_REPOS` is empty or malformed (a repo without a
-`project_ids` or with a non-positive or non-integer id makes all of it malformed), or while no repo is bound to any broker project, i.e. all `project_ids` empty, or while `AGENT_EXECUTOR_SLOTS=0`. The ephemeral
+`project_ids` or with a non-positive or non-integer id makes all of it malformed), or while no repo is bound to any broker project, i.e. all `project_ids` empty. The ephemeral
 `run-<id>` path is unchanged.
 
 **Owner decisions before enabling.** Not done by this change:
@@ -1868,7 +1864,7 @@ rest of this section describes; what differs with `*`:
 
 - *Projects and parallel runs.* Every bound project is served (`serves`, `allows`), and several runs of one project go at
   once (`parallel_runs`), each in a directory of its own: `<project>`, `<project>.2`, ... (`project_workspace_path`), up to
-  `AGENT_EXECUTOR_SLOTS` (default 5 in the overlay). agent-git reads the slot from the stored workspace name of the run,
+  `AGENT_CONCURRENCY_CLAUDE` (default 5 in the overlay). agent-git reads the slot from the stored workspace name of the run,
   checks it against the run's project key (`_running`) and uses it for its staging tree and the shared directory. Git calls
   of one project stay one after another; the model runs overlap. `AGENT_CONCURRENCY_CLAUDE` (default 5) reaches the worker
   through the overlay. Migration 048 drops the one-run-per-project index; apply it after the deploy, until then a second
@@ -1885,7 +1881,7 @@ rest of this section describes; what differs with `*`:
   that denies `CLAUDE_CONFIG_DIR`, `/proc`, the agent-git socket and the root of the other workspaces; bubblewrap in the
   image; the seccomp and AppArmor profiles of the Codex worker on this container; `settings_guard.py` accepting exactly
   that sandbox setting; a self-test before each run that fails closed (as `sandbox_unavailable`), and a live canary
-  check on the server. Until then tests of a Claude run are [quick checks](quick-checks.md), in their own container.
+  check on the server. Until then the tests of a Claude run are left to CI.
 - *Boundary.* The workspace volume now holds the directories of all bound projects. The file tools are scoped to the run's
   own directory; an escape from them reaches the other projects' files as well as what "Remaining risk" below lists.
 - *Not changed by code:* the models a project may use (`AGENT_PROJECT_POLICY`) and the Claude models with client tools
@@ -2126,24 +2122,21 @@ Release acceptance requires an authorized isolated run interrupted by idle timeo
 verify the exact announced commit on the remote, then resume and verify both sets of edits. Mocked
 publication tests do not replace this remote acceptance or deployment verification. No production load test.
 
-The Python preparation path also runs for Claude executor projects. Its prompt routes testing through
-[isolated quick checks](quick-checks.md); no shell is granted and worker packages are not packages of the
-separate checks container. Giving Claude that container's dependency environment needs the checks image
-and mount configuration, outside this task's source-file scope. PHP needs a supported PHP runtime,
+The Python preparation path also runs for Claude executor projects. Its prompt asks for
+the names of the affected tests, which CI runs; no shell is granted. PHP needs a supported PHP runtime,
 Composer, locked dependencies and project extensions. Node needs a supported runtime, the lockfile's
 package manager and locked dependencies. These environments and Postgres are not provisioned here.
 
-Deployment must set existing `AGENT_EXECUTOR_MAX_WORKSPACE_MB=20480` for api, workers and agent-git
-only after confirming sufficient disk; keep `AGENT_EXECUTOR_MIN_FREE_MB=4096`. The two executor compose
-overlays still explicitly default to 2048 and are outside the permitted files of this task.
+The executor compose overlays have the default of the code, `AGENT_EXECUTOR_MAX_WORKSPACE_MB=20480`. It is a ceiling, not
+a reservation: `AGENT_EXECUTOR_MIN_FREE_MB=4096` alone decides whether a run may start and go on when disk is short.
 
 
 ### Production acceptance of executor test load
 
 After deploying the worker image and recreating the Codex worker, the operator checks the active CPU quota,
 the priorities of test processes, absence of xdist workers and absence of overlapping pytest processes in that
-worker. The per-container lock does not serialize different containers. The Claude executor above has no shell;
-its quick-check container is a separate workload, not covered by this test command.
+worker. The per-container lock does not serialize different containers. The Claude executor above has no shell
+and runs no tests.
 
 The 2026-12-30 owner request requires a measurement with five simultaneous Office cards: load at most 8 and
 at least 1 GB of free swap. Baseline supplied by the task at 14:25 UTC: load 18.8 / 11.2 / 8.2, free RAM 196 MB,
@@ -2184,9 +2177,7 @@ The CLI receives the merged files, including conflict markers when necessary,
 the conflict path list (also for non-text conflicts), and an instruction to resolve them and run the affected tests without git.
 
 Publication compares the executor's edits against that snapshot, so upstream
-changes are not mistaken for executor edits to protected paths. Quick checks also
-receive the tracked files of the trusted merge snapshot while retaining the
-original run identity. The resolved
+changes are not mistaken for executor edits to protected paths. The resolved
 commit has the PR head and the merged default head as its two parents. An empty
 executor diff still publishes a pending merge. Existing path restrictions and
 workflow patch handling continue to apply to the executor's own changes.

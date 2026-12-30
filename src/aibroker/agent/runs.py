@@ -9,13 +9,14 @@ import re
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
-from sqlalchemy import func, select
+from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import defer
 
 from aibroker.agent.adapter import Effort
 from aibroker.agent.attachments import strip_attachment_data
+from aibroker.agent.constants import DEFAULT_DEADLINE_S
 from aibroker.agent.events import (
     MAX_TEXT_CHARS,
     OUTCOME_BY_TYPE,
@@ -27,12 +28,10 @@ from aibroker.agent.events import (
     Usage,
     WorkspaceReady,
 )
-from aibroker.agent.executor_profile import ExecutorProfileConfig
 from aibroker.agent.job_files import store_files
 from aibroker.agent.lock import Lease, check_fence, reap_attempt_session
 from aibroker.agent.redact import REDACTED, redact, redact_final_text, redact_obj
 from aibroker.agent.subscription_job import output_problem
-from aibroker.config import get_settings
 from aibroker.db import get_session
 from aibroker.db.models import AgentRunEventRow, AgentRunRow, DeepJobRow, ProjectRow
 from aibroker.services.deep_jobs import (
@@ -63,14 +62,6 @@ class ExecutorProjectBusy(RunConflict):
     def __init__(self, project_key: str) -> None:
         super().__init__(f"project_workspace_busy: an unfinished agent-executor run holds "
                          f"project {project_key!r}")
-
-
-class ExecutorSlotsFull(RunConflict):
-    """Every agent-executor slot of the capability is taken (HTTP 409). It starts like ExecutorProjectBusy:
-    Office reads that word as "nothing was created"."""
-
-    def __init__(self) -> None:
-        super().__init__("project_workspace_busy: no free agent-executor slot")
 
 
 class RunRejected(Exception):
@@ -130,22 +121,11 @@ async def _find_inflight_by_account_hash(s: AsyncSession, project_id: int, capab
     return None
 
 
-async def _lock_dedup(s: AsyncSession, project_id: int,
-                      slot_projects: frozenset[int] = frozenset()) -> None:
+async def _lock_dedup(s: AsyncSession, project_id: int) -> None:
     """Make the project's keyless "look, then insert" atomic: FOR NO KEY UPDATE on the project
-    row until this transaction ends (safe under transaction pooling; a no-op on SQLite). An executor
-    submit takes the rows of every executor project, in id order: they count the slots one by one."""
-    await s.execute(select(ProjectRow.id).where(ProjectRow.id.in_({project_id, *slot_projects}))
-                    .order_by(ProjectRow.id).with_for_update(key_share=True))
-
-
-async def _take_slot(s: AsyncSession, capability: str, slots: int) -> None:
-    """Under `_lock_dedup`, in the transaction of the insert: two submits cannot both get the last slot."""
-    held = (await s.execute(select(func.count()).select_from(AgentRunRow).where(
-        AgentRunRow.outcome.is_(None), AgentRunRow.executor_project_key.is_not(None),
-        AgentRunRow.capability == capability))).scalar_one()
-    if held >= slots:
-        raise ExecutorSlotsFull
+    row until this transaction ends (safe under transaction pooling; a no-op on SQLite)."""
+    await s.execute(select(ProjectRow.id).where(ProjectRow.id == project_id)
+                    .with_for_update(key_share=True))
 
 
 async def _find_duplicate(s: AsyncSession, project_id: int, capability: str, phash: str,
@@ -180,7 +160,7 @@ async def create_run(
     *, project: ProjectRow, capability: str, prompt: str, task_id: str, account_id: str,
     session_id: str | None, idempotency_key: str | None, wall_timeout_s: int,
     idle_timeout_s: int, allowed_tools: list[str], model: str | None = None,
-    deadline_s: int = 21600, attachments: list[dict[str, Any]] | None = None,
+    deadline_s: int = DEFAULT_DEADLINE_S, attachments: list[dict[str, Any]] | None = None,
     run_mode: str = "autonomous", accept_paid_continuation_risk: bool = False,
     client_job: dict[str, Any] | None = None,
     job_idempotency_key: str | None = None, job_payload_hash: str | None = None,
@@ -189,7 +169,6 @@ async def create_run(
     executor_project_key: str | None = None, publish_message: str | None = None,
     base_branch: str | None = None, base_sha: str | None = None,
     effort: Effort | None = None,
-    executor: ExecutorProfileConfig | None = None,
 ) -> tuple[int, bool]:
     """Enqueue a run -> (run_id, created). created=False: an existing run was returned
     (same idempotency_key, or identical payload still in flight).
@@ -236,13 +215,11 @@ async def create_run(
     try:
         async with get_session() as s:
             if not job_idempotency_key:   # two submits can both have missed above: look again
-                await _lock_dedup(s, project.id, executor.project_ids if executor else frozenset())
+                await _lock_dedup(s, project.id)
                 existing = await _find_duplicate(s, project.id, capability, phash, request,
                                                  bool(job_payload_hash))
                 if existing is not None:
                     return existing, False
-            if executor is not None:
-                await _take_slot(s, capability, executor.slots)
             # in the insert's own transaction: a refused request must leave no run behind
             if charge_request and project.total_request_cap is not None:
                 await admit_keyed_request(s, project.id)
@@ -535,8 +512,7 @@ async def append_event(run_id: int, event: AnyEvent, lease: Lease | None = None,
                     job.result_text = final_text
                     # bytes go to deep_job_files in this same transaction (atomic with the result)
                     stored = await store_files(
-                        s, run_id, [f.model_dump() for f in event.files],
-                        enabled=get_settings().AGENT_FILES_IN_TABLE)
+                        s, run_id, [f.model_dump() for f in event.files])
                     job.result_meta = {"files": stored,
                                        "client_tool_history": history,
                                        "usage_observed": usage_observed}

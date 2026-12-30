@@ -48,7 +48,7 @@ def _fresh_cache(monkeypatch):
     get_settings.cache_clear()
 
 
-async def test_queues_are_off_by_default_and_capability_keeps_its_route(monkeypatch):
+async def test_queues_are_on_by_default_and_off_keeps_the_capability_route(monkeypatch):
     from fastapi.testclient import TestClient
 
     from aibroker.config import get_settings
@@ -57,7 +57,9 @@ async def test_queues_are_off_by_default_and_capability_keeps_its_route(monkeypa
 
     monkeypatch.delenv("ROUTE_QUEUES_ENABLED")
     get_settings.cache_clear()
-    assert get_settings().ROUTE_QUEUES_ENABLED is False
+    assert get_settings().ROUTE_QUEUES_ENABLED is True
+    monkeypatch.setenv("ROUTE_QUEUES_ENABLED", "false")
+    get_settings.cache_clear()
     await _store("chat-fast", [{"provider": "gemini", "timeout_ms": 1000}])
     assert (await route_queues.for_capability("chat:fast")).legacy
     key, _ = await _make_project(["llm:chat"])

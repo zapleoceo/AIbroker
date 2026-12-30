@@ -161,9 +161,9 @@ def test_guided_command_runs_with_low_priority_and_ignores_parallel_defaults(tmp
     assert "1 passed" in result.stdout
 
 
-def test_claude_guidance_uses_isolated_checks_without_granting_a_shell(tmp_path):
-    guidance = envs.guidance(tmp_path / "python", checks_only=True)
-    assert "Claude has no shell" in guidance and "quick-checks" in guidance
-    assert "separate checks container" in guidance and "No Postgres" in guidance
+def test_claude_guidance_leaves_tests_to_ci_without_a_shell(tmp_path):
+    guidance = envs.guidance(tmp_path / "python", no_shell=True)
+    assert "Claude has no shell" in guidance and "GitHub CI runs them" in guidance
+    assert "No Postgres" in guidance
     assert "Composer" in guidance and "Node" in guidance
     assert "flock" not in guidance

@@ -89,9 +89,8 @@ class Settings(BaseSettings):
     VOICE_REPLY_ENABLED: bool = False
     ASYNC_SPEECH_ADMISSION_ENABLED: bool = False  # turn on only once all job workers understand speech
     # Route queues (T1 §5, routing/queues.py): POST /v1/jobs?queue=<name> and the table-driven
-    # chat-fast / chat-smart. Off (the default until the owner switches it on): `queue=` answers
-    # 503 and capability calls never read the tables, so every existing call keeps its route.
-    ROUTE_QUEUES_ENABLED: bool = False
+    # chat-fast / chat-smart. Off: `queue=` answers 503 and capability calls never read the tables.
+    ROUTE_QUEUES_ENABLED: bool = True
     # Gemini Omni video (/v1/video/jobs): ONE ceiling for the whole generation: the
     # create call, waiting for the hosted file to become ACTIVE, and the download.
     GEMINI_VIDEO_TIMEOUT_S: float = 420.0
@@ -171,9 +170,6 @@ class Settings(BaseSettings):
     # runs of every account (dev / tests only): a worker that claims agent:claude refuses to start
     # with it empty (worker_image_problem), so a Claude login never serves another account's runs.
     AGENT_ACCOUNT_ID: str = ""
-    # A never-started agent run still pending after this many seconds (no worker serves its
-    # account) is failed `account_unavailable`. 0 disables.
-    AGENT_PENDING_MAX_S: float = 1800.0
     # Explicit subscription pins visible in /v1/models. The Codex lane stays off until its
     # isolated worker profile is separately approved and deployed.
     AGENT_SUBSCRIPTION_MODELS: str = ('{"claude-sub":["claude-sonnet-5-5","claude-opus-5-5",'
@@ -202,7 +198,7 @@ class Settings(BaseSettings):
     # JSON {"<project id>"|"*": {"codex-sub": "claude-sub/<model>", "claude-sub": "codex-sub/<model>"}}.
     # A queued /v1/jobs subscription run whose account is out of quota moves to the other
     # provider's model when an account there has quota. "{}" = off.
-    AGENT_QUOTA_FAILOVER: str = "{}"
+    AGENT_QUOTA_FAILOVER: str = '{"*":{"codex-sub":"claude-sub/claude-sonnet-5-5"}}'
     # chat:batch (mass text analytics) lane default: ordered subscription models tried before the
     # gemini free -> gemini paid walk, for every project allowed agent runs (a project's own
     # SUBSCRIPTION_PRIMARY entry listing chat:batch overrides it). JSON list of catalog ids, e.g.
@@ -244,7 +240,7 @@ class Settings(BaseSettings):
     # OpenCode Go (docs/opencode-login.md): sign-in, status and sign-out; tasks have their own switch.
     AGENT_OPENCODE_ENABLED: bool = False
     AGENT_OPENCODE_RUNS_ENABLED: bool = False
-    AGENT_SUBSCRIPTION_DISCOVERY_ENABLED: bool = False
+    AGENT_SUBSCRIPTION_DISCOVERY_ENABLED: bool = True
     # Claude accounts never picked for NEW /v1/jobs runs (comma-separated account ids, empty = none),
     # e.g. a login that is known broken until the owner signs in again (agent/accounts.py).
     AGENT_CLAUDE_EXCLUDED_ACCOUNTS: str = ""
@@ -257,19 +253,15 @@ class Settings(BaseSettings):
     # On SIGTERM an agent worker waits this long for runs in flight, then stops them. Keep it
     # below the workers' stop_grace_period in docker-compose.yml.
     AGENT_DRAIN_S: float = 180.0
-    AGENT_FILE_MAX_BYTES: int = 256 * 1024     # per returned file
-    AGENT_FILES_TOTAL_BYTES: int = 1024 * 1024
+    AGENT_FILE_MAX_BYTES: int = 20 * 1024 * 1024     # per returned file
+    AGENT_FILES_TOTAL_BYTES: int = 20 * 1024 * 1024
     AGENT_FILES_MAX_COUNT: int = 20
-    # per exported generated image; Codex gpt-image PNGs run 1.7-2.1 MB, so 2 MiB dropped some
-    AGENT_IMAGE_MAX_BYTES: int = 8 * 1024 * 1024
+    # per exported generated image
+    AGENT_IMAGE_MAX_BYTES: int = 20 * 1024 * 1024
     AGENT_IMAGES_MAX_COUNT: int = 4
     # all images of one run together (generated + written to out/); over it: skipped=total_budget
     AGENT_IMAGES_TOTAL_BYTES: int = 24 * 1024 * 1024
-    AGENT_FILES_TTL_S: int = 3600          # returned file content expires after this
-    # New agent jobs keep already-compressed files (png measured; jpeg/webp/gif assumed incompressible) as raw bytes in
-    # deep_job_files instead of base64 in result_meta. OFF = write inline as before; readers
-    # understand both formats either way (docs/agent-runs.md, migration 025).
-    AGENT_FILES_IN_TABLE: bool = False
+    AGENT_FILES_TTL_S: int = 7 * 24 * 3600   # returned file content expires after this
     # Profile "agent-executor" (docs/agent-runs.md#profile-agent-executor): off unless the owner
     # binds each repo it may clone to the broker projects allowed to run it (project_ids).
     # A credential is a NAME: the repo's own write deploy key is the file
@@ -279,8 +271,7 @@ class Settings(BaseSettings):
     AGENT_EXECUTOR_REPOS: str = "{}"
     AGENT_EXECUTOR_CREDENTIALS_DIR: str = "/run/secrets/aibroker-executor"
     AGENT_EXECUTOR_ALLOWED_TOOLS: str = "Read(**),Glob(**),Grep(**),Edit(**),Write(**)"
-    AGENT_EXECUTOR_SLOTS: int = Field(1, ge=0, le=16)
-    AGENT_EXECUTOR_GIT_TIMEOUT_S: float = Field(300.0, ge=10, le=1800)
+    AGENT_EXECUTOR_GIT_TIMEOUT_S: float = Field(1800.0, ge=10, le=1800)
     # A named volume has no size limit, so the worker keeps these two itself (agent/executor_disk.py)
     AGENT_EXECUTOR_MIN_FREE_MB: int = Field(4096, ge=0)
     AGENT_EXECUTOR_MAX_WORKSPACE_MB: int = Field(20480, ge=1)
@@ -289,9 +280,6 @@ class Settings(BaseSettings):
     AGENT_EXECUTOR_CLAUDE_PROJECT: str = ""
     # Where the git of the Codex executor runs: in its own worker, or in agent-git (always for Claude)
     AGENT_EXECUTOR_GIT: Literal["local", "agent-git"] = "local"
-    # Gives runs of the Claude executor the run_checks tool: fixed quick checks in the agent-checks
-    # container (docs/quick-checks.md). Off = no tool, no socket, the CLI command line as before.
-    AGENT_QUICK_CHECKS_ENABLED: bool = False
     # file:// remotes are for tests only (Dot #9027); production stays False
     AGENT_EXECUTOR_ALLOW_FILE_REMOTES: bool = False
 
