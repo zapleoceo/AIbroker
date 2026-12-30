@@ -26,6 +26,7 @@ from aibroker.agent.lock import (
     StaleLease,
     acquire_lease,
     check_fence,
+    lock_pool_admission,
     release_lease,
     renew_lease,
     session_lock,
@@ -54,6 +55,19 @@ async def _holder(account="a", session="s"):
 
 
 # --- concurrent claim -----------------------------------------------------------------------
+
+
+async def test_pool_admission_first_claim_can_roll_back_and_retry():
+    lease = await acquire_lease("a", "s", 1)
+    async with get_session() as s:
+        await lock_pool_admission(s)
+        await s.rollback()
+    assert await _row("", "") is None
+    async with get_session() as s:
+        await lock_pool_admission(s)
+        await check_fence(s, lease)
+    assert await _holder("", "") == 0
+    assert await _holder() == 1
 
 
 async def test_concurrent_acquire_on_one_session_has_exactly_one_winner():
