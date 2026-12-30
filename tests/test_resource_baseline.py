@@ -6,14 +6,13 @@ from types import SimpleNamespace
 
 import pytest
 
-from aibroker.agent import checks_runner
 from aibroker.scripts import resource_baseline as baseline
 
 
 def test_window(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
     group = tmp_path / "private-name"
     group.mkdir()
-    monkeypatch.setattr(checks_runner, "CGROUP", tmp_path)
+    monkeypatch.setattr(baseline, "CGROUP", tmp_path)
     monkeypatch.setattr(baseline, "PROC", tmp_path)
     (tmp_path / "meminfo").write_text("MemTotal: 128 kB\nMemAvailable: 32 kB\n")
     (tmp_path / "stat").write_text("cpu 0 0 0 0 0 0 0 0 0 0\n")

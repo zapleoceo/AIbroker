@@ -28,12 +28,11 @@ from aibroker.agent.accounts import ADOPTED_CLI, QUOTA_RESET_MARGIN_S, reported_
 from aibroker.agent.adapter import AgentCLI, AgentRunSpec
 from aibroker.agent.attachments import kept_attachments, write_attachments
 from aibroker.agent.billing import check_billing_mode
-from aibroker.agent.checks_runner import CALL_LIMIT_S
 from aibroker.agent.client_tools import clear_pending_call
 from aibroker.agent.codex_cli import CODEX_REFRESH_DUE_AFTER_S, CodexCLI, refresh_due
 from aibroker.agent.codex_refresh_proof import PROOF as REFRESH_PROOF
 from aibroker.agent.codex_refresh_proof import RefreshProof
-from aibroker.agent.constants import OPENCODE_CAPABILITY, project_allowed
+from aibroker.agent.constants import DEFAULT_DEADLINE_S, OPENCODE_CAPABILITY, project_allowed
 from aibroker.agent.executor_disk import watch_workspace, workspace_problem
 from aibroker.agent.executor_merge import GUIDANCE
 from aibroker.agent.executor_profile import (
@@ -312,7 +311,7 @@ async def execute_run(run_id: int, cfg: ExecConfig) -> str | None:
         problem = await _request_access_problem(run, req)
     if problem is not None:
         return await _finish(run_id, ev.RunFailed(error_class=problem[0], message=problem[1]), totals)
-    if _now() >= job.created_at + timedelta(seconds=float(req.get("deadline_s", 21600))):
+    if _now() >= job.created_at + timedelta(seconds=float(req.get("deadline_s", DEFAULT_DEADLINE_S))):
         return await _finish(run_id, ev.RunTimedOut(limit="deadline"), totals)
     if run.cancel_requested:
         return await _finish(run_id, ev.RunCancelled(), totals)
@@ -502,7 +501,7 @@ async def _wait_for_quota(run: AgentRunRow, job: DeepJobRow, failed: ev.RunFaile
     delay = max(0.0, (reset - now).total_seconds()) + QUOTA_RESET_MARGIN_S if reset else min(
         cfg.quota_backoff_base_s * 2 ** run.quota_waits, cfg.quota_backoff_cap_s)
     not_before = limit.next_check if limit else now + timedelta(seconds=delay)
-    deadline = job.created_at + timedelta(seconds=float(job.request.get("deadline_s", 21600)))
+    deadline = job.created_at + timedelta(seconds=float(job.request.get("deadline_s", DEFAULT_DEADLINE_S)))
     if not_before >= deadline:
         when = f"reset {failed.reset_at}" if reset else f"next retry {not_before.isoformat()}Z"
         if failed.reset_estimate and not reset:
@@ -652,7 +651,7 @@ async def _drive_held_gate(run: AgentRunRow, job: DeepJobRow, adapter: AgentCLI,
         if not ws.ephemeral and not client.get("no_shell"):
             prompt += executor_test_env.guidance(await executor_test_env.prepare(
                 Path(workspace), str(ws.project_key), alone=lambda: runs_of(str(ws.project_key)) == 1),
-                checks_only=run.capability == "agent:claude")
+                no_shell=run.capability == "agent:claude")
         spec = AgentRunSpec(
             run_id=run_id, capability=run.capability,
             prompt=prompt,
@@ -667,10 +666,7 @@ async def _drive_held_gate(run: AgentRunRow, job: DeepJobRow, adapter: AgentCLI,
             no_shell=bool(client.get("no_shell")),
             confirm_video_model=client.get("confirm_video_model") is True,
             sniffer_direct_tools=client.get("sniffer_direct_tools") is True,
-            executor_project=not ws.ephemeral,
-            checks_base_sha=(prepared.head_sha if isinstance(prepared, ev.WorkspaceReady)
-                             and run.capability == "agent:claude"
-                             and get_settings().AGENT_QUICK_CHECKS_ENABLED else None))
+            executor_project=not ws.ephemeral)
         if isinstance(adapter, CodexCLI):
             adapter.snapshot_artifacts()
         # 1 s of slack: file mtimes come from the kernel's coarse clock and can lag time.time()
@@ -680,8 +676,6 @@ async def _drive_held_gate(run: AgentRunRow, job: DeepJobRow, adapter: AgentCLI,
             return await _finish(run_id, _AUTH_LEASE_LOST, totals, mode, lease)
         idle_s = float(req.get("wall_timeout_s", 1800) if not ws.ephemeral or spec.client_tools else
                        req.get("idle_timeout_s", 300))
-        if spec.checks_base_sha is not None:      # the CLI is silent while a check runs
-            idle_s = max(idle_s, CALL_LIMIT_S)
         deadline = time.monotonic() + float(req.get("wall_timeout_s", 1800))
         note_finished_run(ws)
         terminal, changed = await _stream(

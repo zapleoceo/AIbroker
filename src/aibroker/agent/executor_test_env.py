@@ -154,11 +154,10 @@ async def prepare(workspace: Path, name: str, root: Path = ENV_ROOT, *,
         return None
 
 
-def guidance(python: Path | None, *, checks_only: bool = False) -> str:
-    if checks_only:
-        return ("\n\nTests on this server. Claude has no shell: use the authorized quick-checks tool "
-                "when available; otherwise report the affected tests for CI. A prepared Python interpreter "
-                "does not grant shell access or install packages in the separate checks container. "
+def guidance(python: Path | None, *, no_shell: bool = False) -> str:
+    if no_shell:
+        return ("\n\nTests on this server. Claude has no shell: name the affected tests in the report, "
+                "GitHub CI runs them. "
                 "PHP needs a supported PHP runtime, Composer and locked dependencies; Node needs a "
                 "supported Node runtime, the lockfile's package manager and locked dependencies. "
                 "Neither runtime is provisioned by this Python environment. No Postgres is available.")
@@ -178,4 +177,4 @@ def guidance(python: Path | None, *, checks_only: bool = False) -> str:
             "There is no Postgres here: a skipped test is checked only by CI, say so. "
             "Put the command and the passed, failed and skipped counts in your report and the Office card. "
             "Keep raw test logs and other temporary files in $TMP, not in the repository (no docs/evidence/.../pytest.txt) "
-            "and not in /tmp: it is 64 MB for all runs together.")
+            "and not in /tmp: it is 1 GB for all runs together.")
