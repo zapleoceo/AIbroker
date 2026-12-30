@@ -25,7 +25,7 @@ from aibroker.routes.dashboard_data import _LAT_EDGES_MS, _LAT_LABELS
 from aibroker.routing.queues import RouteSkipReason
 
 AUDIT_PAGE_SIZE = 50
-STUCK_PENDING_MIN = 30   # same threshold monitor.check_queue_backlog alerts on
+STUCK_PENDING_MIN = 30   # the dashboard marks a job waiting longer than this
 STUCK_RUNNING_MIN = 25   # job_queue reclaims `running` jobs after this long
 _ALL_TIME_DAYS = 120     # usage_log retention, the 'all' window's left edge
 
