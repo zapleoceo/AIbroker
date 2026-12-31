@@ -408,3 +408,8 @@ edits and report its actual result. The deployment must rebuild the OpenCode
 box from the same revision as the API; the box profile is not rebuilt by the
 ordinary deploy script. Check capacity, perform a no-model workspace check and
 verify actual model and branch publication before enabling Office routing.
+
+The targeted developer-readiness tests exercise both private agent-git health and
+the owner Go proof: absent mounts, unavailable sockets, unverified login/model,
+a missing zero-budget proof, an exhausted window, and project scope intersection
+all fail closed. The successful case returns only mounted and granted project keys.
