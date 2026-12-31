@@ -1447,6 +1447,9 @@ Step numbers start at one. A list replaces the plan and can contain objects with
 The server decides which branch and PR belong to this run and verifies the lease.
 No target, credentials, personal inbox or outgoing message tools are part of this channel.
 Each message is capped at 32,768 characters, each text at 2,000, each plan at 100 steps.
+In the executor's terminal report, one unindented `OFFICE` JSON line with only `submit: next`
+and `result` may sit in a separate paragraph with blank lines before and after it. Reports with
+raw HTML outside code fences cannot submit a command this way.
 The CLI's copy of the last message in the terminal event causes no second update.
 Ordinary assistant text, tool results and ephemeral runs keep their existing behaviour.
 
