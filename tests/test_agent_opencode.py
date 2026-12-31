@@ -364,6 +364,18 @@ async def test_the_container_stops_a_run_by_itself(
     assert not any(box.scratch.iterdir())
 
 
+@pytest.mark.parametrize(("plan", "error"), [
+    ({"limits": limits(budgets=[{"limit": 5, "coverage": "all"}])}, None),    # the owner's word decides, not this
+    ({"limits": None}, "no_limits"),
+    ({"limits": limits(weekly=meter(100, True))}, "limit"),
+])
+async def test_a_developer_run_needs_known_limits_that_are_not_used_up(signed_in, plan, error) -> None:
+    box = await signed_in(**plan)
+    await box.start_run(5, "opencode-go/kimi-k3.1-pro", "x", developer=True)
+    await asyncio.wait_for(_last(box).task, 40)
+    assert _last(box).events[-1]["error"] == error
+
+
 async def test_a_repeated_request_never_runs_twice_and_events_are_numbered(signed_in, tmp_path) -> None:
     box = await signed_in()
     await box.start_run(5, "opencode-go/kimi", "x")

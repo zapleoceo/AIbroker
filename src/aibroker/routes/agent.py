@@ -314,7 +314,7 @@ async def _executor_tools(body: AgentRunRequest, project_id: int) -> list[str] |
 
 async def _opencode_ready_projects(project_id: int) -> list[str]:
     cfg = executor_profile_config()
-    if not cfg.enabled_for(OPENCODE_CAPABILITY):
+    if not cfg.enabled_for(OPENCODE_CAPABILITY) or not get_settings().OPENCODE_BALANCE_OFF_CONFIRMED.strip():
         return []
     account = await executor_account(cfg, OPENCODE_CAPABILITY, project_id)
     if (account is None or account.quota_unknown == "login_unconfirmed"
@@ -327,7 +327,7 @@ async def _opencode_ready_projects(project_id: int) -> list[str]:
         proof = await opencode_login.call("GET", "/v1/developer/check", timeout=20)
     except opencode_login.BoxError:
         return []
-    if proof.get("overage_off") is not True or proof.get("problem") is not None:
+    if not proof.get("windows") or proof.get("problem") is not None:    # unknown or used-up quota
         return []
     return [k for k in cfg.keys_of(project_id) if k in served and cfg.serves(OPENCODE_CAPABILITY, k)]
 

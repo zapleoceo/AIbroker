@@ -1622,6 +1622,8 @@ default. It creates a private persistent checkout volume for the API and
 agent-git, not for the OpenCode box. Existing repository grants and deploy
 keys are reused, never copied into the model container. Rebuild the box
 explicitly with the matching revision as it is not part of the ordinary
-deployment profile. Enable Office only after the documented readiness check
+deployment profile. Set `OPENCODE_BALANCE_OFF_CONFIRMED` (date and source of the
+owner's word that "Use balance" is off) in `.env`; empty keeps the developer closed.
+Enable Office only after the documented readiness check
 and real scoped model/branch verification. Rollback: remove the flag or set it
 false and recreate the relevant containers; preserve the checkout volume.

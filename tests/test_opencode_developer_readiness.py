@@ -1,4 +1,4 @@
-"""Verify the Kimi developer fails closed at both workspace readiness and Go budget proof."""
+"""Verify the Kimi developer fails closed without a workspace, known Go limits or the owner's word on the balance."""
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
@@ -7,6 +7,8 @@ import pytest
 from aibroker.agent import git_client
 from aibroker.agent.executor_repo import ExecutorRepoError
 from aibroker.routes import agent as routes
+
+WINDOWS = [{"window": "5h", "percent_used": 1.0, "limited": False}]
 
 
 @pytest.mark.parametrize(("enabled", "go", "mounted"), [
@@ -46,24 +48,25 @@ async def test_opencode_workspace_readiness_requires_health_on_private_socket(
 
 
 @pytest.mark.parametrize(("enabled", "account", "verified", "served", "proof", "error", "expected"), [
-    (False, "ok", True, ["muai"], {"overage_off": True}, None, []),
-    (True, None, True, ["muai"], {"overage_off": True}, None, []),
-    (True, "login_unconfirmed", True, ["muai"], {"overage_off": True}, None, []),
-    (True, "ok", False, ["muai"], {"overage_off": True}, None, []),
-    (True, "ok", True, [], {"overage_off": True}, None, []),
+    (False, "ok", True, ["muai"], {"windows": WINDOWS, "problem": None}, None, []),
+    (True, None, True, ["muai"], {"windows": WINDOWS, "problem": None}, None, []),
+    (True, "login_unconfirmed", True, ["muai"], {"windows": WINDOWS, "problem": None}, None, []),
+    (True, "ok", False, ["muai"], {"windows": WINDOWS, "problem": None}, None, []),
+    (True, "ok", True, [], {"windows": WINDOWS, "problem": None}, None, []),
     (True, "ok", True, ["muai"], None, routes.opencode_login.BoxError("unavailable"), []),
-    (True, "ok", True, ["muai"], {"overage_off": False}, None, []),
-    (True, "ok", True, ["muai"], {"overage_off": True, "problem": "limit"}, None, []),
+    (True, "ok", True, ["muai"], {"windows": [], "problem": None}, None, []),
+    (True, "ok", True, ["muai"], {"windows": WINDOWS, "problem": "limit"}, None, []),
     (True, "ok", True, ["muai", "not-granted", "not-served-by-profile"],
-     {"overage_off": True, "problem": None}, None, ["muai"]),
+     {"windows": WINDOWS, "problem": None}, None, ["muai"]),
 ])
-async def test_opencode_readiness_requires_positive_budget_and_intersection_of_project_scopes(
+async def test_opencode_readiness_requires_known_limits_and_intersection_of_project_scopes(
         monkeypatch, enabled, account, verified, served, proof, error, expected):
     cfg = SimpleNamespace(
         enabled_for=lambda capability: enabled and capability == "agent:opencode",
         keys_of=lambda project_id: ["muai", "not-mounted", "not-served-by-profile"] if project_id == 17 else [],
         serves=lambda capability, key: capability == "agent:opencode" and key != "not-served-by-profile",
     )
+    monkeypatch.setattr(routes.get_settings(), "OPENCODE_BALANCE_OFF_CONFIRMED", "2027-01-01 owner")
     monkeypatch.setattr(routes, "executor_profile_config", lambda: cfg)
     account_read = AsyncMock(return_value=None if account is None else SimpleNamespace(quota_unknown=account))
     monkeypatch.setattr(routes, "executor_account", account_read)
@@ -85,3 +88,14 @@ async def test_opencode_readiness_requires_positive_budget_and_intersection_of_p
         check.assert_awaited_once_with("GET", "/v1/developer/check", timeout=20)
     else:
         check.assert_not_awaited()
+
+
+async def test_opencode_developer_is_closed_without_the_owners_word(monkeypatch):
+    monkeypatch.setattr(routes.get_settings(), "OPENCODE_BALANCE_OFF_CONFIRMED", " ")
+    monkeypatch.setattr(routes, "executor_profile_config",
+                        lambda: SimpleNamespace(enabled_for=lambda _capability: True))
+    account = AsyncMock()
+    monkeypatch.setattr(routes, "executor_account", account)
+
+    assert await routes._opencode_ready_projects(17) == []
+    account.assert_not_awaited()
