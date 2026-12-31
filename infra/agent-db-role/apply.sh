@@ -26,7 +26,6 @@ WORKERS="aibroker-agent-worker aibroker-agent-worker-claude2 aibroker-agent-work
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO="${AIBROKER_DEPLOY_DIR:-$(cd "$HERE/../.." && pwd)}"
 ENV_FILE="$REPO/.env"
-BACKUP_DIR="${BACKUP_DIR:-/var/backups/aibroker-agent-role}"
 PW=""
 TMP=""
 trap '[ -z "$TMP" ] || rm -f "$TMP"' EXIT   # a half-written .env copy holds secrets
@@ -133,13 +132,19 @@ apply() {
     password_from_env
 
     say "backup"
-    mkdir -p "$BACKUP_DIR"
-    local dump
-    dump="$BACKUP_DIR/aibroker-before-agent-role-$(date -u +%Y%m%dT%H%M%SZ).dump"
-    docker exec "$PG" pg_dump -U aibroker -d aibroker -Fc > "$dump" || die "pg_dump failed"
-    [ -s "$dump" ] || die "pg_dump wrote nothing"
-    docker exec -i "$PG" pg_restore --list < "$dump" >/dev/null || die "the dump is not readable"
-    echo "backup: $dump"
+    # The host's single guarded NAS runner verifies the stream, SHA256 and
+    # pg_restore --list before publishing COMPLETE. A single project argument
+    # always takes a fresh snapshot; unlike "all", it never skips today's copy.
+    # Do not fall back to a local directory if the mount or backup is unavailable.
+    command -v vera-nas-backup-ready >/dev/null || die "NAS backup guard is not installed"
+    command -v vera-direct-nas-backup >/dev/null || die "direct NAS backup runner is not installed"
+    vera-nas-backup-ready || die "NAS backup mount is unavailable"
+    local backup_result
+    backup_result=$(vera-direct-nas-backup aibroker) || die "fresh direct NAS backup failed"
+    if ! grep -Eq '^COMPLETE project=aibroker path=/mnt/vera-nas-backup/contabo-direct/aibroker/contabo-[0-9]{8}T[0-9]{6}Z-[A-Za-z0-9]{6} size=[1-9][0-9]* sha256=[0-9a-f]{64}$' <<< "$backup_result"; then
+        die "direct NAS runner did not publish a verified COMPLETE"
+    fi
+    echo "backup: $backup_result"
 
     say "role and grants"
     psql_owner < "$HERE/role.sql"
