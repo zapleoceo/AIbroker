@@ -120,7 +120,8 @@ async def test_no_python_project_or_no_volume(workspace, tmp_path, pip):
 
 
 def test_the_prompt_names_the_interpreter_or_says_ci(tmp_path):
-    assert f"{tmp_path} -m pytest" in envs.guidance(tmp_path)
+    import shlex
+    assert f"{shlex.quote(str(tmp_path))} -m pytest" in envs.guidance(tmp_path)
     assert "only CI can run" in envs.guidance(None)
 
 
@@ -164,6 +165,8 @@ def test_guided_command_runs_with_low_priority_and_ignores_parallel_defaults(tmp
 def test_claude_guidance_leaves_tests_to_ci_without_a_shell(tmp_path):
     guidance = envs.guidance(tmp_path / "python", no_shell=True)
     assert "Claude has no shell" in guidance and "GitHub CI runs them" in guidance
+    assert "offline in Docker with the locked project dependencies" in guidance
+    assert "after checking the CI result" in guidance
     assert "No Postgres" in guidance
     assert "Composer" in guidance and "Node" in guidance
     assert "flock" not in guidance

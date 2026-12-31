@@ -157,7 +157,9 @@ async def prepare(workspace: Path, name: str, root: Path = ENV_ROOT, *,
 def guidance(python: Path | None, *, no_shell: bool = False) -> str:
     if no_shell:
         return ("\n\nTests on this server. Claude has no shell: name the affected tests in the report, "
-                "GitHub CI runs them. "
+                "GitHub CI runs them. On AIbroker pull requests, the affected job also runs the first "
+                "three selected test files offline in Docker with the locked project dependencies. "
+                "Report a pass only after checking the CI result. "
                 "PHP needs a supported PHP runtime, Composer and locked dependencies; Node needs a "
                 "supported Node runtime, the lockfile's package manager and locked dependencies. "
                 "Neither runtime is provisioned by this Python environment. No Postgres is available.")

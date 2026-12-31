@@ -2122,8 +2122,20 @@ Release acceptance requires an authorized isolated run interrupted by idle timeo
 verify the exact announced commit on the remote, then resume and verify both sets of edits. Mocked
 publication tests do not replace this remote acceptance or deployment verification. No production load test.
 
-The Python preparation path also runs for Claude executor projects. Its prompt asks for
-the names of the affected tests, which CI runs; no shell is granted. PHP needs a supported PHP runtime,
+Claude names affected tests in its report and keeps its file-only tools. On ready AIbroker PRs
+to master, the first [affected job](../.github/workflows/deploy.yml) checks up to three files
+ranked by [the PR diff](../scripts/affected_tests.py) in an [offline container](../scripts/isolated_affected.sh).
+This includes Claude's changes regardless of the branch name. The normal Postgres run still tests
+the entire selection. A report from the worker alone cannot establish that tests passed.
+
+The container reads the exact PR merge tree exported by Git and the Python 3.12 packages from
+the job's locked dev environment. Both mounts are read-only. The runner's checkout credentials,
+home directory, worker login, Docker socket and database stay outside. Each check starts with
+a synthetic SQLite test that needs a package absent from the base image and checks that a fake
+login on the host is inaccessible. Missing Docker, a failed probe or a failed test fails the step.
+With no related tests, the job reports an empty selection. No new service or Claude tool is required.
+
+PHP needs a supported PHP runtime,
 Composer, locked dependencies and project extensions. Node needs a supported runtime, the lockfile's
 package manager and locked dependencies. These environments and Postgres are not provisioned here.
 

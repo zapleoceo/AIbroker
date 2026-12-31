@@ -93,6 +93,8 @@ jobs:
     if: github.event_name == 'pull_request' && !github.event.pull_request.draft
     needs: docs
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     timeout-minutes: 20
     strategy:
       fail-fast: true
@@ -114,12 +116,20 @@ jobs:
           --health-retries 10
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: astral-sh/setup-uv@v6
         with:
           python-version: "3.12"
           enable-cache: true
       - name: Install
         run: uv sync --locked --extra dev
+      - name: Isolated Python checks on the PR tree
+        if: matrix.group == 1
+        timeout-minutes: 5
+        env:
+          TESTS: ${{ needs.docs.outputs.tests }}
+        run: bash scripts/isolated_affected.sh
       - name: Pytest on the affected files
         env:
           TESTS: ${{ needs.docs.outputs.tests }}
