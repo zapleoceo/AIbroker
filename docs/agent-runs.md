@@ -2023,7 +2023,7 @@ container; nothing else on the workspace volume; `no-new-privileges` and an empt
   `AGENT_EXECUTOR_CREDENTIALS_HOST_DIR`: put it there before deploying this. Without it Codex capacity still lists the project, its
   workspace check answers 502 and its runs end `workspace_sync_failed`. agent-git gives this project to
   Claude and to the OpenCode developer (a namespace of its own), never to Codex. One unfinished
-  run holds the project for both.
+  run holds the project for both. An OpenCode developer run holds it only for OpenCode, which has a volume of its own.
 
 *Before enabling, on the server:*
 1. Migration 036 is applied, this release is deployed, and `infra/install-deploy.sh` ran after it (exit code 17 of the deploy
