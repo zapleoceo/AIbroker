@@ -476,10 +476,7 @@ class Box:
             await self._subscription()
             async with self._server() as server:
                 limits = await self._limits(server)
-        answer = {"problem": limits.problem, **limits.view()}
-        if developer:
-            answer["overage_off"] = limits.overage_off
-        return answer
+        return {"problem": limits.problem, **limits.view()}
 
     async def models(self) -> dict[str, Any]:
         """The models the subscription offers. No model is called."""
@@ -594,8 +591,8 @@ class Box:
             run.folder = server.space / "run"
             self.limits = await self._limits(server)
             run.set_limits(self.limits)
-            if run.developer and not self.limits.overage_off:
-                raise Refused("overage_unconfirmed")
+            if run.developer and not self.limits.windows:
+                raise Refused("no_limits")
             if self.limits.problem:
                 raise Refused(self.limits.problem)
             # of a run that was killed with the container

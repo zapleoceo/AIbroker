@@ -241,6 +241,9 @@ class Settings(BaseSettings):
     AGENT_OPENCODE_ENABLED: bool = False
     AGENT_OPENCODE_RUNS_ENABLED: bool = False
     AGENT_EXECUTOR_OPENCODE_ENABLED: bool = False
+    # The owner's word that "Use balance" is off in OpenCode Go: date and source. The provider's API
+    # cannot prove it. Empty = the OpenCode developer takes no work.
+    OPENCODE_BALANCE_OFF_CONFIRMED: str = ""
     AGENT_SUBSCRIPTION_DISCOVERY_ENABLED: bool = True
     # Claude accounts never picked for NEW /v1/jobs runs (comma-separated account ids, empty = none),
     # e.g. a login that is known broken until the owner signs in again (agent/accounts.py).

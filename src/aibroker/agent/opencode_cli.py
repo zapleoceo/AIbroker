@@ -66,7 +66,7 @@ CANCEL_S = 60.0         # for the container to stop the CLI and to delete its se
 CLAIM_S = 2.0
 TOOL_S = 1.0            # between two looks for the client's answer to a tool call
 _CLASSES = {
-    "overage_unconfirmed": (BILLING_REFUSED, "OpenCode developer zero overage budget was not confirmed"),
+    "no_limits": ("account_unavailable", "the CLI did not report the OpenCode Go usage limits"),
     "provider": (BILLING_REFUSED, "only models of the OpenCode Go subscription may be used"),
     "api_key": (BILLING_REFUSED, "an API key is stored in the CLI instead of a subscription sign-in"),
     "limit": ("quota_exhausted", "an OpenCode Go usage limit is reached"),

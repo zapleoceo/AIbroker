@@ -22,17 +22,6 @@ def test_paths_are_relative_and_symlinks_refused(tmp_path):
     assert not call(root, "bash", {"path": "."})[1]
 
 
-def test_paid_continuation_proof_requires_universal_zero_budget():
-    from aibroker.agent.opencode_runner import read_limits
-
-    limit = {"percent": 1, "resetsAt": 1800000000000, "limited": False}
-    data = {"go": {"rolling": limit, "weekly": limit, "monthly": limit}}
-    assert not read_limits({"data": data}).overage_off
-    assert not read_limits({"data": data | {"budgets": [{"limit": 1, "coverage": "all"}]}}).overage_off
-    assert not read_limits({"data": data | {"budgets": [{"limit": 0, "coverage": "partial"}]}}).overage_off
-    assert read_limits({"data": data | {"budgets": [{"limit": 0, "coverage": "all"}]}}).overage_off
-
-
 def test_plain_directory_is_not_attested_as_mounted_checkout(tmp_path):
     from aibroker.agent.executor_profile import opencode_workspace_mounted
 
