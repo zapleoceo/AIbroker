@@ -56,6 +56,7 @@ cd "$REMOTE_DIR"
 
 # One deploy at a time: without the lock two runs could both pass the ancestry
 # check below and the older one reset last.
+VERA_LOCK="${VERA_LOCK:-/var/lock/vera3-deploy.lock}"
 exec 9>.git/aibroker-deploy.lock
 flock -w 300 9 || { echo "::error:: another deploy still holds the lock"; exit 15; }
 
@@ -332,9 +333,23 @@ sys.exit(0 if consistent else 1)
 '
 }
 
+# Vera's deploy on this host prunes images, and a prune can remove a layer that is being unpacked here
+# (2026-12-31, run 53038938505). Wait until her deploy ends, but do not hold her lock: her deploy skips a
+# release when it finds the lock taken. A prune that comes anyway costs one more pull.
+pull_image() {
+    local attempt
+    for attempt in 1 2 3; do
+        [ ! -e "$VERA_LOCK" ] || flock -w 600 "$VERA_LOCK" true || echo "Vera still deploys, pulling anyway" >&2
+        docker pull "$1" </dev/null >&2 && return 0
+        echo "pull attempt $attempt of $1 failed" >&2
+        sleep 5
+    done
+    return 1
+}
+
 read_ci_image() {
     local ref="$1" metadata revision id
-    docker pull "$ref" </dev/null >&2 || return 1
+    pull_image "$ref" || return 1
     metadata="$(docker image inspect --format '{{index .Config.Labels "org.opencontainers.image.revision"}} {{.Id}}' "$ref")" || return 1
     read -r revision id <<< "$metadata"
     [[ "$revision" == "$TARGET" && "$id" =~ ^sha256:[0-9a-f]{64}$ ]] || return 1
@@ -361,8 +376,9 @@ SERVER_HEAD="$(git rev-parse HEAD)"
 if [ -n "$IMAGE_DEPLOY" ]; then
     check_ci_compose || image_preflight_failed "target Compose does not use the release aliases or has an extra build"
     echo "--- pull and verify CI images ---"
-    API_ID="$(read_ci_image "$API_REF")" || image_preflight_failed "cannot read the exact CI API image"
+    # The large image first: nothing tags the first one while the second is on its way.
     WORKER_ID="$(read_ci_image "$WORKER_REF")" || image_preflight_failed "cannot read the exact CI worker image"
+    API_ID="$(read_ci_image "$API_REF")" || image_preflight_failed "cannot read the exact CI API image"
     keep_running_image aibroker-api:latest api monitor || image_preflight_failed "cannot preserve the current API image for rollback"
     keep_running_image aibroker-agent-worker:latest $AGENT_SERVICES || image_preflight_failed "cannot preserve the current worker image for rollback"
     PREVIOUS="$SERVER_HEAD"

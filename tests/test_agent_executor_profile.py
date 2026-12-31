@@ -1167,8 +1167,18 @@ async def test_an_unfinished_claude_run_holds_its_project_for_claude_only(profil
     assert await project_key_in_flight("vera3", "agent:claude")
     assert not await project_key_in_flight("vera3", "agent:claude", project_id=pid, idempotency_key="k1")
     assert not await project_key_in_flight("vera3", "agent:codex")
+    assert not await project_key_in_flight("vera3", "agent:opencode")
     cap = await executor_capacity(executor_profile_config(), "agent:claude", pid)
     assert cap.projects == []
+
+
+async def test_an_unfinished_opencode_run_holds_its_project_for_opencode_only(profile):
+    _, pid = await _project()
+    await _run(pid, idem="k1", cap="agent:opencode")
+    assert await project_key_in_flight("vera3", "agent:opencode")
+    assert not await project_key_in_flight("vera3", "agent:claude")
+    cap = await executor_capacity(executor_profile_config(), "agent:claude", pid)
+    assert cap.projects == ["vera3"]
 
 
 async def test_api_submit_and_capacity(profile):

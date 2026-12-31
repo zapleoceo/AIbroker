@@ -7,6 +7,7 @@ from typing import Any
 
 from sqlalchemy import func, or_, select
 
+from aibroker.agent.constants import OPENCODE_CAPABILITY
 from aibroker.agent.executor_profile import (
     EXECUTOR_CAPABILITIES,
     PROFILE_EXECUTOR,
@@ -39,8 +40,14 @@ def _unfinished_executor_runs() -> Any:
             .where(AgentRunRow.outcome.is_(None), AgentRunRow.executor_project_key.is_not(None)))
 
 
-def _parallel() -> list[str]:
-    return [c for c in EXECUTOR_CAPABILITIES | {"agent:claude"} if parallel_runs(c)]
+def _rivals(capability: str) -> list[str]:
+    """Capabilities whose unfinished run holds a project against `capability`. OpenCode works in a volume and
+    a git namespace of its own (`_git_config`), so it meets only itself; `parallel_runs` meet nobody."""
+    if parallel_runs(capability):
+        return []
+    if capability == OPENCODE_CAPABILITY:
+        return [capability]
+    return [c for c in EXECUTOR_CAPABILITIES | {"agent:claude"} if not parallel_runs(c)]
 
 
 async def project_key_in_flight(project_key: str, capability: str, *, project_id: int | None = None,
@@ -49,10 +56,11 @@ async def project_key_in_flight(project_key: str, capability: str, *, project_id
     `parallel_runs`, whose runs hold nothing for the others either. The
     caller's own run under the same idempotency key does not count: its retry must dedupe.
     A fast pre-check only: the unique index of migration 046 closes the race for Claude."""
-    if parallel_runs(capability):
+    rivals = _rivals(capability)
+    if not rivals:
         return False
     query = (select(func.count()).select_from(AgentRunRow)
-             .where(AgentRunRow.outcome.is_(None), AgentRunRow.capability.not_in(_parallel()),
+             .where(AgentRunRow.outcome.is_(None), AgentRunRow.capability.in_(rivals),
                     AgentRunRow.executor_project_key == project_key))
     if idempotency_key is not None:
         query = query.where(or_(AgentRunRow.project_id != project_id,
@@ -69,13 +77,13 @@ async def executor_capacity(cfg: ExecutorProfileConfig, capability: str,
     lists the keys bound to THIS project that can take one more run (`project_key_in_flight`).
     A capability the profile does not allow reads enabled=false, free=0."""
     enabled = cfg.enabled_for(capability)
-    slots = 1 if capability == "agent:opencode" else concurrency_for(capability)
+    slots = 1 if capability == OPENCODE_CAPABILITY else concurrency_for(capability)
     async with get_session() as s:
         every = (await s.execute(_unfinished_executor_runs())).all()
     rows = [r for r in every if r[0] == capability]
     in_flight = len(rows)
     waiting = sum(1 for r in rows if (r[1] or 0) > 0)
-    busy_projects = set() if parallel_runs(capability) else {r[2] for r in every if r[0] not in _parallel()}
+    busy_projects = {r[2] for r in every if r[0] in _rivals(capability)}
     return ExecutorCapacity(
         profile=PROFILE_EXECUTOR, capability=capability, enabled=enabled, slots=slots,
         in_flight=in_flight, waiting_quota=waiting,

@@ -133,7 +133,8 @@ STUB_DOCKER = r"""#!/bin/bash
 echo "docker $*" >> "$STUB_LOG"
 args=" $* "
 case "$args" in
-  *" pull ghcr.io/zapleoceo/aibroker-agent-worker@"*) [ -n "${STUB_PULL_FAIL:-}" ] && exit 1 ;;
+  *" pull ghcr.io/zapleoceo/aibroker-agent-worker@"*) [ -n "${STUB_PULL_FAIL:-}" ] && exit 1
+                 if [ -n "${STUB_PULL_FAIL_ONCE:-}" ] && [ ! -e "$STUB_LOG.pulled" ]; then : > "$STUB_LOG.pulled"; exit 1; fi ;;
   *" image inspect "*"aibroker-api@"*)
     revision="${SSH_ORIGINAL_COMMAND%% *}"
     [ -n "${STUB_WRONG_REVISION:-}" ] && revision=wrong
@@ -565,6 +566,17 @@ def test_bad_image_preflight_leaves_checkout_and_running_containers_untouched(tm
     assert server.head() == server.old
     log = server.log.read_text()
     assert "docker tag" not in log and " up " not in log and " build " not in log
+
+
+@needs_bash
+@needs_git
+def test_a_pull_broken_by_another_deploy_is_repeated(tmp_path):
+    server = _Server(tmp_path)
+    target = _with_image_compose(server)
+    proc = server.deploy(f"{target} {API_DIGEST} {WORKER_DIGEST}", STUB_PULL_FAIL_ONCE="1")
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert server.head() == target
+    assert server.log.read_text().count(f"docker pull ghcr.io/zapleoceo/aibroker-agent-worker@{WORKER_DIGEST}") == 2
 
 
 @needs_bash

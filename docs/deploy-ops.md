@@ -906,12 +906,15 @@ Exit codes (existing 11 and 12 are unchanged):
 | 16 | schema gate (only once `install-deploy.sh` installed it): a required column, index or function is missing or invalid, or the database did not answer |
 | 17 | compose gate: the target's compose files do not work with the server's `.env` (a required variable or a file is missing), or `COMPOSE_FILE` names a file the gate cannot read; the message says which and why |
 | 18 | the agent workers were not updated: no confirmed zero of executor runs. The other services are new. Re-run the job |
-| 19 | image preflight failed (Compose aliases, missing pull access, wrong OCI revision, or no consistent rollback image). The checkout and running containers did not change |
+| 19 | image preflight failed (Compose aliases, three failed pulls, wrong OCI revision, or no consistent rollback image). The checkout and running containers did not change |
 
 Codes 15, 16, 18, 19, a lost connection (255) and a job that never reached the server are not the fault of the
 change. For them the job runs a step titled `Правка ни при чём: <reason>`, and auto-release repeats the deploy every
 15 minutes and returns the card after 2 hours instead of reverting the merge. Every other code counts as a broken
 change. The Telegram alert about such a stop goes out once.
+
+Vera's deploy on the same host prunes images. Before each pull the script waits until `/var/lock/vera3-deploy.lock`
+is free (up to 600 s, without holding it) and pulls up to three times: a prune can remove a layer that is being unpacked.
 
 Out-of-order deploys, and manual re-runs of an old workflow run, cannot roll the
 server back: they fail red and the `notify-failure` alert fires. Re-deploying the
