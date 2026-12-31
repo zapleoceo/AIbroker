@@ -384,7 +384,10 @@ universal zero extra-use budget, plus all three Go usage windows. Older boxes,
 unconfirmed budget, disabled routes, missing model/login and quota exhaustion
 fail closed. No paid continuation, API or model fallback. A quota refusal ends
 the developer run (including a partial branch if edits were made); Office can
-release its slot rather than wait on the reset.
+release its slot rather than wait on the reset. This terminal result applies only
+to the dedicated developer profile. Ordinary subscription-first jobs keep their
+existing quota failover to the next configured chain step; they do not wait for
+a reset and do not inherit the developer profile's model or account restrictions.
 
 The API executes five fixed, bounded file operations via the existing MCP tool
 transport (`repo_list`, `repo_read`, `repo_write`, `repo_edit`, `repo_delete`) against
