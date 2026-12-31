@@ -305,9 +305,9 @@ async def execute_run(run_id: int, cfg: ExecConfig) -> str | None:
             OPENCODE_EXECUTOR_ACCOUNT,
             OPENCODE_EXECUTOR_MODEL,
         )
-        if not get_settings().OPENCODE_BALANCE_OFF_CONFIRMED.strip():
+        if not get_settings().AGENT_OPENCODE_BALANCE_OFF_CONFIRMED.strip():
             return await _finish(run_id, ev.RunFailed(error_class="route_disabled",
-                message="OPENCODE_BALANCE_OFF_CONFIRMED is not set"), {})
+                message="AGENT_OPENCODE_BALANCE_OFF_CONFIRMED is not set"), {})
         if (run.model != OPENCODE_EXECUTOR_MODEL or run.account_id != OPENCODE_EXECUTOR_ACCOUNT
                 or req.get("accept_paid_continuation_risk") is not False):
             return await _finish(run_id, ev.RunFailed(error_class="route_disabled",

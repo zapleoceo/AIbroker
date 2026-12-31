@@ -314,7 +314,7 @@ async def _executor_tools(body: AgentRunRequest, project_id: int) -> list[str] |
 
 async def _opencode_ready_projects(project_id: int) -> list[str]:
     cfg = executor_profile_config()
-    if not cfg.enabled_for(OPENCODE_CAPABILITY) or not get_settings().OPENCODE_BALANCE_OFF_CONFIRMED.strip():
+    if not cfg.enabled_for(OPENCODE_CAPABILITY) or not get_settings().AGENT_OPENCODE_BALANCE_OFF_CONFIRMED.strip():
         return []
     account = await executor_account(cfg, OPENCODE_CAPABILITY, project_id)
     if (account is None or account.quota_unknown == "login_unconfirmed"

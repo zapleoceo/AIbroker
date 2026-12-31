@@ -2289,7 +2289,7 @@ The existing executor endpoints support `capability=agent:opencode` for the
 dedicated developer. Capacity returns `slots=1`, an unfinished developer-only
 count, its owner account and `opencode_developer_ready`; this flag is true only
 when the explicit opt-in, scoped repo binding, git workspace, exact model/login
-known unexhausted Go limits and the owner's `OPENCODE_BALANCE_OFF_CONFIRMED` are present. A second unfinished developer is rejected
+known unexhausted Go limits and the owner's `AGENT_OPENCODE_BALANCE_OFF_CONFIRMED` are present. A second unfinished developer is rejected
 atomically (HTTP 409), even for another project. Ordinary OpenCode tasks are
 not counted against the developer slot. Workspace-check uses the same
 project-to-repo attestation via agent-git as the other server executors.

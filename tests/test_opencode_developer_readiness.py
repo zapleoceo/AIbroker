@@ -66,7 +66,7 @@ async def test_opencode_readiness_requires_known_limits_and_intersection_of_proj
         keys_of=lambda project_id: ["muai", "not-mounted", "not-served-by-profile"] if project_id == 17 else [],
         serves=lambda capability, key: capability == "agent:opencode" and key != "not-served-by-profile",
     )
-    monkeypatch.setattr(routes.get_settings(), "OPENCODE_BALANCE_OFF_CONFIRMED", "2027-01-01 owner")
+    monkeypatch.setattr(routes.get_settings(), "AGENT_OPENCODE_BALANCE_OFF_CONFIRMED", "2027-01-01 owner")
     monkeypatch.setattr(routes, "executor_profile_config", lambda: cfg)
     account_read = AsyncMock(return_value=None if account is None else SimpleNamespace(quota_unknown=account))
     monkeypatch.setattr(routes, "executor_account", account_read)
@@ -91,7 +91,7 @@ async def test_opencode_readiness_requires_known_limits_and_intersection_of_proj
 
 
 async def test_opencode_developer_is_closed_without_the_owners_word(monkeypatch):
-    monkeypatch.setattr(routes.get_settings(), "OPENCODE_BALANCE_OFF_CONFIRMED", " ")
+    monkeypatch.setattr(routes.get_settings(), "AGENT_OPENCODE_BALANCE_OFF_CONFIRMED", " ")
     monkeypatch.setattr(routes, "executor_profile_config",
                         lambda: SimpleNamespace(enabled_for=lambda _capability: True))
     account = AsyncMock()

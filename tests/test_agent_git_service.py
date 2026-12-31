@@ -866,7 +866,7 @@ async def test_opencode_executor_uses_scoped_tools_and_publishes(direct_agent_gi
     for key, value in {
         "AGENT_EXECUTOR_CLAUDE_PROJECT": "*", "AGENT_OPENCODE_ENABLED": True,
         "AGENT_OPENCODE_RUNS_ENABLED": True, "AGENT_EXECUTOR_OPENCODE_ENABLED": True,
-        "OPENCODE_BALANCE_OFF_CONFIRMED": "2027-01-01 owner",
+        "AGENT_OPENCODE_BALANCE_OFF_CONFIRMED": "2027-01-01 owner",
         "AGENT_WORKER_ENABLED": False,
         "AGENT_EXECUTOR_WORKSPACE_ROOT": str(tmp_path / "volume" / "opencode"),
     }.items():
