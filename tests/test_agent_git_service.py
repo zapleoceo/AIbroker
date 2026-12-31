@@ -268,7 +268,7 @@ async def test_agent_git_serves_only_a_running_executor_run(agent_git, monkeypat
 
 async def test_the_claude_key_checks_no_workspace_for_codex(agent_git):
     code, body = await git_service._check({"capability": "agent:codex", "project_id": PID, "project_key": "muai"})
-    assert code == 403 and "Claude only" in body["error"]
+    assert code == 403 and "to Codex" in body["error"]
 
 
 async def test_the_calls_have_one_order(agent_git):

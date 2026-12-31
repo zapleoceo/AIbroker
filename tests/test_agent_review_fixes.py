@@ -332,6 +332,7 @@ def test_only_the_worker_is_declared_on_the_agent_network():
     assert on == set()                            # shared DB is never recreated by a deploy
     for n in ("postgres", "pgbouncer"):
         assert "networks:" not in _service(n)     # their networks are unchanged
+    assert [n for n in re.findall(r"^  ([a-z][a-z0-9-]*):$", COMPOSE, re.M) if "clients]" in _service(n)] == ["api"]
     assert re.search(r"^networks:\n(  #.*\n)*  agent_db:\n    driver: bridge", COMPOSE, re.M)
     assert "internal: true" not in COMPOSE      # internet egress stays (documented accepted risk)
 

@@ -118,9 +118,7 @@ class ExecutorProfileConfig:
         return self.enabled and self.allows(capability)
 
     def serves(self, capability: str, project_key: str) -> bool:
-        """Claude serves all configured repos with *, or its legacy named project."""
-        if capability == "agent:opencode":
-            return project_key != self.claude_project
+        """Claude serves all configured repos with *, or its legacy named project; the others serve every repo."""
         if capability == "agent:claude":
             return self.claude_project == "*" or (bool(self.claude_project) and project_key == self.claude_project)
         return True

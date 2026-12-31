@@ -156,6 +156,7 @@ services:
       AGENT_CLAUDE_EXCLUDED_ACCOUNTS: ${AGENT_CLAUDE_EXCLUDED_ACCOUNTS:-}
     ports:
       - "127.0.0.1:8004:8000"
+    networks: [default, clients]
     volumes:
       - agent_claude_rpc:/run/aibroker-agent-rpc/claude
       - agent_codex_rpc:/run/aibroker-agent-rpc/codex
@@ -466,6 +467,11 @@ networks:
   # Dedicated network of the agent worker. postgres/pgbouncer are NOT declared on it (that would
   # recreate the shared DB on deploy); the owner attaches them live, see docs/agent-runs.md.
   agent_db:
+    driver: bridge
+  # Projects on this host reach the api here as http://aibroker-api:8000 (their compose joins it as
+  # external), so keys and audio stay on the host. Only the api is on it: no database, no worker.
+  clients:
+    name: aibroker_clients
     driver: bridge
 
 volumes:
