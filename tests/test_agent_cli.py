@@ -6,7 +6,9 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import re
 import sys
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -36,6 +38,7 @@ from aibroker.db import get_session
 from aibroker.db.models import AgentRunRow, DeepJobRow, ProjectRow
 
 _PID = [9500]
+ROOT = Path(__file__).resolve().parents[1]
 
 
 @pytest.fixture(autouse=True)
@@ -105,6 +108,14 @@ def test_forbidden_env_sets_match_the_policy():
                                                  "CODEX_ACCESS_TOKEN"}
     assert forbidden_env_present("agent:codex", {"ANTHROPIC_API_KEY": "x"}) == []   # other CLI's var
     assert forbidden_env_present("agent:codex", {"OPENAI_API_KEY": ""}) == ["OPENAI_API_KEY"]
+
+
+def test_no_setting_that_compose_gives_to_opencode_looks_like_an_api_key():
+    """One such name in the api container refuses every OpenCode run (706920)."""
+    names = [n for f in ROOT.glob("docker-compose*.yml")
+             for n in re.findall(r"^ +([A-Z][A-Z0-9_]+):", f.read_text(encoding="utf-8"), re.M)]
+    assert "AGENT_OPENCODE_BALANCE_OFF_CONFIRMED" in names
+    assert forbidden_env_present("agent:opencode", dict.fromkeys(names, "x")) == []
 
 
 @pytest.mark.parametrize("mode", ["unknown", "api"])

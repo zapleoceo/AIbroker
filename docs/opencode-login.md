@@ -381,7 +381,7 @@ It is off by default. The existing owner Go subscription is the only account;
 the exact model is `opencode-go/kimi-k3.1-pro`. The separate box endpoints
 `/v1/developer/check` and `/v1/developer/run` require all three Go usage windows.
 The provider's API cannot prove that "Use balance" is off, so the owner confirms it:
-`OPENCODE_BALANCE_OFF_CONFIRMED` in `.env` holds the date and the source of the confirmation,
+`AGENT_OPENCODE_BALANCE_OFF_CONFIRMED` in `.env` holds the date and the source of the confirmation,
 for example `2027-01-01 owner, chat`. While it is empty the developer takes no new work and a
 queued developer run ends with `route_disabled`. Clear it when "Use balance" is turned on.
 Disabled routes, missing model/login, unknown limits and quota exhaustion
