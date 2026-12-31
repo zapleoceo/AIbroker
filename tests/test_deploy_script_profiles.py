@@ -354,13 +354,26 @@ def test_deploy_script_never_forces_or_starts_workers():
 
 
 def test_only_the_guarded_up_can_create_a_profiled_worker():
-    guarded = re.search(
-        r'if \[ -n "\$ACTIVE_AGENT" \]; then\n\s+docker compose --profile agent up -d --no-deps \$ACTIVE_AGENT\n\s*fi',
+    worker_up = 'docker compose --profile agent up "${UP_ARGS[@]}" --no-deps $ACTIVE_AGENT'
+    direct_ups = re.findall(r"^[ \t]*(docker compose --profile agent up .+)$", SCRIPT, re.M)
+    assert direct_ups == [f"{worker_up} || return 1", worker_up]
+    assert re.search(
+        r'if \[ -n "\$DEFERRED" \]; then\n[ \t]+lift_pause[^\n]*\n'
+        r'elif \[ -n "\$ACTIVE_AGENT" \]; then\n[ \t]+' + re.escape(worker_up) + r'\nfi',
         SCRIPT,
+    ), "forward deploy must use only active workers and skip a deferred replacement"
+
+    rollback = re.search(r"^return_previous\(\) \{\n(.*?)^\}", SCRIPT, re.M | re.S)
+    assert rollback
+    body = rollback.group(1)
+    previous = 'docker tag "${image%:*}:previous" "$image" || return 1'
+    guarded = re.search(
+        r'if \[ -n "\$WORKERS_UP" \]; then\n[^\n]+\n[ \t]+if \[ -n "\$changes" \]; then\n'
+        r'[ \t]+executor_runs_ended[^\n]*\n[ \t]+' + re.escape(worker_up) + r' \|\| return 1\n',
+        body,
     )
-    assert guarded, "the worker `up` must sit inside an ACTIVE_AGENT guard"
-    # the profile-less `up` cannot see profiled services, so it never starts a stopped worker
-    assert re.search(r"^docker compose up -d --remove-orphans$", SCRIPT, re.M)
+    assert guarded and body.index(previous) < guarded.start()
+    assert re.search(r'^docker compose up "\$\{UP_ARGS\[@\]\}" --remove-orphans$', SCRIPT, re.M)
 
 
 @needs_bash
