@@ -14,6 +14,7 @@ import re
 import runpy
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -55,7 +56,7 @@ def test_agent_workers_share_the_image_built_from_agent_worker():
 def test_deploy_removes_a_container_whose_service_left_the_compose_file():
     """The self-hosted vision service is gone (2026-12-23): the normal deploy stops and
     deletes its container as an orphan, and nothing in the stack may still wait for it."""
-    assert re.search(r"^docker compose up -d --remove-orphans$", SCRIPT, re.M)
+    assert re.search(r'^docker compose up "\$\{UP_ARGS\[@\]\}" --remove-orphans$', SCRIPT, re.M)
     assert "vision-local" not in SCRIPT and "vision-local" not in COMPOSE_SERVICES
     for name, service in COMPOSE_SERVICES.items():
         assert "vision-local" not in (service.get("depends_on") or {}), name
@@ -125,16 +126,35 @@ DEPLOY_SH = ROOT / "infra" / "aibroker-deploy.sh"
 needs_bash = pytest.mark.skipif(shutil.which("bash") is None, reason="bash not available")
 AGENT_UP = "docker compose --profile agent up -d --no-deps"
 AGENT_BUILD = "docker compose --profile agent build --quiet agent-worker"
+API_DIGEST, WORKER_DIGEST = ("sha256:" + x * 64 for x in "ab")
+API_ID, WORKER_ID = ("sha256:" + x * 64 for x in "12")
 
 STUB_DOCKER = r"""#!/bin/bash
 echo "docker $*" >> "$STUB_LOG"
 args=" $* "
 case "$args" in
+  *" pull ghcr.io/zapleoceo/aibroker-agent-worker@"*) [ -n "${STUB_PULL_FAIL:-}" ] && exit 1 ;;
+  *" image inspect "*"aibroker-api@"*)
+    revision="${SSH_ORIGINAL_COMMAND%% *}"
+    [ -n "${STUB_WRONG_REVISION:-}" ] && revision=wrong
+    printf '%s sha256:1111111111111111111111111111111111111111111111111111111111111111\n' "$revision" ;;
+  *" image inspect "*"aibroker-agent-worker@"*)
+    printf '%s sha256:2222222222222222222222222222222222222222222222222222222222222222\n' "${SSH_ORIGINAL_COMMAND%% *}" ;;
+  *" inspect "*"{{.State.Running}}"*) echo false ;;
+  *" inspect "*"aibroker-monitor "*|*" inspect "*"aibroker-api "*)
+    echo sha256:1111111111111111111111111111111111111111111111111111111111111111 ;;
+  *" inspect "*"aibroker-agent-"*) echo sha256:2222222222222222222222222222222222222222222222222222222222222222 ;;
+  *" config --format json "*)
+    api="${STUB_COMPOSE_API:-aibroker-api:latest}"
+    printf '{"services":{"api":{"image":"%s"},"monitor":{"image":"aibroker-api:latest"},"agent-worker":{"image":"aibroker-agent-worker"},"agent-worker-claude2":{"image":"aibroker-agent-worker"},"agent-worker-codex":{"image":"aibroker-agent-worker"}}}\n' "$api" ;;
   *" ps --status running --services "*)
     [ -n "${STUB_PS_FAIL:-}" ] && exit 1
     for s in $STUB_RUNNING; do echo "$s"; done ;;
   *" ps -a --format "*)
     health=healthy
+    if [ -n "${STUB_IMAGE_HEALTH_FAIL:-}" ] && ! grep -qx "docker tag aibroker-api:previous aibroker-api:latest" "$STUB_LOG"; then
+      exit 1
+    fi
     if [ -n "${STUB_BROKEN:-}" ] && ! grep -qx "docker tag aibroker-api:previous aibroker-api:latest" "$STUB_LOG"; then
       health=unhealthy
     fi
@@ -147,7 +167,7 @@ case "$args" in
         *) echo "$s||exited|aibroker-$s" ;;
       esac
     done ;;
-  *" --profile agent up -d --dry-run "*)
+  *" --profile agent up -d "*"--dry-run "*)
     [ -n "${STUB_PLAN_FAIL:-}" ] && { echo "no such image"; exit 1; }
     [ -n "${STUB_PLAN_EMPTY:-}" ] && exit 0
     if [ -n "${STUB_CHANGES:-}" ] && [ ! -f "$STUB_LOG.up" ]; then
@@ -155,7 +175,7 @@ case "$args" in
     else
       echo " DRY-RUN MODE -  Container aibroker-agent-worker  Running"
     fi ;;
-  *" up -d --dry-run "*) echo " DRY-RUN MODE -  Container aibroker-api  Running" ;;
+  *" up -d "*"--dry-run "*) echo " DRY-RUN MODE -  Container aibroker-api  Running" ;;
   *" --profile agent up -d "*) touch "$STUB_LOG.up"; [ -n "${STUB_UP_FAIL:-}" ] && exit 1 ;;
   *"FROM deep_jobs"*)          # one answer per poll, the last one repeats
     read -r left rest < "$STUB_LOG.runs"
@@ -429,7 +449,8 @@ class _Server:
         self.bindir.mkdir()
         self.log.write_text("")
         for name, body in (("docker", STUB_DOCKER), ("sleep", "#!/bin/bash\nexit 0\n"),
-                           ("flock", "#!/bin/bash\nexit 0\n")):
+                           ("flock", "#!/bin/bash\nexit 0\n"),
+                           ("python3", f'#!/bin/bash\nexec "{Path(sys.executable).as_posix()}" "$@"\n')):
             _stub(self.bindir, name, body)
         _git(self.origin, "init", "-q", "-b", "master")
         self.old = self.commit("old")
@@ -491,6 +512,70 @@ def test_the_same_commit_can_be_deployed_again(tmp_path):
     proc = server.deploy(server.gated)
     assert proc.returncode == 0, proc.stdout + proc.stderr
     assert server.head() == server.gated
+
+
+def _with_image_compose(server: _Server) -> str:
+    (server.origin / "docker-compose.yml").write_text("services: {}\n")
+    _git(server.origin, "add", "docker-compose.yml")
+    return server.commit("compose")
+
+
+@needs_bash
+@needs_git
+def test_ci_images_are_pulled_and_verified_then_deployed_without_a_build(tmp_path):
+    server = _Server(tmp_path)
+    target = _with_image_compose(server)
+    proc = server.deploy(f"{target} {API_DIGEST} {WORKER_DIGEST}", STUB_RUNNING="agent-worker", STUB_CHANGES="1")
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert server.head() == target
+    log = server.log.read_text()
+    assert log.index(f"docker pull ghcr.io/zapleoceo/aibroker-agent-worker@{WORKER_DIGEST}") < log.index("docker tag")
+    assert f"docker tag {API_ID} aibroker-api:latest" in log
+    assert f"docker tag {WORKER_ID} aibroker-agent-worker:latest" in log
+    assert "docker compose build" not in log and "build --quiet" not in log
+    assert "docker compose up -d --no-build --pull never --remove-orphans" in log
+    assert "docker compose --profile agent up -d --no-build --pull never --no-deps agent-worker" in log
+    assert (f"deployed-images: ghcr.io/zapleoceo/aibroker-api@{API_DIGEST} "
+            f"ghcr.io/zapleoceo/aibroker-agent-worker@{WORKER_DIGEST}") in proc.stdout.splitlines()
+
+
+@needs_bash
+@needs_git
+@pytest.mark.parametrize(("flag", "value"), [
+    ("STUB_PULL_FAIL", "1"), ("STUB_WRONG_REVISION", "1"), ("STUB_COMPOSE_API", "wrong:latest"),
+])
+def test_bad_image_preflight_leaves_checkout_and_running_containers_untouched(tmp_path, flag, value):
+    server = _Server(tmp_path)
+    target = _with_image_compose(server)
+    proc = server.deploy(f"{target} {API_DIGEST} {WORKER_DIGEST}", **{flag: value})
+    assert proc.returncode == 19, proc.stdout + proc.stderr
+    assert server.head() == server.old
+    log = server.log.read_text()
+    assert "docker tag" not in log and " up " not in log and " build " not in log
+
+
+@needs_bash
+@needs_git
+def test_failed_ci_image_release_uses_the_previous_local_images_without_build(tmp_path):
+    server = _Server(tmp_path)
+    target = _with_image_compose(server)
+    proc = server.deploy(f"{target} {API_DIGEST} {WORKER_DIGEST}", STUB_IMAGE_HEALTH_FAIL="1")
+    assert proc.returncode == 11, proc.stdout + proc.stderr
+    assert server.head() == server.old
+    log = server.log.read_text()
+    assert f"returned-sha: {server.old}" in proc.stdout
+    assert "docker tag aibroker-api:previous aibroker-api:latest" in log
+    assert log.count("docker compose up -d --no-build --pull never --remove-orphans") == 2
+    assert " build " not in log
+
+
+@needs_bash
+@needs_git
+def test_protocol_probe_does_not_touch_checkout_or_docker(tmp_path):
+    server = _Server(tmp_path)
+    proc = server.deploy("aibroker-deploy-image-protocol")
+    assert proc.returncode == 0 and proc.stdout.strip() == "aibroker-deploy-image-protocol: 2"
+    assert server.head() == server.old and server.log.read_text() == ""
 
 
 @needs_bash
@@ -819,31 +904,30 @@ def _step_script(name: str) -> str:
 @needs_bash
 @pytest.mark.parametrize(
     ("server_says", "ssh_exit", "passes"),
-    [("deployed-sha: {sha}", 0, True), ("all services healthy", 0, False),
-     ("deployed-sha: {other}", 0, False), ("deployed-sha: {sha}", 14, False)],
-    ids=["confirmed", "old-entrypoint", "another-commit", "server-failed"],
+    [("deployed-sha: {sha}\n{images}", 0, True), ("all services healthy", 0, False),
+     ("deployed-sha: {other}\n{images}", 0, False), ("deployed-sha: {sha}", 0, False),
+     ("deployed-sha: {sha}\n{images}", 14, False)],
+    ids=["confirmed", "old-entrypoint", "another-commit", "no-image-receipt", "server-failed"],
 )
 def test_workflow_sends_the_gated_commit_and_requires_confirmation(
     tmp_path, server_says, ssh_exit, passes
 ):
-    bindir = tmp_path / "bin"
-    bindir.mkdir()
     sha, other = "a" * 40, "b" * 40
-    said = server_says.format(sha=sha, other=other)
-    _stub(bindir, "ssh",
-          f'#!/bin/bash\necho "${{@: -1}}" > sent.txt\necho "{said}"\nexit {ssh_exit}\n')
-    env = {**os.environ, "PATH": str(bindir) + os.pathsep + os.environ["PATH"],
-           "GITHUB_SHA": sha, "HOST": "host.test", "PORT": "1", "GITHUB_OUTPUT": "output.txt"}
-    proc = subprocess.run([shutil.which("bash"), "-c", _step_script("Trigger restricted deploy")], cwd=tmp_path,
+    images = f"deployed-images: ghcr.io/zapleoceo/aibroker-api@{API_DIGEST} ghcr.io/zapleoceo/aibroker-agent-worker@{WORKER_DIGEST}"
+    stub = 'ssh() { printf "%s\\n" "${@: -1}" > sent.txt; printf "%s\\n" "$STUB_SAID"; return "$STUB_CODE"; }\n'
+    env = {**os.environ, "GITHUB_SHA": sha, "HOST": "host.test", "PORT": "1", "GITHUB_OUTPUT": "output.txt",
+           "API_DIGEST": API_DIGEST, "WORKER_DIGEST": WORKER_DIGEST,
+           "STUB_SAID": server_says.format(sha=sha, other=other, images=images), "STUB_CODE": str(ssh_exit)}
+    proc = subprocess.run([shutil.which("bash"), "-c", stub + _step_script("Trigger restricted deploy")], cwd=tmp_path,
                           env=env, capture_output=True, text=True, timeout=60, check=False)
     assert (proc.returncode == 0) is passes, proc.stdout + proc.stderr
-    assert (tmp_path / "sent.txt").read_text().strip() == sha
+    assert (tmp_path / "sent.txt").read_text().strip() == f"{sha} {API_DIGEST} {WORKER_DIGEST}"
     assert (tmp_path / "output.txt").read_text() == f"code={ssh_exit}\n"
 
 
 @needs_bash
 @pytest.mark.parametrize(("code", "outside"), [
-    ("15", True), ("16", True), ("18", True), ("255", True), ("", True), ("0", False), ("11", False), ("17", False)])
+    ("15", True), ("16", True), ("18", True), ("19", True), ("255", True), ("", True), ("0", False), ("11", False), ("17", False)])
 def test_workflow_asks_to_revert_only_a_broken_change(tmp_path, code, outside):
     env = {**os.environ, "GITHUB_SHA": "a" * 40, "CODE": code,
            "GITHUB_OUTPUT": "output.txt", "GITHUB_STEP_SUMMARY": "summary.txt"}
@@ -851,3 +935,16 @@ def test_workflow_asks_to_revert_only_a_broken_change(tmp_path, code, outside):
                    env=env, capture_output=True, timeout=60, check=True)
     assert ("git revert" not in (tmp_path / "summary.txt").read_text(encoding="utf-8")) is outside
     assert (tmp_path / "output.txt").read_text(encoding="utf-8").startswith("outside=" if outside else "returned=")
+
+
+def test_image_publish_is_gated_and_the_operator_confirms_before_ssh():
+    jobs = yaml.safe_load((ROOT / ".github/workflows/deploy.yml").read_text(encoding="utf-8"))["jobs"]
+    images, deploy = jobs["images"], jobs["deploy"]
+    assert images["permissions"] == {"contents": "read", "packages": "write"}
+    assert "premerge-proof" in images["needs"] and "needs.full.result == 'success'" in images["if"]
+    worker = next(step for step in images["steps"] if step.get("id") == "worker")
+    assert worker["with"]["build-args"] == "BASE_IMAGE=ghcr.io/zapleoceo/aibroker-api@${{ steps.api.outputs.digest }}"
+    assert "images" in deploy["needs"]
+    names = [step["name"] for step in deploy["steps"]]
+    assert (names.index("Require operator confirmation of the image entrypoint") < names.index("Set up SSH")
+            < names.index("Verify installed image-deploy entrypoint") < names.index("Trigger restricted deploy"))

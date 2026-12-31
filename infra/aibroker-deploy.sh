@@ -1,8 +1,8 @@
 #!/bin/bash
 # Restricted deploy entrypoint — invoked via authorized_keys command=, so it
 # takes no arguments and can do nothing else even if the key leaks. Its only
-# input is the commit to deploy (SSH_ORIGINAL_COMMAND), accepted when it is on
-# origin/master and does not move the checkout backwards.
+# input is a commit and the two CI image digests (SSH_ORIGINAL_COMMAND),
+# accepted when the commit is on origin/master and does not move backwards.
 #
 # Install with: infra/install-deploy.sh (copies this to /usr/local/bin/).
 # It lives in the repo, not only on the box, so a change to how production is
@@ -24,18 +24,31 @@ set -euo pipefail
 # have `profiles:` (tests/test_deploy_script_profiles.py enforces it). agent-git exists only with
 # docker-compose.executor-claude.yml; without it the name matches nothing.
 AGENT_SERVICES="agent-worker agent-worker-claude2 agent-worker-codex agent-git"
-# The images this script builds. A failed deploy puts the previous ones back under these names.
+# Local aliases consumed by Compose and older operator tools.
 BUILT_IMAGES="aibroker-api:latest aibroker-agent-worker:latest"
 
 # AIBROKER_DEPLOY_DIR exists only so tests can run this script; the forced-command
 # ssh cannot pass env, so prod always uses the default.
 REMOTE_DIR="${AIBROKER_DEPLOY_DIR:-/var/www/aibroker}"
 
-# The commit whose gates passed. CI sends it as the ssh command; under command=
-# sshd does not run that string, it only hands it over here. Never eval it.
-TARGET="${SSH_ORIGINAL_COMMAND:-}"
-if [[ ! "$TARGET" =~ ^[0-9a-f]{40}$ ]]; then
-    echo "::error:: no commit to deploy: expected a full 40-hex commit id"
+COMMAND="${SSH_ORIGINAL_COMMAND:-}"
+if [ "$COMMAND" = "aibroker-deploy-image-protocol" ]; then
+    echo "aibroker-deploy-image-protocol: 2"
+    exit 0
+fi
+REQUEST='^([0-9a-f]{40}) (sha256:[0-9a-f]{64}) (sha256:[0-9a-f]{64})$'
+IMAGE_DEPLOY=""
+UP_ARGS=(-d)
+if [[ "$COMMAND" =~ $REQUEST ]]; then
+    TARGET="${BASH_REMATCH[1]}"
+    API_REF="ghcr.io/zapleoceo/aibroker-api@${BASH_REMATCH[2]}"
+    WORKER_REF="ghcr.io/zapleoceo/aibroker-agent-worker@${BASH_REMATCH[3]}"
+    IMAGE_DEPLOY=1
+    UP_ARGS+=(--no-build --pull never)
+elif [[ "$COMMAND" =~ ^[0-9a-f]{40}$ ]]; then
+    TARGET="$COMMAND"
+else
+    echo "::error:: no commit to deploy: expected a full 40-hex commit id and, for image deploys, two SHA256 digests"
     exit 2
 fi
 
@@ -282,19 +295,78 @@ return_previous() {
     for image in $BUILT_IMAGES; do
         docker tag "${image%:*}:previous" "$image" || return 1
     done
-    docker compose up -d --remove-orphans || return 1
+    docker compose up "${UP_ARGS[@]}" --remove-orphans || return 1
     if [ -n "$WORKERS_UP" ]; then
-        changes="$(planned_changes --profile agent up -d --dry-run --no-deps $ACTIVE_AGENT)" || return 1
+        changes="$(planned_changes --profile agent up "${UP_ARGS[@]}" --dry-run --no-deps $ACTIVE_AGENT)" || return 1
         if [ -n "$changes" ]; then
             executor_runs_ended || { DEFERRED=""; return 1; }
-            docker compose --profile agent up -d --no-deps $ACTIVE_AGENT || return 1
+            docker compose --profile agent up "${UP_ARGS[@]}" --no-deps $ACTIVE_AGENT || return 1
         fi
     fi
     services_healthy
 }
 
+image_preflight_failed() {
+    echo "::error:: $1; checkout and running containers were not changed"
+    exit 19
+}
+
+check_ci_compose() {
+    [ -n "$CHECK_DIR" ] && docker compose "${CHECK_ARGS[@]}" --profile agent config --format json </dev/null |
+        python3 -c '
+import json
+import sys
+
+services = json.load(sys.stdin)["services"]
+api, worker = "aibroker-api", "aibroker-agent-worker"
+expected = dict.fromkeys(("api", "monitor"), api)
+expected.update(dict.fromkeys(("agent-worker", "agent-worker-claude2", "agent-worker-codex", "agent-git"), worker))
+required = expected.keys() - {"agent-git"}
+consistent = all(name in services for name in required)
+consistent = consistent and all(
+    service.get("image") in (expected[name], expected[name] + ":latest")
+    if name in expected else "build" not in service
+    for name, service in services.items()
+)
+sys.exit(0 if consistent else 1)
+'
+}
+
+read_ci_image() {
+    local ref="$1" metadata revision id
+    docker pull "$ref" </dev/null >&2 || return 1
+    metadata="$(docker image inspect --format '{{index .Config.Labels "org.opencontainers.image.revision"}} {{.Id}}' "$ref")" || return 1
+    read -r revision id <<< "$metadata"
+    [[ "$revision" == "$TARGET" && "$id" =~ ^sha256:[0-9a-f]{64}$ ]] || return 1
+    printf '%s\n' "$id"
+}
+
+keep_running_image() {
+    local alias="$1" service state id previous=""
+    shift
+    for service in "$@"; do
+        state="$(docker inspect --format '{{.State.Running}} {{.Image}}' "aibroker-$service" 2>/dev/null)" || continue
+        read -r state id <<< "$state"
+        if [ "$state" = true ]; then
+            [[ "$id" =~ ^sha256:[0-9a-f]{64}$ ]] || return 1
+            [ -z "$previous" ] || [ "$previous" = "$id" ] || return 1
+            previous="$id"
+        fi
+    done
+    # For an owner-parked group, preserve the image prepared under its local alias.
+    docker tag "${previous:-$alias}" "${alias%:*}:previous"
+}
+
 SERVER_HEAD="$(git rev-parse HEAD)"
-if [ "$SERVER_HEAD" != "$TARGET" ]; then
+if [ -n "$IMAGE_DEPLOY" ]; then
+    check_ci_compose || image_preflight_failed "target Compose does not use the release aliases or has an extra build"
+    echo "--- pull and verify CI images ---"
+    API_ID="$(read_ci_image "$API_REF")" || image_preflight_failed "cannot read the exact CI API image"
+    WORKER_ID="$(read_ci_image "$WORKER_REF")" || image_preflight_failed "cannot read the exact CI worker image"
+    keep_running_image aibroker-api:latest api monitor || image_preflight_failed "cannot preserve the current API image for rollback"
+    keep_running_image aibroker-agent-worker:latest $AGENT_SERVICES || image_preflight_failed "cannot preserve the current worker image for rollback"
+    PREVIOUS="$SERVER_HEAD"
+elif [ "$SERVER_HEAD" != "$TARGET" ]; then
     for image in $BUILT_IMAGES; do
         docker tag "$image" "${image%:*}:previous" || { SERVER_HEAD=""; break; }
     done
@@ -305,17 +377,17 @@ if [ -z "$PREVIOUS" ]; then echo "no previous version to return to if this deplo
 git reset --hard --quiet "$TARGET"
 git log --oneline -1
 
-# The build cache is shared by every project of this machine, and Vera's script cleans it when space is short.
-# It would take our own deploy lock, which this script already holds, so it gets a path that does not exist.
-echo "--- build cache cleanup ---"
-BROKER_LOCK=/none/none bash "${SHARED_CLEANUP:-/var/www/vera3/infra/deploy_cleanup.sh}" </dev/null ||
-    echo "the build cache was not cleaned"
-
-echo "--- compose build ---"
-docker compose build --quiet
-# All services of the agent profile share this image. Build it once, after its API
-# base, so the image is also ready for workers that are currently stopped.
-docker compose --profile agent build --quiet agent-worker
+if [ -n "$IMAGE_DEPLOY" ]; then
+    docker tag "$API_ID" aibroker-api:latest
+    docker tag "$WORKER_ID" aibroker-agent-worker:latest
+else
+    echo "--- legacy SHA-only deploy: compose build ---"
+    # The legacy workflow keeps its operator recovery path during the installer transition.
+    BROKER_LOCK=/none/none bash "${SHARED_CLEANUP:-/var/www/vera3/infra/deploy_cleanup.sh}" </dev/null ||
+        echo "the build cache was not cleaned"
+    docker compose build --quiet
+    docker compose --profile agent build --quiet agent-worker
+fi
 
 # Stopping a worker is the documented rollback (docs/agent-runs.md): deploy must
 # not start a worker the owner stopped, only refresh the ones that are running.
@@ -383,9 +455,9 @@ executor_runs_ended() {   # confirmed process stop; pending/running rows are rec
 echo "--- compose up ---"
 # Without the profile, --remove-orphans leaves profile containers alone (prod:
 # the old worker survived every deploy), so a stopped worker stays stopped.
-docker compose up -d --remove-orphans
+docker compose up "${UP_ARGS[@]}" --remove-orphans
 if [ -n "$ACTIVE_AGENT" ]; then
-    if ! CHANGES="$(planned_changes --profile agent up -d --dry-run --no-deps $ACTIVE_AGENT)"; then
+    if ! CHANGES="$(planned_changes --profile agent up "${UP_ARGS[@]}" --dry-run --no-deps $ACTIVE_AGENT)"; then
         DEFERRED="$CHANGES"
     elif [ -n "$CHANGES" ] && executor_runs_ended; then
         :                         # ACTIVE_AGENT was captured before our own stop
@@ -395,7 +467,7 @@ if [ -z "$DEFERRED" ]; then WORKERS_UP="$ACTIVE_AGENT"; fi
 if [ -n "$DEFERRED" ]; then
     lift_pause                    # the old workers go on, with new runs too
 elif [ -n "$ACTIVE_AGENT" ]; then
-    docker compose --profile agent up -d --no-deps $ACTIVE_AGENT
+    docker compose --profile agent up "${UP_ARGS[@]}" --no-deps $ACTIVE_AGENT
 fi
 
 # ── Drift gate ──────────────────────────────────────────────────────────────
@@ -405,7 +477,7 @@ fi
 # is NOT running the config we just deployed — which is exactly the failure the
 # old health-only check could not see.
 echo "--- drift check ---"
-DRIFT="$(planned_changes up -d --dry-run)" || true      # no plan: its message is the drift
+DRIFT="$(planned_changes up "${UP_ARGS[@]}" --dry-run)" || true      # no plan: its message is the drift
 if [ -n "$DRIFT" ]; then
     echo "::error:: containers are NOT running the deployed config:"
     echo "$DRIFT"
@@ -414,7 +486,7 @@ if [ -n "$DRIFT" ]; then
     exit 12
 fi
 if [ -n "$ACTIVE_AGENT" ] && [ -z "$DEFERRED" ]; then
-    DRIFT="$(planned_changes --profile agent up -d --dry-run --no-deps $ACTIVE_AGENT)" || true
+    DRIFT="$(planned_changes --profile agent up "${UP_ARGS[@]}" --dry-run --no-deps $ACTIVE_AGENT)" || true
     if [ -n "$DRIFT" ]; then
         echo "::error:: agent workers are NOT running the deployed config:"
         echo "$DRIFT"
@@ -425,9 +497,22 @@ if [ -z "$DEFERRED" ]; then echo "all services match the compose file"; fi
 
 if services_healthy; then
     if [ -n "$DEFERRED" ]; then exit 18; fi      # cleanup says what is not updated
-    for image in $BUILT_IMAGES; do
-        docker image rm "${image%:*}:previous" >/dev/null 2>&1 || true
-    done
+    if [ -n "$IMAGE_DEPLOY" ]; then
+        for service in api monitor $ACTIVE_AGENT; do
+            expected="$WORKER_ID"
+            case "$service" in api|monitor) expected="$API_ID" ;; esac
+            actual="$(docker inspect --format '{{.Image}}' "aibroker-$service")" || exit 12
+            if [ "$actual" != "$expected" ]; then
+                echo "::error:: $service does not run the verified CI image"
+                exit 12
+            fi
+        done
+        echo "deployed-images: $API_REF $WORKER_REF"
+    else
+        for image in $BUILT_IMAGES; do
+            docker image rm "${image%:*}:previous" >/dev/null 2>&1 || true
+        done
+    fi
     # CI fails the deploy unless this line names the commit it sent.
     echo "deployed-sha: $(git rev-parse HEAD)"
     exit 0
