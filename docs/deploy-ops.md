@@ -1451,6 +1451,7 @@ Also obsolete since 2026-12-31 and safe to delete: `AGENT_EXECUTOR_SLOTS`, `AGEN
 | `AGENT_EXECUTOR_MIN_FREE_MB` | executor worker (default 4096, `0` = no check): free disk an agent-executor run or workspace check needs before it fetches; half of it must stay free while the run works, otherwise `workspace_disk_full` |
 | `AGENT_EXECUTOR_MAX_WORKSPACE_MB` | executor worker (default 20480 MiB in the code and in the executor compose overlays): workspace size limit; over it the CLI stops with `workspace_too_large` and attempts publication. Nothing is reserved in advance: a run needs only the free space of `AGENT_EXECUTOR_MIN_FREE_MB` |
 | `COMPOSE_FILE` | server `.env`, read by docker compose itself: unset = `docker-compose.yml` plus `docker-compose.override.yml` if there is one; `docker-compose.yml:docker-compose.executor.yml` adds the agent-executor profile for Codex (settings, volume, deploy-key mount); adding `:docker-compose.executor-claude.yml` turns the Claude executor on (see [agent-runs.md](agent-runs.md#profile-agent-executor)) |
+| `HUB_MCP_URL` / `AGENT_HUB_NAME` / `AGENT_HUB_TOKEN_DIR` | executor workers, set by `docker-compose.hub.yml` (defaults empty / empty / `/run/secrets/vera-hub`): the address of the Vera hub, the name of the executor there and the folder of its token file `<name>.token`; without them runs go on without the hub (see [agent-runs.md](agent-runs.md#vera-hub)) |
 | `AGENT_EXECUTOR_CLAUDE_PROJECT` | api, agent workers, agent-git (default empty = off): `*` = the Claude executor serves every repo bound in `AGENT_EXECUTOR_REPOS`, a project key = that one project. Set = login `claude-2` serves only agent-executor runs and ordinary Claude runs use `owner`. Reaches containers only through `docker-compose.executor-claude.yml`, whose default is `*` (an empty value there selects `*` too) |
 | `AGENT_EXECUTOR_GIT` | Codex worker (`local` default, or `agent-git`): where the git of its executor runs happens; compose does not set it yet |
 | `AGENT_GIT_CREDENTIALS_HOST_DIR` | compose host path (default `/var/www/aibroker-secrets/agent-git`), mounted read-only in `agent-git` only: write deploy keys of every repo the Claude executor serves and `known_hosts`. Keep it apart from `AGENT_EXECUTOR_CREDENTIALS_HOST_DIR` |
@@ -1628,3 +1629,16 @@ This code deployment does not provision credentials, register an upstream or ena
 The raw value is stored only encrypted, as the secret of the hub upstream `aib/broker`, never in a
 file or a message. The commands to issue it are in Vera's `docs/mcp-hub.md`.
 To disable the hub, unset both variables and recreate the API container. The console key stays active.
+
+The separate OpenCode Office developer uses the optional
+`docker-compose.executor-opencode.yml` overlay (after the existing OpenCode
+and Claude executor overlays) and `AGENT_EXECUTOR_OPENCODE_ENABLED=false` by
+default. It creates a private persistent checkout volume for the API and
+agent-git, not for the OpenCode box. Existing repository grants and deploy
+keys are reused, never copied into the model container. Rebuild the box
+explicitly with the matching revision as it is not part of the ordinary
+deployment profile. Set `OPENCODE_BALANCE_OFF_CONFIRMED` (date and source of the
+owner's word that "Use balance" is off) in `.env`; empty keeps the developer closed.
+Enable Office only after the documented readiness check
+and real scoped model/branch verification. Rollback: remove the flag or set it
+false and recreate the relevant containers; preserve the checkout volume.

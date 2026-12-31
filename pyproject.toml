@@ -47,6 +47,7 @@ packages = ["src/aibroker"]
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
 testpaths = ["tests"]
+pythonpath = ["."]      # tests import `tests.*`: without it the result depends on the order of the files
 addopts = "-v --strict-markers"
 
 [tool.ruff]

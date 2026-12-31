@@ -1,0 +1,23 @@
+# Optional overlay, together with docker-compose.executor-claude.yml and docker-compose.opencode.yml.
+# No new credentials; agent-git is the only holder of the existing scoped deploy keys.
+services:
+  api:
+    environment:
+      AGENT_EXECUTOR_OPENCODE_ENABLED: ${AGENT_EXECUTOR_OPENCODE_ENABLED:-false}
+      OPENCODE_BALANCE_OFF_CONFIRMED: ${OPENCODE_BALANCE_OFF_CONFIRMED:-}
+      AGENT_EXECUTOR_WORKSPACE_ROOT: /var/lib/aibroker/executor-workspaces
+      AGENT_EXECUTOR_MIN_FREE_MB: ${AGENT_EXECUTOR_MIN_FREE_MB:-4096}
+      AGENT_EXECUTOR_MAX_WORKSPACE_MB: ${AGENT_EXECUTOR_MAX_WORKSPACE_MB:-20480}
+      AGENT_EXECUTOR_GIT_TIMEOUT_S: ${AGENT_EXECUTOR_GIT_TIMEOUT_S:-1800}
+    volumes:
+      - agent_opencode_executor:/var/lib/aibroker/executor-workspaces
+  agent-git:
+    environment:
+      AGENT_EXECUTOR_OPENCODE_ENABLED: ${AGENT_EXECUTOR_OPENCODE_ENABLED:-false}
+      AGENT_OPENCODE_ENABLED: ${AGENT_OPENCODE_ENABLED:-false}
+      AGENT_OPENCODE_RUNS_ENABLED: ${AGENT_OPENCODE_RUNS_ENABLED:-false}
+    volumes:
+      - agent_opencode_executor:/var/lib/aibroker/run-workspaces/opencode
+volumes:
+  agent_opencode_executor:
+    driver: local

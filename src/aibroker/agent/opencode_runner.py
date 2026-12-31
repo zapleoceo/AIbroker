@@ -217,6 +217,7 @@ class Run:
     model: str
     prompt: str = field(repr=False)
     tools: list[dict[str, Any]] = field(default_factory=list, repr=False)
+    developer: bool = False
     server: ToolServer | None = field(default=None, repr=False)
     task: asyncio.Task[None] | None = field(default=None, repr=False)
     folder: Path | None = None          # where the task works, while its process is there

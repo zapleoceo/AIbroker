@@ -370,3 +370,49 @@ Each successful model refresh records the exact list and UTC observation time fo
 account in the same transaction as the model table. The broker's nightly receipt can read this
 evidence. If the identity changes during discovery, a newer listing has already committed, or the
 worker returns an empty list, the earlier result cannot replace the confirmed catalog.
+
+## Office developer profile (opt-in)
+
+The ordinary OpenCode runs keep their isolated scratch and all existing lanes.
+A separate executor profile is available only when the operator includes
+`docker-compose.executor-opencode.yml` after the existing OpenCode and Claude
+executor overlays and explicitly sets `AGENT_EXECUTOR_OPENCODE_ENABLED=true`.
+It is off by default. The existing owner Go subscription is the only account;
+the exact model is `opencode-go/kimi-k3.1-pro`. The separate box endpoints
+`/v1/developer/check` and `/v1/developer/run` require all three Go usage windows.
+The provider's API cannot prove that "Use balance" is off, so the owner confirms it:
+`OPENCODE_BALANCE_OFF_CONFIRMED` in `.env` holds the date and the source of the confirmation,
+for example `2027-01-01 owner, chat`. While it is empty the developer takes no new work and a
+queued developer run ends with `route_disabled`. Clear it when "Use balance" is turned on.
+Disabled routes, missing model/login, unknown limits and quota exhaustion
+fail closed. No paid continuation, API or model fallback. A quota refusal ends
+the developer run (including a partial branch if edits were made); Office can
+release its slot rather than wait on the reset. This terminal result applies only
+to the dedicated developer profile. Ordinary subscription-first jobs keep their
+existing quota failover to the next configured chain step; they do not wait for
+a reset and do not inherit the developer profile's model or account restrictions.
+
+The API executes five fixed, bounded file operations via the existing MCP tool
+transport (`repo_list`, `repo_read`, `repo_write`, `repo_edit`, `repo_delete`) against
+the authorized synced project checkout. There is no shell, outside directory,
+agent-selected repository or git command. Links and internal paths are refused.
+The OpenCode box gets no checkout volume, deploy key, token or new permissions;
+its scratch files are never copied into a developer branch. The separate
+persistent workspace volume is shared only by API and agent-git (both must
+confirm a writable mount, not merely a directory); agent-git uses
+a separate staging/store namespace, existing repo credentials and publication
+checks. Its API socket accepts only approved OpenCode run IDs for publication
+calls; ordinary Claude/Codex calls are unchanged.
+
+The developer can inspect and edit repository files and return a durable Office
+branch, including continued PR branches; local execution of repository code is
+not allowed in the API. Use the project's existing branch CI to verify the
+edits and report its actual result. The deployment must rebuild the OpenCode
+box from the same revision as the API; the box profile is not rebuilt by the
+ordinary deploy script. Check capacity, perform a no-model workspace check and
+verify actual model and branch publication before enabling Office routing.
+
+The targeted developer-readiness tests exercise both private agent-git health and
+the owner Go proof: absent mounts, unavailable sockets, unverified login/model,
+a missing owner confirmation, unknown limits, an exhausted window, and project scope intersection
+all fail closed. The successful case returns only mounted and granted project keys.

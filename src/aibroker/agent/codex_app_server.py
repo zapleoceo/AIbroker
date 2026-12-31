@@ -20,8 +20,9 @@ from aibroker.agent.client_tools import (
     sniffer_catalog_tools,
     take_result,
 )
-from aibroker.agent.codex_cli import CONFIG_OVERRIDES, NO_SHELL_FEATURES, permission_overrides
+from aibroker.agent.codex_cli import CONFIG_OVERRIDES, disabled_features, permission_overrides
 from aibroker.agent.parsers import classify_failure, parse_reset_at, parse_reset_estimate
+from aibroker.agent.tool_profile import tools_of
 from aibroker.config import get_settings
 
 log = logging.getLogger(__name__)
@@ -194,11 +195,10 @@ async def run_tool_turn(adapter: Any, run: AgentRunSpec) -> AsyncIterator[Stream
     argv = [adapter.binary, "app-server"]
     for override in (*CONFIG_OVERRIDES, *permission_overrides(home, run.workspace)):
         argv += ["-c", override]
-    if run.no_shell:
-        argv += [f"--disable={feature}" for feature in NO_SHELL_FEATURES]
+    argv += disabled_features(tools_of(run))
     if namespace:
         # Codex 0.171 exposes this exact namespace directly even on a code-mode-only model.
-        # The code-mode host and all other no_shell features stay disabled.
+        # The code-mode host and the other groups of a text run stay disabled.
         argv += ["-c", f'features.code_mode={{enabled=false,direct_only_tool_namespaces=["{namespace}"]}}']
     proc = await asyncio.create_subprocess_exec(
         *argv, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,

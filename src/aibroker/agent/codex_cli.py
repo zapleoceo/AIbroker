@@ -34,9 +34,12 @@ from aibroker.agent.adapter import AgentRunSpec, AuthAttestation, BillingMode, S
 from aibroker.agent.constants import GIT_WORKER_SOCKET, RPC_SOCKETS
 from aibroker.agent.events import FileRef, SessionAssigned
 from aibroker.agent.executor_profile import executor_profile_config
+from aibroker.agent.hub_proxy import CALL_TIMEOUT_S, KEY_ENV, SERVER, HubProxy
 from aibroker.agent.images import export_generated_pngs, snapshot_generated_paths
 from aibroker.agent.parsers import CodexParser, parse_codex_login_status, sandbox_failure
 from aibroker.agent.real_cli import Probe, SubprocessCLI
+from aibroker.agent.tool_profile import OFFICE_READ_TOOLS, Tools, tools_of
+from aibroker.config import get_settings
 
 CODEX_ENV_KEYS = ("PATH", "HOME", "CODEX_HOME", "LANG", "TMPDIR")
 UUID_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\Z")
@@ -51,26 +54,22 @@ CONFIG_OVERRIDES = (
 )
 PERMISSION_PROFILE = "broker"
 PUBLIC_TEXT_CWD = "/opt/aibroker-public-text"
-# The Office (Vera room) as this ChatGPT login has it connected: app ids of `codex_apps_tools`. The
-# Office sees every call of these apps as DOT, so a run gets the reading tools only: with the rest it
-# could message people and approve outgoing mail in DOT's name. event_get reads personal mail.
-# The value is the prefix of the tool names: the Vera hub shows the same tools as `vera__room__...`.
-OFFICE_APPS = {"asdk_app_6b2a5e8e5c188191a2f89e10e810ee0b": "",
-               "asdk_app_6ac7ded8497c819188ed593360c9b907": "",
-               "asdk_app_6b2a5804d8188191a716da3e77a54a3c": "vera__room__"}
-# `hello` is the entry: without its `instance` the Office answers no reading call. It writes one session record.
-OFFICE_READ_TOOLS = ("hello", "task_get", "task_list", "room_tasks", "room_task_history",
-                     "room_task_changes", "room_task_questions", "room_history", "room_message_get")
-# `--disable` features for a no_shell run (codex-cli 0.162.1 `codex features list`; all eight
-# still listed in 0.167.1, re-checked 2026-11-12). Verified live
-# 2026-10-16: with these off, "Run: id" is answered "command execution is disabled" and the JSON
-# stream has no command_execution item. image_generation stayed on in 0.162.1; in 0.167.1 the image
-# tool runs through code mode, so a no_shell run makes NO image (docs/api.md, no_shell limitation).
-NO_SHELL_FEATURES = ("shell_tool", "unified_exec", "code_mode_host", "browser_use",
-                     "browser_use_external", "computer_use", "in_app_browser", "apps")
-PUBLIC_DISABLED = ("memories", "external_agent_memory_import", "image_generation", "multi_agent",
-                   "multi_agent_v2", "view_image", "plugins", "hooks", "skill_search",
-                   "skill_mcp_dependency_install", "sleep_tool", "goals", "tool_suggest")
+# The Office (Vera room) as this ChatGPT login has it connected: app ids of `codex_apps_tools`. It is connected
+# three times with the same tools; a run gets the first one, the others are switched off.
+OFFICE_APP = "asdk_app_6b2a5e8e5c188191a2f89e10e810ee0b"
+OFFICE_COPIES = ("asdk_app_6ac7ded8497c819188ed593360c9b907", "asdk_app_6b2a5804d8188191a716da3e77a54a3c")
+# Names of `codex features list` (0.171.0, all checked 2027-01-01) behind each tool group. Without COMMANDS the
+# image tool does not work either: it runs through code mode (docs/api.md, no_shell limitation).
+FEATURES = {
+    Tools.COMMANDS: ("shell_tool", "unified_exec", "code_mode_host"),
+    Tools.BROWSER: ("browser_use", "browser_use_external", "computer_use", "in_app_browser"),
+    Tools.APPS: ("apps",),
+    Tools.IMAGES: ("image_generation",),
+    Tools.SKILLS: ("plugins", "skill_search", "skill_mcp_dependency_install"),
+    Tools.HELPERS: ("multi_agent", "multi_agent_v2", "goals", "tool_suggest", "sleep_tool"),
+    Tools.MEMORY: ("memories", "external_agent_memory_import", "hooks"),
+    Tools.VIEW: ("view_image",),
+}
 _ABS_PATH = re.compile(r"^/[A-Za-z0-9_./-]+\Z")
 _WORKSPACE_PATH = re.compile(r"^(?:[A-Za-z]:)?/[A-Za-z0-9_./-]+\Z")   # a drive only on a dev box
 
@@ -98,17 +97,28 @@ def executor_private_dirs() -> list[str]:
     git_dir = GIT_WORKER_SOCKET.parent.as_posix()        # an empty mount point unless Codex uses agent-git
     if _ABS_PATH.match(git_dir) and os.path.isdir(git_dir) and not _empty_image_dir(git_dir):
         own.append(git_dir)
+    hub_dir = get_settings().AGENT_HUB_TOKEN_DIR
+    if _ABS_PATH.match(hub_dir) and os.path.isdir(hub_dir):
+        own.append(hub_dir)
     return [d.rstrip("/") for d in (*own, *keys_and_repos)]
+
+
+def codex_hub_override(hub: HubProxy) -> str:
+    """`-c` value with the hub's server. Its tools need no prompt: the hub decides what the executor may do."""
+    return (f'mcp_servers={{{SERVER}={{url="{hub.url}",bearer_token_env_var="{KEY_ENV}",'
+            f'default_tools_approval_mode="approve",tool_timeout_sec={CALL_TIMEOUT_S + 30:.0f}}}}}')
+
+
+def disabled_features(tools: frozenset[Tools]) -> list[str]:
+    return [f"--disable={name}" for group, names in FEATURES.items() if group not in tools for name in names]
 
 
 def office_read_override() -> str:
     """`-c` value that lets the Office reading tools run without a prompt. Under `approval_policy=never`
     Codex rejects every app tool that is not marked read-only, and the Office marks none."""
-    apps = []
-    for app, prefix in OFFICE_APPS.items():
-        tools = ",".join(f'"{prefix}{name}"={{approval_mode="approve"}}' for name in OFFICE_READ_TOOLS)
-        apps.append(f'"{app}"={{tools={{{tools}}}}}')
-    return "apps={" + ",".join(apps) + "}"
+    tools = ",".join(f'"{name}"={{approval_mode="approve"}}' for name in OFFICE_READ_TOOLS)
+    copies = "".join(f',"{app}"={{enabled=false}}' for app in OFFICE_COPIES)
+    return f'apps={{"{OFFICE_APP}"={{tools={{{tools}}}}}{copies}}}'
 
 
 def permission_overrides(codex_home: str | None, workspace: str | None, *,
@@ -230,7 +240,7 @@ def refresh_maybe_due(codex_home: str | None, now: datetime | None = None,
 
 
 def build_codex_argv(run: AgentRunSpec, binary: str = "codex",
-                     codex_home: str | None = None) -> list[str]:
+                     codex_home: str | None = None, hub: HubProxy | None = None) -> list[str]:
     """`codex exec [resume <thread id>] --json ... -` with constant overrides; ValueError when
     the request cannot be expressed safely."""
     if run.allowed_tools:
@@ -251,17 +261,20 @@ def build_codex_argv(run: AgentRunSpec, binary: str = "codex",
                 or run.client_tools or run.tool_choice or run.confirm_video_model or run.sniffer_direct_tools):
             raise ValueError("invalid public text run")
         # Codex's read-only profile cannot initialize a CWD below a denied ancestor.
-        argv += ["--cd", PUBLIC_TEXT_CWD, "--ephemeral",
-                 *(f"--disable={feature}" for feature in PUBLIC_DISABLED)]
+        argv += ["--cd", PUBLIC_TEXT_CWD, "--ephemeral"]
         config = ('sandbox_mode="read-only"', *CONFIG_OVERRIDES[1:], 'web_search="disabled"', 'mcp_servers={}')
+    tools = tools_of(run)
     for override in (*config, *effort,
-                     *permission_overrides(codex_home, run.workspace, network=run.executor_project,
+                     *permission_overrides(codex_home, run.workspace, network=Tools.NETWORK in tools,
                                            read_only=run.stepan_public)):
         argv += ["-c", override]
-    if run.executor_project:
+    if hub is not None:
+        argv += ["-c", codex_hub_override(hub)]
+    if hub is not None and hub.reads_office:
+        tools -= {Tools.APPS}                     # the Office through them would see the run as DOT
+    elif Tools.OFFICE in tools:
         argv += ["-c", office_read_override()]
-    if run.no_shell:
-        argv += [f"--disable={feature}" for feature in NO_SHELL_FEATURES]
+    argv += disabled_features(tools)
     argv += ["--skip-git-repo-check", "--ignore-user-config", "--ignore-rules", "-"]
     return argv
 
@@ -303,7 +316,7 @@ class CodexCLI(SubprocessCLI):
         return codex_env(source)
 
     def build_argv(self, run: AgentRunSpec) -> list[str]:
-        return build_codex_argv(run, self.binary, self._env.get("CODEX_HOME"))
+        return build_codex_argv(run, self.binary, self._env.get("CODEX_HOME"), self._hub)
 
     def new_parser(self, run: AgentRunSpec) -> CodexParser:
         return CodexParser()
@@ -372,7 +385,7 @@ class CodexCLI(SubprocessCLI):
         try:
             argv = [self.binary, "sandbox", "-P", PERMISSION_PROFILE,
                     *(a for o in permission_overrides(self._env.get("CODEX_HOME"), run.workspace,
-                                                      network=run.executor_project,
+                                                      network=Tools.NETWORK in tools_of(run),
                                                       read_only=run.stepan_public)
                       for a in ("-c", o)),
                     "true"]

@@ -240,6 +240,10 @@ class Settings(BaseSettings):
     # OpenCode Go (docs/opencode-login.md): sign-in, status and sign-out; tasks have their own switch.
     AGENT_OPENCODE_ENABLED: bool = False
     AGENT_OPENCODE_RUNS_ENABLED: bool = False
+    AGENT_EXECUTOR_OPENCODE_ENABLED: bool = False
+    # The owner's word that "Use balance" is off in OpenCode Go: date and source. The provider's API
+    # cannot prove it. Empty = the OpenCode developer takes no work.
+    OPENCODE_BALANCE_OFF_CONFIRMED: str = ""
     AGENT_SUBSCRIPTION_DISCOVERY_ENABLED: bool = True
     # Claude accounts never picked for NEW /v1/jobs runs (comma-separated account ids, empty = none),
     # e.g. a login that is known broken until the owner signs in again (agent/accounts.py).
@@ -272,6 +276,10 @@ class Settings(BaseSettings):
     AGENT_EXECUTOR_CREDENTIALS_DIR: str = "/run/secrets/aibroker-executor"
     AGENT_EXECUTOR_ALLOWED_TOOLS: str = "Read(**),Glob(**),Grep(**),Edit(**),Write(**)"
     AGENT_EXECUTOR_GIT_TIMEOUT_S: float = Field(1800.0, ge=10, le=1800)
+    # Vera hub for executor runs (agent/hub_proxy.py): the token is the file AGENT_HUB_TOKEN_DIR/<name>.token.
+    HUB_MCP_URL: str = ""
+    AGENT_HUB_NAME: str = ""              # the executor's name in the hub; one per worker
+    AGENT_HUB_TOKEN_DIR: str = "/run/secrets/vera-hub"
     # A named volume has no size limit, so the worker keeps these two itself (agent/executor_disk.py)
     AGENT_EXECUTOR_MIN_FREE_MB: int = Field(4096, ge=0)
     AGENT_EXECUTOR_MAX_WORKSPACE_MB: int = Field(20480, ge=1)

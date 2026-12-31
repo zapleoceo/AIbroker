@@ -467,10 +467,10 @@ class Box:
             finally:
                 drain.cancel()
 
-    async def check(self) -> dict[str, Any]:
+    async def check(self, *, developer: bool = False) -> dict[str, Any]:
         """May a task start now: signed in and no limit used up. No model is called."""
         self._no_sign_in()
-        if self._running() and self.limits is not None:         # just read by a run
+        if self._running() and self.limits is not None and not developer:  # just read by a run
             return {"problem": self.limits.problem, **self.limits.view()}
         async with self.lock:
             await self._subscription()
@@ -494,7 +494,8 @@ class Box:
         except Refused:
             return runner.Limits([], None)
 
-    async def start_run(self, run_id: int, model: object, prompt: object, tools: object = None) -> dict[str, Any]:
+    async def start_run(self, run_id: int, model: object, prompt: object, tools: object = None, *,
+                        developer: bool = False) -> dict[str, Any]:
         if run_id in self.runs:
             return {"id": run_id}
         self._no_sign_in()
@@ -502,9 +503,14 @@ class Box:
             raise Refused("busy")
         if not isinstance(model, str) or runner.MODEL.fullmatch(model) is None:
             raise Refused("provider")
+        if developer:
+            if model != "opencode-go/kimi-k3.1-pro":
+                raise Refused("model")
+            if any(r.developer for r in self._running()):
+                raise Refused("busy")
         if not isinstance(prompt, str) or not prompt.strip():
             raise ValueError("no prompt")
-        run = self.runs[run_id] = Run(run_id, model, prompt, clean_tools(tools))
+        run = self.runs[run_id] = Run(run_id, model, prompt, clean_tools(tools), developer=developer)
         for old in [r.id for r in self.runs.values() if r.over][:-RUNS_KEPT]:
             del self.runs[old]
         run.task = asyncio.create_task(self._supervise(run))
@@ -585,6 +591,8 @@ class Box:
             run.folder = server.space / "run"
             self.limits = await self._limits(server)
             run.set_limits(self.limits)
+            if run.developer and not self.limits.windows:
+                raise Refused("no_limits")
             if self.limits.problem:
                 raise Refused(self.limits.problem)
             # of a run that was killed with the container
@@ -649,18 +657,21 @@ class Box:
                 return 200, await self.logout()
             if (method, path) == ("GET", "/v1/run/check"):
                 return 200, await self.check()
+            if (method, path) == ("GET", "/v1/developer/check"):
+                return 200, await self.check(developer=True)
             if (method, path) == ("GET", "/v1/models"):
                 return 200, await self.models()
             action = {"/v1/login": self.start, "/v1/login/install": self.install,
                       "/v1/login/cancel": self.cancel, "/v1/run/cancel": self.cancel_run}.get(path)
-            if method != "POST" or (action is None and path not in ("/v1/run", "/v1/run/poll", "/v1/run/answer")):
+            if method != "POST" or (action is None and path not in ("/v1/run", "/v1/developer/run", "/v1/run/poll", "/v1/run/answer")):
                 return 404, {"error": "not_found"}
             value = json.loads(body)
             ident = value.get("id") if isinstance(value, dict) else None
             if type(ident) is not int:
                 return 400, {"error": "bad_request"}
-            if path == "/v1/run":
-                return 200, await self.start_run(ident, value.get("model"), value.get("prompt"), value.get("tools"))
+            if path in ("/v1/run", "/v1/developer/run"):
+                return 200, await self.start_run(ident, value.get("model"), value.get("prompt"),
+                                                 value.get("tools"), developer=path == "/v1/developer/run")
             if path == "/v1/run/answer":
                 return 200, self.answer_run(ident, value.get("call"), value.get("text"), value.get("error"))
             if path == "/v1/run/poll":
@@ -683,7 +694,7 @@ class Box:
                 method, path, _ = lines[0].split(" ")
                 length = next((int(line.split(":", 1)[1]) for line in lines[1:]
                                if line.lower().startswith("content-length:")), 0)
-                if not 0 <= length <= (TASK_LIMIT if path in ("/v1/run", "/v1/run/answer") else 256):
+                if not 0 <= length <= (TASK_LIMIT if path in ("/v1/run", "/v1/developer/run", "/v1/run/answer") else 256):
                     raise ValueError("body length")
                 body = await reader.readexactly(length)
             code, payload = await self.respond(method, path, body)

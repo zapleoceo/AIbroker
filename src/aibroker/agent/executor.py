@@ -300,6 +300,18 @@ async def execute_run(run_id: int, cfg: ExecConfig) -> str | None:
         return await _finish(run_id, ev.RunFailed(
             error_class="account_unavailable", message=reserved), {})
     req = dict(job.request)
+    if run.capability == OPENCODE_CAPABILITY and run.executor_project_key is not None:
+        from aibroker.agent.executor_profile import (
+            OPENCODE_EXECUTOR_ACCOUNT,
+            OPENCODE_EXECUTOR_MODEL,
+        )
+        if not get_settings().OPENCODE_BALANCE_OFF_CONFIRMED.strip():
+            return await _finish(run_id, ev.RunFailed(error_class="route_disabled",
+                message="OPENCODE_BALANCE_OFF_CONFIRMED is not set"), {})
+        if (run.model != OPENCODE_EXECUTOR_MODEL or run.account_id != OPENCODE_EXECUTOR_ACCOUNT
+                or req.get("accept_paid_continuation_risk") is not False):
+            return await _finish(run_id, ev.RunFailed(error_class="route_disabled",
+                message="OpenCode developer requires exact Go model and account, with no paid continuation"), {})
     client_tools = (req.get("client_job") or {}).get("tools") or []
     provider = next((p for p, cap in PROVIDERS.items() if cap == run.capability), "")
     if client_tools and (not run.model or not subscription_tools_accepted(
@@ -493,6 +505,9 @@ async def _wait_for_quota(run: AgentRunRow, job: DeepJobRow, failed: ev.RunFaile
             now, failed.reset_estimate, failed.message))
         assert limit is not None
         await postpone_waiting(run.account_id, run.capability, limit.next_check)
+    if getattr(run, "capability", None) == OPENCODE_CAPABILITY and run.executor_project_key is not None:
+        # Office should release this dedicated developer slot immediately, not park it.
+        return await _finish(run.run_id, failed, totals, mode, lease)
     if ((job.request or {}).get("client_job") or {}).get("subscription_first"):
         # Subscription-first job: never wait for the quota - fail now so the job goes back to
         # the project's API walk (services/subscription_primary.py).
@@ -655,7 +670,7 @@ async def _drive_held_gate(run: AgentRunRow, job: DeepJobRow, adapter: AgentCLI,
             return await _finish(run_id, ev.RunFailed(error_class="attachment_invalid",
                                                       message=str(exc)[:500]), totals, mode, lease)
         prompt = req["prompt"] + await workspace_merge_guidance(ws)
-        if not ws.ephemeral and not client.get("no_shell"):
+        if not ws.ephemeral and not client.get("no_shell") and run.capability != OPENCODE_CAPABILITY:
             prompt += executor_test_env.guidance(await executor_test_env.prepare(
                 Path(workspace), str(ws.project_key), alone=lambda: runs_of(str(ws.project_key)) == 1),
                 no_shell=run.capability == "agent:claude")
@@ -694,7 +709,8 @@ async def _drive_held_gate(run: AgentRunRow, job: DeepJobRow, adapter: AgentCLI,
             over = await asyncio.to_thread(workspace_problem, workspace, executor_profile_config())
             terminal = over or terminal
         if (isinstance(terminal, ev.RunFailed) and terminal.error_class == "quota_exhausted"
-                and not (run_id in _STOP_REQUESTS and _STOP_REQUESTS[run_id].is_set())):
+                and not (run_id in _STOP_REQUESTS and _STOP_REQUESTS[run_id].is_set())
+                and not (run.capability == OPENCODE_CAPABILITY and run.executor_project_key is not None)):
             return await _wait_for_quota(run, job, terminal, totals, mode, cfg, lease)
         if (isinstance(terminal, ev.RunFailed) and terminal.error_class == "model_unavailable"
                 and run.model):
@@ -702,6 +718,9 @@ async def _drive_held_gate(run: AgentRunRow, job: DeepJobRow, adapter: AgentCLI,
                 error_class="model_unavailable",
                 message=f"{run.model} is not available on this subscription account "
                         f"({terminal.message[:500]})")
+        if (run.capability == OPENCODE_CAPABILITY and run.executor_project_key is not None
+                and isinstance(terminal, ev.RunFailed) and terminal.error_class == "billing_mode_refused"):
+            return await _finish(run_id, terminal, totals, mode, lease)
         if isinstance(prepared, ev.WorkspaceReady):
             base_sha, project_key = prepared.head_sha, prepared.project_key
 

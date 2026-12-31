@@ -1087,6 +1087,25 @@ What is guaranteed, and what is not.
   `CLAUDE_CONFIG_DIR` is set and the marker `/etc/aibroker-agent-worker` (written by the
   Dockerfile, `WORKER_MARKER`) exists.
 
+<a id="tool-profiles"></a>
+## Tool profiles: one table for every subscription
+
+`agent/tool_profile.py` says what a run may use, by its role. An adapter only turns the groups into the flags of
+its CLI (`codex_cli.FEATURES` for Codex), so a new account or subscription needs no list of its own.
+
+| Role | Who | Has |
+|---|---|---|
+| `PUBLIC` | text for people outside (`stepan.public`) | nothing |
+| `TEXT` | `no_shell`: PM, dispatcher, QA, triage | opening an attached picture |
+| `ORDINARY` | other jobs, also those that draw | everything except network and the Office |
+| `DEVELOPER` | runs on an executor project | everything except the catalog of plugins and skills |
+
+- Codex 0.171.0, measured 2027-01-01 with the same prompt: a text run starts at 11,971 input tokens, 18,800 before.
+- A developer run without `plugins` and `skill_search` still calls the Office (`hello`, `task_get`) and reads a pull
+  request through the GitHub connector (checked live the same day).
+- Claude gets no catalog and no connectors in any role: `--strict-mcp-config` and the list of file tools. It takes
+  the hub from the same table. OpenCode has only the workspace or client tools the broker gives it.
+
 ## Codex adapter (`agent:codex`)
 
 `aibroker.agent.codex_cli.CodexCLI` runs the official `codex exec --json` (pinned `@openai/codex@0.171.0`, installed with its optional native-binary dependency; previously 0.167.1 and 0.162.1)
@@ -1096,7 +1115,7 @@ Argv (`build_codex_argv`, prompt on stdin via `-`, cwd = the run workspace):
 `codex exec [resume <thread id>] [--image=<file>...] --json [--model=<id>] -c sandbox_mode="workspace-write"
 -c approval_policy="never" -c forced_login_method="chatgpt" -c cli_auth_credentials_store="file"
 --skip-git-repo-check --ignore-user-config --ignore-rules -`. Verified against the 0.162.1 help text and re-verified against 0.167.1 on 2026-11-12 (`exec`
-flags, `exec resume`, every `NO_SHELL_FEATURES` name in `codex features list`, `codex sandbox -P`,
+flags, `exec resume`, every `FEATURES` name in `codex features list`, `codex sandbox -P`,
 `codex login status`, the browser login listener on 127.0.0.1:1455, and every App Server method
 the client sends or handles; `item/updated` in `_KNOWN_METHODS` is absent from both schemas and
 only affects log labels):
@@ -1119,12 +1138,14 @@ start, the run fails; nothing bypasses it).
   `apps={"<app id>"={tools={"task_get"={approval_mode="approve"},…}}}` lets the reading tools of the Office
   (Vera room) run: under `approval_policy="never"` Codex rejects an app tool that is not marked read-only
   with "MCP tool call requires approval, but approval policy is never". The Office sees calls of these
-  apps as DOT, so writing tools and `event_get` stay rejected. The list is `OFFICE_READ_TOOLS`; the app ids
-  are `OFFICE_APPS`: two "Vera room" apps and the Vera hub, which shows the same tools as `vera__room__<name>`.
-  The other tools of the hub stay rejected.
+  apps as DOT, so writing tools and `event_get` stay rejected. The list is `OFFICE_READ_TOOLS`
+  (`agent/tool_profile.py`). The Office is connected to this ChatGPT login three times; a run gets one of them
+  (`OFFICE_APP`), the copies (`OFFICE_COPIES`) are off with `enabled=false`.
   `hello` is in the list because the Office answers a reading call only with the `instance` it hands out;
   each such run leaves a session record of `dot` in the Office. After the Office is connected again in ChatGPT its id may change: look it up as
   `connector_id` in `$CODEX_HOME/cache/codex_apps_tools/*.json`.
+  When the [Vera hub](#vera-hub) is on and gives the executor the Office, these app tools are not opened and the
+  run gets `--disable=apps`: it works in the Office under its own name, not as DOT.
 - **No shell snapshot.** Every run gets `-c features.shell_snapshot=false`. With it on, Codex puts
   `. $CODEX_HOME/shell_snapshots/<id>.sh` before each `sh -lc` command; the run may not read `CODEX_HOME`, and
   `dash` then ends with exit code 2 and no output before the command itself (run 703783).
@@ -1435,6 +1456,34 @@ is skipped as `unsafe_path`, with no path-based fallback. Other OS errors behave
 receives as an actual image - not a description. Direct worker run `551063`
 met the PNG generation and export criterion. Delivery through the universal
 HTTP route and Orchestra remains to be checked by its client.
+
+## Vera hub
+
+An executor run (`AgentRunSpec.executor_project`) gets the tools of the Vera hub: the server, the Office and the
+rest of what the hub allows its executor. One module serves every CLI, `agent/hub_proxy.py`; the tools, the rules
+(`instructions`) and the rights come from the hub, by the name of the executor.
+
+- The worker reads the token from `AGENT_HUB_TOKEN_DIR/<AGENT_HUB_NAME>.token` for each run (a new token needs no
+  restart if the file was changed in place; docker keeps a replaced file until the worker is recreated) and calls
+  `HUB_MCP_URL` itself. The CLI gets an MCP server on `127.0.0.1` for the time of the run, with a random key in
+  the variable `BROKER_HUB_KEY`. The hub token is never in the environment, files or arguments of the CLI; the
+  Codex sandbox also denies its folder. The key opens only the tools the run already has.
+- Codex: `-c mcp_servers={vera={url=...,bearer_token_env_var="BROKER_HUB_KEY",default_tools_approval_mode="approve",...}}`
+  (without the approval mode `approval_policy="never"` rejects every tool that writes).
+- Claude: `--mcp-config=<json>` and `mcp__vera` in `--allowedTools`. No Bash: there is no sandbox for it.
+- No address, name or token file, a hub that does not answer in 15 seconds, or no tools for this executor: a
+  warning `hub is off for this run` in the worker's log, and the run goes on as without the hub. A call that
+  fails later is an error answer to the model, not the end of the run.
+
+**Turn on.** Create the agent in the hub (muai repository), put its token on the host as
+`/etc/vera-hub-agents/<name>.token` (owner uid 10001, mode 0400), add `docker-compose.hub.yml` at the end of
+`COMPOSE_FILE` in the server's `.env` and recreate `agent-worker-codex` and `agent-worker-claude2` while no run is
+active. The files must exist first: for a missing one docker makes a directory. **Rollback:** take the file out
+of `COMPOSE_FILE` and recreate the workers.
+
+**One more Claude or Codex login.** Its worker service gets the same three lines in `docker-compose.hub.yml` with
+its own name; the code has no list of names. A new kind of CLI needs an adapter that hands `HubProxy.url` and
+`HubProxy.env` to it.
 
 ## Profile agent-executor
 
@@ -2232,3 +2281,23 @@ image versions, both card ids, PR heads, merge parents, CI and release results.
 Deploy the worker and agent-git together; an older service cannot provide this
 merge protocol merely because the worker has been updated.
 Unit tests or a successful deployment alone do not establish this acceptance.
+
+### OpenCode Go developer (one slot, off by default)
+
+The existing executor endpoints support `capability=agent:opencode` for the
+dedicated developer. Capacity returns `slots=1`, an unfinished developer-only
+count, its owner account and `opencode_developer_ready`; this flag is true only
+when the explicit opt-in, scoped repo binding, git workspace, exact model/login
+known unexhausted Go limits and the owner's `OPENCODE_BALANCE_OFF_CONFIRMED` are present. A second unfinished developer is rejected
+atomically (HTTP 409), even for another project. Ordinary OpenCode tasks are
+not counted against the developer slot. Workspace-check uses the same
+project-to-repo attestation via agent-git as the other server executors.
+
+Submit an `agent-executor` run with `account_id=owner`,
+`model=opencode-go/kimi-k3.1-pro`, the bound `project_key`, empty
+`allowed_tools`, and no paid-continuation acknowledgement. The fixed file
+tools are mediated by the API, not by the CLI's local scratch. The existing
+`workspace.ready` and `workspace.published` events retain their contract.
+No shell or test execution is available inside the Go box/API; normal
+project branch CI is the verification path. See
+[OpenCode developer deployment and restrictions](opencode-login.md#office-developer-profile-opt-in).
