@@ -69,7 +69,7 @@ async def executor_capacity(cfg: ExecutorProfileConfig, capability: str,
     lists the keys bound to THIS project that can take one more run (`project_key_in_flight`).
     A capability the profile does not allow reads enabled=false, free=0."""
     enabled = cfg.enabled_for(capability)
-    slots = concurrency_for(capability)
+    slots = 1 if capability == "agent:opencode" else concurrency_for(capability)
     async with get_session() as s:
         every = (await s.execute(_unfinished_executor_runs())).all()
     rows = [r for r in every if r[0] == capability]

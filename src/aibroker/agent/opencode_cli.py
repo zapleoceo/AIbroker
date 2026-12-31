@@ -25,6 +25,7 @@ from sqlalchemy import select
 from aibroker.agent import events as ev
 from aibroker.agent import login_sessions as ls
 from aibroker.agent import opencode_login as ol
+from aibroker.agent import opencode_workspace as workspace_tools
 from aibroker.agent.adapter import (
     AgentRunSpec,
     AuthAttestation,
@@ -43,11 +44,17 @@ from aibroker.agent.client_tools import (
 )
 from aibroker.agent.constants import OPENCODE_CAPABILITY
 from aibroker.agent.executor import ExecConfig, exec_config_from_settings, execute_run
-from aibroker.agent.lock import session_lock
+from aibroker.agent.executor_profile import OPENCODE_EXECUTOR_ACCOUNT, OPENCODE_EXECUTOR_MODEL
+from aibroker.agent.lock import check_fence, session_lock
 from aibroker.agent.opencode_runner import PROVIDER
 from aibroker.agent.quota_reading import store_box_reading
 from aibroker.agent.registry import register_adapter
-from aibroker.agent.worker import claim_agent_runs
+from aibroker.agent.worker import (
+    claim_agent_runs,
+    expire_overdue_waiting,
+    fail_stale_agent_runs,
+    stop_confirmations,
+)
 from aibroker.config import get_settings
 from aibroker.db import get_session
 from aibroker.db.models import DeepJobRow
@@ -59,6 +66,7 @@ CANCEL_S = 60.0         # for the container to stop the CLI and to delete its se
 CLAIM_S = 2.0
 TOOL_S = 1.0            # between two looks for the client's answer to a tool call
 _CLASSES = {
+    "overage_unconfirmed": (BILLING_REFUSED, "OpenCode developer zero overage budget was not confirmed"),
     "provider": (BILLING_REFUSED, "only models of the OpenCode Go subscription may be used"),
     "api_key": (BILLING_REFUSED, "an API key is stored in the CLI instead of a subscription sign-in"),
     "limit": ("quota_exhausted", "an OpenCode Go usage limit is reached"),
@@ -144,6 +152,7 @@ class OpenCodeCLI:
         self._after = 0                     # events of the container already handled
         self._calls = self._rejected = 0
         self._terminal = False              # the client's result ended the turn
+        self._observed: set[str] = set()
 
     # ─── before the run ─────────────────────────────────────────────────────
 
@@ -182,17 +191,27 @@ class OpenCodeCLI:
     # ─── the run ────────────────────────────────────────────────────────────
 
     async def start(self, run: AgentRunSpec) -> AsyncIterator[StreamEvent]:
+        if run.executor_project and (run.model != OPENCODE_EXECUTOR_MODEL or
+                                     run.account_id != OPENCODE_EXECUTOR_ACCOUNT or run.client_tools):
+            yield ev.RunFailed(error_class="tool_invalid", message="OpenCode developer model/account/tools refused")
+            return
         if run.allowed_tools or run.attachments or run.session_id:
             yield ev.RunFailed(error_class="tool_invalid", message="an OpenCode run takes a prompt and the "
                                "client's tools: no tools of the CLI, attachments or session")
             return
         model = run.model or ""
+        if run.executor_project:
+            self._attempt = secrets.randbits(48)
+            self._after = 0
+            self._reply.clear()
+            self._observed.clear()
         self._active = True
         over = False
         try:
             try:
-                await ol.call("POST", "/v1/run", {
-                    "id": self._attempt, "prompt": _prompt(run), "tools": _tools(run),
+                await ol.call("POST", "/v1/developer/run" if run.executor_project else "/v1/run", {
+                    "id": self._attempt, "prompt": _prompt(run) + (workspace_tools.GUIDANCE if run.executor_project else ""),
+                    "tools": workspace_tools.TOOLS if run.executor_project else _tools(run),
                     "model": model if "/" in model else f"{PROVIDER}/{model}"}, timeout=20)
             except ol.BoxError as exc:
                 if str(exc) not in ("unavailable", "internal"):     # a plain refusal: nothing was started
@@ -277,6 +296,8 @@ class OpenCodeCLI:
             return failure(item["error"], item["reset_at"])
         if _must_call(run) and not self._calls:
             raise ClientToolConflict("required client tool was not called")
+        if run.executor_project and self._observed != {OPENCODE_EXECUTOR_MODEL.split("/", 1)[1]}:
+            return ev.RunFailed(error_class=BILLING_REFUSED, message="exact OpenCode developer model was not observed")
         return ev.RunCompleted(final_text="\n".join(self._reply))
 
     async def _translate(self, run: AgentRunSpec, item: dict[str, Any]) -> AsyncIterator[StreamEvent]:
@@ -291,15 +312,32 @@ class OpenCodeCLI:
             yield ev.ToolCall(call_id=item["id"], name=item["name"], input=item["input"])
             yield ev.ToolResult(call_id=item["id"], ok=item["ok"], output=item["output"])
         elif kind == "call":
-            async for event in self._client_call(run, item):
-                yield event
+            if run.executor_project:
+                self._reply.clear()
+                call_id = str(item["id"])
+                yield ev.ToolCall(call_id=call_id, name=item["name"], input={"path": str(
+                    (item["arguments"] or {}).get("path", ""))[:1024]} if isinstance(item["arguments"], dict) else {})
+                if any(lease.lost.is_set() for lease in run.fence_leases):
+                    raise ClientToolConflict("repository owner lease lost")
+                async with get_session() as session:
+                    for lease in run.fence_leases:
+                        await check_fence(session, lease)
+                    result, success = workspace_tools.call(Path(run.workspace), item["name"], item["arguments"])
+                await self._answer(item["id"], result, not success)
+                yield ev.ToolResult(call_id=call_id, ok=success, output="[repository tool result withheld]")
+            else:
+                async for event in self._client_call(run, item):
+                    yield event
         elif kind == "usage":
             yield _usage(item["tokens"])
         elif kind == "model":
+            self._observed.add(item["model"])
             yield ev.ModelObserved(model=item["model"], kind="response", source="opencode_session")
         elif kind == "limits":
             await self._store(item["windows"])
         elif kind == "file":
+            if run.executor_project:
+                return  # CLI scratch is never imported into the project
             if item["data"] is not None:
                 await asyncio.to_thread(_write, Path(run.workspace), item["path"], item["data"])
             yield ev.FileChanged(path=item["path"], action="created")
@@ -356,8 +394,25 @@ async def run_next(cfg: ExecConfig, lane: int = 0) -> bool:
 async def opencode_run_loop(stop: asyncio.Event) -> None:
     register_adapter(OPENCODE_CAPABILITY, OpenCodeCLI)
     cfg = lane_config()
-    await asyncio.gather(*(_lane_loop(stop, cfg, lane)
-                           for lane in range(get_settings().AGENT_CONCURRENCY_OPENCODE)))
+    lanes = [_lane_loop(stop, cfg, lane) for lane in range(get_settings().AGENT_CONCURRENCY_OPENCODE)]
+    if get_settings().AGENT_EXECUTOR_OPENCODE_ENABLED:
+        lanes.append(_developer_housekeeping(stop))
+    await asyncio.gather(*lanes)
+
+
+async def _developer_housekeeping(stop: asyncio.Event) -> None:
+    """The API, not a CLI worker, has the OpenCode workspace and can recover its lost push."""
+    try:
+        while not stop.is_set():
+            try:
+                await fail_stale_agent_runs()
+                await expire_overdue_waiting()
+            except Exception:  # noqa: BLE001
+                log.exception("OpenCode developer housekeeping failed")
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(stop.wait(), 30)
+    finally:
+        await stop_confirmations()
 
 
 async def _lane_loop(stop: asyncio.Event, cfg: ExecConfig, lane: int) -> None:

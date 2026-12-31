@@ -233,6 +233,9 @@ async def _record_lost_publish(publishing: Mapping[str, Any], run: AgentRunRow, 
 
 def _can_confirm(run: AgentRunRow) -> bool:
     """This worker can have the remote asked about a push of this run."""
+    if run.capability == "agent:opencode":
+        return (not get_settings().AGENT_WORKER_ENABLED
+                and executor_profile_config().enabled_for(run.capability))
     return (run.capability in worker_capabilities()
             and executor_profile_config().enabled_for(run.capability)
             and (run.capability != "agent:claude" or is_claude_executor_worker()))
@@ -335,7 +338,7 @@ async def expire_overdue_waiting() -> int:
             select(DeepJobRow.id, DeepJobRow.created_at, DeepJobRow.request["deadline_s"],
                    DeepJobRow.run_after, AgentRunRow.quota_waits)
             .join(AgentRunRow, AgentRunRow.run_id == DeepJobRow.id).where(
-                DeepJobRow.status == "pending", DeepJobRow.capability.in_(AGENT_CAPABILITIES),
+                DeepJobRow.status == "pending", DeepJobRow.capability.in_(SUBSCRIPTION_CAPABILITIES),
                 AgentRunRow.outcome.is_(None))
         )).all()
         overdue = []

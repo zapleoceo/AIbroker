@@ -47,7 +47,7 @@ async def request_workspace_check(capability: str, project_id: int,
                                   project_key: str) -> CheckReply:
     """Ask whoever has the project's git store for a workspace check -> (HTTP status, body): agent-git
     for Claude, the worker of `capability` otherwise."""
-    path = GIT_API_SOCKET if capability == "agent:claude" else RPC_SOCKETS.get(capability)
+    path = GIT_API_SOCKET if capability in {"agent:claude", "agent:opencode"} else RPC_SOCKETS.get(capability)
     return await _ask_check(path, capability, project_id, project_key)
 
 

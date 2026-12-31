@@ -2232,3 +2232,23 @@ image versions, both card ids, PR heads, merge parents, CI and release results.
 Deploy the worker and agent-git together; an older service cannot provide this
 merge protocol merely because the worker has been updated.
 Unit tests or a successful deployment alone do not establish this acceptance.
+
+### OpenCode Go developer (one slot, off by default)
+
+The existing executor endpoints support `capability=agent:opencode` for the
+dedicated developer. Capacity returns `slots=1`, an unfinished developer-only
+count, its owner account and `opencode_developer_ready`; this flag is true only
+when the explicit opt-in, scoped repo binding, git workspace, exact model/login
+and zero-overage proof are available. A second unfinished developer is rejected
+atomically (HTTP 409), even for another project. Ordinary OpenCode tasks are
+not counted against the developer slot. Workspace-check uses the same
+project-to-repo attestation via agent-git as the other server executors.
+
+Submit an `agent-executor` run with `account_id=owner`,
+`model=opencode-go/kimi-k3.1-pro`, the bound `project_key`, empty
+`allowed_tools`, and no paid-continuation acknowledgement. The fixed file
+tools are mediated by the API, not by the CLI's local scratch. The existing
+`workspace.ready` and `workspace.published` events retain their contract.
+No shell or test execution is available inside the Go box/API; normal
+project branch CI is the verification path. See
+[OpenCode developer deployment and restrictions](opencode-login.md#office-developer-profile-opt-in).

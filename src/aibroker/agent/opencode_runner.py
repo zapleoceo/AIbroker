@@ -89,6 +89,7 @@ class Limits:
     windows: list[dict[str, Any]]       # as agent/quota_probe.py returns them
     reset_at: str | None                # set when a window is used up: when all of them are free again
     measured_at: datetime | None = None
+    overage_off: bool = False
 
     @property
     def problem(self) -> str | None:
@@ -121,7 +122,13 @@ def read_limits(answer: Any, *, measured_at: datetime | None = None) -> Limits:
                 resets.append(reset)
     except (KeyError, TypeError, ValueError, OverflowError, OSError) as exc:
         raise Refused("no_limits") from exc
-    return Limits(windows, max(resets).isoformat() if resets else None, measured_at)
+    # Only an explicit universal zero budget is proof; absent/unknown shapes are not.
+    budgets = info.get("budgets")
+    zero = bool(isinstance(budgets, list) and budgets
+                and all(isinstance(b, dict) and type(b.get("limit")) in (int, float) and b["limit"] == 0
+                        for b in budgets)
+                and any(b.get("coverage") == "all" for b in budgets))
+    return Limits(windows, max(resets).isoformat() if resets else None, measured_at, zero)
 
 
 async def ask_limits(server: Server) -> Limits:
@@ -217,6 +224,7 @@ class Run:
     model: str
     prompt: str = field(repr=False)
     tools: list[dict[str, Any]] = field(default_factory=list, repr=False)
+    developer: bool = False
     server: ToolServer | None = field(default=None, repr=False)
     task: asyncio.Task[None] | None = field(default=None, repr=False)
     folder: Path | None = None          # where the task works, while its process is there

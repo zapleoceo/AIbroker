@@ -33,7 +33,7 @@ RUN pip install --no-cache-dir --no-deps -e .
 # owned by `app` because non-root can't mkdir under /var/lib at runtime — the
 # monitor hit PermissionError there once we dropped root (2026-07-10).
 RUN useradd --create-home --uid 10001 app \
-    && mkdir -p /var/lib/aibroker /run/aibroker-agent-rpc/claude /run/aibroker-agent-rpc/codex \
+    && mkdir -p /var/lib/aibroker/executor-workspaces /run/aibroker-agent-rpc/claude /run/aibroker-agent-rpc/codex \
         /run/aibroker-agent-git/worker /run/aibroker-agent-git/api \
     && chown -R app:app /app /var/lib/aibroker /run/aibroker-agent-rpc /run/aibroker-agent-git \
     && install -d -o 10003 -g 10001 -m 0750 /run/aibroker-agent-opencode \

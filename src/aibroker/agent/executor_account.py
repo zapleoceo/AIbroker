@@ -9,7 +9,7 @@ from typing import Any, Literal
 
 from sqlalchemy import func, select
 
-from aibroker.agent.account_choices import ACCOUNT_CHOICES, CAPABILITY_PROVIDER
+from aibroker.agent.account_choices import ACCOUNT_CHOICES, CAPABILITY_PROVIDER, OPENCODE
 from aibroker.agent.accounts import ConfirmedLimit, confirmed_limits
 from aibroker.agent.executor_profile import CLAUDE_EXECUTOR_ACCOUNT, ExecutorProfileConfig
 from aibroker.agent.login_status import STALE_AFTER
@@ -59,6 +59,8 @@ def executor_account_id(capability: str) -> str | None:
     """The one login the executor worker of this capability is signed in with."""
     if capability == "agent:claude":
         return CLAUDE_EXECUTOR_ACCOUNT
+    if capability == "agent:opencode":
+        return OPENCODE.account_id
     provider = CAPABILITY_PROVIDER.get(capability)
     ids = [choice.account_id for choice in ACCOUNT_CHOICES if choice.provider == provider]
     return ids[0] if len(ids) == 1 else None
@@ -138,7 +140,8 @@ async def executor_account(cfg: ExecutorProfileConfig, capability: str, project_
         return None
     now = now or datetime.now(UTC).replace(tzinfo=None)
     async with get_session() as s:
-        row = await s.get(AgentLoginStatusRow, (CAPABILITY_PROVIDER[capability], account_id))
+        provider = OPENCODE.provider if capability == "agent:opencode" else CAPABILITY_PROVIDER[capability]
+        row = await s.get(AgentLoginStatusRow, (provider, account_id))
         if row is None or not row.logged_in or now - row.checked_at > STALE_AFTER:
             return ExecutorAccount(account_id, None, [], "login_unconfirmed")
         plan, since = public_plan(row.plan), row.changed_at

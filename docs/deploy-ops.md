@@ -1613,3 +1613,14 @@ This code deployment does not provision credentials, register an upstream or ena
 The raw value is stored only encrypted, as the secret of the hub upstream `aib/broker`, never in a
 file or a message. The commands to issue it are in Vera's `docs/mcp-hub.md`.
 To disable the hub, unset both variables and recreate the API container. The console key stays active.
+
+The separate OpenCode Office developer uses the optional
+`docker-compose.executor-opencode.yml` overlay (after the existing OpenCode
+and Claude executor overlays) and `AGENT_EXECUTOR_OPENCODE_ENABLED=false` by
+default. It creates a private persistent checkout volume for the API and
+agent-git, not for the OpenCode box. Existing repository grants and deploy
+keys are reused, never copied into the model container. Rebuild the box
+explicitly with the matching revision as it is not part of the ordinary
+deployment profile. Enable Office only after the documented readiness check
+and real scoped model/branch verification. Rollback: remove the flag or set it
+false and recreate the relevant containers; preserve the checkout volume.

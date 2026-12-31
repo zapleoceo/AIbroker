@@ -7,6 +7,7 @@ from typing import Any, Literal
 from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
 from pydantic import BaseModel, Field
 
+from aibroker.agent import opencode_login
 from aibroker.agent.adapter import Effort
 from aibroker.agent.attachments import MAX_FILES, NAME_PATTERN, validate_attachments
 from aibroker.agent.codex_cli import UUID_RE
@@ -20,6 +21,8 @@ from aibroker.agent.constants import (
 from aibroker.agent.executor_account import executor_account
 from aibroker.agent.executor_capacity import executor_capacity, project_key_in_flight
 from aibroker.agent.executor_profile import (
+    OPENCODE_EXECUTOR_ACCOUNT,
+    OPENCODE_EXECUTOR_MODEL,
     PROFILE_EPHEMERAL,
     PROFILE_EXECUTOR,
     PROJECT_KEY_PATTERN,
@@ -29,7 +32,7 @@ from aibroker.agent.executor_profile import (
     continued_branch,
     executor_profile_config,
 )
-from aibroker.agent.git_client import claude_executor_ready
+from aibroker.agent.git_client import claude_executor_ready, opencode_executor_projects
 from aibroker.agent.job_files import live_files
 from aibroker.agent.policy import AgentPolicyViolation, policy_violation
 from aibroker.agent.rpc import request_workspace_check, wake_worker
@@ -47,6 +50,7 @@ from aibroker.agent.runs import (
 from aibroker.agent.tools import tool_problem
 from aibroker.auth import ProjectCtx, require_project
 from aibroker.config import get_settings
+from aibroker.providers.subscriptions import subscription_model_verified
 from aibroker.telemetry.request_context import REQUEST_ID_HEADER, job_request_id
 
 router = APIRouter(tags=["agent"], prefix="/agent")
@@ -104,7 +108,7 @@ class AgentRunRequest(BaseModel):
 
 
 class WorkspaceCheckRequest(BaseModel):
-    capability: Literal["agent:codex", "agent:claude"]
+    capability: Literal["agent:codex", "agent:claude", "agent:opencode"]
     project_key: str = Field(pattern=PROJECT_KEY_PATTERN)
     nonce: str = Field(min_length=16, max_length=200, pattern=r"^[A-Za-z0-9_-]+$",
                        description="opaque to the broker: returned as sent, never logged or stored")
@@ -238,10 +242,12 @@ async def agent_run_submit(
     if body.capability == OPENCODE_CAPABILITY:
         if not get_settings().AGENT_OPENCODE_RUNS_ENABLED:
             raise HTTPException(503, "OpenCode runs are not enabled")
-        if body.allowed_tools or body.attachments or body.session_id or body.effort \
-                or body.profile != PROFILE_EPHEMERAL:
+        if body.allowed_tools or body.attachments or body.session_id or body.effort:
             raise HTTPException(422, "agent:opencode takes only a prompt: no allowed_tools, attachments, "
-                                     "session_id, effort or profile")
+                                     "session_id or effort")
+        if body.profile == PROFILE_EXECUTOR and (body.model != OPENCODE_EXECUTOR_MODEL
+                or body.account_id != OPENCODE_EXECUTOR_ACCOUNT or body.accept_paid_continuation_risk):
+            raise HTTPException(422, "OpenCode developer requires exact Go model, owner account, no paid continuation")
     allowed_tools = await _executor_tools(body, ctx.project.id)
     for tool in body.allowed_tools if body.capability == "agent:claude" else ():
         problem = tool_problem(tool)
@@ -300,7 +306,30 @@ async def _executor_tools(body: AgentRunRequest, project_id: int) -> list[str] |
     if body.capability == "agent:claude" and not repeat and not await claude_executor_ready():
         raise HTTPException(503, "agent-executor for agent:claude is not ready: its worker has not "
                                  "passed the isolation checks, or agent-git is down")
+    if (body.capability == OPENCODE_CAPABILITY and not repeat
+            and body.project_key not in await _opencode_ready_projects(project_id)):
+        raise HTTPException(503, "OpenCode developer workspace or Go login/model not ready")
     return tools
+
+
+async def _opencode_ready_projects(project_id: int) -> list[str]:
+    cfg = executor_profile_config()
+    if not cfg.enabled_for(OPENCODE_CAPABILITY):
+        return []
+    account = await executor_account(cfg, OPENCODE_CAPABILITY, project_id)
+    if (account is None or account.quota_unknown == "login_unconfirmed"
+            or not subscription_model_verified("opencode-sub/kimi-k3.1-pro")):
+        return []
+    served = await opencode_executor_projects()
+    if not served:
+        return []
+    try:
+        proof = await opencode_login.call("GET", "/v1/developer/check", timeout=20)
+    except opencode_login.BoxError:
+        return []
+    if proof.get("overage_off") is not True or proof.get("problem") is not None:
+        return []
+    return [k for k in cfg.keys_of(project_id) if k in served and cfg.serves(OPENCODE_CAPABILITY, k)]
 
 
 async def _executor_admission(project_id: int, capability: str, project_key: str | None,
@@ -321,7 +350,7 @@ async def _executor_admission(project_id: int, capability: str, project_key: str
 
 @router.get("/executor/capacity")
 async def agent_executor_capacity(
-    capability: Literal["agent:codex", "agent:claude"] = Query(...),
+    capability: Literal["agent:codex", "agent:claude", "agent:opencode"] = Query(...),
     ctx: ProjectCtx = Depends(require_project),
 ) -> dict[str, Any]:
     """Free agent-executor slots of one capability, for the caller's accept/decline decision, and
@@ -334,7 +363,13 @@ async def agent_executor_capacity(
     if capability == "agent:claude" and load.enabled and not await claude_executor_ready():
         load = replace(load, enabled=False, free=0)
     account = await executor_account(cfg, capability, ctx.project.id)
-    return load.as_dict() | {"account": account.as_dict() if account else None}
+    result = load.as_dict() | {"account": account.as_dict() if account else None}
+    if capability == OPENCODE_CAPABILITY:
+        ready = await _opencode_ready_projects(ctx.project.id)
+        result.update(opencode_developer_ready=bool(ready), enabled=bool(ready),
+                      free=load.free if ready else 0,
+                      projects=[k for k in load.projects if k in ready])
+    return result
 
 
 @router.post("/executor/workspace-check", response_model=WorkspaceCheckResponse)
