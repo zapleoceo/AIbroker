@@ -249,14 +249,68 @@ jobs:
           PUSH_BEFORE: ${{ github.event.before }}
         run: python3 .github/scripts/require-green-ci.py
 
-  # ─── 4. Deploy ───────────────────────────────────────────────────────────
-  deploy:
+  # Release images are published only for master after its normal deployment gates.
+  images:
     if: >-
       !cancelled() && needs.docs.result == 'success' &&
       ((github.event_name == 'push' && needs.premerge-proof.result == 'success') ||
        (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/master' &&
         needs.full.result == 'success' && needs.quality.result == 'success'))
     needs: [docs, full, quality, premerge-proof]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      api: ${{ steps.api.outputs.digest }}
+      worker: ${{ steps.worker.outputs.digest }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - name: Publish API and monitor image
+        id: api
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: true
+          tags: ghcr.io/zapleoceo/aibroker-api:${{ github.sha }}
+          labels: |
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+          cache-from: type=gha,scope=aibroker-api
+          cache-to: type=gha,mode=max,scope=aibroker-api
+      - name: Publish the shared agent worker image
+        id: worker
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: infra/agent-worker/Dockerfile
+          push: true
+          tags: ghcr.io/zapleoceo/aibroker-agent-worker:${{ github.sha }}
+          labels: |
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+          build-args: BASE_IMAGE=ghcr.io/zapleoceo/aibroker-api@${{ steps.api.outputs.digest }}
+          cache-from: type=gha,scope=aibroker-agent-worker
+          cache-to: type=gha,mode=max,scope=aibroker-agent-worker
+
+  # ─── 4. Deploy ───────────────────────────────────────────────────────────
+  deploy:
+    if: >-
+      !cancelled() && needs.images.result == 'success' &&
+      ((github.event_name == 'push' && needs.premerge-proof.result == 'success') ||
+       (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/master' &&
+        needs.full.result == 'success' && needs.quality.result == 'success'))
+    needs: [full, quality, premerge-proof, images]
     runs-on: ubuntu-latest
     timeout-minutes: 85        # up to 30 minutes for executor runs, then maybe a return of the previous version
     outputs:
@@ -268,6 +322,15 @@ jobs:
       # re-publish the non-standard SSH port. Set HETZNER_PORT as a secret.
       PORT: ${{ secrets.HETZNER_PORT }}
     steps:
+      - name: Require operator confirmation of the image entrypoint
+        env:
+          IMAGE_PROTOCOL: ${{ vars.AIBROKER_DEPLOY_IMAGE_PROTOCOL }}
+        shell: bash
+        run: |
+          if [ "$IMAGE_PROTOCOL" != 2 ]; then
+            echo "::error::An operator must install the reviewed wrapper and confirm protocol 2 before this job can contact the server."
+            exit 1
+          fi
       - name: Set up SSH
         uses: webfactory/ssh-agent@v0.9.0
         with:
@@ -276,17 +339,33 @@ jobs:
         run: |
           mkdir -p ~/.ssh
           ssh-keyscan -p "$PORT" -H "$HOST" >> ~/.ssh/known_hosts
-      - name: Trigger restricted deploy
-        id: restricted
+      - name: Verify installed image-deploy entrypoint
         shell: bash
         run: |
           set -euo pipefail
-          # The server's forced command receives GITHUB_SHA and deploys exactly it, or refuses.
-          ssh -p "$PORT" -o BatchMode=yes -o ConnectTimeout=15 root@"$HOST" "$GITHUB_SHA" | tee deploy.log || code=$?
+          if ! ssh -p "$PORT" -o BatchMode=yes -o ConnectTimeout=15 root@"$HOST" aibroker-deploy-image-protocol |
+             grep -qx 'aibroker-deploy-image-protocol: 2'; then
+            echo "::error::An operator must install the image-aware infra/install-deploy.sh entrypoint. No deployment was attempted."
+            exit 1
+          fi
+      - name: Trigger restricted deploy
+        id: restricted
+        shell: bash
+        env:
+          API_DIGEST: ${{ needs.images.outputs.api }}
+          WORKER_DIGEST: ${{ needs.images.outputs.worker }}
+        run: |
+          set -euo pipefail
+          for digest in "$API_DIGEST" "$WORKER_DIGEST"; do
+            [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "::error::Missing exact CI image digest"; exit 1; }
+          done
+          ssh -p "$PORT" -o BatchMode=yes -o ConnectTimeout=15 root@"$HOST" "$GITHUB_SHA $API_DIGEST $WORKER_DIGEST" |
+            tee deploy.log || code=$?
           echo "code=${code:-0}" >> "$GITHUB_OUTPUT"
           if [ -n "${code:-}" ]; then exit "$code"; fi
-          if ! grep -qx "deployed-sha: $GITHUB_SHA" deploy.log; then
-            echo "::error::The server did not confirm $GITHUB_SHA. An outdated entrypoint deploys origin/master instead: run infra/install-deploy.sh on the server, then re-run this job."
+          if ! grep -qx "deployed-sha: $GITHUB_SHA" deploy.log ||
+             ! grep -Fqx "deployed-images: ghcr.io/zapleoceo/aibroker-api@$API_DIGEST ghcr.io/zapleoceo/aibroker-agent-worker@$WORKER_DIGEST" deploy.log; then
+            echo "::error::The server did not confirm the exact checkout and CI images."
             exit 1
           fi
       - name: Name the change to revert
@@ -302,6 +381,7 @@ jobs:
             15) outside='на сервере идёт другая выкладка';;
             16) outside='базе не хватает миграции или она не ответила, команды в журнале';;
             18) outside='обработчики ждут конца прогонов, остальные сервисы новые';;
+            19) outside='точные образы CI или резерв отката недоступны на сервере';;
             255) outside='нет связи с сервером';;
             '') outside='до сервера дело не дошло';;
           esac
@@ -343,7 +423,7 @@ jobs:
   # saw a failure of the deploy itself, and a red gate after a merge went unnoticed.
   notify-failure:
     if: always() && github.event_name != 'pull_request' && contains(needs.*.result, 'failure')
-    needs: [docs, full, quality, premerge-proof, deploy]
+    needs: [docs, full, quality, premerge-proof, images, deploy]
     runs-on: ubuntu-latest
     timeout-minutes: 3
     permissions: {}

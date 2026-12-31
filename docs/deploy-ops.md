@@ -55,14 +55,16 @@ decision, 2026-12-29).
    SSH to
    `aib.zapleo.com`; key on the server is wired to
    `command="/usr/local/bin/aibroker-deploy"` in `authorized_keys`.
-   The job sends `GITHUB_SHA` (the commit whose gates just passed) as the ssh command.
-   The wrapper (`infra/aibroker-deploy.sh`) receives it in `SSH_ORIGINAL_COMMAND`, checks
-   it is a full 40-hex id on `origin/master` and not older than the server checkout, then
-   `git reset --hard` to that exact commit → `docker compose build` → one build of
-   the shared agent worker image → `up -d --remove-orphans` → checkpoint shutdown of running executor
+   After those gates, the `images` job publishes API/monitor and shared worker images with
+   the commit SHA as a tag and returns both content digests. The worker is built on the API digest
+   from the same run. The deploy sends `GITHUB_SHA API_DIGEST WORKER_DIGEST` via the existing
+   forced command. The wrapper validates all three values and the branch, checks Compose and the
+   database schema, pulls and verifies both images, and preserves the running images for rollback
+   before moving the checkout. It then performs `up -d --no-build --pull never --remove-orphans`
+   → checkpoint shutdown of running executor
    runs ("Executor checkpoint before replacement") → recreate of the workers that
-   were running → drift gate (exit 12) → health gate, up to 180s (exit 11). It prints
-   `deployed-sha: <HEAD>` after the health gate, and the job fails unless that equals `GITHUB_SHA`.
+   were running → drift gate (exit 12) → health gate, up to 180s (exit 11). The workflow
+   requires receipts for the exact deployed SHA and both images.
    See "Deploy entrypoint" below.
 
    A commit merged while another one was in its gates is never shipped untested: the server
@@ -866,23 +868,36 @@ the entrypoint currently executing it. CI does not install it either. The server
 runs the INSTALLED copy, so a change to `infra/aibroker-deploy.sh` takes effect
 only after an operator runs `infra/install-deploy.sh` on the server.
 
-### Deployed commit is the gated commit (since 2026-12-13)
+### Deployed commit and image digests
 
-The `deploy` job sends `GITHUB_SHA` as the ssh command. The forced command gets it
-in `SSH_ORIGINAL_COMMAND`; the script never evaluates it and accepts only a full
-40-character lowercase hex id. The script then:
+Protocol 2 accepts a 40-character lowercase commit followed by two exact `sha256:` digests.
+The installed wrapper handles the literal `aibroker-deploy-image-protocol` probe without starting
+a release. It never evaluates the command. A SHA-only command keeps the legacy build path during
+the installer transition. The current workflow uses only protocol 2. The wrapper then:
 
 - takes the lock `.git/aibroker-deploy.lock` (flock), waiting up to 300 s;
 - refuses a commit that is not on `origin/master`;
 - refuses a commit that does not contain the server checkout's HEAD (no moving backwards);
-- resets to that commit, deploys, and prints `deployed-sha: <HEAD>` after the health gate.
-  The workflow fails unless that line names `GITHUB_SHA`.
+- requires Compose to use the local aliases for API, monitor and the supported agent services
+  (its preflight invokes `python3` to check the Compose service map);
+- pulls the exact GHCR digests, verifies their OCI revision label equals the requested SHA,
+  and reserves the existing image IDs before switching the checkout;
+- deploys those IDs without a Compose build or additional Compose pulls and verifies the running
+  containers' IDs before printing `deployed-sha` and `deployed-images`.
+
+GHCR references are `ghcr.io/zapleoceo/aibroker-api@<digest>` and
+`ghcr.io/zapleoceo/aibroker-agent-worker@<digest>`. A SHA tag is for discovery; it does not
+authorize a deployment. The image job alone requests `packages: write` for its GitHub token,
+and does not receive the deployment key. Package visibility and deployment-host pull access
+must be verified by the operator. The wrapper does not log in or install credentials.
+Postgres, Redis and PgBouncer are not pulled. The separate opt-in OpenCode image procedure is
+unchanged; an extra active Compose build fails image preflight.
 
 Exit codes (existing 11 and 12 are unchanged):
 
 | Exit | Meaning |
 |---|---|
-| 2 | no commit id, or not a full 40-hex id |
+| 2 | malformed commit id or image digest command |
 | 11 | health gate failed |
 | 12 | drift gate failed |
 | 13 | commit is not on `origin/master` |
@@ -891,8 +906,9 @@ Exit codes (existing 11 and 12 are unchanged):
 | 16 | schema gate (only once `install-deploy.sh` installed it): a required column, index or function is missing or invalid, or the database did not answer |
 | 17 | compose gate: the target's compose files do not work with the server's `.env` (a required variable or a file is missing), or `COMPOSE_FILE` names a file the gate cannot read; the message says which and why |
 | 18 | the agent workers were not updated: no confirmed zero of executor runs. The other services are new. Re-run the job |
+| 19 | image preflight failed (Compose aliases, missing pull access, wrong OCI revision, or no consistent rollback image). The checkout and running containers did not change |
 
-Codes 15, 16, 18, a lost connection (255) and a job that never reached the server are not the fault of the
+Codes 15, 16, 18, 19, a lost connection (255) and a job that never reached the server are not the fault of the
 change. For them the job runs a step titled `Правка ни при чём: <reason>`, and auto-release repeats the deploy every
 15 minutes and returns the card after 2 hours instead of reverting the merge. Every other code counts as a broken
 change. The Telegram alert about such a stop goes out once.
@@ -902,20 +918,17 @@ server back: they fail red and the `notify-failure` alert fires. Re-deploying th
 same commit is allowed. A re-run of a run created before this change sends no commit
 id and is refused (exit 2).
 
-**One-time rollout.** The server runs the INSTALLED copy at
-`/usr/local/bin/aibroker-deploy`, and nothing installs it automatically. Until an
-operator runs `bash /var/www/aibroker/infra/install-deploy.sh`, the old entrypoint
-ignores the commit id and still deploys `origin/master`, so the first deploy after
-the merge can ship ungated code just as before. The workflow job then fails with
-"did not confirm". After the merge:
-
-1. run `bash /var/www/aibroker/infra/install-deploy.sh` on the server;
-2. re-run the failed job (if newer commits merged meanwhile, re-run the newest run instead).
+**One-time rollout.** The operator installs the reviewed `infra/aibroker-deploy.sh`
+using the existing `infra/install-deploy.sh` from the same reviewed tree, confirms protocol
+2, and sets repository variable `AIBROKER_DEPLOY_IMAGE_PROTOCOL=2`. The workflow stops before
+SSH while that variable is absent and stops before deployment if the installed wrapper does not
+answer the probe. The SSH key, forced-command path and server permissions stay as before.
+After confirming host access to both GHCR packages, re-run the latest eligible release.
 
 **Manual run on the server** (same checks, same lock):
 
 ```
-SSH_ORIGINAL_COMMAND=<full 40-hex sha> /usr/local/bin/aibroker-deploy
+SSH_ORIGINAL_COMMAND="<full 40-hex sha> <api sha256:digest> <worker sha256:digest>" /usr/local/bin/aibroker-deploy
 ```
 
 **Intentional rollback.** The normal way is a revert commit on `master`, which moves
@@ -924,23 +937,25 @@ the automated deploy never does it. If someone runs `git pull` or commits by han
 the server checkout, deploys of older or diverged commits are refused (exit 14) until
 the deployed commit contains that HEAD. Do not leave hand-made commits in the checkout.
 
-### Build cache cleanup
+### Legacy build cache cleanup
 
-Before the build the script runs `/var/www/vera3/infra/deploy_cleanup.sh`, the shared cleanup of this machine. With less
+Only a deliberate SHA-only legacy invocation builds on the server and runs
+`/var/www/vera3/infra/deploy_cleanup.sh`, the shared cleanup of this machine. With less
 than 15 GB free it deletes unused build cache older than 2 hours, with less than 9 GB also older than 20 minutes, and
 keeps 4 GB. While Vera is being deployed it deletes nothing. A failed cleanup does not stop the deploy.
 
 ### Return of the previous version
 
-If anything fails after the checkout moved (build, `up`, drift gate, health gate), the script puts the
+If anything fails after the checkout moved (`up`, drift gate, health gate), the script puts the
 previous version back before it ends: `git reset --hard` to the commit the server had, the previous
-images (kept as `aibroker-api:previous` and `aibroker-agent-worker:previous` during the deploy), `up -d`, and
+images (kept as `aibroker-api:previous` and `aibroker-agent-worker:previous`), `up -d --no-build --pull never`, and
 the same health gate. Workers go back only if they were already replaced, after up to 5 minutes for executor
 runs. The exit code stays that of the failure, so the run is red.
 
 - `returned-sha: <sha>` in the log: production is healthy on the previous version.
 - `RETURN to <sha> FAILED`: check the server.
-- `no previous version to return to`: a re-run of the commit the server already has, or no local images.
+- Protocol 2 preserves the previous aliases on success and refuses to switch if it cannot prepare a rollback.
+  A legacy SHA-only invocation still reports when no previous version is available.
 - Exit 18 (only the workers wait for a re-run) returns nothing.
 - The database is never rolled back: migrations here are an operator step and only move forward.
 
