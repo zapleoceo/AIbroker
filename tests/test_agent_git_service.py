@@ -813,3 +813,110 @@ async def test_default_branch_conflict_is_resolved_without_git_in_the_executor(
     assert _git(work, "show", f"{head}:run.sh") == "#!/bin/sh\n# PR change\n# default change"
     if when == "during":
         assert _git(work, "show", f"{head}:notes.txt") == "work before the conflict"
+
+
+@pytest.fixture
+async def direct_agent_git(monkeypatch, tmp_path, work):
+    """In-process transport for a real git checkout and the service's API socket handler."""
+    settings = get_settings()
+    base = tmp_path / "stores"
+    base.mkdir()
+    (tmp_path / "volume").mkdir()
+    for key, value in {
+        "AGENT_EXECUTOR_ALLOW_FILE_REMOTES": True, "AGENT_EXECUTOR_GIT_TIMEOUT_S": 60.0,
+        "AGENT_EXECUTOR_MIN_FREE_MB": 0, "AGENT_EXECUTOR_REPOS": json.dumps(
+            {"muai": {"url": (tmp_path / "o" / "muai.git").as_uri(), "project_ids": [PID]}}),
+    }.items():
+        monkeypatch.setattr(settings, key, value)
+    monkeypatch.setattr(git_service, "executor_profile_config",
+                        lambda: replace(executor_profile_config(), workspace_root=str(base)))
+    monkeypatch.setattr(git_service, "RUN_WORKSPACES", tmp_path / "volume")
+    own_locks: dict[str, asyncio.Lock] = {}
+    monkeypatch.setattr(git_service, "store_lock", lambda key: own_locks.setdefault(key, asyncio.Lock()))
+    async def direct_call(name, body=None, *, socket=None, **kwargs):
+        raw = await git_service.respond("GET" if body is None else "POST", "/internal/v1/" + name,
+            json.dumps(body).encode() if body is not None else b"", for_workers=socket != git_client.GIT_API_SOCKET)
+        headers, payload = raw.split(b"\r\n\r\n", 1)
+        answer = json.loads(payload)
+        if not headers.startswith(b"HTTP/1.1 200"):
+            raise ExecutorRepoError(answer["error"])
+        return answer
+
+    monkeypatch.setattr(git_client, "_call", direct_call)
+    async with get_session() as db:
+        await db.execute(insert(ProjectRow).values(id=PID, name="muai", project_key_hash="h",
+            project_key_prefix="p", allowed_scopes=[AGENT_SCOPE], is_active=True, notes=""))
+    clear_adapters()
+    run_workspace._BUSY.clear()
+    run_workspace._STORE_LOCKS.clear()
+    yield base
+    clear_adapters()
+    run_workspace._BUSY.clear()
+    run_workspace._STORE_LOCKS.clear()
+
+
+async def test_opencode_executor_uses_scoped_tools_and_publishes(direct_agent_git, cfg, tmp_path, work, monkeypatch):
+    """Real private API handler, real local git remote, fake Go provider events."""
+    from aibroker.agent import opencode_cli
+    from aibroker.agent.executor_profile import OPENCODE_EXECUTOR_MODEL
+    from aibroker.agent.opencode_workspace import TOOLS
+    from aibroker.agent.runs import RunConflict
+
+    settings = get_settings()
+    for key, value in {
+        "AGENT_EXECUTOR_CLAUDE_PROJECT": "*", "AGENT_OPENCODE_ENABLED": True,
+        "AGENT_OPENCODE_RUNS_ENABLED": True, "AGENT_EXECUTOR_OPENCODE_ENABLED": True,
+        "AGENT_WORKER_ENABLED": False,
+        "AGENT_EXECUTOR_WORKSPACE_ROOT": str(tmp_path / "volume" / "opencode"),
+    }.items():
+        monkeypatch.setattr(settings, key, value)
+    (tmp_path / "volume" / "opencode").mkdir()
+    # A running Claude job is still inaccessible via the API socket.
+    claude = await _run()
+    with pytest.raises(ExecutorRepoError, match="only operate OpenCode"):
+        await git_client._call("sync", {"run_id": claude}, socket=git_client.GIT_API_SOCKET)
+    rid, _ = await create_run(project=SimpleNamespace(id=PID, total_request_cap=None),
+        capability="agent:opencode", prompt="edit", task_id="T2", account_id="owner",
+        session_id=None, idempotency_key=None, wall_timeout_s=30, idle_timeout_s=30,
+        allowed_tools=[], executor_project_key="muai", model=OPENCODE_EXECUTOR_MODEL)
+    with pytest.raises(RunConflict, match="slot is busy"):
+        await create_run(project=SimpleNamespace(id=PID, total_request_cap=None),
+            capability="agent:opencode", prompt="other", task_id="T3", account_id="owner",
+            session_id=None, idempotency_key=None, wall_timeout_s=30, idle_timeout_s=30,
+            allowed_tools=[], executor_project_key="muai", model=OPENCODE_EXECUTOR_MODEL)
+    async with get_session() as db:
+        (await db.get(DeepJobRow, rid)).status = "running"
+    calls = []
+    events = [
+        {"type": "call", "id": 1, "name": "repo_write", "arguments": {"path": "notes.txt", "content": "hi"}},
+        {"type": "call", "id": 2, "name": "repo_read", "arguments": {"path": "../../secrets"}},
+        {"type": "file", "path": "scratch.txt", "data": "bm90IG9uIGJyYW5jaA=="},
+        {"type": "model", "model": "kimi-k3.1-pro"},
+        {"type": "text", "text": "done"},
+        {"type": "end", "error": None, "reset_at": None},
+    ]
+    async def box(method, path, body=None, **kwargs):
+        if path == "/v1/run/check":
+            return {"problem": None}
+        if path == "/v1/developer/run":
+            assert body["model"] == OPENCODE_EXECUTOR_MODEL
+            assert body["tools"] == TOOLS
+            return {}
+        if path == "/v1/run/poll":
+            return {"events": events[body["after"]:], "next": len(events)}
+        if path == "/v1/run/answer":
+            calls.append(body)
+            return {}
+        raise AssertionError(path)
+
+    monkeypatch.setattr(opencode_cli.ol, "call", box)
+    register_adapter("agent:opencode", opencode_cli.OpenCodeCLI)
+    assert await execute_run(rid, cfg) == "completed"
+    assert calls[0]["text"] == "written" and not calls[0]["error"]
+    assert calls[1]["error"]
+    result = _published(await list_events(rid))
+    assert result["error_class"] is None and result["branch"] == f"office/muai/run-{rid}"
+    _git(work, "fetch", "origin")
+    assert _git(work, "diff", "--name-only", "origin/master", f"origin/{result['branch']}") == "notes.txt"
+    assert _git(work, "show", f"origin/{result['branch']}:notes.txt") == "hi"
+    assert (direct_agent_git / ".opencode" / ".git-store" / "muai.git" / "objects").is_dir()

@@ -26,6 +26,8 @@ PROFILE_EXECUTOR = "agent-executor"
 # bound repo. Claude Code has no such sandbox, so its container has no deploy keys or git stores and its
 # runs get file tools only, no shell (agent/claude_executor.py, agent/tools.py).
 EXECUTOR_CAPABILITIES = frozenset({"agent:codex"})
+OPENCODE_EXECUTOR_MODEL = "opencode-go/kimi-k3.1-pro"
+OPENCODE_EXECUTOR_ACCOUNT = "owner"
 CLAUDE_EXECUTOR_ACCOUNT = "claude-2"      # the login of that container (owner decision 22.12)
 PROJECT_KEY_PATTERN = r"^[a-z0-9][a-z0-9_-]{0,62}$"
 _KEY = re.compile(PROJECT_KEY_PATTERN)
@@ -95,6 +97,7 @@ class ExecutorProfileConfig:
     min_free_mb: int = 0
     max_workspace_mb: int = 20480
     claude_project: str = ""
+    opencode_enabled: bool = False
 
     @property
     def project_ids(self) -> frozenset[int]:
@@ -107,7 +110,7 @@ class ExecutorProfileConfig:
         return bool(self.project_ids)
 
     def allows(self, capability: str) -> bool:
-        return capability in EXECUTOR_CAPABILITIES or (
+        return (capability == "agent:opencode" and self.opencode_enabled) or capability in EXECUTOR_CAPABILITIES or (
             capability == "agent:claude" and (self.claude_project == "*" or self.claude_project in self.repos))
 
     def enabled_for(self, capability: str) -> bool:
@@ -115,6 +118,8 @@ class ExecutorProfileConfig:
 
     def serves(self, capability: str, project_key: str) -> bool:
         """Claude serves all configured repos with *, or its legacy named project."""
+        if capability == "agent:opencode":
+            return project_key != self.claude_project
         if capability == "agent:claude":
             return self.claude_project == "*" or (bool(self.claude_project) and project_key == self.claude_project)
         return True
@@ -204,7 +209,7 @@ def claude_account_problem(capability: str, account_id: str, profile: str) -> tu
 
 def uses_agent_git(capability: str) -> bool:
     """Git runs in agent-git and not in this worker: always for Claude, for Codex once it is switched."""
-    return capability == "agent:claude" or get_settings().AGENT_EXECUTOR_GIT == "agent-git"
+    return capability in {"agent:claude", "agent:opencode"} or get_settings().AGENT_EXECUTOR_GIT == "agent-git"
 
 
 def parallel_runs(capability: str) -> bool:
@@ -222,7 +227,8 @@ def executor_profile_config() -> ExecutorProfileConfig:
         credentials_dir=s.AGENT_EXECUTOR_CREDENTIALS_DIR,
         allowed_tools=parse_tools(s.AGENT_EXECUTOR_ALLOWED_TOOLS),
         git_timeout_s=s.AGENT_EXECUTOR_GIT_TIMEOUT_S, min_free_mb=s.AGENT_EXECUTOR_MIN_FREE_MB,
-        max_workspace_mb=s.AGENT_EXECUTOR_MAX_WORKSPACE_MB, claude_project=claude_executor_project())
+        max_workspace_mb=s.AGENT_EXECUTOR_MAX_WORKSPACE_MB, claude_project=claude_executor_project(),
+        opencode_enabled=s.AGENT_EXECUTOR_OPENCODE_ENABLED and s.opencode_runs)
 
 
 def check_executor_submit(cfg: ExecutorProfileConfig, project_id: int, capability: str,
@@ -251,7 +257,7 @@ def profile_tools(capability: str, cfg: ExecutorProfileConfig | None = None) -> 
     """The server-side tool list of an agent-executor run, whatever the stored request
     says: the executor applies it again at start, so a request written around the
     submit check cannot widen it. Codex gets none (sandboxed by its own profile)."""
-    if capability == "agent:codex":
+    if capability in {"agent:codex", "agent:opencode"}:
         return []
     return list((cfg or executor_profile_config()).allowed_tools)
 

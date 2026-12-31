@@ -82,7 +82,8 @@ async def _call(name: str, body: dict[str, Any] | None = None, *, socket: Path |
 async def _run_call(name: str, run_id: int) -> dict[str, Any]:
     # one call is several git calls, each with its own limit in agent-git; this only ends a hang
     timeout_s = 8 * get_settings().AGENT_EXECUTOR_GIT_TIMEOUT_S + 60
-    return await _call(name, {"run_id": run_id}, timeout_s=timeout_s, tries=CONNECT_TRIES)
+    socket = GIT_API_SOCKET if get_settings().AGENT_EXECUTOR_OPENCODE_ENABLED and not get_settings().AGENT_WORKER_ENABLED else None
+    return await _call(name, {"run_id": run_id}, socket=socket, timeout_s=timeout_s, tries=CONNECT_TRIES)
 
 
 async def sync_run(run_id: int) -> SyncedRepo:
@@ -170,3 +171,25 @@ async def claude_executor_ready() -> bool:
         value = False
     _READY.update(until=now + READY_CACHE_S, value=value)
     return value
+
+
+async def opencode_executor_projects() -> list[str]:
+    """Only configured projects with a usable agent-git key and its OpenCode mount."""
+    cfg = get_settings()
+    if not cfg.AGENT_EXECUTOR_OPENCODE_ENABLED or not cfg.opencode_runs:
+        return []
+    root = Path(cfg.AGENT_EXECUTOR_WORKSPACE_ROOT)
+    # os.path.ismount cannot recognise same-device bind mounts. The mount table can.
+    try:
+        mounted = any(line.split()[4] == str(root) for line in Path("/proc/self/mountinfo").read_text().splitlines())
+    except (OSError, IndexError):
+        mounted = False
+    if not mounted:
+        return []
+    try:
+        answer = await _call("health", socket=GIT_API_SOCKET, timeout_s=2.0)
+        if answer.get("opencode_ready") is True:
+            return [p for p in answer.get("projects", []) if isinstance(p, str)]
+    except ExecutorRepoError:
+        pass
+    return []

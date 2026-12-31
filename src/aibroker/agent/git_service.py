@@ -15,7 +15,7 @@ import re
 import signal
 import time
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import partial
 from pathlib import Path
 from typing import Any
@@ -23,7 +23,7 @@ from typing import Any
 from sqlalchemy import select
 
 from aibroker.agent.codex_cli import AGENT_HOME_DIR
-from aibroker.agent.constants import AGENT_CAPABILITIES, GIT_API_SOCKET, GIT_WORKER_SOCKET
+from aibroker.agent.constants import GIT_API_SOCKET, GIT_WORKER_SOCKET, SUBSCRIPTION_CAPABILITIES
 from aibroker.agent.db_role import database_role_problem
 from aibroker.agent.executor_capacity import project_key_in_flight
 from aibroker.agent.executor_check import CheckReply, check_workspace, stop_checks
@@ -35,6 +35,8 @@ from aibroker.agent.executor_merge import (
     read_merge,
 )
 from aibroker.agent.executor_profile import (
+    OPENCODE_EXECUTOR_ACCOUNT,
+    OPENCODE_EXECUTOR_MODEL,
     ContinuedBranch,
     ExecutorProfileConfig,
     ExecutorRepo,
@@ -136,6 +138,17 @@ def _keeps_key_from(capability: str, project_key: str | None) -> bool:
     return capability != "agent:claude" and project_key == (executor_profile_config().claude_project or None)
 
 
+def _git_config(capability: str) -> ExecutorProfileConfig:
+    cfg = executor_profile_config()
+    if capability == "agent:opencode" and cfg.opencode_enabled:
+        # Never share Claude/Codex's staging checkout, base note or git store,
+        # even if they work on the same project simultaneously.
+        root = Path(cfg.workspace_root) / ".opencode"
+        root.mkdir(mode=0o700, exist_ok=True)
+        cfg = replace(cfg, workspace_root=str(root))
+    return cfg
+
+
 async def _running(run_id: int) -> _Run:
     """The run as the database has it now, or _Refused. A lost run stays `running` until it is swept."""
     async with get_session() as s:
@@ -143,13 +156,16 @@ async def _running(run_id: int) -> _Run:
         job = await s.get(DeepJobRow, run_id)
     if run is None or job is None or run.outcome is not None or job.status != "running":
         raise _Refused("the run is not running")
-    cfg = executor_profile_config()
+    cfg = _git_config(run.capability)
     key = run.executor_project_key
     repo = cfg.repo_for(run.project_id, key)
     if (repo is None or not cfg.enabled_for(run.capability) or not cfg.serves(run.capability, repo.project_key)
             or _keeps_key_from(run.capability, key)
             or (run.capability == "agent:claude" and reserved_run_problem(run.account_id, key))):
         raise _Refused("the run may not use this project")
+    if run.capability == "agent:opencode" and (run.account_id != OPENCODE_EXECUTOR_ACCOUNT
+            or run.model != OPENCODE_EXECUTOR_MODEL):
+        raise _Refused("OpenCode executor account or model refused")
     request = job.request or {}
     try:
         base = continued_branch(request, repo)
@@ -318,9 +334,12 @@ _RUN_CALLS: dict[str, Callable[[_Run], Awaitable[dict[str, Any]]]] = {
     "sync": _sync, "keep": _keep, "commit": _commit, "push": _push, "confirm": _confirm}
 
 
-async def _answer_run_call(name: str, run_id: int) -> CheckReply:
+async def _answer_run_call(name: str, run_id: int, *, only_opencode: bool = False) -> CheckReply:
     try:
-        key = (await _running(run_id)).repo.project_key
+        run = await _running(run_id)
+        if only_opencode and run.capability != "agent:opencode":
+            raise _Refused("the API may only operate OpenCode executor runs")
+        key = run.repo.project_key
         async with store_lock(key):
             # read again: the call may have waited for another run's push, or for its own first one
             return 200, await _RUN_CALLS[name](await _running(run_id))
@@ -366,13 +385,13 @@ def served_projects() -> list[str]:
 
 async def _check(value: dict[str, Any]) -> CheckReply:
     capability, project_id, key = (value.get(k) for k in ("capability", "project_id", "project_key"))
-    if capability not in AGENT_CAPABILITIES or type(project_id) is not int or not isinstance(key, str):
+    if capability not in SUBSCRIPTION_CAPABILITIES or type(project_id) is not int or not isinstance(key, str):
         raise ValueError("invalid workspace check")
     if _keeps_key_from(capability, key):
         return 403, {"error": f"agent-git serves {key} to Claude only"}
     if await project_key_in_flight(key, capability):
         return 409, {"error": f"project_workspace_busy: a run holds {key}"}
-    return await check_workspace(capability, project_id, key)
+    return await check_workspace(capability, project_id, key, cfg=_git_config(capability))
 
 
 def _claude_projects_ready(served: list[str]) -> bool:
@@ -392,8 +411,10 @@ async def respond(method: str, path: str, body: bytes, *, for_workers: bool) -> 
     if (method, name) == ("GET", "health"):
         served = served_projects()
         seen = time.monotonic() - _CLAUDE_SEEN["at"] < READY_FOR_S
-        return json_reply(200, {"projects": served, "claude_ready":
-                                seen and _claude_projects_ready(served)})
+        answer = {"projects": served, "claude_ready": seen and _claude_projects_ready(served)}
+        if executor_profile_config().opencode_enabled:
+            answer["opencode_ready"] = (RUN_WORKSPACES / "opencode").is_dir()
+        return json_reply(200, answer)
     if (method, name) == ("POST", "workspace-check"):
         return json_reply(*await _check(value))
     if for_workers and (method, name) == ("POST", "ready"):
@@ -404,11 +425,11 @@ async def respond(method: str, path: str, body: bytes, *, for_workers: bool) -> 
             return json_reply(503, {"error": f"agent-git: {problem}"})
         _CLAUDE_SEEN["at"] = time.monotonic()
         return json_reply(200, {"accepted": True})
-    if for_workers and method == "POST" and name in _RUN_CALLS:
+    if (for_workers or executor_profile_config().opencode_enabled) and method == "POST" and name in _RUN_CALLS:
         run_id = value.get("run_id")
         if type(run_id) is not int or run_id <= 0:
             raise ValueError("invalid run_id")
-        return json_reply(*await _answer_run_call(name, run_id))
+        return json_reply(*await _answer_run_call(name, run_id, only_opencode=not for_workers))
     return json_reply(404, {"error": "not_found"})
 
 

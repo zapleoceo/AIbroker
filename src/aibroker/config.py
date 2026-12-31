@@ -240,6 +240,7 @@ class Settings(BaseSettings):
     # OpenCode Go (docs/opencode-login.md): sign-in, status and sign-out; tasks have their own switch.
     AGENT_OPENCODE_ENABLED: bool = False
     AGENT_OPENCODE_RUNS_ENABLED: bool = False
+    AGENT_EXECUTOR_OPENCODE_ENABLED: bool = False
     AGENT_SUBSCRIPTION_DISCOVERY_ENABLED: bool = True
     # Claude accounts never picked for NEW /v1/jobs runs (comma-separated account ids, empty = none),
     # e.g. a login that is known broken until the owner signs in again (agent/accounts.py).

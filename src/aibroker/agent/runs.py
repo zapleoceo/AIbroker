@@ -29,7 +29,7 @@ from aibroker.agent.events import (
     WorkspaceReady,
 )
 from aibroker.agent.job_files import store_files
-from aibroker.agent.lock import Lease, check_fence, reap_attempt_session
+from aibroker.agent.lock import Lease, check_fence, lock_pool_admission, reap_attempt_session
 from aibroker.agent.redact import REDACTED, redact, redact_final_text, redact_obj
 from aibroker.agent.subscription_job import output_problem
 from aibroker.db import get_session
@@ -220,6 +220,13 @@ async def create_run(
                                                  bool(job_payload_hash))
                 if existing is not None:
                     return existing, False
+            if capability == "agent:opencode" and executor_project_key is not None:
+                # One unfinished developer across all projects/API workers, including quota waits.
+                await lock_pool_admission(s)
+                if await s.scalar(select(AgentRunRow.run_id).where(
+                    AgentRunRow.capability == capability, AgentRunRow.executor_project_key.is_not(None),
+                    AgentRunRow.outcome.is_(None)).limit(1)):
+                    raise RunConflict("opencode developer slot is busy")
             # in the insert's own transaction: a refused request must leave no run behind
             if charge_request and project.total_request_cap is not None:
                 await admit_keyed_request(s, project.id)

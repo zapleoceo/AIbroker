@@ -60,13 +60,14 @@ def _busy(key: str) -> CheckReply:
     return 409, {"error": f"project_workspace_busy: a run holds {key}"}
 
 
-async def check_workspace(capability: str, project_id: int, project_key: str) -> CheckReply:
+async def check_workspace(capability: str, project_id: int, project_key: str, *,
+                          cfg: ExecutorProfileConfig | None = None) -> CheckReply:
     """(HTTP status, body). Never raises for a failed check.
 
     The caller waits CHECK_WAIT_S at most. A fetch that takes longer goes on in the background, each
     git call bounded by AGENT_EXECUTOR_GIT_TIMEOUT_S: the first check of a large repo builds its store,
     and stopping it would make every later check start from nothing."""
-    cfg = executor_profile_config()
+    cfg = cfg or executor_profile_config()
     if not cfg.enabled_for(capability):
         return 503, {"error": f"agent-executor is not enabled for {capability} in the worker"}
     repo = cfg.repo_for(project_id, project_key)       # the worker's own config decides, not the API
