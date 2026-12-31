@@ -16,6 +16,7 @@ import httpx
 from aibroker.agent import events as ev
 from aibroker.agent.constants import GIT_API_SOCKET, GIT_WORKER_SOCKET
 from aibroker.agent.executor_merge import ExecutorMergeConflict
+from aibroker.agent.executor_profile import opencode_workspace_mounted
 from aibroker.agent.executor_publish import (
     ExecutorPathRefused,
     ExecutorPublishUnconfirmed,
@@ -179,12 +180,7 @@ async def opencode_executor_projects() -> list[str]:
     if not cfg.AGENT_EXECUTOR_OPENCODE_ENABLED or not cfg.opencode_runs:
         return []
     root = Path(cfg.AGENT_EXECUTOR_WORKSPACE_ROOT)
-    # os.path.ismount cannot recognise same-device bind mounts. The mount table can.
-    try:
-        mounted = any(line.split()[4] == str(root) for line in Path("/proc/self/mountinfo").read_text().splitlines())
-    except (OSError, IndexError):
-        mounted = False
-    if not mounted:
+    if not opencode_workspace_mounted(root):
         return []
     try:
         answer = await _call("health", socket=GIT_API_SOCKET, timeout_s=2.0)

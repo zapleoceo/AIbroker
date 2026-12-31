@@ -42,6 +42,7 @@ from aibroker.agent.executor_profile import (
     ExecutorRepo,
     continued_branch,
     executor_profile_config,
+    opencode_workspace_mounted,
     project_workspace_path,
     reserved_run_problem,
 )
@@ -413,7 +414,7 @@ async def respond(method: str, path: str, body: bytes, *, for_workers: bool) -> 
         seen = time.monotonic() - _CLAUDE_SEEN["at"] < READY_FOR_S
         answer = {"projects": served, "claude_ready": seen and _claude_projects_ready(served)}
         if executor_profile_config().opencode_enabled:
-            answer["opencode_ready"] = (RUN_WORKSPACES / "opencode").is_dir()
+            answer["opencode_ready"] = opencode_workspace_mounted(RUN_WORKSPACES / "opencode")
         return json_reply(200, answer)
     if (method, name) == ("POST", "workspace-check"):
         return json_reply(*await _check(value))

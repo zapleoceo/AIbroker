@@ -31,3 +31,9 @@ def test_paid_continuation_proof_requires_universal_zero_budget():
     assert not read_limits({"data": data | {"budgets": [{"limit": 1, "coverage": "all"}]}}).overage_off
     assert not read_limits({"data": data | {"budgets": [{"limit": 0, "coverage": "partial"}]}}).overage_off
     assert read_limits({"data": data | {"budgets": [{"limit": 0, "coverage": "all"}]}}).overage_off
+
+
+def test_plain_directory_is_not_attested_as_mounted_checkout(tmp_path):
+    from aibroker.agent.executor_profile import opencode_workspace_mounted
+
+    assert not opencode_workspace_mounted(tmp_path)

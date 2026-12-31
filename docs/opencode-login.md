@@ -392,7 +392,8 @@ the authorized synced project checkout. There is no shell, outside directory,
 agent-selected repository or git command. Links and internal paths are refused.
 The OpenCode box gets no checkout volume, deploy key, token or new permissions;
 its scratch files are never copied into a developer branch. The separate
-persistent workspace volume is shared only by API and agent-git; agent-git uses
+persistent workspace volume is shared only by API and agent-git (both must
+confirm a writable mount, not merely a directory); agent-git uses
 a separate staging/store namespace, existing repo credentials and publication
 checks. Its API socket accepts only approved OpenCode run IDs for publication
 calls; ordinary Claude/Codex calls are unchanged.

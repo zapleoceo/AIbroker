@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import re
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -268,3 +269,14 @@ def project_workspace_path(root: str, project_key: str, slot: int = 1) -> Path:
     if not _KEY.match(project_key):
         raise ValueError(f"bad project key {project_key!r}")
     return Path(root) / (project_key if slot == 1 else f"{project_key}.{slot}")
+
+
+def opencode_workspace_mounted(root: Path) -> bool:
+    """Require the private writable named volume, not an image directory.
+    mountinfo also recognises same-device bind mounts, unlike os.path.ismount.
+    """
+    try:
+        mounted = any(line.split()[4] == str(root) for line in Path("/proc/self/mountinfo").read_text().splitlines())
+    except (OSError, IndexError):
+        return False
+    return mounted and os.access(root, os.W_OK | os.X_OK)
