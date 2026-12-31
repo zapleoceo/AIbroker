@@ -44,7 +44,8 @@ ENV CLAUDE_CONFIG_DIR=/home/app/claude-state \
 RUN echo agent-worker > /etc/aibroker-agent-worker \
     && mkdir -p /home/app/claude-state /home/app/codex-state /var/lib/aibroker/agent-workspaces \
         /var/lib/aibroker/executor-workspaces /var/lib/aibroker/git-stores \
-        /var/lib/aibroker/run-workspaces/claude /var/lib/aibroker/run-workspaces/codex /opt/aibroker-test-envs \
+        /var/lib/aibroker/run-workspaces/claude /var/lib/aibroker/run-workspaces/codex \
+        /var/lib/aibroker/run-workspaces/opencode /opt/aibroker-test-envs \
     && chown -R app:app /home/app /var/lib/aibroker /opt/aibroker-test-envs
 USER app
 # The base image's HEALTHCHECK curls :8000, which this worker never binds.

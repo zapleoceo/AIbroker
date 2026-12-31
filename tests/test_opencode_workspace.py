@@ -15,6 +15,9 @@ def test_paths_are_relative_and_symlinks_refused(tmp_path):
     assert call(root, "repo_write", {"path": "dir/a.txt", "content": "one\ntwo\n"})[1]
     assert call(root, "repo_read", {"path": "dir/a.txt", "start": 2, "end": 2}) == ("two\n", True)
     assert call(root, "repo_list", {"path": "."}) == ('["dir/"]', True)
+    assert call(root, "repo_edit", {"path": "dir/a.txt", "old": "two", "new": "three"})[1]
+    assert call(root, "repo_read", {"path": "dir/a.txt"}) == ("one\nthree\n", True)
+    assert not call(root, "repo_edit", {"path": "dir/a.txt", "old": "absent", "new": "bad"})[1]
     assert call(root, "repo_delete", {"path": "dir/a.txt"})[1]
     assert not call(root, "bash", {"path": "."})[1]
 

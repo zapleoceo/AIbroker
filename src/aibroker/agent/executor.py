@@ -715,6 +715,9 @@ async def _drive_held_gate(run: AgentRunRow, job: DeepJobRow, adapter: AgentCLI,
                 error_class="model_unavailable",
                 message=f"{run.model} is not available on this subscription account "
                         f"({terminal.message[:500]})")
+        if (run.capability == OPENCODE_CAPABILITY and run.executor_project_key is not None
+                and isinstance(terminal, ev.RunFailed) and terminal.error_class == "billing_mode_refused"):
+            return await _finish(run_id, terminal, totals, mode, lease)
         if isinstance(prepared, ev.WorkspaceReady):
             base_sha, project_key = prepared.head_sha, prepared.project_key
 

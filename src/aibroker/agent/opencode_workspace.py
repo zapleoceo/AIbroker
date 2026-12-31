@@ -29,12 +29,16 @@ TOOLS = [
     {"name": "repo_write", "description": "Create or replace a UTF-8 repository file with full content.",
      "inputSchema": {"type": "object", "properties": {"path": {"type": "string"}, "content": {"type": "string"}},
                      "required": ["path", "content"], "additionalProperties": False}},
+    {"name": "repo_edit", "description": "Replace one exact unique text span in a UTF-8 repository file.",
+     "inputSchema": {"type": "object", "properties": {"path": {"type": "string"},
+                     "old": {"type": "string"}, "new": {"type": "string"}},
+                     "required": ["path", "old", "new"], "additionalProperties": False}},
     {"name": "repo_delete", "description": "Delete a regular repository file.",
      "inputSchema": {"type": "object", "properties": {"path": {"type": "string"}},
                      "required": ["path"], "additionalProperties": False}},
 ]
 GUIDANCE = ("\n\nYou are working on the synced repository via broker_repo_list/read/write/delete. "
-            "Use only these tools for project edits, not the CLI scratch tools. No shell is available. "
+            "Use only these tools (including broker_repo_edit) for project edits, not the CLI scratch tools. No shell is available. "
             "The Broker will publish edits to the assigned branch. Do not claim tests ran: standard "
             "project CI will run after publication. Explain the changes and required tests.")
 
@@ -73,7 +77,7 @@ def call(root: Path, name: str, arguments: Any) -> tuple[str, bool]:
         if name not in {tool["name"] for tool in TOOLS}:
             raise ValueError("unknown repository tool")
         raw = arguments.get("path")
-        writing = name in {"repo_write", "repo_delete"}
+        writing = name in {"repo_write", "repo_edit", "repo_delete"}
         if writing and (not isinstance(raw, str) or refused_change(raw)):
             raise ValueError("protected repository path")
         path = _path(root, raw, directory=name == "repo_list", create=name == "repo_write")
@@ -105,6 +109,17 @@ def call(root: Path, name: str, arguments: Any) -> tuple[str, bool]:
                         raise ValueError("file range too large; use a narrower line range")
                     chunks.append(line)
             return "".join(chunks), True
+        if name == "repo_edit":
+            old, new = arguments.get("old"), arguments.get("new")
+            if (not isinstance(old, str) or not old or not isinstance(new, str)
+                    or len(old.encode()) + len(new.encode()) > _MAX_BYTES
+                    or not path.is_file() or path.stat().st_size > 8 * 1024 * 1024):
+                raise ValueError("invalid edit")
+            raw = path.read_bytes().decode()
+            if raw.count(old) != 1:
+                raise ValueError("old text is not unique")
+            path.write_bytes(raw.replace(old, new, 1).encode())
+            return "edited", True
         if name == "repo_write":
             content = arguments.get("content")
             if not isinstance(content, str) or len(data := content.encode()) > _MAX_BYTES:
