@@ -11,13 +11,14 @@ from aibroker.agent.constants import AGENT_SCOPE
 from aibroker.providers.provider_specs.heygen import HEYGEN_SCOPE
 from aibroker.providers.registry import get_spec
 from aibroker.routing.chains import CAPABILITY_SCOPE, usable_scopes_for_provider
+from aibroker.stepan_public import SCOPE as STEPAN_SCOPE
 
 # Derived from the capability table (2026-07-16) — the old hand-copied tuple
 # could silently miss a newly-routed scope, making it un-grantable in the
 # dashboard (that's how llm:audio went missing for Stepan2 voice, 2026-07-11).
 # dict.fromkeys keeps first-appearance order, so llm:chat renders first.
 _KNOWN_SCOPES = tuple(dict.fromkeys(CAPABILITY_SCOPE.values()))
-_PROJECT_SCOPES = tuple(dict.fromkeys((*_KNOWN_SCOPES, AGENT_SCOPE, HEYGEN_SCOPE)))
+_PROJECT_SCOPES = tuple(dict.fromkeys((*_KNOWN_SCOPES, AGENT_SCOPE, HEYGEN_SCOPE, STEPAN_SCOPE)))
 
 
 def _is_known_provider(provider: str) -> bool:
@@ -39,6 +40,8 @@ def _validate_scope_list(scopes: list[str], *, project: bool = False) -> list[st
             return None
         if s not in seen:
             seen.append(s)
+    if STEPAN_SCOPE in seen and len(seen) != 1:
+        return None
     return seen or None
 
 

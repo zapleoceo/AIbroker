@@ -549,6 +549,8 @@ async def append_event(run_id: int, event: AnyEvent, lease: Lease | None = None,
                     job.result_meta["first_started_at"] = first_started_at
             if job is not None and client_job and client_job.get("fallback_request"):
                 without_fallback_request(job, client_job)
+            if job is not None and client_job and client_job.get("stepan_public") is True:
+                job.request = {k: v for k, v in job.request.items() if k != "prompt"}
             if isinstance(job.request, dict) and job.request.get("attachments"):
                 job.request = {**job.request,
                                "attachments": strip_attachment_data(job.request["attachments"])}

@@ -67,6 +67,9 @@ OFFICE_READ_TOOLS = ("hello", "task_get", "task_list", "room_tasks", "room_task_
 # tool runs through code mode, so a no_shell run makes NO image (docs/api.md, no_shell limitation).
 NO_SHELL_FEATURES = ("shell_tool", "unified_exec", "code_mode_host", "browser_use",
                      "browser_use_external", "computer_use", "in_app_browser", "apps")
+PUBLIC_DISABLED = ("memories", "external_agent_memory_import", "image_generation", "multi_agent",
+                   "multi_agent_v2", "view_image", "plugins", "hooks", "skill_search",
+                   "skill_mcp_dependency_install", "sleep_tool", "goals", "tool_suggest")
 _ABS_PATH = re.compile(r"^/[A-Za-z0-9_./-]+\Z")
 _WORKSPACE_PATH = re.compile(r"^(?:[A-Za-z]:)?/[A-Za-z0-9_./-]+\Z")   # a drive only on a dev box
 
@@ -108,7 +111,7 @@ def office_read_override() -> str:
 
 
 def permission_overrides(codex_home: str | None, workspace: str | None, *,
-                         network: bool = False) -> list[str]:
+                         network: bool = False, read_only: bool = False) -> list[str]:
     """`-c` values for the READ-isolation profile (Codex permission profiles, 0.162.1): the profile
     extends `:workspace` (writes only in the workspace) and DENIES reads+writes of CODEX_HOME (the
     ChatGPT auth.json) and /proc (other processes' environ) to every command the model runs. The CLI
@@ -130,11 +133,12 @@ def permission_overrides(codex_home: str | None, workspace: str | None, *,
             or not root or root.endswith(":")):
         raise ValueError("workspace must be an absolute plain path below a workspace root")
     rules = dict.fromkeys([codex_home.rstrip("/"), "/proc", *executor_private_dirs(), root], "deny")
-    rules[own] = "write"
+    rules[own] = "read" if read_only else "write"
+    base = ":read-only" if read_only else ":workspace"
     deny = "{" + ",".join(f'"{path}"="{access}"' for path, access in rules.items()) + "}"
     net = ",network={enabled=true}" if network else ""
     return [f'default_permissions="{PERMISSION_PROFILE}"',
-            f'permissions={{{PERMISSION_PROFILE}={{extends=":workspace",filesystem={deny}{net}}}}}']
+            f'permissions={{{PERMISSION_PROFILE}={{extends="{base}",filesystem={deny}{net}}}}}']
 _LOGIN_OVERRIDES = ('forced_login_method="chatgpt"', 'cli_auth_credentials_store="file"')
 SUBSCRIPTION_PROVIDER = "openai-chatgpt-subscription"
 
@@ -240,8 +244,16 @@ def build_codex_argv(run: AgentRunSpec, binary: str = "codex",
     if run.model:
         argv.append(f"--model={run.model}")
     effort = (f'model_reasoning_effort="{run.effort}"',) if run.effort else ()
-    for override in (*CONFIG_OVERRIDES, *effort,
-                     *permission_overrides(codex_home, run.workspace, network=run.executor_project)):
+    config = CONFIG_OVERRIDES
+    if run.stepan_public:
+        if (not run.no_shell or run.session_id or run.executor_project or run.attachments
+                or run.client_tools or run.tool_choice or run.confirm_video_model or run.sniffer_direct_tools):
+            raise ValueError("invalid public text run")
+        argv += ["--ephemeral", *(f"--disable={feature}" for feature in PUBLIC_DISABLED)]
+        config = ('sandbox_mode="read-only"', *CONFIG_OVERRIDES[1:], 'web_search="disabled"', 'mcp_servers={}')
+    for override in (*config, *effort,
+                     *permission_overrides(codex_home, run.workspace, network=run.executor_project,
+                                           read_only=run.stepan_public)):
         argv += ["-c", override]
     if run.executor_project:
         argv += ["-c", office_read_override()]

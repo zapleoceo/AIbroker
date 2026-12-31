@@ -22,6 +22,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
+from aibroker import stepan_public
 from aibroker.agent import events as ev
 from aibroker.agent import executor_test_env
 from aibroker.agent.accounts import ADOPTED_CLI, QUOTA_RESET_MARGIN_S, reported_pause
@@ -221,6 +222,11 @@ async def _scope_problem(run: AgentRunRow, project: ProjectRow, queue: str, erro
 
 async def _request_access_problem(run: AgentRunRow, req: dict[str, Any]) -> tuple[str, str] | None:
     client = req.get("client_job") or {}
+    if "stepan_public" in client:
+        if (not stepan_public.valid_handoff(run.capability, req) or run.model != stepan_public.MODEL
+                or run.account_id != "owner" or run.resume_session_id or run.executor_project_key):
+            return "stepan_not_allowed", "invalid public text handoff"
+        return _access_problem(run)
     if (client.get("route") or {}).get("queue") == NIGHTLY_QUEUE:
         from aibroker.services.subscription_chain import nightly_route_open
 
@@ -626,7 +632,7 @@ async def _drive_held_gate(run: AgentRunRow, job: DeepJobRow, adapter: AgentCLI,
         if is_disabled(project):
             return await _end_disabled(run, job, lease)
         client = req.get("client_job") or {}
-        if ((client.get("worker_verified_model") is True
+        if (("stepan_public" in client or client.get("worker_verified_model") is True
              or (client.get("route") or {}).get("queue") in QUEUE_SCOPES)
                 and (problem := await _request_access_problem(run, req))):
             return await _finish(run_id, ev.RunFailed(error_class=problem[0], message=problem[1]),
@@ -665,10 +671,11 @@ async def _drive_held_gate(run: AgentRunRow, job: DeepJobRow, adapter: AgentCLI,
             tool_choice=client.get("tool_choice"),
             fence_leases=(lease,) if lease is not None else (),
             no_shell=bool(client.get("no_shell")),
+            stepan_public=client.get("stepan_public") is True,
             confirm_video_model=client.get("confirm_video_model") is True,
             sniffer_direct_tools=client.get("sniffer_direct_tools") is True,
             executor_project=not ws.ephemeral)
-        if isinstance(adapter, CodexCLI):
+        if isinstance(adapter, CodexCLI) and not spec.stepan_public:
             adapter.snapshot_artifacts()
         # 1 s of slack: file mtimes come from the kernel's coarse clock and can lag time.time()
         started_at = time.time() - 1.0
@@ -735,7 +742,7 @@ async def _drive_held_gate(run: AgentRunRow, job: DeepJobRow, adapter: AgentCLI,
             return await _requeue_checkpoint(run, job, ws.path, prepared, published, lease)
         if isinstance(terminal, ev.RunFailed) and terminal.error_class == "quota_exhausted":
             return await _wait_for_quota(run, job, terminal, totals, mode, cfg, lease)
-        if isinstance(terminal, ev.RunCompleted):
+        if isinstance(terminal, ev.RunCompleted) and not spec.stepan_public:
             paths = changed + [f.path for f in terminal.files]
             files = await asyncio.to_thread(
                 collect_files, workspace, paths, max_bytes=cfg.file_max_bytes,
@@ -947,6 +954,11 @@ async def _stream(run_id: int, adapter: AgentCLI, spec: AgentRunSpec,
             except TimeoutError:
                 continue
             if item is None:
+                break
+            if spec.stepan_public and (isinstance(item, ev.ToolCall | ev.ToolResult | ev.FileChanged)
+                                       or (isinstance(item, ev.RunCompleted) and item.files)):
+                terminal = ev.RunFailed(error_class="stepan_not_allowed", message="text output required")
+                stop_cli = True
                 break
             last = time.monotonic()
             # Release on the first event that proves a model call completed (assistant text, a

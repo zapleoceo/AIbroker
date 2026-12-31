@@ -1718,6 +1718,21 @@ routes, `["audio"]` for speech and live routes, `["video"]` for video, `null` ot
 
 `POST /v1/jobs` request field `key_tier` (`auto` default, `paid` or `free`): which tier of provider keys serves the request, see [Key tier](#key-tier-2026-11-21).
 
+**Public Stepan text jobs** (2026-12-31). Reserve `stepan-public` for the site's server-side key.
+Set only `stepan.public` in project scopes, daily cost cap 0 and monthly cost cap unset or 0.
+Enable agent policy with `account_only=false`, models `["gpt-6.1-sol"]`, accounts `["owner"]`.
+The key remains unusable if this combination is incomplete. Keep it off the public client.
+
+The only submit operation is `POST /v1/jobs?capability=chat:fast`. Send exactly `workflow="stepan.public"`,
+`model="codex-sub/gpt-6.1-sol"`, `key_tier="subscription"`, `strict_provider=true`, `no_shell=true`
+and `messages`. Each message has only `role` and nonempty text `content`. Start with a system message,
+then send user or assistant messages, ending with a user message. Omit trace and idempotency headers.
+Use `GET /v1/jobs/{job_id}` with optional `wait` to retrieve that project's public text result.
+Direct agent runs, tools, attachments, sessions, other routes and paid fallback are unavailable.
+Codex runs in an ephemeral, read-only workspace with web, apps, MCP and memory disabled.
+On a terminal agent event the broker removes the input prompt from the job request. Results and
+technical records follow normal job cleanup (`JOB_RETENTION_DAYS`, default 7 days).
+
 `POST /v1/jobs` request field `no_shell` (boolean, default `false`): for a `codex-sub` model
 without `tools`, the Codex CLI runs with every command tool disabled (shell, unified exec, code
 mode, browser, computer use, apps), so the model cannot write a file
