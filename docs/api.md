@@ -1744,8 +1744,8 @@ mode, browser, computer use, apps), so the model cannot write a file
 through a shell. `400 unsupported_for_subscription_model: no_shell` on a `claude-sub` model, on a
 model that is not a subscription route, and (`... no_shell with tools`) together with `tools`. It
 enters the Idempotency-Key payload hash only when `true`, so the hashes of requests without it do
-not change. It relies on the `NO_SHELL_FEATURES` list of `codex-cli` 0.162.1 (all eight names re-checked in 0.167.1) (the `--disable`
-feature names); recheck that list after every Codex CLI upgrade. Use it for image jobs: a model that skips the built-in image generation and draws
+not change. What such a run still has is the role `TEXT` in [tool profiles](agent-runs.md#tool-profiles).
+Recheck the feature names in `codex_cli.FEATURES` after every Codex CLI upgrade. Use it for image jobs: a model that skips the built-in image generation and draws
 with a script otherwise leaves a file it wrote itself. A `no_shell` subscription job is never moved by quota failover to Claude.
 
 `POST /v1/jobs` request field `strict_provider` (boolean, default `false`): for a subscription model

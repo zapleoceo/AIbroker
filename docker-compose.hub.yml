@@ -1,0 +1,19 @@
+# The Vera hub for the executors (docs/agent-runs.md, "Vera hub"). Used after the executor files:
+#   COMPOSE_FILE=...:docker-compose.executor.yml:docker-compose.executor-claude.yml:docker-compose.hub.yml
+# Each worker gets one token: the file named after its executor in the Vera hub (0400, uid 10001). Create the
+# files first: for a missing one docker makes a directory. A further Claude or Codex login needs its own worker
+# and the same three lines here. Rollback: remove this file from COMPOSE_FILE and recreate the workers.
+services:
+  agent-worker-codex:
+    environment:
+      HUB_MCP_URL: ${HUB_MCP_URL:-https://dima.veranda.my/hub/mcp}
+      AGENT_HUB_NAME: broker-codex
+    volumes:
+      - /etc/vera-hub-agents/broker-codex.token:/run/secrets/vera-hub/broker-codex.token:ro
+
+  agent-worker-claude2:
+    environment:
+      HUB_MCP_URL: ${HUB_MCP_URL:-https://dima.veranda.my/hub/mcp}
+      AGENT_HUB_NAME: broker-claude
+    volumes:
+      - /etc/vera-hub-agents/broker-claude.token:/run/secrets/vera-hub/broker-claude.token:ro

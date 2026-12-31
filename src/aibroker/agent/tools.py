@@ -40,8 +40,8 @@ def tool_names(tools: list[str]) -> list[str]:
 
 
 def disallowed_tools(config_dir: str | None) -> list[str]:
-    """Always-denied paths: /proc (the worker environment), the CLI auth dir, credential files."""
-    paths = ["//proc/**", "//dev/**", "//sys/**", *_CREDENTIAL_GLOBS]
+    """Always-denied paths: /proc (the worker environment), mounted secrets, the CLI auth dir, credential files."""
+    paths = ["//proc/**", "//dev/**", "//sys/**", "//run/secrets/**", *_CREDENTIAL_GLOBS]
     if config_dir:
         paths.append("/" + config_dir.rstrip("/") + "/**")
     return [f"{t}({p})" for p in paths for t in _FILE_TOOLS]

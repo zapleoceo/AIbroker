@@ -379,9 +379,12 @@ A separate executor profile is available only when the operator includes
 executor overlays and explicitly sets `AGENT_EXECUTOR_OPENCODE_ENABLED=true`.
 It is off by default. The existing owner Go subscription is the only account;
 the exact model is `opencode-go/kimi-k3.1-pro`. The separate box endpoints
-`/v1/developer/check` and `/v1/developer/run` require positive proof of a
-universal zero extra-use budget, plus all three Go usage windows. Older boxes,
-unconfirmed budget, disabled routes, missing model/login and quota exhaustion
+`/v1/developer/check` and `/v1/developer/run` require all three Go usage windows.
+The provider's API cannot prove that "Use balance" is off, so the owner confirms it:
+`OPENCODE_BALANCE_OFF_CONFIRMED` in `.env` holds the date and the source of the confirmation,
+for example `2027-01-01 owner, chat`. While it is empty the developer takes no new work and a
+queued developer run ends with `route_disabled`. Clear it when "Use balance" is turned on.
+Disabled routes, missing model/login, unknown limits and quota exhaustion
 fail closed. No paid continuation, API or model fallback. A quota refusal ends
 the developer run (including a partial branch if edits were made); Office can
 release its slot rather than wait on the reset. This terminal result applies only
@@ -411,5 +414,5 @@ verify actual model and branch publication before enabling Office routing.
 
 The targeted developer-readiness tests exercise both private agent-git health and
 the owner Go proof: absent mounts, unavailable sockets, unverified login/model,
-a missing zero-budget proof, an exhausted window, and project scope intersection
+a missing owner confirmation, unknown limits, an exhausted window, and project scope intersection
 all fail closed. The successful case returns only mounted and granted project keys.

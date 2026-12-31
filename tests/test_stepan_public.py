@@ -14,14 +14,14 @@ from aibroker.agent import events as ev
 from aibroker.agent import project_access, registry
 from aibroker.agent.adapter import AgentRunSpec
 from aibroker.agent.codex_cli import (
-    NO_SHELL_FEATURES,
-    PUBLIC_DISABLED,
     PUBLIC_TEXT_CWD,
     CodexCLI,
     build_codex_argv,
+    disabled_features,
 )
 from aibroker.agent.executor import ExecConfig, execute_run
 from aibroker.agent.fake import FakeAgentCLI
+from aibroker.agent.tool_profile import PUBLIC
 from aibroker.config import get_settings
 from aibroker.db import get_session
 from aibroker.db.models import DeepJobRow, ProjectRow
@@ -61,7 +61,7 @@ async def test_public_start_keeps_read_only_profile_outside_denied_parent(
     argv = cli.build_argv(run)
     assert argv[argv.index("--cd") + 1] == PUBLIC_TEXT_CWD
     assert "--ephemeral" in argv
-    assert {f"--disable={name}" for name in (*PUBLIC_DISABLED, *NO_SHELL_FEATURES)} <= set(argv)
+    assert set(disabled_features(PUBLIC)) <= set(argv)
     problem = await cli.preflight_async(run)
     assert problem == (("sandbox_unavailable", "probe failed") if probe_rc else None)
     assert len(seen) == 1
@@ -136,7 +136,7 @@ async def test_public_text_roundtrip(public, tmp_path, monkeypatch):
     argv = build_codex_argv(replace(run, workspace="/work/run"), codex_home="/auth")
     assert {"--ephemeral", "--ignore-rules", "--ignore-user-config", 'web_search="disabled"',
             'sandbox_mode="read-only"', "mcp_servers={}", "--disable=memories", "--disable=multi_agent",
-            "--disable=image_generation", *(f"--disable={f}" for f in NO_SHELL_FEATURES)} <= set(argv)
+            "--disable=image_generation", *disabled_features(PUBLIC)} <= set(argv)
     assert "network={enabled=true}" not in str(argv)
     with pytest.raises(ValueError):
         build_codex_argv(replace(run, no_shell=False), codex_home="/auth")
