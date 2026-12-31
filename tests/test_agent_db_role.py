@@ -157,6 +157,22 @@ esac
 exit 0
 """
 
+STUB_NAS_GUARD = r"""#!/bin/bash
+echo NAS_GUARD >> "$STUB_DIR/sql.log"
+[ ! -f "$STUB_DIR/nas-unavailable" ]
+"""
+
+STUB_NAS_BACKUP = r"""#!/bin/bash
+[ "$#" = 1 ] && [ "$1" = aibroker ] || exit 64
+echo BACKUP >> "$STUB_DIR/sql.log"
+[ ! -f "$STUB_DIR/nas-backup-fails" ] || exit 1
+if [ -f "$STUB_DIR/nas-no-complete" ]; then
+  echo 'SKIP project=aibroker'
+else
+  printf 'COMPLETE project=aibroker path=/mnt/vera-nas-backup/contabo-direct/aibroker/contabo-20270101T010101Z-ABC123 size=6 sha256=%064d\n' 0
+fi
+"""
+
 ENV_BEFORE = "POSTGRES_PASSWORD=owner-pw\nTOKEN_SECRET=keep-me\n"
 
 
@@ -165,7 +181,9 @@ class _Server:
         self.dir = tmp_path
         bindir = tmp_path / "bin"
         bindir.mkdir()
-        for name, body in (("docker", STUB_DOCKER), ("sleep", "#!/bin/bash\nexit 0\n")):
+        for name, body in (("docker", STUB_DOCKER), ("sleep", "#!/bin/bash\nexit 0\n"),
+                           ("vera-nas-backup-ready", STUB_NAS_GUARD),
+                           ("vera-direct-nas-backup", STUB_NAS_BACKUP)):
             (bindir / name).write_bytes(body.encode())
             (bindir / name).chmod(0o755)
         self.env_file = tmp_path / ".env"
@@ -178,7 +196,6 @@ class _Server:
         self.env = {**os.environ,
                     "PATH": str(bindir) + os.pathsep + os.environ["PATH"],
                     "AIBROKER_DEPLOY_DIR": tmp_path.as_posix(),
-                    "BACKUP_DIR": (tmp_path / "backups").as_posix(),
                     "STUB_DIR": tmp_path.as_posix(),
                     "STUB_PYTHON": Path(sys.executable).as_posix()}
         self.output = ""
@@ -214,15 +231,27 @@ def test_apply_writes_the_variable_and_never_shows_the_password(tmp_path):
     assert server.read("userlist.txt") == f'"aibroker" "owner-pw"\n"aibroker_agent" "{password}"\n'
     assert "set: AGENT_DATABASE_URL" in server.output
     assert "up -d --no-deps agent-worker" in server.output
-    assert [p.read_text() for p in (tmp_path / "backups").iterdir()] == ["PGDMP\n"]
+    assert not (tmp_path / "backups").exists()
+    assert "COMPLETE project=aibroker" in server.output
     sql = server.read("sql.log")
-    assert sql.index("BACKUP") < sql.index("CREATE ROLE")        # dump first, then changes
+    assert sql.index("NAS_GUARD") < sql.index("BACKUP") < sql.index("CREATE ROLE")
     assert not list(tmp_path.glob(".env.bak*"))
 
     assert server.run() == 0, server.output                     # a re-run keeps the password
     assert server.password() == password
     assert server.read("userlist.txt").count('"aibroker_agent"') == 1
     assert password not in server.output
+
+
+@needs_bash
+@pytest.mark.parametrize("failure", ["nas-unavailable", "nas-backup-fails", "nas-no-complete"])
+def test_unverified_nas_backup_blocks_role_changes(tmp_path, failure):
+    server = _Server(tmp_path)
+    (tmp_path / failure).write_text("")
+    assert server.run() != 0
+    assert server.env_file.read_text() == ENV_BEFORE
+    assert "CREATE ROLE" not in server.read("sql.log")
+    assert not (tmp_path / "backups").exists()
 
 
 @needs_bash

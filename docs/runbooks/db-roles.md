@@ -86,7 +86,9 @@ that step changes nothing. `docker-compose.executor-claude.yml` has no such fall
    ```sh
    cd /var/www/aibroker && bash infra/agent-db-role/apply.sh
    ```
-   It needs docker access and a writable `BACKUP_DIR` (default `/var/backups/aibroker-agent-role`).
+   It needs Docker access and the host's existing `vera-nas-backup-ready` and
+   `vera-direct-nas-backup` commands. The guarded encrypted NAS mount must be available; the
+   script refuses the role change if a fresh direct backup cannot be verified.
 3. Run the command the script prints for the running workers:
    `docker compose --profile agent up -d --no-deps <running workers>`. A worker takes the new URL only
    when it is recreated; it drains its runs first.
@@ -97,7 +99,10 @@ In this order. It stops at the first failure and leaves the workers untouched.
 
 1. **Preflight.** `.env` exists; `aibroker-postgres`, `aibroker-pgbouncer` and `aibroker-api` are running;
    `docker-compose.yml` reads `AGENT_DATABASE_URL`; pgbouncer `auth_type` is `plain`; the owner role is a superuser.
-2. **Backup.** `pg_dump -Fc` of the database into `BACKUP_DIR`; `pg_restore --list` must read the file.
+2. **Backup.** `vera-direct-nas-backup aibroker` makes a fresh PostgreSQL backup directly
+   on the NAS, verifies the source/readback SHA256 and `pg_restore --list`, then publishes
+   `COMPLETE`. The exact published path is printed for recovery. An unavailable NAS or failed
+   verification stops before role/grant changes; there is no local fallback or daily-copy skip.
 3. **Role and grants.** `role.sql` runs as the owner. It is idempotent.
 4. **Password.** Generated on the server (`openssl rand -hex 32`), or kept from `.env` on a re-run. Postgres
    receives only a SCRAM-SHA-256 verifier (`scram_verifier.py`, computed in the api container) through
