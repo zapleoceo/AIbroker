@@ -1087,6 +1087,25 @@ What is guaranteed, and what is not.
   `CLAUDE_CONFIG_DIR` is set and the marker `/etc/aibroker-agent-worker` (written by the
   Dockerfile, `WORKER_MARKER`) exists.
 
+<a id="tool-profiles"></a>
+## Tool profiles: one table for every subscription
+
+`agent/tool_profile.py` says what a run may use, by its role. An adapter only turns the groups into the flags of
+its CLI (`codex_cli.FEATURES` for Codex), so a new account or subscription needs no list of its own.
+
+| Role | Who | Has |
+|---|---|---|
+| `PUBLIC` | text for people outside (`stepan.public`) | nothing |
+| `TEXT` | `no_shell`: PM, dispatcher, QA, triage | opening an attached picture |
+| `ORDINARY` | other jobs, also those that draw | everything except network and the Office |
+| `DEVELOPER` | runs on an executor project | everything except the catalog of plugins and skills |
+
+- Codex 0.171.0, measured 2027-01-01 with the same prompt: a text run starts at 11,971 input tokens, 18,800 before.
+- A developer run without `plugins` and `skill_search` still calls the Office (`hello`, `task_get`) and reads a pull
+  request through the GitHub connector (checked live the same day).
+- Claude gets no catalog and no connectors in any role: `--strict-mcp-config` and the list of file tools. It takes
+  the hub from the same table. OpenCode has only the workspace or client tools the broker gives it.
+
 ## Codex adapter (`agent:codex`)
 
 `aibroker.agent.codex_cli.CodexCLI` runs the official `codex exec --json` (pinned `@openai/codex@0.171.0`, installed with its optional native-binary dependency; previously 0.167.1 and 0.162.1)
@@ -1096,7 +1115,7 @@ Argv (`build_codex_argv`, prompt on stdin via `-`, cwd = the run workspace):
 `codex exec [resume <thread id>] [--image=<file>...] --json [--model=<id>] -c sandbox_mode="workspace-write"
 -c approval_policy="never" -c forced_login_method="chatgpt" -c cli_auth_credentials_store="file"
 --skip-git-repo-check --ignore-user-config --ignore-rules -`. Verified against the 0.162.1 help text and re-verified against 0.167.1 on 2026-11-12 (`exec`
-flags, `exec resume`, every `NO_SHELL_FEATURES` name in `codex features list`, `codex sandbox -P`,
+flags, `exec resume`, every `FEATURES` name in `codex features list`, `codex sandbox -P`,
 `codex login status`, the browser login listener on 127.0.0.1:1455, and every App Server method
 the client sends or handles; `item/updated` in `_KNOWN_METHODS` is absent from both schemas and
 only affects log labels):
@@ -1119,9 +1138,9 @@ start, the run fails; nothing bypasses it).
   `apps={"<app id>"={tools={"task_get"={approval_mode="approve"},…}}}` lets the reading tools of the Office
   (Vera room) run: under `approval_policy="never"` Codex rejects an app tool that is not marked read-only
   with "MCP tool call requires approval, but approval policy is never". The Office sees calls of these
-  apps as DOT, so writing tools and `event_get` stay rejected. The list is `OFFICE_READ_TOOLS`; the app ids
-  are `OFFICE_APPS`: two "Vera room" apps and the Vera hub, which shows the same tools as `vera__room__<name>`.
-  The other tools of the hub stay rejected.
+  apps as DOT, so writing tools and `event_get` stay rejected. The list is `OFFICE_READ_TOOLS`
+  (`agent/tool_profile.py`). The Office is connected to this ChatGPT login three times; a run gets one of them
+  (`OFFICE_APP`), the copies (`OFFICE_COPIES`) are off with `enabled=false`.
   `hello` is in the list because the Office answers a reading call only with the `instance` it hands out;
   each such run leaves a session record of `dot` in the Office. After the Office is connected again in ChatGPT its id may change: look it up as
   `connector_id` in `$CODEX_HOME/cache/codex_apps_tools/*.json`.

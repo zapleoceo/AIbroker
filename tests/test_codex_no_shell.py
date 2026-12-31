@@ -10,7 +10,8 @@ from sqlalchemy import insert
 
 from aibroker.agent import events as ev
 from aibroker.agent.adapter import AgentRunSpec
-from aibroker.agent.codex_cli import NO_SHELL_FEATURES, build_codex_argv
+from aibroker.agent.codex_cli import FEATURES, build_codex_argv, disabled_features
+from aibroker.agent.tool_profile import TEXT, Tools
 from aibroker.routes import proxy
 from aibroker.services.deep_jobs import build_request
 
@@ -25,9 +26,10 @@ def test_no_shell_disables_every_command_tool_and_only_then():
     locked = build_codex_argv(_spec(no_shell=True), "codex", "/home/agent/.codex")
     assert not any(a.startswith("--disable=") for a in plain)
     assert [a for a in locked if a.startswith("--disable=")] == [
-        f"--disable={f}" for f in NO_SHELL_FEATURES]
-    assert {"shell_tool", "unified_exec", "code_mode_host", "computer_use"} <= set(NO_SHELL_FEATURES)
-    assert "image_generation" not in NO_SHELL_FEATURES
+        f"--disable={f}" for group, names in FEATURES.items() if group is not Tools.VIEW for f in names]
+    assert {f"--disable={f}" for f in ("shell_tool", "unified_exec", "code_mode_host", "computer_use", "apps",
+                                       "plugins", "skill_search", "multi_agent", "goals", "tool_suggest")} <= set(locked)
+    assert "--disable=view_image" not in locked
     assert locked[-1] == "-"          # the prompt still comes on stdin, no positional added
 
 
@@ -82,7 +84,7 @@ async def test_a_no_shell_request_reaches_the_run_spec_and_the_disable_argv(monk
         clear_adapters()
     assert seen == [True, False]
     argv = build_codex_argv(_spec(no_shell=True), "codex", "/home/agent/.codex")
-    assert f"--disable={NO_SHELL_FEATURES[0]}" in argv
+    assert set(disabled_features(TEXT)) <= set(argv)
 
 
 def _chat(**extra):

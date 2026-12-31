@@ -23,7 +23,8 @@ from aibroker.agent.codex_app_server import (
     _read_message,
     run_tool_turn,
 )
-from aibroker.agent.codex_cli import NO_SHELL_FEATURES
+from aibroker.agent.codex_cli import disabled_features
+from aibroker.agent.tool_profile import TEXT
 
 TOOL = {"type": "function", "function": {"name": "lookup", "description": "Find an id",
         "parameters": {"type": "object", "properties": {"id": {"type": "integer"}}}}}
@@ -203,9 +204,7 @@ async def test_sniffer_tool_turn_checks_exact_namespace_and_preserves_no_shell(
     published = []
 
     async def spawn(*args, **kwargs):
-        assert {arg for arg in args if arg.startswith("--disable=")} == {
-            f"--disable={feature}" for feature in NO_SHELL_FEATURES
-        }
+        assert {arg for arg in args if arg.startswith("--disable=")} == set(disabled_features(TEXT))
         assert 'features.code_mode={enabled=false,direct_only_tool_namespaces=["sniffer_catalog"]}' in args
         assert 'default_permissions="broker"' in args
         return process

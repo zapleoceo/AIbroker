@@ -44,6 +44,7 @@ from aibroker.agent.hub_proxy import KEY_ENV, SERVER, HubProxy, open_hub
 from aibroker.agent.parsers import ClaudeParser, parse_claude_auth_details, parse_claude_auth_status
 from aibroker.agent.registry import register_adapter
 from aibroker.agent.settings_guard import settings_problem
+from aibroker.agent.tool_profile import Tools, tools_of
 from aibroker.agent.tools import disallowed_tools, tool_names, validate_tools
 
 log = logging.getLogger(__name__)
@@ -235,7 +236,7 @@ class SubprocessCLI:
         if problem:
             yield ev.RunFailed(error_class=problem[0], message=problem[1][:500])
             return
-        async with (open_hub(run.executor_project) as self._hub,
+        async with (open_hub(Tools.OFFICE in tools_of(run)) as self._hub,
                     contextlib.aclosing(self._run_process(run)) as items):
             async for item in items:
                 yield item

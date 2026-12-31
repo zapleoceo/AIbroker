@@ -19,8 +19,8 @@ from aibroker.agent.adapter import AgentRunSpec, AuthAttestation
 from aibroker.agent.billing import forbidden_env_present
 from aibroker.agent.codex_cli import (
     CONFIG_OVERRIDES,
-    OFFICE_APPS,
-    OFFICE_READ_TOOLS,
+    OFFICE_APP,
+    OFFICE_COPIES,
     CodexCLI,
     build_codex_argv,
     build_codex_prompt,
@@ -33,6 +33,7 @@ from aibroker.agent.fake import FakeAgentCLI
 from aibroker.agent.parsers import ClaudeParser, CodexParser, parse_codex_login_status
 from aibroker.agent.registry import clear_adapters, register_adapter
 from aibroker.agent.runs import list_events
+from aibroker.agent.tool_profile import OFFICE_READ_TOOLS
 from aibroker.auth import generate_project_key, hash_project_key
 from aibroker.config import get_settings
 from aibroker.db import get_session
@@ -119,12 +120,17 @@ def test_an_executor_run_reads_the_office_and_has_network(session):
     config = _config(_argv(_spec(session_id=session, executor_project=True)))
     assert config["permissions"]["broker"]["network"] == {"enabled": True}
     assert config["approval_policy"] == "never" and config["sandbox_mode"] == "workspace-write"
-    assert set(config["apps"]) == set(OFFICE_APPS)
-    for app_id, office in config["apps"].items():
-        prefix = OFFICE_APPS[app_id]
-        assert set(office) == {"tools"}                            # no approval for the whole app
-        assert office["tools"] == {
-            prefix + name: {"approval_mode": "approve"} for name in OFFICE_READ_TOOLS}
+    # one Office of the three connected, and no approval for the whole app
+    assert config["apps"] == {
+        OFFICE_APP: {"tools": {name: {"approval_mode": "approve"} for name in OFFICE_READ_TOOLS}},
+        **{app: {"enabled": False} for app in OFFICE_COPIES}}
+
+
+def test_a_developer_has_no_skill_catalog_and_keeps_the_rest():
+    argv = _argv(_spec(executor_project=True))
+    assert [a for a in argv if a.startswith("--disable=")] == [
+        "--disable=plugins", "--disable=skill_search", "--disable=skill_mcp_dependency_install"]
+    assert not [a for a in _argv(_spec()) if a.startswith("--disable=")]
 
 
 def test_the_office_opens_no_tool_that_writes_in_the_name_of_dot():
