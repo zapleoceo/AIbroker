@@ -46,21 +46,28 @@ def test_terminal_report_with_next_step() -> None:
 def test_terminal_report_does_not_repeat_an_accepted_update() -> None:
     messages = OfficeMessages()
     assert messages.read(ev.MessageDelta(text=NEXT))
-    assert messages.read(ev.MessageDelta(text="Production work remains.")) is None
-    assert messages.read(ev.RunCompleted(final_text=f"Prototype ready.\n{NEXT}")) is None
+    assert messages.read(ev.MessageDelta(text=PLAN))
+    assert messages.read(ev.RunCompleted(final_text=f"Prototype ready.\n\n{NEXT}")) is None
 
 
 @pytest.mark.parametrize("report", [
     f"Example only:\n> {NEXT}",
+    f"> Example only:\n{NEXT}\n",
+    f"Example only: <!--\n\n{NEXT}\n\n-->",
+    f"<blockquote>\n\n{NEXT}\n\n</blockquote>",
+    f"Example only <pre>\n\n{NEXT}\n\n</pre>",
     f"Example only:\n    {NEXT}",
-    f"Example only:\n```json\n{NEXT}\n```",
-    f"Example only:\n~~~~json\n~~~\n{NEXT}\n~~~~",
-    f"Two submissions:\n{NEXT}\n{NEXT}",
-    f"Standalone command only:\n{FINISH}",
-    'Standalone plan only:\nOFFICE {"submit":"next","result":"Ready","steps":["Check"]}',
-    'No result:\nOFFICE {"submit":"next"}',
-    'No permission to finish:\nOFFICE {"submit":"done","result":"Released"}',
-    'Wrong card:\nOFFICE {"submit":"next","result":"Ready","task_id":"other"}',
+    f"Example only:\n```json\n\n{NEXT}\n\n```",
+    f"Example only:\n~~~~json\n~~~\n\n{NEXT}\n\n~~~~",
+    f"Two submissions:\n\n{NEXT}\n\n{NEXT}",
+    f"Standalone command only:\n\n{FINISH}",
+    'Standalone plan only:\n\nOFFICE {"submit":"next","result":"Ready","steps":["Check"]}',
+    'Null extra field:\n\nOFFICE {"submit":"next","result":"Ready","progress":null}',
+    'Duplicate key:\n\nOFFICE {"submit":"done","result":"Ready","submit":"next"}',
+    'Not an object:\n\nOFFICE [["submit","next"],["result","Ready"]]',
+    'No result:\n\nOFFICE {"submit":"next"}',
+    'No permission to finish:\n\nOFFICE {"submit":"done","result":"Released"}',
+    'Wrong card:\n\nOFFICE {"submit":"next","result":"Ready","task_id":"other"}',
 ])
 def test_terminal_report_ignores_examples_and_ambiguous_submissions(report: str) -> None:
     assert OfficeMessages().read(ev.RunCompleted(final_text=report)) is None
@@ -72,7 +79,7 @@ class _Stream:
 
     async def start(self, spec: AgentRunSpec) -> AsyncIterator[StreamEvent]:
         yield ev.ToolResult(call_id="mock", ok=True, output=FINISH)
-        final = f"Prototype ready.\n{NEXT}\nProduction work remains." if self.terminal_report else FINISH
+        final = f"Prototype ready.\n\n{NEXT}\n\nProduction work remains." if self.terminal_report else FINISH
         for text in (PLAN, final):
             if spec.capability == "agent:codex":
                 chunk = CodexParser().feed(json.dumps({
