@@ -47,6 +47,7 @@ class AgentRunSpec:
     fence_leases: tuple[Lease, ...] = ()
     # The CLI runs with every command/browser/app tool disabled.
     no_shell: bool = False
+    stepan_public: bool = False
     sniffer_direct_tools: bool = False
     confirm_video_model: bool = False
     # A run on an executor project: Codex may read the Office and its commands have network.

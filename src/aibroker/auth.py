@@ -14,6 +14,7 @@ from dataclasses import dataclass
 from fastapi import Header, HTTPException, Request, status
 from sqlalchemy import select
 
+from aibroker import stepan_public
 from aibroker.config import get_settings
 from aibroker.db import get_session
 from aibroker.db.models import ProjectRow
@@ -59,6 +60,10 @@ class ProjectCtx:
         return scope in (self.project.allowed_scopes or [])
 
 
+class StepanTextCtx(ProjectCtx):
+    """Only issued for the dedicated key and the two checked jobs operations."""
+
+
 async def require_admin(
     x_admin_key: str | None = Header(None, alias="X-Admin-Key"),
 ) -> AdminCtx:
@@ -77,13 +82,18 @@ async def project_by_key(plaintext: str) -> ProjectRow | None:
     """The active project owning this key (HTTP routes and the /v1/live WebSocket)."""
     h = hash_project_key(plaintext)
     async with get_session() as s:
-        return (
+        project = (
             await s.execute(
                 select(ProjectRow).where(
                     ProjectRow.project_key_hash == h, ProjectRow.is_active.is_(True)
                 )
             )
         ).scalar_one_or_none()
+    if (project and (project.name == stepan_public.PROJECT
+                     or stepan_public.SCOPE in (project.allowed_scopes or []))
+            and not stepan_public.configured(project)):
+        return None
+    return project
 
 
 async def require_project(
@@ -100,5 +110,9 @@ async def require_project(
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid project key"
         )
+    if proj.name == stepan_public.PROJECT:
+        if not await stepan_public.permitted(request):
+            raise HTTPException(403, "only public Stepan text jobs are available")
+        return StepanTextCtx(project=proj, actor=f"project:{proj.name}")
     await observe_submit(proj, request)
     return ProjectCtx(project=proj, actor=f"project:{proj.name}")

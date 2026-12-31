@@ -32,6 +32,7 @@ from fastapi.encoders import jsonable_encoder
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field, StrictBool, field_validator, model_validator
 
+from aibroker import stepan_public
 from aibroker.agent import opencode_qa
 from aibroker.agent.accounts import pick_account
 from aibroker.agent.auth_health import codex_auth_available
@@ -54,7 +55,7 @@ from aibroker.agent.subscription_job import (
     live_files,
     prompt_for_messages,
 )
-from aibroker.auth import ProjectCtx, require_project
+from aibroker.auth import ProjectCtx, StepanTextCtx, require_project
 from aibroker.config import get_settings
 from aibroker.providers import catalog
 from aibroker.providers.catalog import UnknownModel
@@ -994,6 +995,21 @@ def _job_response(row: Any, files: Any = _SYNC_FILES) -> DeepJobResponse:
     )
 
 
+def _stepan_response(row: Any) -> DeepJobResponse:
+    # Never expose run metadata, diagnostics, tool history or files to the public caller.
+    if row.status != "done":
+        state = row.status if row.status in ("cancelled", "error") else "pending"
+        return DeepJobResponse(job_id=row.id, status=state)
+    meta = row.result_meta or {}
+    if (meta.get("provider") != "codex-sub" or meta.get("model") != stepan_public.PIN
+            or meta.get("billing_type") != "subscription" or meta.get("cost_usd") not in (None, 0)
+            or meta.get("key_tier") or meta.get("files") or meta.get("tool_calls")
+            or meta.get("client_tool_history") or not (row.result_text or "").strip()):
+        return DeepJobResponse(job_id=row.id, status="error")
+    return DeepJobResponse(job_id=row.id, status="done", text=row.result_text, provider="codex-sub",
+                           model=stepan_public.PIN, billing_type="subscription")
+
+
 def _require_agent_read_access(ctx: ProjectCtx, row: Any) -> None:
     """Re-authorize reading an agent/subscription job. The gate runs at read time,
     not only at submit, so revoking llm:agent or dropping the project from
@@ -1003,6 +1019,8 @@ def _require_agent_read_access(ctx: ProjectCtx, row: Any) -> None:
         raise HTTPException(404, "job not found")
     request = row.request or {}
     client = request.get("client_job") or {}
+    if isinstance(ctx, StepanTextCtx) and not stepan_public.matches_job(row.capability, request):
+        raise HTTPException(404, "job not found")
     if request.get("queue") == NIGHTLY_QUEUE or (client.get("route") or {}).get("queue") == NIGHTLY_QUEUE:
         if (ctx.project.id != NIGHTLY.owner_project_id or not ctx.has_scope(AGENT_SCOPE)
                 or not ctx.has_scope("llm:chat") or not project_allowed(ctx.project.id)):
@@ -1025,7 +1043,7 @@ def _require_agent_read_access(ctx: ProjectCtx, row: Any) -> None:
         return
     if not row.capability.startswith("agent:"):
         return
-    if not ctx.has_scope(AGENT_SCOPE):
+    if not isinstance(ctx, StepanTextCtx) and not ctx.has_scope(AGENT_SCOPE):
         raise HTTPException(403, f"project lacks scope: {AGENT_SCOPE}")
     if not project_allowed(ctx.project.id):
         raise AgentProjectNotAllowed(ctx.project.id)
@@ -1445,7 +1463,8 @@ async def jobs_submit(
             f"(sync-only or unknown). Async job capabilities: "
             f"{sorted(_JOB_CAPABILITIES)}",
         )
-    _require_capability_scope(ctx, scope_for(capability))  # type: ignore[arg-type]
+    if not isinstance(ctx, StepanTextCtx):
+        _require_capability_scope(ctx, scope_for(capability))  # type: ignore[arg-type]
     try:
         trace_id = resolve_trace_id(body.trace_id, x_trace_id)
         if idempotency_key is not None:
@@ -1470,7 +1489,7 @@ async def jobs_submit(
     _require_image_access(ctx, [m.model_dump(exclude_unset=True) for m in body.messages],
                           check_decode=subscription is None, capability=capability)
     if subscription is not None:
-        if not ctx.has_scope(AGENT_SCOPE):
+        if not isinstance(ctx, StepanTextCtx) and not ctx.has_scope(AGENT_SCOPE):
             raise HTTPException(403, f"project lacks scope: {AGENT_SCOPE}")
         if not project_allowed(ctx.project.id):
             raise AgentProjectNotAllowed(ctx.project.id)
@@ -1517,6 +1536,7 @@ async def jobs_submit(
                 wall_timeout_s=1800, idle_timeout_s=300, allowed_tools=[], model=cli_model,
                 attachments=attachments,
                 client_job={"capability": capability, "provider": subscription.provider,
+                            **({"stepan_public": True} if isinstance(ctx, StepanTextCtx) else {}),
                             "model": subscription.id, "response_format": body.response_format,
                             "workflow": body.workflow,
                             "tools": [t.model_dump(exclude_none=True) for t in body.tools or []],
@@ -2032,6 +2052,9 @@ async def jobs_poll(
         await _long_wait(ctx, [job_id], wait)
         row = await get_job(job_id, ctx.project.id, generic=True) or row
     response.headers[REQUEST_ID_HEADER] = job_request_id(job_id)
+    if isinstance(ctx, StepanTextCtx):
+        _require_agent_read_access(ctx, row)
+        return _stepan_response(row)
     return _job_response(row, await _row_files(row))
 
 
