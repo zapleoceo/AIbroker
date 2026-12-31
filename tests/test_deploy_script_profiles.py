@@ -901,6 +901,24 @@ def _step_script(name: str) -> str:
     return "".join(line[10:] + "\n" for line in block.splitlines())
 
 
+SSH_STUB = 'ssh() { printf "%s\\n" "$@" > sent.txt; printf "%s\\n" "$STUB_SAID"; return "$STUB_CODE"; }\n'
+SSH_ARGS = ["-p", "1", "-o", "BatchMode=yes", "-o", "ConnectTimeout=15", "root@host.test"]
+
+
+@needs_bash
+@pytest.mark.parametrize(("receipt", "passes"), [
+    ("aibroker-deploy-image-protocol: 2", True), ("aibroker-deploy-image-protocol: 1", False),
+])
+def test_workflow_probe_sends_only_the_protocol_command(tmp_path, receipt, passes):
+    env = {**os.environ, "HOST": "host.test", "PORT": "1", "STUB_SAID": receipt, "STUB_CODE": "0"}
+    proc = subprocess.run(
+        [shutil.which("bash"), "-c", SSH_STUB + _step_script("Verify installed image-deploy entrypoint")],
+        cwd=tmp_path, env=env, capture_output=True, text=True, timeout=60, check=False,
+    )
+    assert (proc.returncode == 0) is passes, proc.stdout + proc.stderr
+    assert (tmp_path / "sent.txt").read_text().splitlines() == [*SSH_ARGS, "aibroker-deploy-image-protocol"]
+
+
 @needs_bash
 @pytest.mark.parametrize(
     ("server_says", "ssh_exit", "passes"),
@@ -914,14 +932,13 @@ def test_workflow_sends_the_gated_commit_and_requires_confirmation(
 ):
     sha, other = "a" * 40, "b" * 40
     images = f"deployed-images: ghcr.io/zapleoceo/aibroker-api@{API_DIGEST} ghcr.io/zapleoceo/aibroker-agent-worker@{WORKER_DIGEST}"
-    stub = 'ssh() { printf "%s\\n" "${@: -1}" > sent.txt; printf "%s\\n" "$STUB_SAID"; return "$STUB_CODE"; }\n'
     env = {**os.environ, "GITHUB_SHA": sha, "HOST": "host.test", "PORT": "1", "GITHUB_OUTPUT": "output.txt",
            "API_DIGEST": API_DIGEST, "WORKER_DIGEST": WORKER_DIGEST,
            "STUB_SAID": server_says.format(sha=sha, other=other, images=images), "STUB_CODE": str(ssh_exit)}
-    proc = subprocess.run([shutil.which("bash"), "-c", stub + _step_script("Trigger restricted deploy")], cwd=tmp_path,
+    proc = subprocess.run([shutil.which("bash"), "-c", SSH_STUB + _step_script("Trigger restricted deploy")], cwd=tmp_path,
                           env=env, capture_output=True, text=True, timeout=60, check=False)
     assert (proc.returncode == 0) is passes, proc.stdout + proc.stderr
-    assert (tmp_path / "sent.txt").read_text().strip() == f"{sha} {API_DIGEST} {WORKER_DIGEST}"
+    assert (tmp_path / "sent.txt").read_text().splitlines() == [*SSH_ARGS, f"{sha} {API_DIGEST} {WORKER_DIGEST}"]
     assert (tmp_path / "output.txt").read_text() == f"code={ssh_exit}\n"
 
 

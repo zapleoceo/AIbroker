@@ -343,7 +343,8 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          if ! ssh -p "$PORT" -o BatchMode=yes -o ConnectTimeout=15 root@"$HOST" +            aibroker-deploy-image-protocol | grep -qx 'aibroker-deploy-image-protocol: 2'; then
+          if ! ssh -p "$PORT" -o BatchMode=yes -o ConnectTimeout=15 root@"$HOST" aibroker-deploy-image-protocol |
+             grep -qx 'aibroker-deploy-image-protocol: 2'; then
             echo "::error::An operator must install the image-aware infra/install-deploy.sh entrypoint. No deployment was attempted."
             exit 1
           fi
@@ -358,7 +359,8 @@ jobs:
           for digest in "$API_DIGEST" "$WORKER_DIGEST"; do
             [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "::error::Missing exact CI image digest"; exit 1; }
           done
-          ssh -p "$PORT" -o BatchMode=yes -o ConnectTimeout=15 root@"$HOST" +            "$GITHUB_SHA $API_DIGEST $WORKER_DIGEST" | tee deploy.log || code=$?
+          ssh -p "$PORT" -o BatchMode=yes -o ConnectTimeout=15 root@"$HOST" "$GITHUB_SHA $API_DIGEST $WORKER_DIGEST" |
+            tee deploy.log || code=$?
           echo "code=${code:-0}" >> "$GITHUB_OUTPUT"
           if [ -n "${code:-}" ]; then exit "$code"; fi
           if ! grep -qx "deployed-sha: $GITHUB_SHA" deploy.log ||
