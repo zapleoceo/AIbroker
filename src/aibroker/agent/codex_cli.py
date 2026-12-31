@@ -50,6 +50,7 @@ CONFIG_OVERRIDES = (
     "features.shell_snapshot=false",
 )
 PERMISSION_PROFILE = "broker"
+PUBLIC_TEXT_CWD = "/opt/aibroker-public-text"
 # The Office (Vera room) as this ChatGPT login has it connected: app ids of `codex_apps_tools`. The
 # Office sees every call of these apps as DOT, so a run gets the reading tools only: with the rest it
 # could message people and approve outgoing mail in DOT's name. event_get reads personal mail.
@@ -249,7 +250,9 @@ def build_codex_argv(run: AgentRunSpec, binary: str = "codex",
         if (not run.no_shell or run.session_id or run.executor_project or run.attachments
                 or run.client_tools or run.tool_choice or run.confirm_video_model or run.sniffer_direct_tools):
             raise ValueError("invalid public text run")
-        argv += ["--ephemeral", *(f"--disable={feature}" for feature in PUBLIC_DISABLED)]
+        # Codex's read-only profile cannot initialize a CWD below a denied ancestor.
+        argv += ["--cd", PUBLIC_TEXT_CWD, "--ephemeral",
+                 *(f"--disable={feature}" for feature in PUBLIC_DISABLED)]
         config = ('sandbox_mode="read-only"', *CONFIG_OVERRIDES[1:], 'web_search="disabled"', 'mcp_servers={}')
     for override in (*config, *effort,
                      *permission_overrides(codex_home, run.workspace, network=run.executor_project,
@@ -369,10 +372,12 @@ class CodexCLI(SubprocessCLI):
         try:
             argv = [self.binary, "sandbox", "-P", PERMISSION_PROFILE,
                     *(a for o in permission_overrides(self._env.get("CODEX_HOME"), run.workspace,
-                                                      network=run.executor_project)
+                                                      network=run.executor_project,
+                                                      read_only=run.stepan_public)
                       for a in ("-c", o)),
                     "true"]
-            rc, text = await self._sandbox_probe(argv, self.process_env(run), run.workspace)
+            cwd = PUBLIC_TEXT_CWD if run.stepan_public else run.workspace
+            rc, text = await self._sandbox_probe(argv, self.process_env(run), cwd)
         except Exception as exc:  # noqa: BLE001 - cannot tell -> unavailable (fail closed)
             return "sandbox_unavailable", f"sandbox self-test could not run: {exc}"[:300]
         if rc != 0 or sandbox_failure(text):

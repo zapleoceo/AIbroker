@@ -1,7 +1,10 @@
 """Synthetic HTTP -> subscription job -> fake CLI -> long poll, with a dedicated key."""
 from __future__ import annotations
 
+import tomllib
 from dataclasses import replace
+from pathlib import Path
+from typing import Any
 from unittest.mock import AsyncMock
 
 import pytest
@@ -9,7 +12,14 @@ from httpx import ASGITransport, AsyncClient
 
 from aibroker.agent import events as ev
 from aibroker.agent import project_access, registry
-from aibroker.agent.codex_cli import NO_SHELL_FEATURES, build_codex_argv
+from aibroker.agent.adapter import AgentRunSpec
+from aibroker.agent.codex_cli import (
+    NO_SHELL_FEATURES,
+    PUBLIC_DISABLED,
+    PUBLIC_TEXT_CWD,
+    CodexCLI,
+    build_codex_argv,
+)
 from aibroker.agent.executor import ExecConfig, execute_run
 from aibroker.agent.fake import FakeAgentCLI
 from aibroker.config import get_settings
@@ -26,6 +36,54 @@ BODY = {"workflow": "stepan.public", "model": "codex-sub/gpt-6.1-sol", "no_shell
         "key_tier": "subscription", "strict_provider": True,
         "messages": [{"role": "system", "content": "Answer in text."},
                      {"role": "user", "content": "Test prompt."}]}
+
+
+@pytest.mark.parametrize("probe_rc", [0, 1])
+async def test_public_start_keeps_read_only_profile_outside_denied_parent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, probe_rc: int,
+) -> None:
+    seen: list[tuple[list[str], dict[str, str], str]] = []
+
+    async def probe(argv: list[str], env: dict[str, str], cwd: str) -> tuple[int, str]:
+        seen.append((argv, env, cwd))
+        return probe_rc, "probe failed" if probe_rc else ""
+
+    def config(argv: list[str]) -> dict[str, Any]:
+        return tomllib.loads("\n".join(argv[i + 1] for i, arg in enumerate(argv) if arg == "-c"))
+
+    monkeypatch.setattr("aibroker.agent.codex_cli.executor_private_dirs", lambda: ["/private"])
+    workspace = str(tmp_path / "runs" / "run-1")
+    Path(workspace).mkdir(parents=True)
+    run = AgentRunSpec(run_id=1, capability="agent:codex", prompt="Synthetic text",
+                       workspace=workspace, account_id="owner", model="gpt-6.1-sol",
+                       no_shell=True, stepan_public=True)
+    cli = CodexCLI(env={"CODEX_HOME": "/synthetic-auth"}, sandbox_probe=probe)
+    argv = cli.build_argv(run)
+    assert argv[argv.index("--cd") + 1] == PUBLIC_TEXT_CWD
+    assert "--ephemeral" in argv
+    assert {f"--disable={name}" for name in (*PUBLIC_DISABLED, *NO_SHELL_FEATURES)} <= set(argv)
+    problem = await cli.preflight_async(run)
+    assert problem == (("sandbox_unavailable", "probe failed") if probe_rc else None)
+    assert len(seen) == 1
+    probe_argv, env, cwd = seen[0]
+    assert cwd == PUBLIC_TEXT_CWD
+    assert env["HOME"] == str(Path(workspace) / ".agent-home")
+    assert env["TMP"] == str(Path(workspace) / ".agent-home" / "tmp")
+    profile = config(argv)["permissions"]
+    assert config(probe_argv)["permissions"] == profile
+    assert profile["broker"]["extends"] == ":read-only"
+    assert "network" not in profile["broker"]
+    assert profile["broker"]["filesystem"] == {
+        "/synthetic-auth": "deny", "/proc": "deny", "/private": "deny",
+        str(Path(workspace).parent): "deny", workspace: "read"}
+    assert config(argv)["sandbox_mode"] == "read-only"
+    assert "--cd" not in cli.build_argv(replace(run, stepan_public=False))
+    dockerfile = (Path(__file__).resolve().parents[1] / "infra/agent-worker/Dockerfile").read_text()
+    command = f"RUN mkdir {PUBLIC_TEXT_CWD} && chmod 0555 {PUBLIC_TEXT_CWD}"
+    assert command in dockerfile
+    before, after = dockerfile.split(command)
+    assert "USER root" in before and "USER app" not in before
+    assert "USER app" in after
 
 
 @pytest.fixture

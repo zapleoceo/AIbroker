@@ -32,6 +32,8 @@ RUN pip install --no-cache-dir --no-deps ruff==0.7.4
 # A Codex executor run has a shell in its sandbox (writes only in the run workspace, no network): with
 # these it can run the tests it touched. The versions of uv.lock (docs/agent-runs.md#tests-in-a-codex-run).
 RUN pip install --no-cache-dir pytest==9.1.1 pytest-asyncio==1.4.0 aiosqlite==0.22.1
+# Public text sessions need an empty CWD outside the denied workspace parent.
+RUN mkdir /opt/aibroker-public-text && chmod 0555 /opt/aibroker-public-text
 # CLI auth state: one directory per CLI, each a named volume (never an image layer).
 ENV CLAUDE_CONFIG_DIR=/home/app/claude-state \
     CODEX_HOME=/home/app/codex-state \
