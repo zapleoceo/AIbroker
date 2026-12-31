@@ -1730,6 +1730,11 @@ then send user or assistant messages, ending with a user message. Omit trace and
 Use `GET /v1/jobs/{job_id}` with optional `wait` to retrieve that project's public text result.
 Direct agent runs, tools, attachments, sessions, other routes and paid fallback are unavailable.
 Codex runs in an ephemeral, read-only workspace with web, apps, MCP and memory disabled.
+Its effective CWD is `/opt/aibroker-public-text`, an empty root-owned directory with mode 0555
+in the worker image, outside the denied workspace parent. The private run directory still holds
+HOME and temporary files. Both the sandbox probe and the session use the read-only permission
+profile; denials for the workspace parent, sibling runs and CODEX_HOME remain in place. This
+avoids Codex 0.171.0 failing local-environment initialization when CWD has a denied ancestor.
 On a terminal agent event the broker removes the input prompt from the job request. Results and
 technical records follow normal job cleanup (`JOB_RETENTION_DAYS`, default 7 days).
 
