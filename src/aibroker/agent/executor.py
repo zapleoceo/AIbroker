@@ -502,7 +502,7 @@ async def _wait_for_quota(run: AgentRunRow, job: DeepJobRow, failed: ev.RunFaile
             now, failed.reset_estimate, failed.message))
         assert limit is not None
         await postpone_waiting(run.account_id, run.capability, limit.next_check)
-    if run.capability == OPENCODE_CAPABILITY and run.executor_project_key is not None:
+    if getattr(run, "capability", None) == OPENCODE_CAPABILITY and run.executor_project_key is not None:
         # Office should release this dedicated developer slot immediately, not park it.
         return await _finish(run.run_id, failed, totals, mode, lease)
     if ((job.request or {}).get("client_job") or {}).get("subscription_first"):
