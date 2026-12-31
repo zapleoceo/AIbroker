@@ -535,6 +535,16 @@ def test_all_projects_need_usable_keys_before_readiness(switched_on, monkeypatch
     assert not git_service._keeps_key_from("agent:codex", "muai")
 
 
+def test_opencode_serves_the_claude_project_and_codex_gets_no_key_of_it(switched_on, monkeypatch):
+    from aibroker.agent import git_service
+    from aibroker.agent.executor_profile import executor_profile_config
+
+    monkeypatch.setattr(switched_on, "AGENT_EXECUTOR_CLAUDE_PROJECT", "muai")
+    assert executor_profile_config().serves("agent:opencode", "muai")
+    assert not git_service._keeps_key_from("agent:opencode", "muai")
+    assert git_service._keeps_key_from("agent:codex", "muai")
+
+
 def test_claude_executor_has_the_limits_of_the_codex_worker_and_five_slots():
     worker = BASE["services"]["agent-worker-claude2"]
     codex = BASE["services"]["agent-worker-codex"]

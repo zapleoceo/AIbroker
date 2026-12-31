@@ -2021,7 +2021,8 @@ container; nothing else on the workspace volume; `no-new-privileges` and an empt
 - Ordinary runs already queued on `claude-2` end `account_unavailable` within 30 s (`fail_reserved_runs`, `reserved_run_problem`).
 - Codex may serve the Claude project too (owner decision 2026-12-29). It needs a write deploy key of that repo of its own in
   `AGENT_EXECUTOR_CREDENTIALS_HOST_DIR`: put it there before deploying this. Without it Codex capacity still lists the project, its
-  workspace check answers 502 and its runs end `workspace_sync_failed`. agent-git gives this project to Claude only. One unfinished
+  workspace check answers 502 and its runs end `workspace_sync_failed`. agent-git gives this project to
+  Claude and to the OpenCode developer (a namespace of its own), never to Codex. One unfinished
   run holds the project for both.
 
 *Before enabling, on the server:*

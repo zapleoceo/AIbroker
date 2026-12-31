@@ -135,8 +135,9 @@ class _Run:
 
 
 def _keeps_key_from(capability: str, project_key: str | None) -> bool:
-    """The Claude project's key here works for Claude only: Codex has a key of its own in its container."""
-    return capability != "agent:claude" and project_key == (executor_profile_config().claude_project or None)
+    """The Claude project's key here is closed to Codex, which has a key of its own in its container.
+    OpenCode has none: agent-git works for it in a separate namespace (`_git_config`)."""
+    return capability == "agent:codex" and project_key == (executor_profile_config().claude_project or None)
 
 
 def _git_config(capability: str) -> ExecutorProfileConfig:
@@ -389,7 +390,7 @@ async def _check(value: dict[str, Any]) -> CheckReply:
     if capability not in SUBSCRIPTION_CAPABILITIES or type(project_id) is not int or not isinstance(key, str):
         raise ValueError("invalid workspace check")
     if _keeps_key_from(capability, key):
-        return 403, {"error": f"agent-git serves {key} to Claude only"}
+        return 403, {"error": f"agent-git does not serve {key} to Codex"}
     if await project_key_in_flight(key, capability):
         return 409, {"error": f"project_workspace_busy: a run holds {key}"}
     return await check_workspace(capability, project_id, key, cfg=_git_config(capability))

@@ -1298,6 +1298,9 @@ the model's voice + transcript in real time. Chain: `gemini` only. Scope `llm:li
 An explicit `model` pin of `gpt-live-1.2` (2026-12-27) runs OpenAI GPT-Live instead; its differences
 are in "OpenAI GPT-Live pin" below.
 
+A project in a container on the same server can skip the public address: join the external Docker network
+`aibroker_clients` and call `ws://aibroker-api:8000/v1/live` (all routes work there, with the same project key).
+
 **Protocol** (one socket = one call; `X-Project-Key` header on handshake):
 
 ```
