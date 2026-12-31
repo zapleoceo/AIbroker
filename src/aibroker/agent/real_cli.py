@@ -23,11 +23,12 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
 import logging
 import os
 import signal
 import time
-from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Mapping
+from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Iterable, Mapping
 from typing import Any
 
 from aibroker.agent import events as ev
@@ -39,6 +40,7 @@ from aibroker.agent.adapter import (
     StreamEvent,
 )
 from aibroker.agent.events import FileRef
+from aibroker.agent.hub_proxy import KEY_ENV, SERVER, HubProxy, open_hub
 from aibroker.agent.parsers import ClaudeParser, parse_claude_auth_details, parse_claude_auth_status
 from aibroker.agent.registry import register_adapter
 from aibroker.agent.settings_guard import settings_problem
@@ -60,8 +62,14 @@ def cli_env(source: Mapping[str, str] | None = None) -> dict[str, str]:
     return env
 
 
+def claude_hub_config(hub: HubProxy) -> str:
+    """The `--mcp-config` value; the CLI itself puts the key in from its environment."""
+    return json.dumps({"mcpServers": {SERVER: {"type": "http", "url": hub.url,
+                                               "headers": {"Authorization": f"Bearer ${{{KEY_ENV}}}"}}}})
+
+
 def build_claude_argv(run: AgentRunSpec, binary: str = "claude",
-                      config_dir: str | None = None) -> list[str]:
+                      config_dir: str | None = None, hub: HubProxy | None = None) -> list[str]:
     """`claude -p --output-format stream-json --verbose` with validated, `=`-joined options.
     ValueError when a requested tool is not acceptable."""
     tools = list(run.allowed_tools)
@@ -78,8 +86,10 @@ def build_claude_argv(run: AgentRunSpec, binary: str = "claude",
         argv.append(f"--effort={run.effort}")
     if run.session_id:
         argv.append(f"--resume={run.session_id}")
-    if tools:
-        argv.append("--allowedTools=" + ",".join(tools))
+    if hub is not None:
+        argv.append("--mcp-config=" + claude_hub_config(hub))
+    if allowed := [*tools, *([f"mcp__{SERVER}"] if hub is not None else [])]:
+        argv.append("--allowedTools=" + ",".join(allowed))
     argv.append("--disallowedTools=" + ",".join(disallowed_tools(config_dir)))
     return argv
 
@@ -151,6 +161,7 @@ class SubprocessCLI:
         self._auth: AuthAttestation | None = None
         self._proc: asyncio.subprocess.Process | None = None
         self._stderr = bytearray()
+        self._hub: HubProxy | None = None      # open only while an executor run is going
 
     # --- hooks -------------------------------------------------------------------------------
     def make_env(self, source: Mapping[str, str] | None) -> dict[str, str]:
@@ -224,6 +235,12 @@ class SubprocessCLI:
         if problem:
             yield ev.RunFailed(error_class=problem[0], message=problem[1][:500])
             return
+        async with (open_hub(run.executor_project) as self._hub,
+                    contextlib.aclosing(self._run_process(run)) as items):
+            async for item in items:
+                yield item
+
+    async def _run_process(self, run: AgentRunSpec) -> AsyncGenerator[StreamEvent]:
         try:
             argv = self.build_argv(run)
         except ValueError as exc:
@@ -231,7 +248,8 @@ class SubprocessCLI:
             return
         proc = await asyncio.create_subprocess_exec(
             *argv, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE, cwd=run.workspace, env=self.process_env(run),
+            stderr=asyncio.subprocess.PIPE, cwd=run.workspace,
+            env={**self.process_env(run), **(self._hub.env if self._hub else {})},
             limit=1 << 24, start_new_session=True)
         self._proc = proc
         stderr_task = asyncio.create_task(self._drain_stderr(proc))
@@ -268,7 +286,7 @@ class ClaudeCLI(SubprocessCLI):
         return cli_env(source)
 
     def build_argv(self, run: AgentRunSpec) -> list[str]:
-        return build_claude_argv(run, self.binary, self._env.get("CLAUDE_CONFIG_DIR"))
+        return build_claude_argv(run, self.binary, self._env.get("CLAUDE_CONFIG_DIR"), self._hub)
 
     def new_parser(self, run: AgentRunSpec) -> ClaudeParser:
         return ClaudeParser(run.workspace)

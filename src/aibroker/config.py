@@ -273,6 +273,10 @@ class Settings(BaseSettings):
     AGENT_EXECUTOR_CREDENTIALS_DIR: str = "/run/secrets/aibroker-executor"
     AGENT_EXECUTOR_ALLOWED_TOOLS: str = "Read(**),Glob(**),Grep(**),Edit(**),Write(**)"
     AGENT_EXECUTOR_GIT_TIMEOUT_S: float = Field(1800.0, ge=10, le=1800)
+    # Vera hub for executor runs (agent/hub_proxy.py): the token is the file AGENT_HUB_TOKEN_DIR/<name>.token.
+    HUB_MCP_URL: str = ""
+    AGENT_HUB_NAME: str = ""              # the executor's name in the hub; one per worker
+    AGENT_HUB_TOKEN_DIR: str = "/run/secrets/vera-hub"
     # A named volume has no size limit, so the worker keeps these two itself (agent/executor_disk.py)
     AGENT_EXECUTOR_MIN_FREE_MB: int = Field(4096, ge=0)
     AGENT_EXECUTOR_MAX_WORKSPACE_MB: int = Field(20480, ge=1)

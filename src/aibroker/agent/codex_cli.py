@@ -34,9 +34,11 @@ from aibroker.agent.adapter import AgentRunSpec, AuthAttestation, BillingMode, S
 from aibroker.agent.constants import GIT_WORKER_SOCKET, RPC_SOCKETS
 from aibroker.agent.events import FileRef, SessionAssigned
 from aibroker.agent.executor_profile import executor_profile_config
+from aibroker.agent.hub_proxy import CALL_TIMEOUT_S, KEY_ENV, SERVER, HubProxy
 from aibroker.agent.images import export_generated_pngs, snapshot_generated_paths
 from aibroker.agent.parsers import CodexParser, parse_codex_login_status, sandbox_failure
 from aibroker.agent.real_cli import Probe, SubprocessCLI
+from aibroker.config import get_settings
 
 CODEX_ENV_KEYS = ("PATH", "HOME", "CODEX_HOME", "LANG", "TMPDIR")
 UUID_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\Z")
@@ -98,7 +100,16 @@ def executor_private_dirs() -> list[str]:
     git_dir = GIT_WORKER_SOCKET.parent.as_posix()        # an empty mount point unless Codex uses agent-git
     if _ABS_PATH.match(git_dir) and os.path.isdir(git_dir) and not _empty_image_dir(git_dir):
         own.append(git_dir)
+    hub_dir = get_settings().AGENT_HUB_TOKEN_DIR
+    if _ABS_PATH.match(hub_dir) and os.path.isdir(hub_dir):
+        own.append(hub_dir)
     return [d.rstrip("/") for d in (*own, *keys_and_repos)]
+
+
+def codex_hub_override(hub: HubProxy) -> str:
+    """`-c` value with the hub's server. Its tools need no prompt: the hub decides what the executor may do."""
+    return (f'mcp_servers={{{SERVER}={{url="{hub.url}",bearer_token_env_var="{KEY_ENV}",'
+            f'default_tools_approval_mode="approve",tool_timeout_sec={CALL_TIMEOUT_S + 30:.0f}}}}}')
 
 
 def office_read_override() -> str:
@@ -230,7 +241,7 @@ def refresh_maybe_due(codex_home: str | None, now: datetime | None = None,
 
 
 def build_codex_argv(run: AgentRunSpec, binary: str = "codex",
-                     codex_home: str | None = None) -> list[str]:
+                     codex_home: str | None = None, hub: HubProxy | None = None) -> list[str]:
     """`codex exec [resume <thread id>] --json ... -` with constant overrides; ValueError when
     the request cannot be expressed safely."""
     if run.allowed_tools:
@@ -258,7 +269,11 @@ def build_codex_argv(run: AgentRunSpec, binary: str = "codex",
                      *permission_overrides(codex_home, run.workspace, network=run.executor_project,
                                            read_only=run.stepan_public)):
         argv += ["-c", override]
-    if run.executor_project:
+    if hub is not None:
+        argv += ["-c", codex_hub_override(hub)]
+    if hub is not None and hub.reads_office:
+        argv.append("--disable=apps")             # the Office through them would see the run as DOT
+    elif run.executor_project:
         argv += ["-c", office_read_override()]
     if run.no_shell:
         argv += [f"--disable={feature}" for feature in NO_SHELL_FEATURES]
@@ -303,7 +318,7 @@ class CodexCLI(SubprocessCLI):
         return codex_env(source)
 
     def build_argv(self, run: AgentRunSpec) -> list[str]:
-        return build_codex_argv(run, self.binary, self._env.get("CODEX_HOME"))
+        return build_codex_argv(run, self.binary, self._env.get("CODEX_HOME"), self._hub)
 
     def new_parser(self, run: AgentRunSpec) -> CodexParser:
         return CodexParser()

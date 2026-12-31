@@ -1125,6 +1125,8 @@ start, the run fails; nothing bypasses it).
   `hello` is in the list because the Office answers a reading call only with the `instance` it hands out;
   each such run leaves a session record of `dot` in the Office. After the Office is connected again in ChatGPT its id may change: look it up as
   `connector_id` in `$CODEX_HOME/cache/codex_apps_tools/*.json`.
+  When the [Vera hub](#vera-hub) is on and gives the executor the Office, these app tools are not opened and the
+  run gets `--disable=apps`: it works in the Office under its own name, not as DOT.
 - **No shell snapshot.** Every run gets `-c features.shell_snapshot=false`. With it on, Codex puts
   `. $CODEX_HOME/shell_snapshots/<id>.sh` before each `sh -lc` command; the run may not read `CODEX_HOME`, and
   `dash` then ends with exit code 2 and no output before the command itself (run 703783).
@@ -1435,6 +1437,34 @@ is skipped as `unsafe_path`, with no path-based fallback. Other OS errors behave
 receives as an actual image - not a description. Direct worker run `551063`
 met the PNG generation and export criterion. Delivery through the universal
 HTTP route and Orchestra remains to be checked by its client.
+
+## Vera hub
+
+An executor run (`AgentRunSpec.executor_project`) gets the tools of the Vera hub: the server, the Office and the
+rest of what the hub allows its executor. One module serves every CLI, `agent/hub_proxy.py`; the tools, the rules
+(`instructions`) and the rights come from the hub, by the name of the executor.
+
+- The worker reads the token from `AGENT_HUB_TOKEN_DIR/<AGENT_HUB_NAME>.token` for each run (a new token needs no
+  restart if the file was changed in place; docker keeps a replaced file until the worker is recreated) and calls
+  `HUB_MCP_URL` itself. The CLI gets an MCP server on `127.0.0.1` for the time of the run, with a random key in
+  the variable `BROKER_HUB_KEY`. The hub token is never in the environment, files or arguments of the CLI; the
+  Codex sandbox also denies its folder. The key opens only the tools the run already has.
+- Codex: `-c mcp_servers={vera={url=...,bearer_token_env_var="BROKER_HUB_KEY",default_tools_approval_mode="approve",...}}`
+  (without the approval mode `approval_policy="never"` rejects every tool that writes).
+- Claude: `--mcp-config=<json>` and `mcp__vera` in `--allowedTools`. No Bash: there is no sandbox for it.
+- No address, name or token file, a hub that does not answer in 15 seconds, or no tools for this executor: a
+  warning `hub is off for this run` in the worker's log, and the run goes on as without the hub. A call that
+  fails later is an error answer to the model, not the end of the run.
+
+**Turn on.** Create the agent in the hub (muai repository), put its token on the host as
+`/etc/vera-hub-agents/<name>.token` (owner uid 10001, mode 0400), add `docker-compose.hub.yml` at the end of
+`COMPOSE_FILE` in the server's `.env` and recreate `agent-worker-codex` and `agent-worker-claude2` while no run is
+active. The files must exist first: for a missing one docker makes a directory. **Rollback:** take the file out
+of `COMPOSE_FILE` and recreate the workers.
+
+**One more Claude or Codex login.** Its worker service gets the same three lines in `docker-compose.hub.yml` with
+its own name; the code has no list of names. A new kind of CLI needs an adapter that hands `HubProxy.url` and
+`HubProxy.env` to it.
 
 ## Profile agent-executor
 
