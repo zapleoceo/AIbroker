@@ -10,6 +10,7 @@ import os
 import signal
 
 from aibroker.agent.claude_executor import is_claude_executor_worker, isolation_loop
+from aibroker.agent.codex_cloud import stop_launches
 from aibroker.agent.executor_check import stop_checks
 from aibroker.agent.login_install import recover
 from aibroker.agent.login_worker import login_loop
@@ -84,6 +85,7 @@ async def run_worker() -> None:
         if isolation is not None:
             isolation.cancel()
         await stop_checks()          # before the RPC server: closing it waits for open requests
+        await stop_launches()
         if len(caps) == 1:
             await stop_worker_rpc(rpc, caps[0])
         await close_engine()

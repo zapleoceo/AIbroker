@@ -147,6 +147,8 @@ class Settings(BaseSettings):
     # Separate owner confirmation for the Codex account. Claude's confirmation never
     # authorizes an autonomous Codex run.
     AGENT_CODEX_PAID_CONTINUATION_VERIFIED_OFF: bool = False
+    # Codex Cloud environment for Office cards (agent/codex_cloud.py). EMPTY = cloud launches are off.
+    AGENT_CODEX_CLOUD_ENV_ID: str = ""
     # After a gated Codex run proves the login works at the current `last_refresh`, new runs skip
     # the start-up auth gate for this long (agent/codex_refresh_proof.py). 0 = always gate when due.
     AGENT_CODEX_REFRESH_PROOF_S: float = Field(1800.0, ge=0, le=3600)

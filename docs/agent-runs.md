@@ -227,7 +227,8 @@ configured candidate ids and the text-only jobs contract;
 `GET /internal/v1/health` reports queue readiness; and
 `POST /internal/v1/wake` accepts only a numeric job id and returns `202` even
 when the job is unknown or belongs elsewhere. `POST /internal/v1/workspace-check` fetches one bound
-executor repo and returns its heads (see Workspace check below). The worker checks the database
+executor repo and returns its heads (see Workspace check below). `POST /internal/v1/cloud-launch` (Codex worker only)
+starts a [cloud session](#codex-cloud-launches) for one card id. The worker checks the database
 and project policy when claiming a job. No prompt or credential crosses RPC. A caller that closes the connection before the reply is sent (the API gives a wake 0.25 s) is not logged as an error.
 The ordinary `/v1/jobs` and `/v1/agent/runs` clients are unchanged. If RPC is
 unavailable, the worker still polls the database. The RPC volumes contain no
@@ -1109,7 +1110,8 @@ its CLI (`codex_cli.FEATURES` for Codex), so a new account or subscription needs
 ## Codex adapter (`agent:codex`)
 
 The image also holds `/opt/codex-cloud/bin/codex` (`CODEX_CLOUD_VERSION`, 0.180.0). It is only for
-`codex exec --cloud --env <id>`: 0.171.0 does not see the current Codex Cloud environments. Broker runs do not use it.
+`codex exec --cloud --env <id>`: 0.171.0 does not see the current Codex Cloud environments. Broker runs do not use it;
+[cloud launches](#codex-cloud-launches) do.
 
 `aibroker.agent.codex_cli.CodexCLI` runs the official `codex exec --json` (pinned `@openai/codex@0.171.0`, installed with its optional native-binary dependency; previously 0.167.1 and 0.162.1)
 next to `ClaudeCLI`; both build on
@@ -1253,6 +1255,36 @@ Broker run re-enables the catalog; if it fails, investigate the new error.
 Public names: `codex_auth_available` (function, `agent/auth_health.py`) and the keyword parameter
 `codex_auth_available` of `catalog.listing`. Module constants `_AUTH_401` and `_CACHE_SECONDS` are
 private.
+
+<a id="codex-cloud-launches"></a>
+### Codex Cloud launches (off by default)
+
+`POST /v1/agent/cloud-launches` (`CloudLaunchRequest`: `{card_id}`) starts one Codex Cloud session for one Office
+card and answers `CloudLaunchResponse`: `{thread_id}` as soon as the CLI prints `thread.started`. The caller is
+Office (muai, `cloud_launchers.KINDS`). Route: `agent_cloud_launch`.
+
+- *Switch.* `AGENT_CODEX_CLOUD_ENV_ID` of `agent-worker-codex`. Empty (the default): 503 `codex_cloud_off`, no process
+  starts. The id is never written to the repo, the log or an answer.
+- *Before it is switched on.* A cloud session gets every connection of the ChatGPT account, Vera's memory included;
+  `--cloud` has no local setting that limits them. Switching on is the owner's decision.
+- *Access.* The same as for an agent-executor run: project key with scope `llm:agent`, the dashboard gate, the Codex
+  route on, and a project bound in `AGENT_EXECUTOR_REPOS`. There is no separate key.
+- *Path.* The API passes the card id to the Codex worker over its private socket (`request_cloud_launch`,
+  `POST /internal/v1/cloud-launch`). `launch_card` in `agent/codex_cloud.py` runs
+  `codex exec --cloud --env <id> --skip-git-repo-check --json`, prompt on stdin: read `vera3/docs/cloud-task-prompt.md`
+  in muai, plus the card id. «проверка» instead of a card id is the sign-in test of that prompt: it starts a real session.
+- *Process.* Environment from `codex_env`, an empty HOME and CWD of its own. After the thread id the client stays
+  until its session ends, 4 h at most (`MAX_CLIENT_S`). `stop_launches` ends it when the worker stops. Whether the cloud
+  session outlives its client is UNVERIFIED.
+- *Login.* It uses the worker's ChatGPT login and changes nothing in it. When a token refresh is due, the start holds the
+  `__codex_auth__` lease like a run, or answers 503 `codex_auth_busy`. An API-key login or
+  `AGENT_CODEX_PAID_CONTINUATION_VERIFIED_OFF=false` gives 503 `billing_mode_refused`.
+- *Once per card.* A repeat within 10 minutes (`REPEAT_S`), or while the client lives, gives 409 `card_already_launched`,
+  also after a failed or unanswered start. This is process memory and is lost when the worker restarts; the lasting
+  mark is in Office.
+- *Errors.* 409 `codex_cloud_busy` (the CLI said "remote thread already has an active turn"), 502 `codex_cloud_failed`,
+  503 (off, or the worker is unreachable or too old), 504 `codex_cloud_timeout`: no thread id in 40 s (`LAUNCH_WAIT_S`),
+  the client was ended, but the session may have started. Client timeout: 50 s.
 
 ## Codex: container split, read isolation, redaction (independent review fixes)
 

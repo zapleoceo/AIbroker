@@ -2,7 +2,8 @@
 
 The database remains authoritative. A missing socket merely leaves the existing
 one-second polling path in charge of claiming queued jobs. The exception is
-workspace-check (executor_check.py): its answer matters, so without the socket it is unavailable.
+workspace-check (executor_check.py) and cloud-launch (codex_cloud.py): their answers matter, so without
+the socket they are unavailable.
 """
 from __future__ import annotations
 
@@ -20,6 +21,7 @@ from pathlib import Path
 
 import httpx
 
+from aibroker.agent.codex_cloud import LAUNCH_WAIT_S, LaunchReply, launch_card
 from aibroker.agent.constants import GIT_API_SOCKET, GIT_WORKER_SOCKET, RPC_SOCKETS
 from aibroker.agent.executor_check import CHECK_WAIT_S, CheckReply, check_workspace
 from aibroker.agent.executor_profile import uses_agent_git
@@ -74,6 +76,29 @@ async def _ask_check(path: Path | None, capability: str, project_id: int,
     return reply.status_code, body
 
 
+async def request_cloud_launch(card_id: str) -> LaunchReply:
+    """Ask the Codex worker to start a cloud session for an Office card -> (HTTP status, body)."""
+    path = RPC_SOCKETS["agent:codex"]
+    unavailable: LaunchReply = (503, {"error": "the codex worker is not reachable"})
+    unknown: LaunchReply = (504, {"error": "codex_cloud_timeout: no answer from the worker"})
+    if not path.exists():
+        return unavailable
+    try:
+        transport = httpx.AsyncHTTPTransport(uds=str(path))
+        limit = httpx.Timeout(LAUNCH_WAIT_S + 5.0, connect=2.0)
+        async with httpx.AsyncClient(transport=transport, timeout=limit) as client:
+            reply = await client.post("http://worker/internal/v1/cloud-launch", json={"card_id": card_id})
+        body = reply.json()
+    except (httpx.ConnectError, httpx.ConnectTimeout):
+        return unavailable
+    except (httpx.HTTPError, OSError, ValueError):       # sent, but not answered: the session may exist
+        log.warning("cloud launch: no answer from the codex worker")
+        return unknown
+    if reply.status_code in (400, 404) or not isinstance(body, dict):   # an older worker image
+        return 503, {"error": "the codex worker does not support cloud launches"}
+    return reply.status_code, body
+
+
 def json_reply(status: int, payload: dict[str, object]) -> bytes:
     body = json.dumps(payload, separators=(",", ":")).encode("utf-8")
     return (f"HTTP/1.1 {status} {HTTPStatus(status).phrase}\r\nContent-Type: application/json\r\n"
@@ -110,6 +135,12 @@ async def _respond(capability: str, wake: asyncio.Event, method: str, path: str,
         if uses_agent_git(capability):           # this worker has no key: agent-git answers
             return json_reply(*await _ask_check(GIT_WORKER_SOCKET, capability, project_id, project_key))
         return json_reply(*await check_workspace(capability, project_id, project_key))
+    if method == "POST" and path == "/internal/v1/cloud-launch" and capability == "agent:codex":
+        value = json.loads(body)
+        card_id = value.get("card_id") if isinstance(value, dict) else None
+        if not isinstance(card_id, str):
+            raise ValueError("invalid cloud launch")
+        return json_reply(*await launch_card(card_id))
     return json_reply(404, {"error": "not_found"})
 
 

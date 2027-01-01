@@ -411,6 +411,8 @@ services:
       CLAUDE_CONFIG_DIR: ""
       # Independent owner check of the Codex account; never inherit Claude's approval.
       AGENT_CODEX_PAID_CONTINUATION_VERIFIED_OFF: ${AGENT_CODEX_PAID_CONTINUATION_VERIFIED_OFF:-false}
+      # Codex Cloud environment for Office cards; empty = cloud launches are off (docs/agent-runs.md#codex-cloud-launches).
+      AGENT_CODEX_CLOUD_ENV_ID: ${AGENT_CODEX_CLOUD_ENV_ID:-}
       AGENT_SUBSCRIPTION_DISCOVERY_ENABLED: ${AGENT_CODEX_DISCOVERY_ENABLED:-true}
       # Parallel Codex runs per container; the limits below are sized for 7. The code default is 1.
       AGENT_CONCURRENCY_CODEX: ${AGENT_CONCURRENCY_CODEX:-1}

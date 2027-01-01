@@ -11,6 +11,7 @@ from aibroker.agent import opencode_login
 from aibroker.agent.adapter import Effort
 from aibroker.agent.attachments import MAX_FILES, NAME_PATTERN, validate_attachments
 from aibroker.agent.codex_cli import UUID_RE
+from aibroker.agent.codex_cloud import CARD_PATTERN
 from aibroker.agent.constants import (
     AGENT_SCOPE,
     DEFAULT_DEADLINE_S,
@@ -35,7 +36,7 @@ from aibroker.agent.executor_profile import (
 from aibroker.agent.git_client import claude_executor_ready, opencode_executor_projects
 from aibroker.agent.job_files import live_files
 from aibroker.agent.policy import AgentPolicyViolation, policy_violation
-from aibroker.agent.rpc import request_workspace_check, wake_worker
+from aibroker.agent.rpc import request_cloud_launch, request_workspace_check, wake_worker
 from aibroker.agent.runs import (
     RunConflict,
     RunRejected,
@@ -121,6 +122,14 @@ class WorkspaceCheckResponse(BaseModel):
     local_head: str = Field(description="the commit a run would start from, after a fresh fetch")
     remote_head: str = Field(description="the branch head the remote itself answered")
     nonce: str
+
+
+class CloudLaunchRequest(BaseModel):
+    card_id: str = Field(pattern=CARD_PATTERN, description="Office card; the session reads the rest in Office")
+
+
+class CloudLaunchResponse(BaseModel):
+    thread_id: str
 
 
 class AgentRunSubmitResponse(BaseModel):
@@ -389,6 +398,21 @@ async def agent_executor_workspace_check(
                             headers={"Retry-After": str(retry)} if retry else None)
     return WorkspaceCheckResponse(project_key=body.project_key, nonce=body.nonce, **{
         k: str(reply[k]) for k in ("repo", "branch", "local_head", "remote_head")})
+
+
+@router.post("/cloud-launches", response_model=CloudLaunchResponse)
+async def agent_cloud_launch(
+    body: CloudLaunchRequest, ctx: ProjectCtx = Depends(require_project),
+) -> CloudLaunchResponse:
+    """Start one Codex Cloud session for an Office card. Off until the worker has AGENT_CODEX_CLOUD_ENV_ID."""
+    _require_agent_scope(ctx)
+    _require_codex_route()
+    if ctx.project.id not in executor_profile_config().project_ids:
+        raise HTTPException(403, "project is not allowed to use the agent-executor profile")
+    code, reply = await request_cloud_launch(body.card_id)
+    if code != status.HTTP_200_OK:
+        raise HTTPException(code, str(reply.get("error") or "cloud launch failed"))
+    return CloudLaunchResponse(thread_id=str(reply["thread_id"]))
 
 
 async def _owned_run(run_id: int, ctx: ProjectCtx) -> Any:
