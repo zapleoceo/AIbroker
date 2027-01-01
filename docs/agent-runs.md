@@ -1108,6 +1108,9 @@ its CLI (`codex_cli.FEATURES` for Codex), so a new account or subscription needs
 
 ## Codex adapter (`agent:codex`)
 
+The image also holds `/opt/codex-cloud/bin/codex` (`CODEX_CLOUD_VERSION`, 0.180.0). It is only for
+`codex exec --cloud --env <id>`: 0.171.0 does not see the current Codex Cloud environments. Broker runs do not use it.
+
 `aibroker.agent.codex_cli.CodexCLI` runs the official `codex exec --json` (pinned `@openai/codex@0.171.0`, installed with its optional native-binary dependency; previously 0.167.1 and 0.162.1)
 next to `ClaudeCLI`; both build on
 `SubprocessCLI` in `real_cli.py` (own process group, group kill on cancel, minimal environment).
