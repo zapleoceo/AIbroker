@@ -23,6 +23,8 @@ from aibroker.agent.executor_repo import _git, _git_env
 RUFF = shutil.which("ruff", path=os.pathsep.join([str(Path(sys.executable).parent), os.environ["PATH"]]))
 if RUFF and subprocess.run([RUFF, "--version"], capture_output=True, text=True).stdout.strip() != f"ruff {RUFF_VERSION}":
     RUFF = None
+# The isolated CI container has no git; the main pytest step of the same job runs these tests.
+pytestmark = pytest.mark.skipif(shutil.which("git") is None, reason="git is not installed")
 needs_ruff = pytest.mark.skipif(RUFF is None, reason=f"needs ruff {RUFF_VERSION}")
 
 MESSY = "import sys\nimport os\nimport json\n\nx = os.sep + sys.platform\ny = list([1])\n"
