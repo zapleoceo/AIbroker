@@ -109,6 +109,7 @@ cannot accept instructions and Whisper's spelling hint has a different meaning.
 
 `capability` also takes `agent:opencode`: one task of the OpenCode CLI, see [opencode-login.md](opencode-login.md#running-a-task). It needs `AGENT_OPENCODE_RUNS_ENABLED` (`503` while it is off). With it on, `allowed_tools`, `attachments`, `session_id` or a `profile` other than `ephemeral` give `422`.
 | `POST` | `/v1/agent/executor/workspace-check` | `{capability, project_key, nonce}` | `{project_key, repo, branch, local_head, remote_head, nonce}`: the executor worker fetched the repo just now. Same refusals as an agent-executor submit, plus 429 with `Retry-After`, 502, 503 and 504; client timeout 50 s. See Workspace check in [agent-runs.md](agent-runs.md#profile-agent-executor). |
+| `POST` | `/v1/agent/cloud-launches` | `{card_id}` | `{thread_id}`: starts one Codex Cloud session for an Office card. Off by default (503). Same access as an agent-executor run; 409 for a repeat, 502, 503 and 504; client timeout 50 s. See [agent-runs.md](agent-runs.md#codex-cloud-launches). |
 | `POST` | `/v1/embed?provider=<p>` | `EmbedRequest` | `EmbedResponse` (**sync — stays sync**, see below) |
 | `POST` | `/v1/transcribe` | multipart `file` (+ `?key_tier=`) | `TranscribeResponse` (**sync — stays sync**) |
 | `POST` | `/v1/decisions` | `DecisionRequest` | `DecisionResponse` (**sync**, typed choice — see below) |
