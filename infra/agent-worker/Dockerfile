@@ -12,6 +12,8 @@ FROM ${BASE_IMAGE}
 USER root
 ARG CLAUDE_CODE_VERSION=2.1.354
 ARG CODEX_VERSION=0.171.0
+# Only for `codex exec --cloud --env`: CODEX_VERSION cannot see the current Codex Cloud environments.
+ARG CODEX_CLOUD_VERSION=0.180.0
 # git + ssh: the agent-executor profile clones the project repo and pushes the run branch
 # with a per-repo deploy key (docs/agent-runs.md#profile-agent-executor).
 RUN apt-get update && apt-get install -y --no-install-recommends git openssh-client coreutils util-linux \
@@ -23,9 +25,11 @@ RUN ln -s ../lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm \
     && ln -s ../lib/node_modules/npm/bin/npx-cli.js /usr/local/bin/npx \
     && npm install -g @anthropic-ai/claude-code@${CLAUDE_CODE_VERSION} \
     && npm install -g @openai/codex@${CODEX_VERSION} \
+    && npm install -g --prefix /opt/codex-cloud @openai/codex@${CODEX_CLOUD_VERSION} \
     && npm cache clean --force \
     && claude --version \
-    && codex --version
+    && codex --version \
+    && /opt/codex-cloud/bin/codex --version
 # agent-git fixes the imports of a run's files with it before the commit (src/aibroker/agent/executor_lint.py,
 # RUFF_VERSION: the same version, or nothing is fixed).
 RUN pip install --no-cache-dir --no-deps ruff==0.7.4
